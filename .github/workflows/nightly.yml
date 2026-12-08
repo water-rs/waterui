@@ -1831,11 +1831,16 @@ jobs:
       # opened or pushed until they are approved, and the required CI checks
       # report only from those runs.
       - name: Approve the release PR's CI
-        if: fromJSON(steps.release_plz.outputs.report).prs[0] != null
+        if: steps.release_plz.outputs.report != ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR_NUMBER: ${{ fromJSON(steps.release_plz.outputs.report).prs[0].number }}
-        run: bash .github/scripts/approve-held-runs.sh "${PR_NUMBER}"
+          REPORT: ${{ steps.release_plz.outputs.report }}
+        run: |
+          set -euo pipefail
+          PR_NUMBER="$(jq -r '.prs[0]?.number // ""' <<< "${REPORT}")"
+          if [ -n "${PR_NUMBER}" ]; then
+            bash .github/scripts/approve-held-runs.sh "${PR_NUMBER}"
+          fi
 
   # One issue per broken nightly on main, updated in place while it stays red, so a
   # failure that nobody was watching at 08:11 UTC is on the board by morning.

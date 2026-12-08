@@ -36,6 +36,63 @@ use crate::render::external::{
 };
 use crate::{Gpu, GpuConfig};
 
+#[derive(Clone, Default)]
+struct TestLocalExecutor {
+    queue: Arc<std::sync::Mutex<std::collections::VecDeque<executor_core::async_task::Runnable>>>,
+    notify: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+}
+
+impl TestLocalExecutor {
+    fn wait_for<T>(
+        &self,
+        timeout: std::time::Duration,
+        rx: &std::sync::mpsc::Receiver<T>,
+    ) -> Option<T> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            loop {
+                let next = self.queue.lock().expect("queue lock").pop_front();
+                let Some(runnable) = next else { break };
+                runnable.run();
+            }
+            if let Ok(res) = rx.try_recv() {
+                return Some(res);
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            let (lock, cv) = &*self.notify;
+            let mut signalled = lock.lock().expect("notify lock");
+            if !*signalled {
+                let (guard, _) = cv.wait_timeout(signalled, remaining).expect("notify wait");
+                signalled = guard;
+            }
+            *signalled = false;
+        }
+    }
+}
+
+impl executor_core::LocalExecutor for TestLocalExecutor {
+    type Task<T: 'static> = executor_core::async_task::AsyncTask<T>;
+
+    fn spawn_local<Fut>(&self, fut: Fut) -> Self::Task<Fut::Output>
+    where
+        Fut: core::future::Future + 'static,
+    {
+        let queue = Arc::clone(&self.queue);
+        let notify = Arc::clone(&self.notify);
+        let (runnable, task) = executor_core::async_task::spawn_local(fut, move |runnable| {
+            queue.lock().expect("queue lock").push_back(runnable);
+            let (lock, cv) = &*notify;
+            *lock.lock().expect("notify lock") = true;
+            cv.notify_one();
+        });
+        runnable.schedule();
+        task
+    }
+}
+
 /// A `SharedDevice` on the Vulkan backend plus the native import device,
 /// or `None` when no Vulkan adapter exists (every test skips in that case).
 fn setup() -> Option<(SharedDevice, vulkan::Device)> {
@@ -1224,6 +1281,8 @@ fn idle_retirement_submits_native_release() {
         ..GpuConfig::default()
     })
     .expect("engine");
+    let local = TestLocalExecutor::default();
+    engine.attach_local_executor(local.clone());
     let (target, _) = TextureTarget::new((16, 16));
     let surface = engine.surface(target, || {}).expect("surface");
     let layer = surface.layer();
@@ -1248,28 +1307,43 @@ fn idle_retirement_submits_native_release() {
     }
     // Retiring the producer while the engine is idle posts its
     // retirement on the retirement queue — no render follows, so the
-    // retirement alone must carry the release to submission.
+    // attached local executor's maintenance task must drain the retirement
+    // and submit the release.
     drop(surface);
     drop(video);
-    // SAFETY: `semaphore` is live; the call only waits on it with a
-    // timeout. The wait is a liveness check: a fixed loop submits the
-    // release within a frame time, the old loop never submits it.
-    let released = unsafe {
-        dev.wait_semaphores(
-            &vk::SemaphoreWaitInfo::default()
-                .semaphores(&[semaphore])
-                .values(&[2]),
-            5_000_000_000,
-        )
-    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let wait_dev = dev.clone();
+    let wait_sem = semaphore;
+    let notify = Arc::clone(&local.notify);
+    let waiter = std::thread::spawn(move || {
+        // SAFETY: `wait_sem` is live; the call only waits on it with a
+        // timeout. The wait is a liveness check: the attached local executor
+        // drains the idle retirement and submits the release immediately.
+        let res = unsafe {
+            wait_dev.wait_semaphores(
+                &vk::SemaphoreWaitInfo::default()
+                    .semaphores(&[wait_sem])
+                    .values(&[2]),
+                5_000_000_000,
+            )
+        };
+        let _ = tx.send(res);
+        let (lock, cv) = &*notify;
+        *lock.lock().expect("notify lock") = true;
+        cv.notify_one();
+    });
+    let released = local
+        .wait_for(std::time::Duration::from_secs(6), &rx)
+        .unwrap_or(Err(vk::Result::TIMEOUT));
+    waiter.join().expect("waiter thread");
     assert!(
         released.is_ok(),
         "idle retirement never submitted the release: {released:?}"
     );
     // The wait above proves the release submission — the last queue
-    // reference — completed, and `drop(engine)` joins the teardown
-    // queue regardless.
-    drop(engine);
+    // reference — completed, and `shutdown_and_join` synchronously tears down
+    // the engine before destroying the semaphore.
+    engine.shutdown_and_join();
     // SAFETY: the wait above proved the release submission — the last
     // queue reference — completed, so VUID-vkDestroySemaphore-semaphore-
     // 01149 is met; `semaphore` is destroyed exactly once.

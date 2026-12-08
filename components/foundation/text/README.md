@@ -232,9 +232,13 @@ let highlighted = highlight_text(Language::Rust, &code, &mut highlighter);
 - `markdown` — `StyledStr::from_markdown` and the `pulldown-cmark` grammar
   behind it.
 - `font-collection` — `FontCollection`, `FontProvider`, `FontFace`,
-  `FontBytes`, `ShapedText`, `ShapedRun`, and `ShapedGlyph`: the one font
+  `FontBytes`, `GenericFontFamily`, `FontFamilyName`, `FontTag`, `FontFeature`,
+  `FontVariation`, `FontSlant`, `FontSynthesis`, `ShapeRequest`, `ShapedText`,
+  `ShapedLineMetrics`, `ShapedRun`, `ShapedGlyph`, `ShapedCluster`, and
+  `ShapedClusterGlyph`: the one font
   collection a host installs into the `Environment` and every component that
-  draws text itself reads back out (as semantic `faces` or shaped glyph runs),
+  draws text itself reads back out (family discovery, semantic `faces`, or
+  shaped glyph runs, clusters, and line metrics),
   with no font-engine dependency. Turned on by those components and by hosts
   that supply their own `FontProvider`, not by applications: text drawn by the
   platform's own engine never reaches for it, and a build that does not need it

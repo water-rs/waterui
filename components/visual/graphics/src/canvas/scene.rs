@@ -100,8 +100,8 @@ impl<T: 'static, U: 'static> Signal for Gate<T, U> {
             match lowered {
                 Some(lowered) => watcher(Context::new(lowered, engine_metadata(metadata))),
                 None => {
-                    if let Some(shared) = shared.upgrade() {
-                        shared.mark(Stale::Part(Weak::clone(&part)));
+                    if let (Some(shared), Some(part)) = (shared.upgrade(), part.upgrade()) {
+                        part.mark_stale(&shared);
                     }
                 }
             }
@@ -340,9 +340,9 @@ impl Replay<'_, '_> {
         let part = Weak::clone(&self.part);
         move |change| {
             if changed(change.value())
-                && let Some(shared) = shared.upgrade()
+                && let (Some(shared), Some(part)) = (shared.upgrade(), part.upgrade())
             {
-                shared.mark(Stale::Part(Weak::clone(&part)));
+                part.mark_stale(&shared);
             }
         }
     }
@@ -449,9 +449,9 @@ fn replay(recording: &Recording, recorder: &mut Recorder, cx: &mut Replay<'_, '_
                 let swapped = current.clone();
                 let guard: BoxWatcherGuard = image.watch(move |change| {
                     if *change.value() != swapped
-                        && let Some(shared) = shared.upgrade()
+                        && let (Some(shared), Some(part)) = (shared.upgrade(), part.upgrade())
                     {
-                        shared.mark(Stale::Part(Weak::clone(&part)));
+                        part.mark_stale(&shared);
                     }
                 });
                 recorder.keep(guard);
@@ -499,7 +499,7 @@ fn replay(recording: &Recording, recorder: &mut Recorder, cx: &mut Replay<'_, '_
             }
             Node::Each(list) => {
                 let session = cx.session;
-                list.borrow_mut().install(recorder, &mut |part, recorder| {
+                list.install(recorder, &mut |part, recorder| {
                     session.record(part, recorder);
                 });
             }
@@ -591,8 +591,7 @@ impl CanvasScene {
     fn follow(&mut self, frame: SceneFrame) {
         let time = frame.time();
         let mounted = *self.mounted.get_or_insert(time);
-        self.shared
-            .advance_clocks(time.saturating_duration_since(mounted));
+        self.shared.advance_clocks(time, mounted);
         let size = frame.size();
         if self.shared.size.snapshot() != size {
             self.shared.size.set(&Context::from(size));
@@ -650,6 +649,7 @@ impl CanvasScene {
         if !installed {
             return SceneUpdate::Record;
         }
+        self.shared.flush_structure();
         let session = self.bind_session(state, resources);
         // Each stale region records again in the order it changed; one
         // inside a region recorded again since is already current.
@@ -662,15 +662,14 @@ impl CanvasScene {
                 }
                 Stale::Each(list) => {
                     if let Some(list) = list.upgrade() {
-                        list.borrow_mut()
-                            .apply(&mut |part, recorder| session.record(part, recorder));
+                        list.apply(&mut |part, recorder| session.record(part, recorder));
                     }
                 }
             }
         }
         session.publish_statuses();
         SceneUpdate::Retained {
-            next: self.shared.frame_request(),
+            next: self.shared.frame_request(frame.time()),
         }
     }
 
@@ -682,14 +681,15 @@ impl CanvasScene {
         frame: SceneFrame,
     ) -> NextFrame {
         self.follow(frame);
+        self.shared.flush_structure();
         // A fresh recording installs every part anew.
-        drop(self.shared.take_stale());
+        self.shared.clear_stale();
         let session = self.bind_session(state, resources);
         self.root.install(recorder, &mut |part, recorder| {
             session.record(part, recorder);
         });
         session.publish_statuses();
-        self.shared.frame_request()
+        self.shared.frame_request(frame.time())
     }
 
     pub(crate) fn set_invalidator(&self, invalidator: Option<RedrawHandle>) {
@@ -719,6 +719,7 @@ impl CanvasScene {
     }
 
     pub(crate) fn accessibility_children(&self) -> Vec<CanvasAccessibilityElement> {
+        self.shared.flush_structure();
         if !self.shared.has_accessibility() {
             return Vec::new();
         }

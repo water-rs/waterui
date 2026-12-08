@@ -28,7 +28,7 @@ pub use project_model::assets::{
     FetchOutcome, SeedFontCacheError, seed_font_cache, seed_font_cache_for_backend,
 };
 pub use project_model::{
-    apple_targets, framework, network, project, project_types, water_dir, web,
+    apple_targets, framework, links, network, project, project_types, water_dir, web,
 };
 pub(crate) use project_model::{assets, patch_tables, support_app, templates};
 pub use runtime::{build_info, utils};

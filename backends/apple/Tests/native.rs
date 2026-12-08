@@ -201,6 +201,13 @@ fn navigation_trials() -> Vec<Trial> {
                 Ok(())
             },
         ),
+        Trial::test(
+            "navigation::dynamic_navigation_view_replacement_reuses_window_toolbar",
+            || {
+                navigation::dynamic_navigation_view_replacement_reuses_window_toolbar();
+                Ok(())
+            },
+        ),
     ];
     trials.extend(toolbar_reach_trials());
     trials
@@ -3595,6 +3602,125 @@ mod navigation {
         );
     }
 
+    /// Replacing a `NavigationView` dynamically inside `watch(...)` drops the
+    /// old view's keep-alive before the replacement attaches. The window must
+    /// keep retaining its `WindowToolbar` coordinator across that gap rather
+    /// than installing a second `NSToolbar` with a colliding identifier, and
+    /// independent windows must receive distinct toolbar identifiers.
+    pub fn dynamic_navigation_view_replacement_reuses_window_toolbar() {
+        use waterui::prelude::watch;
+
+        const STATUS: &str = "dev.cocoaui.navigation.status";
+        const TRAILING: &str = "dev.cocoaui.navigation.trailing";
+
+        let screen = binding(0u8);
+        let leaf = resolve::render(watch(screen.clone(), |step| {
+            if step == 0 {
+                dynamic_toolbar_nav("Devices", "devices", Some("Ready"), "Add")
+            } else {
+                dynamic_toolbar_nav("Connecting", "connecting", None, "Cancel")
+            }
+        }));
+        let window = leaf::attach(mtm(), leaf.view());
+        let has_item = |identifier: &str| {
+            window.native().toolbar().is_some_and(|toolbar| {
+                toolbar
+                    .items()
+                    .iter()
+                    .any(|item| item.itemIdentifier().to_string() == identifier)
+            })
+        };
+        assert!(
+            pump_main_until(MAIN_QUEUE_DEADLINE, || {
+                has_item(STATUS) && has_item(TRAILING)
+            }),
+            "the initial NavigationView populates status and trailing toolbar items"
+        );
+        let initial_toolbar = window
+            .native()
+            .toolbar()
+            .expect("the window owns an NSToolbar");
+        let initial_id = initial_toolbar.identifier().to_string();
+
+        screen.set(1);
+        assert!(
+            pump_main_until(MAIN_QUEUE_DEADLINE, || {
+                !has_item(STATUS) && has_item(TRAILING)
+            }),
+            "switching to the second NavigationView updates the window toolbar without crashing"
+        );
+        let second_toolbar = window
+            .native()
+            .toolbar()
+            .expect("the window keeps its NSToolbar across watch replacement");
+        assert!(
+            std::ptr::eq(&raw const *initial_toolbar, &raw const *second_toolbar),
+            "the window retains and reuses the same NSToolbar across NavigationView replacements"
+        );
+
+        screen.set(0);
+        assert!(
+            pump_main_until(MAIN_QUEUE_DEADLINE, || {
+                has_item(STATUS) && has_item(TRAILING)
+            }),
+            "switching back restores the status and trailing items on the retained toolbar"
+        );
+        let restored_toolbar = window
+            .native()
+            .toolbar()
+            .expect("the window still owns its NSToolbar");
+        assert!(
+            std::ptr::eq(&raw const *initial_toolbar, &raw const *restored_toolbar),
+            "the restored NavigationView still reuses the original NSToolbar"
+        );
+
+        let other_leaf = resolve::render(NavigationView::new("Other", text("other")));
+        let other_window = leaf::attach(mtm(), other_leaf.view());
+        assert!(
+            pump_main_until(MAIN_QUEUE_DEADLINE, || {
+                other_window.native().toolbar().is_some()
+            }),
+            "a second window installs its own NSToolbar"
+        );
+        let other_id = other_window
+            .native()
+            .toolbar()
+            .expect("the second window owns an NSToolbar")
+            .identifier()
+            .to_string();
+        assert_ne!(
+            initial_id, other_id,
+            "distinct windows receive unique NSToolbar identifiers"
+        );
+    }
+
+    /// Builds a `NavigationView` with an optional status item and a primary toolbar action.
+    fn dynamic_toolbar_nav(
+        title: &'static str,
+        body: &'static str,
+        status: Option<&'static str>,
+        action: &'static str,
+    ) -> waterui::AnyView {
+        let nav = NavigationView::new(title, text(body));
+        let primary =
+            NavigationToolbarItem::action(NavigationToolbarPlacement::PrimaryAction, action, || {});
+        match status {
+            Some(status) => waterui::AnyView::new(
+                nav.navigation_toolbar(
+                    NavigationToolbar::default()
+                        .item(NavigationToolbarItem::new(
+                            NavigationToolbarPlacement::Status,
+                            text(status),
+                        ))
+                        .item(primary),
+                ),
+            ),
+            None => waterui::AnyView::new(
+                nav.navigation_toolbar(NavigationToolbar::default().item(primary)),
+            ),
+        }
+    }
+
     /// The segmented control the window toolbar is hosting, when it has one.
     fn toolbar_segmented(
         window: &cocoa_ui::appkit::Window,
@@ -4480,6 +4606,10 @@ mod gpu_surface {
                 "gpu_surface::an_input_surface_is_told_its_size_once_before_its_first_frame_and_once_per_change",
                 an_input_surface_is_told_its_size_once_before_its_first_frame_and_once_per_change,
             ),
+            Trial::test(
+                "gpu_surface::an_input_surface_sizes_its_input_overlay_to_cover_the_surface",
+                an_input_surface_sizes_its_input_overlay_to_cover_the_surface,
+            ),
         ]
         .into_iter()
         .chain(paint_mask_trials())
@@ -4565,6 +4695,52 @@ mod gpu_surface {
         mounted.set_view_frame(300.0, 100.0);
         mounted.layout();
         assert_eq!(resizes()[before..], [(200.0, 100.0), (300.0, 100.0)]);
+        Ok(())
+    }
+
+    /// An input-enabled GPU surface sizes its responder overlay to cover the
+    /// surface content rect on layout and resize so hit-testing reaches it.
+    pub fn an_input_surface_sizes_its_input_overlay_to_cover_the_surface()
+    -> Result<(), libtest_mimic::Failed> {
+        let mtm = mtm();
+        let (mounted, _events) = pollster::block_on(MountedGpuSurface::mount_recording_input(mtm))
+            .map_err(|error| format!("a mounted input surface: {error}"))?;
+        mounted.ensure_fixture_window();
+
+        mounted.set_view_frame(200.0, 100.0);
+        let subviews = cocoa_ui::view::subviews(mounted.leaf.view());
+        assert_eq!(
+            subviews.len(),
+            1,
+            "an input-enabled surface installs one responder overlay subview"
+        );
+        let input_overlay = &subviews[0];
+        assert_eq!(
+            cocoa_ui::view::frame(input_overlay),
+            cocoa_ui::Rect::new(0.0, 0.0, 200.0, 100.0),
+            "the input overlay must cover the laid-out surface"
+        );
+
+        mounted.set_view_frame(300.0, 150.0);
+        assert_eq!(
+            cocoa_ui::view::frame(input_overlay),
+            cocoa_ui::Rect::new(0.0, 0.0, 300.0, 150.0),
+            "resizing the surface must resize the input overlay"
+        );
+
+        #[cfg(target_os = "macos")]
+        {
+            let hit = mounted
+                .leaf
+                .view()
+                .hitTest(cocoa_ui::objc2_foundation::NSPoint::new(150.0, 75.0))
+                .expect("the surface center must hit-test");
+            assert!(
+                std::ptr::eq(&raw const *hit, &raw const **input_overlay),
+                "hit-testing the surface center must land on the input overlay"
+            );
+        }
+
         Ok(())
     }
 

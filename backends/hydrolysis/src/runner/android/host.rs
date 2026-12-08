@@ -92,25 +92,6 @@ use crate::time::Instant;
 #[cfg(hydrolysis_hwui)]
 use cherenkov_record::SurfaceId;
 
-/// A frame reply wakes the host without requesting another render.
-#[cfg(hydrolysis_android_gpu_painter)]
-struct FrameCompletionWake {
-    poster: UiThreadPoster<EventFdWake>,
-    bridge: Arc<HostBridge>,
-}
-
-#[cfg(hydrolysis_android_gpu_painter)]
-impl std::task::Wake for FrameCompletionWake {
-    fn wake(self: Arc<Self>) {
-        self.wake_by_ref();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        let bridge = Arc::clone(&self.bridge);
-        self.poster.post(move || bridge.frame_completed());
-    }
-}
-
 /// One coherent metrics snapshot the host pushes — size, density, font scale,
 /// display refresh and the system-bar insets arrive together, never piecemeal.
 #[derive(Clone, Debug)]
@@ -279,11 +260,6 @@ impl HostBridge {
     /// Posts a Choreographer frame request on the host view's scheduler.
     pub(crate) fn request_frame(&self) {
         self.call(HostMethodId::RequestRedraw, &[]);
-    }
-
-    #[cfg(hydrolysis_android_gpu_painter)]
-    fn frame_completed(&self) {
-        self.call(HostMethodId::FrameCompleted, &[]);
     }
 
     /// The one query the bridge makes back into Kotlin: whether a mounted
@@ -1232,28 +1208,6 @@ impl FrameHost for AndroidSession {
         self.platform_view_focus_sync();
     }
 
-    fn input_ready(&self) -> bool {
-        // The GPU painter's first frame completes asynchronously; the CPU
-        // and HWUI painters present their first frame inside the render.
-        #[cfg(hydrolysis_android_gpu_painter)]
-        let ready = self.presented_once.get();
-        #[cfg(any(hydrolysis_hwui, hydrolysis_android_cpu_painter))]
-        let ready = true;
-        ready
-    }
-
-    fn poll_submitted_frame(&mut self) {
-        #[cfg(hydrolysis_android_gpu_painter)]
-        self.poll_gpu_frame();
-    }
-
-    fn frame_in_flight(&self) -> bool {
-        #[cfg(hydrolysis_android_gpu_painter)]
-        return self.gpu_frame_pending();
-        #[cfg(any(hydrolysis_hwui, hydrolysis_android_cpu_painter))]
-        false
-    }
-
     fn rendering_ended(&self) -> bool {
         self.rendering_failed
     }
@@ -1277,14 +1231,6 @@ impl FrameHost for AndroidSession {
         platform.take_redraw_pending()
     }
 
-    fn closing_redraw_pending(&mut self) -> bool {
-        #[cfg(hydrolysis_android_gpu_painter)]
-        if self.gpu_frame_pending() {
-            return self.runtime.platform.redraw_pending.load(Ordering::Acquire);
-        }
-        self.runtime.platform.take_redraw_pending()
-    }
-
     fn render(&mut self) -> bool {
         let executor = self.executor.clone();
         #[cfg(hydrolysis_android_cherenkov)]
@@ -1298,9 +1244,8 @@ impl FrameHost for AndroidSession {
                     frame => frame.presented(),
                 };
             #[cfg(hydrolysis_android_gpu_painter)]
-            {
-                self.runtime.engine_next = crate::renderer::Next::Idle;
-                self.poll_gpu_frame();
+            if presented {
+                self.commit_bands();
             }
             presented
         };
@@ -1385,8 +1330,6 @@ pub struct AndroidSession {
     pub(super) env: Environment,
     pub(super) runtime: RuntimeWindow<AndroidHostWindow, super::AndroidTextEngine>,
     executor: AndroidExecutor,
-    #[cfg(hydrolysis_android_gpu_painter)]
-    completion_waker: std::task::Waker,
     #[cfg(hydrolysis_android_cherenkov)]
     host_frame_demand: (bool, bool),
     /// The GPU context outlives the surface and renderer inside `runtime`
@@ -1936,7 +1879,7 @@ fn android_host_window(
         events: Vec::new(),
         host_attached: false,
         #[cfg(hydrolysis_android_gpu_painter)]
-        surface: AndroidSurface::new(gpu.clone(), executor.clone()),
+        surface: AndroidSurface::new(gpu.clone()),
         #[cfg(hydrolysis_android_cpu_painter)]
         surface,
         #[cfg(hydrolysis_android_gpu_painter)]
@@ -2046,18 +1989,10 @@ impl AndroidSession {
         runtime.set_hidden(runtime.platform.is_occluded());
         runtime.platform.sync_frame_wake_gate();
 
-        #[cfg(hydrolysis_android_gpu_painter)]
-        let completion_waker = std::task::Waker::from(Arc::new(FrameCompletionWake {
-            poster: executor.poster(),
-            bridge: Arc::clone(&runtime.platform.bridge),
-        }));
-
         Ok(Some(Box::new(Self {
             env,
             runtime,
             executor,
-            #[cfg(hydrolysis_android_gpu_painter)]
-            completion_waker,
             #[cfg(hydrolysis_android_cherenkov)]
             host_frame_demand: (false, false),
             #[cfg(hydrolysis_android_gpu_painter)]
@@ -2204,15 +2139,6 @@ impl AndroidSession {
 
     fn apply_visible(&mut self, jni_env: &mut Env, started: bool) {
         self.runtime.platform.started = started;
-        #[cfg(hydrolysis_android_gpu_painter)]
-        if !started {
-            self.runtime.platform.surface.cancel_frame();
-            self.runtime.pending_render_diagnostic = None;
-            self.runtime
-                .platform
-                .redraw_pending
-                .store(true, Ordering::Release);
-        }
         self.runtime.platform.sync_frame_wake_gate();
         #[cfg(hydrolysis_hwui)]
         self.hwui
@@ -2325,11 +2251,6 @@ impl AndroidSession {
     /// `is_occluded` on both paths.
     pub(crate) fn set_host_attached(&mut self, attached: bool) {
         self.runtime.platform.host_attached = attached;
-        #[cfg(hydrolysis_android_gpu_painter)]
-        if !attached {
-            self.runtime.platform.surface.cancel_frame();
-            self.runtime.pending_render_diagnostic = None;
-        }
         self.runtime.platform.sync_frame_wake_gate();
         #[cfg(hydrolysis_hwui)]
         self.hwui
@@ -2407,12 +2328,6 @@ impl AndroidSession {
         }
     }
 
-    /// Whether a submitted GPU frame's completion is still outstanding.
-    #[cfg(hydrolysis_android_gpu_painter)]
-    const fn gpu_frame_pending(&self) -> bool {
-        self.runtime.platform.surface.frame_pending()
-    }
-
     fn report_idle(&self, pending: bool) {
         if reports_ui_idle(
             self.presented_once.get(),
@@ -2422,77 +2337,6 @@ impl AndroidSession {
         {
             tracing::info!(target: "waterui::hydrolysis::android", "hydrolysis android: first frame presented; ui idle");
             self.ready_logged.set(true);
-        }
-    }
-
-    #[cfg(hydrolysis_android_gpu_painter)]
-    pub(crate) fn complete_gpu_frame(&mut self) {
-        self.poll_gpu_frame();
-        let (continuous, touching) = self.host_frame_demand;
-        if let Err(error) = self.set_frame_demand(continuous, touching) {
-            self.end_rendering(&error);
-        }
-        self.report_idle(
-            self.runtime.platform.surface.frame_pending()
-                || self.runtime.mode.is_pending()
-                || self.runtime.platform.redraw_pending.load(Ordering::Acquire)
-                || self.runtime.renderer.has_pending_frame_request(),
-        );
-        if !self.rendering_failed
-            && !self.runtime.is_hidden()
-            && (self.runtime.mode.is_pending()
-                || self.runtime.platform.redraw_pending.load(Ordering::Acquire)
-                || self.runtime.renderer.has_pending_frame_request()
-                || matches!(self.runtime.engine_next, crate::renderer::Next::At { .. }))
-        {
-            self.runtime.platform.bridge.request_frame();
-        }
-    }
-
-    #[cfg(hydrolysis_android_gpu_painter)]
-    fn poll_gpu_frame(&mut self) {
-        let preparing = self.runtime.platform.surface.window_pending();
-        let mut cx = std::task::Context::from_waker(&self.completion_waker);
-        match self
-            .runtime
-            .platform
-            .surface
-            .poll_frame(&mut self.runtime.renderer, &mut cx)
-        {
-            Ok(true) => {
-                if let Some((mut sample, submitted)) = self.runtime.pending_render_diagnostic.take()
-                {
-                    let elapsed = submitted.elapsed();
-                    sample.render += elapsed;
-                    sample.total += elapsed;
-                    let title = self.runtime.window.title().snapshot();
-                    self.runtime
-                        .render_diagnostics
-                        .record_frame(title.as_str(), sample);
-                }
-                self.runtime.presented_frames += 1;
-                tracing::debug!(frames = self.runtime.presented_frames, "frame presented");
-                self.presented_once.set(true);
-                if !self.runtime.platform.events.is_empty() {
-                    self.runtime.platform.request_redraw();
-                }
-                if let Some(next) = self.runtime.renderer.take_engine_next() {
-                    self.runtime.engine_next = next;
-                }
-                self.commit_bands();
-            }
-            Ok(false) => {
-                if preparing && !self.runtime.platform.surface.window_pending() {
-                    self.runtime.request_refresh();
-                }
-            }
-            Err(crate::runner::window::FrameFailure::Skipped(_)) => {
-                self.runtime.request_refresh();
-                self.runtime.platform.request_redraw();
-            }
-            Err(crate::runner::window::FrameFailure::Failed(error)) => {
-                self.end_rendering(&format!("{:#}", waterui_core::Error::from(error)));
-            }
         }
     }
 
@@ -2684,11 +2528,7 @@ impl AndroidSession {
         let visible = !self.runtime.is_hidden();
         let touching_vote = (visible && touching).then_some(FrameRate::FAST);
         let mut rate = combine(self.runtime.effective_frame_rate_vote(), touching_vote);
-        #[cfg(hydrolysis_android_gpu_painter)]
-        let pending = self.runtime.platform.surface.frame_pending();
-        #[cfg(hydrolysis_android_cpu_painter)]
-        let pending = false;
-        if rate.is_none() && visible && (continuous || pending) {
+        if rate.is_none() && visible && continuous {
             rate = Some(FrameRate::FAST);
         }
         self.runtime

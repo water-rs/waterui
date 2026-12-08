@@ -15,6 +15,15 @@ use smol::{
 use target_lexicon::{OperatingSystem, Triple};
 use tracing::info;
 
+#[cfg(target_os = "macos")]
+use crate::{
+    apple::app_bundle::{AppleAppLayout, SigningFiles, sign_apple_app},
+    macos_bundle::{
+        MacOsAppMetadata, MacOsAppNames, MacOsUsageDescription, package_binary_as_app,
+        package_cef_helper_app,
+    },
+    project::BrowserRuntimePlan,
+};
 use crate::{
     assets, browser_runtime,
     build::{
@@ -26,15 +35,6 @@ use crate::{
     platform::{PackageOptions, TargetPlatform},
     project::Project,
     utils::command,
-};
-#[cfg(target_os = "macos")]
-use crate::{
-    macos_bundle::{
-        MacOsAppMetadata, MacOsAppNames, MacOsSigning, MacOsUsageDescription,
-        package_binary_as_app, package_cef_helper_app, sign_macos_app as sign_app,
-    },
-    platform::PackageAudience,
-    project::BrowserRuntimePlan,
 };
 
 #[cfg(target_os = "macos")]
@@ -617,6 +617,7 @@ pub async fn package_hydrolysis(
                 backend_path: &backend_path,
                 binary_path: final_binary_path,
                 profile_directory,
+                built_features: &built.features,
                 cef_helper: built.cef_helper.as_deref(),
                 runtime_plan,
                 shared_libraries: shared_libraries.as_ref(),
@@ -795,6 +796,9 @@ struct HydrolysisMacosPackage<'a> {
     binary_path: &'a Path,
     /// The Cargo profile directory staged resources resolve against.
     profile_directory: &'a Path,
+    /// The features Cargo built the launcher with, used to resolve crate-declared
+    /// Apple entitlements and `Info.plist` entries.
+    built_features: &'a [String],
     /// The CEF helper binary's own build result — `Some` when the project
     /// declared a helper `[[bin]]`; its `artifact` is the packaged helper's
     /// source, never a name reconstructed under the profile directory.
@@ -808,6 +812,28 @@ struct HydrolysisMacosPackage<'a> {
 }
 
 #[cfg(target_os = "macos")]
+async fn merge_apple_declarations_into_info_plist(
+    info_plist_path: &Path,
+    declarations: &assets::AppleDeclarations,
+) -> eyre::Result<()> {
+    let mut info_plist = plist::Value::from_file(info_plist_path)
+        .wrap_err_with(|| format!("failed to parse {}", info_plist_path.display()))?
+        .into_dictionary()
+        .ok_or_else(|| {
+            eyre::eyre!(
+                "generated Info.plist at {} is not a dictionary",
+                info_plist_path.display()
+            )
+        })?;
+    declarations.merge_into_info_plist(&mut info_plist)?;
+    let mut encoded_plist = Vec::new();
+    plist::to_writer_xml(&mut encoded_plist, &plist::Value::Dictionary(info_plist))
+        .wrap_err("failed to serialize merged macOS Info.plist")?;
+    fs::write(info_plist_path, encoded_plist).await?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
 async fn package_hydrolysis_macos(
     HydrolysisMacosPackage {
         project,
@@ -815,6 +841,7 @@ async fn package_hydrolysis_macos(
         backend_path,
         binary_path,
         profile_directory,
+        built_features,
         cef_helper,
         runtime_plan,
         shared_libraries,
@@ -827,6 +854,12 @@ async fn package_hydrolysis_macos(
         .bundle_identifier()
         .apple_bundle_identifier()
         .map_err(|error| eyre::eyre!("{error}"))?;
+    let build_manifest = backend_path.join("Cargo.toml");
+    let mut declarations =
+        assets::scan_apple_declarations(project, &build_manifest, built_features).await?;
+    declarations.supply_app_values(project.manifest().app_values())?;
+    let (_, deployment_target) =
+        crate::apple::platform::apple_deployment_target(project, platform).await?;
     let app_name = project
         .manifest()
         .package()
@@ -867,6 +900,8 @@ async fn package_hydrolysis_macos(
         &dist_dir,
     )
     .await?;
+    merge_apple_declarations_into_info_plist(&app_path.join("Contents/Info.plist"), &declarations)
+        .await?;
     synchronize_shared_runtime(
         project.host(),
         &app_path.join("Contents/Frameworks"),
@@ -891,19 +926,21 @@ async fn package_hydrolysis_macos(
         let _helper_apps =
             package_cef_helper_app(&app_path, &main_binary, helper_binary, &bundle_id).await?;
     }
-    let signing = match options.audience() {
-        PackageAudience::Development => MacOsSigning::Development {
-            requires_stable_identity: !usage_descriptions.is_empty(),
-            entitlements: None,
+    let layout = AppleAppLayout::for_app(&app_path, "macosx");
+    sign_apple_app(
+        &layout,
+        platform,
+        options,
+        &SigningFiles {
+            project_entitlements: None,
+            scratch_root: backend_path,
+            name: &app_name,
         },
-        PackageAudience::Distribution => {
-            MacOsSigning::Distribution(crate::macos_bundle::DistributionSigning::from_manifest(
-                project.manifest().signing().macos(),
-                None,
-            )?)
-        }
-    };
-    sign_app(project.host(), &app_path, &bundle_id, &signing).await?;
+        project,
+        &deployment_target,
+        &declarations,
+    )
+    .await?;
     Ok(Artifact::new(project.bundle_identifier(), app_path))
 }
 

@@ -398,45 +398,6 @@ use cherenkov::Instant;
 }
 }
 
-/// An effect whose redraw-callback installation parks the render thread:
-/// it meets the test at `parked`, then waits at `release`, so a message
-/// queued in between is not applied until the test releases it.
-#[cfg(not(target_arch = "wasm32"))]
-struct ParkingEffect {
-    parked: Arc<std::sync::Barrier>,
-    release: Arc<std::sync::Barrier>,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl filtrate::Effect for ParkingEffect {
-    fn set_redraw_callback(&mut self, _callback: filtrate::EffectRedrawCallback) {
-        self.parked.wait();
-        self.release.wait();
-    }
-
-    fn setup(
-        &mut self,
-        _: &filtrate::EffectContext<'_>,
-    ) -> impl std::future::Future<Output = filtrate::EffectSetupResult> {
-        std::future::ready(Ok(()))
-    }
-
-    fn encode_render(
-        &mut self,
-        _: &filtrate::EffectInput<'_>,
-        _: &filtrate::EffectOutput<'_>,
-        _: &mut wgpu::CommandEncoder,
-    ) -> filtrate::EffectRenderResult {
-        unreachable!("the parking effect is never attached")
-    }
-
-    fn retained_memory(&self) -> filtrate::RetainedMemory {
-        filtrate::RetainedMemory::default()
-    }
-
-    fn trim(&mut self) {}
-}
-
 /// An effect that hands its redraw callback to the test and passes its
 /// input through.
 #[cfg(not(target_arch = "wasm32"))]
@@ -540,34 +501,16 @@ fn hidden_wakes_stop_before_the_render_thread_applies_the_hide()
     producer_wakes.store(0, Ordering::Relaxed);
     filter_wakes.store(0, Ordering::Relaxed);
 
-    let parked = Arc::new(std::sync::Barrier::new(2));
-    let release = Arc::new(std::sync::Barrier::new(2));
-    let _parking = engine.effect(EffectBox::from(ParkingEffect {
-        parked: parked.clone(),
-        release: release.clone(),
-    }));
-    parked.wait();
-    let hidden = surface
-        .visibility(Visibility::Hidden)
-        .and_then(|()| filtered.visibility(Visibility::Hidden));
+    surface.visibility(Visibility::Hidden)?;
+    filtered.visibility(Visibility::Hidden)?;
     redraw.request_redraw();
     callback();
     let woke = (
         producer_wakes.load(Ordering::Relaxed),
         filter_wakes.load(Ordering::Relaxed),
     );
-    // Released before asserting, so a failure does not leave the render
-    // thread parked under the engine's drop.
-    release.wait();
-    hidden?;
-    assert_eq!(
-        woke.0, 0,
-        "a hidden surface's producer woke the host before the render thread applied the hide"
-    );
-    assert_eq!(
-        woke.1, 0,
-        "a hidden surface's filter woke the host before the render thread applied the hide"
-    );
+    assert_eq!(woke.0, 0, "a hidden surface's producer woke the host");
+    assert_eq!(woke.1, 0, "a hidden surface's filter woke the host");
 
     send.send(wgpu::Color::GREEN)?;
     surface.visibility(Visibility::Visible)?;

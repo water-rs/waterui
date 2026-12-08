@@ -229,7 +229,11 @@ fn a_scope_records_again_alone() {
     let _ = content.take_change();
 
     count.set(4);
-    assert_eq!(scope_runs.get(), 2, "the scope records again");
+    assert_eq!(
+        scope_runs.get(),
+        1,
+        "re-recording is deferred until frame preparation"
+    );
     assert_eq!(root_runs.get(), 1, "the closure does not");
     assert_eq!(
         invalidations.load(Ordering::Relaxed),
@@ -242,6 +246,13 @@ fn a_scope_records_again_alone() {
             next: NextFrame::Idle
         },
         "the installed recording stays"
+    );
+    assert_eq!(scope_runs.get(), 2, "the scope records again on prepare");
+    assert_eq!(root_runs.get(), 1, "the closure does not");
+    assert_eq!(
+        invalidations.load(Ordering::Relaxed),
+        1,
+        "prepare asks for no extra pass"
     );
     assert_eq!(edited(&mut content), 5);
 }
@@ -302,36 +313,46 @@ fn each_records_inserted_keys_only_and_updates_changed_items_in_place() {
     assert_eq!(item_runs.get(), 2);
     let _ = content.take_change();
 
-    // A changed item under the same key: an in-place slot update.
+    // A changed item under the same key: deferred to prepare, then an in-place slot update.
     dots.set(Vec::from([Dot { id: 1, x: 5.0 }, Dot { id: 2, x: 10.0 }]));
     assert_eq!(item_runs.get(), 2, "a changed item records nothing");
-    assert_eq!(invalidations.load(Ordering::Relaxed), 0);
+    assert_eq!(invalidations.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        content.take_change(),
+        None,
+        "reconciliation waits for prepare"
+    );
+    assert!(matches!(update(&mut scene), SceneUpdate::Retained { .. }));
+    assert_eq!(item_runs.get(), 2, "a changed item records nothing");
     let Some(ContentChange::Update(updates)) = content.take_change() else {
         panic!("the moved dot updates its slot");
     };
     assert_eq!(updates.len(), 1);
     assert_eq!(updates[0].command, 0);
 
-    // An inserted key records once; the others are reused.
+    // An inserted key records once on prepare; the others are reused.
     dots.set(Vec::from([
         Dot { id: 1, x: 5.0 },
         Dot { id: 3, x: 20.0 },
         Dot { id: 2, x: 10.0 },
     ]));
-    assert_eq!(item_runs.get(), 3, "only the new key records");
-    assert_eq!(invalidations.load(Ordering::Relaxed), 1);
+    assert_eq!(item_runs.get(), 2, "insertion waits for prepare");
+    assert_eq!(invalidations.load(Ordering::Relaxed), 2);
     assert!(matches!(update(&mut scene), SceneUpdate::Retained { .. }));
+    assert_eq!(item_runs.get(), 3, "only the new key records");
     assert_eq!(edited(&mut content), 3);
 
     // A move reorders without recording; a removal drops.
     dots.set(Vec::from([Dot { id: 2, x: 10.0 }, Dot { id: 1, x: 5.0 }]));
     assert_eq!(item_runs.get(), 3, "a move and a removal record nothing");
-    assert_eq!(invalidations.load(Ordering::Relaxed), 2);
+    assert_eq!(invalidations.load(Ordering::Relaxed), 3);
     assert!(matches!(update(&mut scene), SceneUpdate::Retained { .. }));
+    assert_eq!(item_runs.get(), 3, "a move and a removal record nothing");
     assert_eq!(edited(&mut content), 2);
 
     // The moved item's subscription follows it to its new index.
     dots.set(Vec::from([Dot { id: 2, x: 10.0 }, Dot { id: 1, x: 7.0 }]));
+    assert!(matches!(update(&mut scene), SceneUpdate::Retained { .. }));
     let Some(ContentChange::Update(updates)) = content.take_change() else {
         panic!("the moved dot still updates its slot in place");
     };
@@ -349,7 +370,7 @@ fn kept_values_drop_with_their_region() {
     }
     let shown = binding(true);
     let dropped = Rc::new(Cell::new(false));
-    let scene = mount(Canvas::new({
+    let mut scene = mount(Canvas::new({
         let shown = shown.clone();
         let dropped = Rc::clone(&dropped);
         move |cx| {
@@ -360,10 +381,288 @@ fn kept_values_drop_with_their_region() {
             });
         }
     }));
+    let _content = record(&mut scene);
     assert!(!dropped.get());
     shown.set(false);
+    assert!(
+        !dropped.get(),
+        "scope re-recording is deferred until frame preparation"
+    );
+    let _ = update(&mut scene);
     assert!(dropped.get(), "the region that kept it recorded again");
     drop(scene);
+}
+
+#[test]
+fn scope_coalesces_multiple_writes_between_frames() {
+    let count = binding(1_usize);
+    let scope_runs = Rc::new(Cell::new(0));
+    let mut scene = mount(Canvas::new({
+        let count = count.clone();
+        let scope_runs = Rc::clone(&scope_runs);
+        move |cx| {
+            cx.fill(Rect::from_size(Size::new(10.0, 10.0)), red());
+            let scope_runs = Rc::clone(&scope_runs);
+            cx.scope(count, move |cx, count: &usize| {
+                scope_runs.set(scope_runs.get() + 1);
+                for i in 0..*count {
+                    #[expect(clippy::cast_precision_loss, reason = "a handful of test circles")]
+                    let x = i as f32 * 10.0;
+                    cx.fill(Circle::new(Point::new(x, 0.0), 2.0), red());
+                }
+            });
+        }
+    }));
+    let invalidations = counting_invalidator(&scene);
+    let mut content = record(&mut scene);
+    assert_eq!(content.len(), 2);
+    assert_eq!(scope_runs.get(), 1);
+    let _ = content.take_change();
+
+    count.set(3);
+    count.set(7);
+    count.set(4);
+    assert_eq!(
+        scope_runs.get(),
+        1,
+        "burst writes must not run the scope body synchronously"
+    );
+    assert_eq!(
+        invalidations.load(Ordering::Relaxed),
+        1,
+        "burst writes coalesce into one invalidation"
+    );
+
+    assert_eq!(
+        update(&mut scene),
+        SceneUpdate::Retained {
+            next: NextFrame::Idle
+        }
+    );
+    assert_eq!(
+        scope_runs.get(),
+        2,
+        "all writes between frames coalesce into a single body invocation"
+    );
+    assert_eq!(edited(&mut content), 5);
+}
+
+#[test]
+fn scope_defers_body_to_avoid_synchronous_reentrancy() {
+    let trigger = binding::<u32>(0_u32);
+    let shared_state = Rc::new(core::cell::RefCell::new(1_usize));
+    let observed = Rc::new(Cell::new(0_usize));
+    let mut scene = mount(Canvas::new({
+        let trigger = trigger.clone();
+        let shared_state = Rc::clone(&shared_state);
+        let observed = Rc::clone(&observed);
+        move |cx| {
+            let shared_state = Rc::clone(&shared_state);
+            let observed = Rc::clone(&observed);
+            cx.scope(trigger, move |cx, _: &u32| {
+                let count = *shared_state.borrow();
+                observed.set(count);
+                for _ in 0..count {
+                    cx.fill(Rect::from_size(Size::new(4.0, 4.0)), red());
+                }
+            });
+        }
+    }));
+    let mut content = record(&mut scene);
+    assert_eq!(observed.get(), 1);
+    let _ = content.take_change();
+
+    // Writing the watched signal while holding a mutable borrow on state shared
+    // with the scope closure must not reenter the closure or panic.
+    {
+        let mut state = shared_state.borrow_mut();
+        *state = 3;
+        trigger.set(1);
+        assert_eq!(observed.get(), 1);
+    }
+
+    assert!(matches!(update(&mut scene), SceneUpdate::Retained { .. }));
+    assert_eq!(observed.get(), 3);
+    assert_eq!(edited(&mut content), 3);
+}
+
+#[test]
+fn each_coalesces_multiple_writes_and_preserves_animation_metadata() {
+    let dots = binding(Vec::from([Dot { id: 1, x: 0.0 }]));
+    let item_runs = Rc::new(Cell::new(0));
+    let mut scene = mount(Canvas::new({
+        let dots = dots.clone();
+        let item_runs = Rc::clone(&item_runs);
+        move |cx| {
+            let animated = dots.with(waterui_animation::animation::Animation::linear(
+                core::time::Duration::from_millis(200),
+            ));
+            cx.each(
+                animated,
+                |dot: &Dot| dot.id,
+                move |cx, dot| {
+                    item_runs.set(item_runs.get() + 1);
+                    cx.transform(dot.map(|dot| Affine2::translate(dot.x, 0.0)), |cx| {
+                        cx.fill(Rect::from_size(Size::new(1.0, 1.0)), red());
+                    });
+                },
+            );
+        }
+    }));
+    let invalidations = counting_invalidator(&scene);
+    let mut content = record(&mut scene);
+    assert_eq!(item_runs.get(), 1);
+    let _ = content.take_change();
+
+    // A transient key inserted then dropped before prepare is never recorded;
+    // the surviving key receives the latest animated value on prepare.
+    dots.set(Vec::from([Dot { id: 1, x: 25.0 }, Dot { id: 99, x: 50.0 }]));
+    dots.set(Vec::from([Dot { id: 1, x: 100.0 }]));
+    assert_eq!(
+        item_runs.get(),
+        1,
+        "burst writes must not run item bodies synchronously"
+    );
+    assert_eq!(
+        invalidations.load(Ordering::Relaxed),
+        1,
+        "burst writes coalesce into one invalidation"
+    );
+
+    assert!(matches!(update(&mut scene), SceneUpdate::Retained { .. }));
+    assert_eq!(
+        item_runs.get(),
+        1,
+        "transient key was coalesced away before reconciliation"
+    );
+    assert_eq!(
+        content.take_change(),
+        None,
+        "animated item update waits for sampling"
+    );
+    let start = crate::draw::Instant::now();
+    assert!(content.sample(start).is_animating());
+    assert!(
+        content
+            .sample(start + core::time::Duration::from_millis(100))
+            .is_animating(),
+        "mid-flight item animation must preserve the collection change's animation metadata"
+    );
+    let Some(ContentChange::Update(updates)) = content.take_change() else {
+        panic!("a sampled frame sends the interpolated item transform");
+    };
+    let Operand::Transform(mid) = updates[0].value else {
+        panic!("the item's transform operand");
+    };
+    let x = mid.translation().x;
+    assert!(x > 10.0 && x < 90.0, "mid-flight translation {x}");
+}
+
+#[test]
+fn writes_between_mount_and_first_record_are_applied_before_installing() {
+    struct Probe(Rc<Cell<bool>>);
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            self.0.set(true);
+        }
+    }
+
+    let count = binding(1_usize);
+    let dots = binding(Vec::from([Dot { id: 1, x: 0.0 }]));
+    let scope_runs = Rc::new(Cell::new(0));
+    let item_runs = Rc::new(Cell::new(0));
+    let dropped_initial = Rc::new(Cell::new(false));
+    let mut scene = mount(Canvas::new({
+        let count = count.clone();
+        let dots = dots.clone();
+        let scope_runs = Rc::clone(&scope_runs);
+        let item_runs = Rc::clone(&item_runs);
+        let dropped_initial = Rc::clone(&dropped_initial);
+        move |cx| {
+            let scope_runs = Rc::clone(&scope_runs);
+            let dropped_initial = Rc::clone(&dropped_initial);
+            cx.scope(count, move |cx, count: &usize| {
+                scope_runs.set(scope_runs.get() + 1);
+                if *count == 1 {
+                    cx.keep(Probe(Rc::clone(&dropped_initial)));
+                }
+                for _ in 0..*count {
+                    cx.fill(Rect::from_size(Size::new(2.0, 2.0)), red());
+                }
+            });
+            let item_runs = Rc::clone(&item_runs);
+            cx.each(
+                dots,
+                |dot: &Dot| dot.id,
+                move |cx, dot| {
+                    item_runs.set(item_runs.get() + 1);
+                    cx.fill(
+                        dot.map(|dot| Circle::new(Point::new(dot.x, 0.0), 2.0)),
+                        red(),
+                    );
+                },
+            );
+        }
+    }));
+
+    // Mutate both before the first `record`.
+    count.set(2);
+    count.set(3);
+    dots.set(Vec::from([Dot { id: 1, x: 1.0 }, Dot { id: 2, x: 2.0 }]));
+    assert_eq!(scope_runs.get(), 1);
+    assert_eq!(item_runs.get(), 1);
+    assert!(!dropped_initial.get());
+
+    let mut content = record(&mut scene);
+    assert_eq!(scope_runs.get(), 2);
+    assert_eq!(item_runs.get(), 2);
+    assert!(dropped_initial.get());
+    assert_eq!(
+        content.len(),
+        5,
+        "initial record must install the flushed scope (3) and each (2) commands"
+    );
+    let _ = content.take_change();
+
+    // Subsequent updates still invalidate and edit in place (stale flags were reset on record).
+    let invalidations = counting_invalidator(&scene);
+    count.set(1);
+    assert_eq!(invalidations.load(Ordering::Relaxed), 1);
+    assert!(matches!(update(&mut scene), SceneUpdate::Retained { .. }));
+    assert_eq!(edited(&mut content), 3);
+}
+
+#[test]
+fn nested_scope_inside_each_settles_in_same_frame() {
+    let dots = binding(Vec::from([Dot { id: 1, x: 1.0 }]));
+    let mut scene = mount(Canvas::new({
+        let dots = dots.clone();
+        move |cx| {
+            cx.each(
+                dots,
+                |dot: &Dot| dot.id,
+                |cx, dot| {
+                    cx.scope(dot.map(|d| d.x > 5.0), |cx, large: &bool| {
+                        let count = if *large { 3 } else { 1 };
+                        for _ in 0..count {
+                            cx.fill(Rect::from_size(Size::new(2.0, 2.0)), red());
+                        }
+                    });
+                },
+            );
+        }
+    }));
+    let mut content = record(&mut scene);
+    assert_eq!(content.len(), 1);
+    let _ = content.take_change();
+
+    dots.set(Vec::from([Dot { id: 1, x: 10.0 }]));
+    assert!(matches!(update(&mut scene), SceneUpdate::Retained { .. }));
+    assert_eq!(
+        edited(&mut content),
+        3,
+        "inner scope triggered by each item update must settle in the same prepare pass"
+    );
 }
 
 #[test]
@@ -1139,12 +1438,13 @@ fn canvas_accessibility_children_follow_signals_transforms_and_collections() {
     let offset = binding(Affine2::translate(10.0, 5.0));
     let show_extra = binding(false);
     let activated = Rc::new(Cell::new(0_u64));
-    let scene = mount_bar_a11y_canvas(
+    let mut scene = mount_bar_a11y_canvas(
         bars.clone(),
         offset.clone(),
         show_extra.clone(),
         Rc::clone(&activated),
     );
+    let _content = record(&mut scene);
 
     let revision = scene.view.accessibility_revision();
     let rev0 = revision.snapshot();
@@ -1162,11 +1462,12 @@ fn canvas_accessibility_children_follow_signals_transforms_and_collections() {
         Rect::new(Point::new(20.0, 15.0), Size::new(30.0, 50.0))
     );
 
-    // Reorder + value update in `cx.each`.
+    // Reorder + value update in `cx.each` applies on prepare.
     bars.set(vec![
         bar(20, "Feb", 200, false, 0.0),
         bar(10, "Jan", 120, true, 40.0),
     ]);
+    let _ = update(&mut scene);
     let rev2 = revision.snapshot();
     assert!(rev2 > rev1, "collection reorder/update must bump revision");
     let children = scene.view.accessibility_children();
@@ -1177,6 +1478,7 @@ fn canvas_accessibility_children_follow_signals_transforms_and_collections() {
 
     // `cx.scope` adds a disabled element whose `activate` returns false.
     show_extra.set(true);
+    let _ = update(&mut scene);
     let rev3 = revision.snapshot();
     assert!(rev3 > rev2, "scope update must bump revision");
     let children = scene.view.accessibility_children();
@@ -1302,4 +1604,385 @@ fn canvas_accessibility_interpolated_text_strips_bidi_isolates() {
     assert_eq!(children[0].label().map(Str::as_str), Some("Jan"));
     assert_eq!(children[0].value().map(Str::as_str), Some("$120"));
     assert_eq!(children[1].label().map(Str::as_str), Some("Feb"));
+}
+
+#[test]
+fn every_requests_next_deadline_steps_at_boundaries_and_catches_up() {
+    use core::time::Duration;
+
+    let interval = Duration::from_millis(500);
+    let mut scene = mount(Canvas::new(move |cx| {
+        let tick = cx.every(interval);
+        cx.transform(
+            tick.map(|t| Affine2::translate(t.as_secs_f32() * 1000.0, 0.0)),
+            |cx| cx.fill(Rect::from_size(Size::new(1.0, 1.0)), red()),
+        );
+    }));
+    let start = crate::draw::Instant::now();
+    let mut first_next = NextFrame::Idle;
+    let mut content = Content::record(&LayoutSize::new(), |recorder| {
+        first_next = scene.view.record(
+            &mut scene.session,
+            recorder,
+            &scene.resources,
+            SceneFrame::new(100.0, 50.0, 1.0, start),
+        );
+    });
+    assert_eq!(first_next, NextFrame::At(start + interval));
+    assert!(!first_next.wants_frame());
+    let _ = content.take_change();
+
+    // Before the deadline: no operand update, same deadline stays armed.
+    assert_eq!(
+        update_at(&mut scene, start + Duration::from_millis(200)),
+        SceneUpdate::Retained {
+            next: NextFrame::At(start + interval),
+        }
+    );
+    assert_eq!(
+        content.take_change(),
+        None,
+        "a frame before the periodic deadline must not advance the signal"
+    );
+
+    // At the deadline: steps to 500 ms and schedules start + 1000 ms.
+    assert_eq!(
+        update_at(&mut scene, start + interval),
+        SceneUpdate::Retained {
+            next: NextFrame::At(start + interval * 2),
+        }
+    );
+    let Some(ContentChange::Update(updates)) = content.take_change() else {
+        panic!("reaching the deadline updates the bound operand in place");
+    };
+    let Operand::Transform(moved) = updates[0].value else {
+        panic!("expected transform operand update");
+    };
+    assert!(
+        (moved.translation().x - 500.0).abs() < 1e-3,
+        "step 1 must read 500 ms, got {}",
+        moved.translation().x
+    );
+
+    // Late frame (skipping 1000 ms and 1500 ms): catches up to 1500 ms and
+    // schedules 2000 ms without looping or drifting.
+    assert_eq!(
+        update_at(&mut scene, start + Duration::from_millis(1750)),
+        SceneUpdate::Retained {
+            next: NextFrame::At(start + interval * 4),
+        }
+    );
+    let Some(ContentChange::Update(updates)) = content.take_change() else {
+        panic!("a late frame advances to the latest completed step");
+    };
+    let Operand::Transform(moved) = updates[0].value else {
+        panic!("expected transform operand update");
+    };
+    assert!(
+        (moved.translation().x - 1500.0).abs() < 1e-3,
+        "late frame at 1750 ms must catch up to 1500 ms, got {}",
+        moved.translation().x
+    );
+}
+
+#[test]
+fn every_inside_scope_anchors_to_first_frame_and_idles_when_removed() {
+    use core::time::Duration;
+
+    let focused = binding(false);
+    let seen = Rc::new(Cell::new(Duration::ZERO));
+    let mut scene = mount(Canvas::new({
+        let focused = focused.clone();
+        let seen = Rc::clone(&seen);
+        move |cx| {
+            let seen = Rc::clone(&seen);
+            cx.scope(focused, move |cx, active: &bool| {
+                if *active {
+                    let blink = cx.every(Duration::from_millis(500));
+                    let seen = Rc::clone(&seen);
+                    cx.keep(blink.watch(move |change| seen.set(*change.value())));
+                    cx.transform(
+                        blink.map(|t| Affine2::translate(t.as_secs_f32() * 1000.0, 0.0)),
+                        |cx| cx.fill(Rect::from_size(Size::new(2.0, 16.0)), red()),
+                    );
+                }
+            });
+        }
+    }));
+
+    let t0 = crate::draw::Instant::now();
+    let mut first_next = NextFrame::Perpetual;
+    let _content = Content::record(&LayoutSize::new(), |recorder| {
+        first_next = scene.view.record(
+            &mut scene.session,
+            recorder,
+            &scene.resources,
+            SceneFrame::new(100.0, 50.0, 1.0, t0),
+        );
+    });
+    assert_eq!(first_next, NextFrame::Idle);
+
+    // Focusing later creates the clock inside the scope; its first presented
+    // frame at t1 anchors it cleanly at 0 ms, scheduling t1 + 500 ms.
+    focused.set(true);
+    let t1 = t0 + Duration::from_millis(1234);
+    assert_eq!(
+        update_at(&mut scene, t1),
+        SceneUpdate::Retained {
+            next: NextFrame::At(t1 + Duration::from_millis(500)),
+        }
+    );
+    assert_eq!(seen.get(), Duration::ZERO);
+
+    assert_eq!(
+        update_at(&mut scene, t1 + Duration::from_millis(500)),
+        SceneUpdate::Retained {
+            next: NextFrame::At(t1 + Duration::from_millis(1000)),
+        }
+    );
+    assert_eq!(seen.get(), Duration::from_millis(500));
+
+    // Unfocusing drops the scope's recording and its periodic clock: back to Idle.
+    focused.set(false);
+    assert_eq!(
+        update_at(&mut scene, t1 + Duration::from_millis(600)),
+        SceneUpdate::Retained {
+            next: NextFrame::Idle,
+        }
+    );
+}
+
+#[test]
+#[cfg_attr(debug_assertions, should_panic(expected = "interval must be non-zero"))]
+fn every_zero_interval_reports_contract_violation() {
+    let mut scene = mount(Canvas::new(|cx| {
+        let tick = cx.every(core::time::Duration::ZERO);
+        cx.transform(
+            tick.map(|t| Affine2::translate(t.as_secs_f32(), 0.0)),
+            |cx| cx.fill(Rect::from_size(Size::new(1.0, 1.0)), red()),
+        );
+    }));
+    let start = crate::draw::Instant::now();
+    let mut next = NextFrame::Idle;
+    let _content = Content::record(&LayoutSize::new(), |recorder| {
+        next = scene.view.record(
+            &mut scene.session,
+            recorder,
+            &scene.resources,
+            SceneFrame::new(100.0, 50.0, 1.0, start),
+        );
+    });
+    assert_eq!(next, NextFrame::Perpetual);
+}
+
+#[test]
+fn after_requests_deadline_once_then_idles() {
+    use core::time::Duration;
+
+    let delay = Duration::from_millis(300);
+    let mut scene = mount(Canvas::new(move |cx| {
+        let ready = cx.after(delay);
+        cx.transform(
+            ready.map(|done| Affine2::translate(if done { 10.0 } else { 0.0 }, 0.0)),
+            |cx| cx.fill(Rect::from_size(Size::new(1.0, 1.0)), red()),
+        );
+    }));
+    let start = crate::draw::Instant::now();
+    let mut first_next = NextFrame::Idle;
+    let mut content = Content::record(&LayoutSize::new(), |recorder| {
+        first_next = scene.view.record(
+            &mut scene.session,
+            recorder,
+            &scene.resources,
+            SceneFrame::new(100.0, 50.0, 1.0, start),
+        );
+    });
+    assert_eq!(first_next, NextFrame::At(start + delay));
+    let _ = content.take_change();
+
+    assert_eq!(
+        update_at(&mut scene, start + Duration::from_millis(150)),
+        SceneUpdate::Retained {
+            next: NextFrame::At(start + delay),
+        }
+    );
+    assert_eq!(content.take_change(), None);
+
+    assert_eq!(
+        update_at(&mut scene, start + delay),
+        SceneUpdate::Retained {
+            next: NextFrame::Idle,
+        }
+    );
+    let Some(ContentChange::Update(updates)) = content.take_change() else {
+        panic!("firing `after` updates its bound operand");
+    };
+    let Operand::Transform(moved) = updates[0].value else {
+        panic!("expected transform operand update");
+    };
+    assert!((moved.translation().x - 10.0).abs() < 1e-3);
+
+    // Once fired, it stays true and keeps returning Idle.
+    assert_eq!(
+        update_at(&mut scene, start + Duration::from_secs(1)),
+        SceneUpdate::Retained {
+            next: NextFrame::Idle,
+        }
+    );
+    assert_eq!(content.take_change(), None);
+}
+
+#[test]
+fn after_zero_delay_flips_immediately_and_idles() {
+    let seen = Rc::new(Cell::new(false));
+    let mut scene = mount(Canvas::new({
+        let seen = Rc::clone(&seen);
+        move |cx| {
+            let ready = cx.after(core::time::Duration::ZERO);
+            let seen_watch = Rc::clone(&seen);
+            cx.keep(ready.watch(move |change| seen_watch.set(*change.value())));
+            cx.transform(
+                ready.map(|done| Affine2::translate(if done { 1.0 } else { 0.0 }, 0.0)),
+                |cx| cx.fill(Rect::from_size(Size::new(1.0, 1.0)), red()),
+            );
+        }
+    }));
+    let start = crate::draw::Instant::now();
+    let mut next = NextFrame::Perpetual;
+    let _content = Content::record(&LayoutSize::new(), |recorder| {
+        next = scene.view.record(
+            &mut scene.session,
+            recorder,
+            &scene.resources,
+            SceneFrame::new(100.0, 50.0, 1.0, start),
+        );
+    });
+    assert!(seen.get());
+    assert_eq!(next, NextFrame::Idle);
+}
+
+#[test]
+fn clocks_merge_earliest_deadline_and_respect_continuous_precedence() {
+    use core::time::Duration;
+
+    // Two periodic clocks (200 ms, 500 ms) + one-shot (350 ms) + bounded (100 ms).
+    let mut scene = mount(Canvas::new(|cx| {
+        let fast = cx.every(Duration::from_millis(200));
+        let slow = cx.every(Duration::from_millis(500));
+        let once = cx.after(Duration::from_millis(350));
+        let intro = cx.time_until(Duration::from_millis(100));
+        cx.transform(
+            fast.map(|t| Affine2::translate(t.as_secs_f32(), 0.0)),
+            |cx| cx.fill(Rect::from_size(Size::new(1.0, 1.0)), red()),
+        );
+        cx.transform(
+            slow.map(|t| Affine2::translate(t.as_secs_f32(), 0.0)),
+            |cx| cx.fill(Rect::from_size(Size::new(1.0, 1.0)), red()),
+        );
+        cx.transform(
+            once.map(|done| Affine2::translate(if done { 1.0 } else { 0.0 }, 0.0)),
+            |cx| cx.fill(Rect::from_size(Size::new(1.0, 1.0)), red()),
+        );
+        cx.transform(
+            intro.map(|t| Affine2::translate(t.as_secs_f32(), 0.0)),
+            |cx| cx.fill(Rect::from_size(Size::new(1.0, 1.0)), red()),
+        );
+    }));
+    let t0 = crate::draw::Instant::now();
+    let mut first_next = NextFrame::Idle;
+    let _content = Content::record(&LayoutSize::new(), |recorder| {
+        first_next = scene.view.record(
+            &mut scene.session,
+            recorder,
+            &scene.resources,
+            SceneFrame::new(100.0, 50.0, 1.0, t0),
+        );
+    });
+    assert_eq!(
+        first_next,
+        NextFrame::Finite,
+        "Finite time_until must beat At deadlines while running"
+    );
+
+    // Once `time_until(100 ms)` finishes, the earliest `At` (200 ms) takes over.
+    assert_eq!(
+        update_at(&mut scene, t0 + Duration::from_millis(100)),
+        SceneUpdate::Retained {
+            next: NextFrame::At(t0 + Duration::from_millis(200)),
+        }
+    );
+    // At 200 ms, fast advances to next=400 ms, so once(350 ms) is now earliest.
+    assert_eq!(
+        update_at(&mut scene, t0 + Duration::from_millis(200)),
+        SceneUpdate::Retained {
+            next: NextFrame::At(t0 + Duration::from_millis(350)),
+        }
+    );
+    // At 350 ms, once fires and retires, so fast(400 ms) beats slow(500 ms).
+    assert_eq!(
+        update_at(&mut scene, t0 + Duration::from_millis(350)),
+        SceneUpdate::Retained {
+            next: NextFrame::At(t0 + Duration::from_millis(400)),
+        }
+    );
+    // At 400 ms, fast moves to 600 ms, so slow(500 ms) is now earliest.
+    assert_eq!(
+        update_at(&mut scene, t0 + Duration::from_millis(400)),
+        SceneUpdate::Retained {
+            next: NextFrame::At(t0 + Duration::from_millis(500)),
+        }
+    );
+
+    // Perpetual beats everything.
+    let mut perpetual_scene = mount(Canvas::new(|cx| {
+        let t = cx.time();
+        let tick = cx.every(Duration::from_millis(500));
+        cx.transform(t.map(|d| Affine2::translate(d.as_secs_f32(), 0.0)), |cx| {
+            cx.fill(Rect::from_size(Size::new(1.0, 1.0)), red());
+        });
+        cx.transform(
+            tick.map(|d| Affine2::translate(d.as_secs_f32(), 0.0)),
+            |cx| cx.fill(Rect::from_size(Size::new(1.0, 1.0)), red()),
+        );
+    }));
+    let mut perp_next = NextFrame::Idle;
+    let _content = Content::record(&LayoutSize::new(), |recorder| {
+        perp_next = perpetual_scene.view.record(
+            &mut perpetual_scene.session,
+            recorder,
+            &perpetual_scene.resources,
+            SceneFrame::new(100.0, 50.0, 1.0, t0),
+        );
+    });
+    assert_eq!(perp_next, NextFrame::Perpetual);
+}
+
+#[test]
+fn after_firing_scope_that_creates_every_clock_arms_deadline_without_borrow_conflict() {
+    use core::time::Duration;
+
+    let mut scene = mount(Canvas::new(|cx| {
+        let ready = cx.after(Duration::from_millis(100));
+        cx.scope(ready, |cx, done: &bool| {
+            if *done {
+                let blink = cx.every(Duration::from_millis(500));
+                cx.transform(
+                    blink.map(|t| Affine2::translate(t.as_secs_f32(), 0.0)),
+                    |cx| cx.fill(Rect::from_size(Size::new(1.0, 1.0)), red()),
+                );
+            }
+        });
+    }));
+    let t0 = crate::draw::Instant::now();
+    let _content = record_sized(&mut scene, 100.0, 50.0, t0);
+
+    // At t0 + 100 ms, `after` fires synchronously inside `advance_clocks`,
+    // re-recording the scope and registering `cx.every(500 ms)` anchored at t1.
+    let t1 = t0 + Duration::from_millis(100);
+    assert_eq!(
+        update_at(&mut scene, t1),
+        SceneUpdate::Retained {
+            next: NextFrame::At(t1 + Duration::from_millis(500)),
+        }
+    );
 }

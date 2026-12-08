@@ -21,16 +21,21 @@
 //! `NSToolbarDelegate`, calls `objc2`/`AppKit` bindings marked unsafe
 //! because `AppKit` window and toolbar APIs are main-thread only — the
 //! `MainThreadOnly` thread kind and [`MainThreadMarker`] constructor
-//! guarantee the main thread — and uses raw KVO
-//! (`addObserver:forKeyPath:options:context:`) to watch the sidebar item's
-//! collapse state, pairing each registration with removal when the sidebar
-//! is replaced or withdrawn.
+//! guarantee the main thread — attaches the coordinator to its `NSWindow`
+//! through Objective-C associated objects (`OBJC_ASSOCIATION_RETAIN_NONATOMIC`),
+//! and uses raw KVO (`addObserver:forKeyPath:options:context:`) to watch the
+//! sidebar item's collapse state, pairing each registration with removal when
+//! the sidebar is replaced or withdrawn.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
+use objc2::ffi::{
+    OBJC_ASSOCIATION_RETAIN_NONATOMIC, objc_getAssociatedObject, objc_setAssociatedObject,
+};
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::sel;
@@ -186,13 +191,12 @@ const SEARCH_FIELD_WIDTH_FRACTION: f64 = 0.41;
 /// system font, measured off its window.
 const SEARCH_ROW_FONT_SIZE: f64 = 11.0;
 
-thread_local! {
-    /// The live coordinators, keyed by the window pointer.
-    static COORDINATORS: RefCell<HashMap<usize, Weak<WindowToolbar>>> =
-        RefCell::new(HashMap::new());
-}
+/// Monotonically increasing suffix for every `NSToolbar` identifier created
+/// in this process so two toolbars never share an `AppKit` toolbar family,
+/// even if a closed `NSWindow`'s address is later reused.
+static NEXT_TOOLBAR_ID: AtomicU64 = AtomicU64::new(1);
 
-/// The prefix of every window's toolbar identifier; the window's key
+/// The prefix of every window's toolbar identifier; a unique monotonic id
 /// completes it. `AppKit` synchronises item insertion and removal across
 /// every toolbar that shares an identifier, so a shared identifier would
 /// make one window's chrome rebuild insert its items into every other
@@ -200,8 +204,8 @@ thread_local! {
 /// not offer. Each window's chrome is its own, so each toolbar is too.
 const TOOLBAR_IDENTIFIER_PREFIX: &str = "dev.cocoaui.window.";
 
-fn window_key(window: &NSWindow) -> usize {
-    std::ptr::from_ref(window) as usize
+fn toolbar_association_key() -> *const std::ffi::c_void {
+    crate::view::association_key(c"dev.cocoaui.windowToolbar")
 }
 
 /// The sidebar-collapse key-path observation's context token.
@@ -210,7 +214,7 @@ static COLLAPSE_CONTEXT: u8 = 0;
 /// The coordinator's retained state.
 pub struct WindowToolbarIvars {
     /// The window this coordinator serves — weak, as the window retains the
-    /// toolbar which retains the coordinator.
+    /// coordinator through an Objective-C associated object.
     window: RefCell<Weak<NSWindow>>,
     /// The toolbar owned by this coordinator.
     toolbar: Retained<NSToolbar>,
@@ -399,12 +403,21 @@ impl WindowToolbar {
     /// Panics if `window` is not a live `NSWindow` — impossible in practice.
     #[must_use]
     pub fn attached(window: &NSWindow) -> Retained<Self> {
-        let key = window_key(window);
-        if let Some(existing) = COORDINATORS.with(|map| map.borrow().get(&key).and_then(Weak::load))
-        {
-            return existing;
+        let window_ptr = (&raw const *window).cast::<AnyObject>();
+        // SAFETY: `window` is a live main-thread `NSWindow`; the returned
+        // pointer is null or the `WindowToolbar` retained by `window`.
+        let existing = unsafe { objc_getAssociatedObject(window_ptr, toolbar_association_key()) };
+        if !existing.is_null() {
+            // SAFETY: only `WindowToolbar::attached` writes this association,
+            // and it stores a live `WindowToolbar`.
+            return unsafe {
+                Retained::retain(existing.cast_mut().cast::<Self>()).expect(
+                    "associated WindowToolbar is a live object, so retaining it answers non-null",
+                )
+            };
         }
         let mtm = MainThreadMarker::from(window);
+        let toolbar_id = NEXT_TOOLBAR_ID.fetch_add(1, Ordering::Relaxed);
         let this = Self::alloc(mtm).set_ivars(WindowToolbarIvars {
             // SAFETY: `window` is a live `NSWindow`; `Weak` takes its retain
             // out immediately.
@@ -414,7 +427,7 @@ impl WindowToolbar {
             })),
             toolbar: NSToolbar::initWithIdentifier(
                 mtm.alloc(),
-                &NSString::from_str(&format!("{TOOLBAR_IDENTIFIER_PREFIX}{key:x}")),
+                &NSString::from_str(&format!("{TOOLBAR_IDENTIFIER_PREFIX}{toolbar_id}")),
             ),
             content_owner: RefCell::new(None),
             content: RefCell::new(ToolbarContent::default()),
@@ -437,9 +450,18 @@ impl WindowToolbar {
         window.setToolbar(Some(&toolbar));
         window.setToolbarStyle(NSWindowToolbarStyle::Unified);
         window.setStyleMask(window.styleMask() | NSWindowStyleMask::FullSizeContentView);
-        COORDINATORS.with(|map| {
-            map.borrow_mut().insert(key, Weak::from_retained(&this));
-        });
+        // SAFETY: `window` is a live main-thread `NSWindow`; the association
+        // strongly retains `this` for `window`'s lifetime because
+        // `NSToolbar.delegate` is weak. `this` holds only a weak reference
+        // back to `window`, so deallocating `window` releases both.
+        unsafe {
+            objc_setAssociatedObject(
+                window_ptr.cast_mut(),
+                toolbar_association_key(),
+                (&raw const *this).cast_mut().cast::<AnyObject>(),
+                OBJC_ASSOCIATION_RETAIN_NONATOMIC,
+            );
+        }
         this
     }
 

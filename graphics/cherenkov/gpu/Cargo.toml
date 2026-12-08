@@ -17,6 +17,7 @@ parallel = ["dep:rayon", "cherenkov/workers"]
 bench = []
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+blocking = { workspace = true, default-features = false }
 pollster = "1.0"
 rayon = { version = "1.12.0", default-features = false, optional = true }
 
@@ -147,6 +148,7 @@ objc2-av-foundation = { version = "0.3", default-features = false, features = ["
 # Raw Vulkan access for external-frame import tests on lavapipe (#166).
 ash = "0.38"
 libc = "0.2"
+executor-core = { workspace = true, default-features = false, features = ["std", "async-task"] }
 
 [dev-dependencies]
 toml.workspace = true

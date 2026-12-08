@@ -833,12 +833,6 @@ fn helper_specs(m: &Modules<'_>, specs: &mut Vec<Spec>) {
             programs::SPACE_CONVERT,
         ),
         (
-            "glyph_fast",
-            m.glyph_fast,
-            bindings::GLYPH_FAST_GROUPS,
-            programs::MAIN,
-        ),
-        (
             "coverage",
             m.coverage,
             bindings::COVERAGE_GROUPS,
@@ -864,6 +858,24 @@ fn helper_specs(m: &Modules<'_>, specs: &mut Vec<Spec>) {
             attachment: false,
         });
     }
+    specs.push(Spec {
+        name: "glyph_fast".into(),
+        source: half_colour(&format!("enable f16;\n{}", m.glyph_fast)),
+        groups: bindings::GLYPH_FAST_GROUPS,
+        programs: programs::MAIN,
+        metal: true,
+        merge_pair: None,
+        attachment: false,
+    });
+    specs.push(Spec {
+        name: "glyph_fast_f32".into(),
+        source: m.glyph_fast.into(),
+        groups: bindings::GLYPH_FAST_GROUPS,
+        programs: programs::MAIN,
+        metal: true,
+        merge_pair: None,
+        attachment: false,
+    });
 }
 
 fn compile_specs(out_dir: &Path, specs: &[Spec]) {

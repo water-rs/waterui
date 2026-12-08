@@ -383,6 +383,9 @@ async fn rasterize_gpu(
             if renderer.pending_filter_count() == 0 {
                 break;
             }
+            if renderer.wait_pending_shaders() {
+                continue;
+            }
             wake.wait().await;
         }
     }

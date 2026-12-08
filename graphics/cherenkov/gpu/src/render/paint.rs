@@ -15,7 +15,7 @@ pub struct Key {
     pub size: (u32, u32),
 }
 
-struct Entry {
+pub(super) struct Entry {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     time_dependent: bool,
@@ -24,7 +24,11 @@ struct Entry {
 impl Entry {
     /// Creates the module and pipeline of a user shader paint. Errors are
     /// reported through the caller's validation scope.
-    fn new(device: &wgpu::Device, source: &ShaderSource, cache: &super::PipelineCache) -> Self {
+    pub(super) fn new(
+        device: &wgpu::Device,
+        source: &ShaderSource,
+        cache: &super::PipelineCache,
+    ) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("shader paint"),
             source: wgpu::ShaderSource::Wgsl(Cow::Owned(module_text(source))),
@@ -115,27 +119,7 @@ impl Registry {
     pub const fn has_registrations(&self) -> bool {
         self.registered
     }
-    /// Registers shader `id` from a source [`validate`] accepted. The
-    /// validation scope covers module and pipeline creation.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn add(
-        &mut self,
-        device: &wgpu::Device,
-        id: u64,
-        source: &ShaderSource,
-        cache: &super::PipelineCache,
-    ) -> Result<(), ResourceError> {
-        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let entry = Entry::new(device, source, cache);
-        if let Some(error) = pollster::block_on(scope.pop()) {
-            return Err(ResourceError::Shader(error.to_string()));
-        }
-        cache.persist();
-        self.insert(id, entry);
-        Ok(())
-    }
-
-    /// The browser variant of [`Registry::add`], awaiting the validation
+    /// The browser variant of [`Registry`]'s shader registration, awaiting the validation
     /// scope without blocking the JS event loop.
     #[cfg(target_arch = "wasm32")]
     #[allow(
@@ -159,7 +143,7 @@ impl Registry {
         Ok(())
     }
 
-    fn insert(&mut self, id: u64, entry: Entry) {
+    pub(super) fn insert(&mut self, id: u64, entry: Entry) {
         self.registered = true;
         self.entries.insert(id, entry);
     }

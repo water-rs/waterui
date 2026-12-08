@@ -682,8 +682,9 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         self.animation_controller.settle_motions(now);
         let pending_releases = self.flush_interaction_releases(now);
         let ticked = self.animation_controller.tick(now);
-        // Scene content that asked for this frame presents in it.
-        let scenes = self.scene_frames.mark_owners();
+        // Scene content that asked for this frame — continuously or via a
+        // deadline that has now matured — presents in it.
+        let scenes = self.scene_frames.mark_owners() | self.scene_frames.mark_due_owners(now);
         ticked || pending_releases || scenes || {
             #[cfg(feature = "navigation")]
             {
@@ -704,6 +705,12 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
     pub(crate) fn scene_frames_requested(&self, perpetual: PerpetualAnimation) -> bool {
         self.scene_frames.has_finite()
             || (perpetual == PerpetualAnimation::Counts && self.scene_frames.has_perpetual())
+    }
+
+    /// Whether any mounted scene leaf's deadline has already matured at the
+    /// current frame instant.
+    pub(crate) fn has_due_scene_frames(&self) -> bool {
+        self.scene_frames.has_due(self.frame_instant)
     }
 
     /// Whether an animation the engine runs — a layer track or an operand of

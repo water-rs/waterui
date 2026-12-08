@@ -262,9 +262,8 @@ struct PackagingContext {
     /// The final package options the Gradle/Xcode step runs with, resolved
     /// alongside the signing plan so the plan binds to exactly these values.
     package_options: PackageOptions,
-    /// The release-signing plan an Android-platform package resolved before
-    /// the Rust builds — bound to this project and `package_options`.
-    /// `None` on every other platform.
+    /// The Android signing plan resolved before the Rust builds — bound to
+    /// this project and `package_options`. `None` on every other platform.
     prepared_signing: Option<waterui_cli::android::signing::PreparedSigning>,
 }
 
@@ -356,13 +355,14 @@ async fn prepare_packaging_context(shell: &Shell, args: &Args) -> Result<Option<
         bail!("--painter only applies to `--platform android --backend hydrolysis`");
     }
 
-    // Resolve the release-signing plan once, before the Rust builds: a
-    // release package without [signing.android] can only produce artifacts
-    // nothing installs or accepts. The plan is bound to this project and to
-    // the final package options, and the Gradle step re-proves that binding
-    // instead of re-probing the manifest and the environment. `[signing.
-    // android]` is an Android platform contract, resolved here for every
-    // Android package.
+    // Resolve the Android signing plan once, before the Rust builds: a
+    // release package without `[signing.android.release]` (and without
+    // `--unsigned`), or a debug package with an invalid
+    // `[signing.android.debug]`, fails here before compilation. The plan is
+    // bound to this project and to the final package options, and the Gradle
+    // step re-proves that binding instead of re-probing the manifest and the
+    // environment. `[signing.android]` is an Android platform contract,
+    // resolved here for every Android package.
     let package_options = PackageOptions::packaging(
         if args.distribution {
             PackageAudience::Distribution

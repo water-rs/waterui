@@ -893,12 +893,13 @@ async fn build_and_run(
         selection.needs_launch,
     );
 
-    // The package options and the release-signing plan are resolved before
-    // the Rust build: a release run without a valid `[signing.android]`
-    // fails here instead of after compiling. The plan binds to this project
-    // and these options; the Gradle step re-proves the binding rather than
-    // resolving again. `[signing.android]` is an Android platform contract,
-    // prepared here for every Android run.
+    // The package options and the Android signing plan are resolved before
+    // the Rust build: a release run without a valid `[signing.android.release]`
+    // or a debug run with an invalid `[signing.android.debug]` fails here
+    // instead of after compiling. The plan binds to this project and these
+    // options; the Gradle step re-proves the binding rather than resolving
+    // again. `[signing.android]` is an Android platform contract, prepared
+    // here for every Android run.
     let package_options =
         package_options(&config, shell.build_progress()).with_device_udid(device_udid);
     let prepared_signing = (build_plan.lib_platform == LibTargetPlatform::Android)
@@ -1520,9 +1521,13 @@ async fn select_physical_ios(
         );
     }
 
-    // A device build must be signed; check the keychain has a development
-    // identity now rather than after a multi-minute build.
-    waterui_cli::apple::toolchain::development_team_id(project.host()).await?;
+    // A device build must be signed; check the team resolves now rather than
+    // after a multi-minute build.
+    waterui_cli::apple::toolchain::resolve_development_team_id(
+        project.host(),
+        project.manifest().signing().apple_team_id(),
+    )
+    .await?;
 
     Ok(Some(device.clone()))
 }

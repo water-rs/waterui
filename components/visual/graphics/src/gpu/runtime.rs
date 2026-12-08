@@ -1149,9 +1149,12 @@ impl LayerHost {
     ///
     /// # Errors
     /// When engine or surface creation fails.
-    #[expect(
-        clippy::future_not_send,
-        reason = "holds the !Send engine across its awaits; the future runs on the thread that owns the engine"
+    #[cfg_attr(
+        target_arch = "wasm32",
+        expect(
+            clippy::future_not_send,
+            reason = "holds the !Send engine across its awaits on the browser event loop"
+        )
     )]
     async fn new(
         runtime: &GpuRuntime,
@@ -1166,7 +1169,7 @@ impl LayerHost {
         let (target, textures) = TextureTarget::new((size.width(), size.height()));
         let wake = move || redraw.request_redraw();
         #[cfg(not(target_arch = "wasm32"))]
-        let surface = engine.surface_async(target, wake).await?;
+        let surface = engine.surface(target, wake)?;
         #[cfg(target_arch = "wasm32")]
         let surface = engine.surface(target, wake).await?;
         Self::assemble(surface, engine, context, textures)
@@ -1247,29 +1250,44 @@ impl LayerHost {
         Ok(true)
     }
 
-    /// Submits one engine pass for `display` at `target_time` and returns
-    /// before the render thread runs it.
+    /// Renders one engine pass for `display` at `target_time` directly on the
+    /// owning UI/main thread.
     ///
     /// # Errors
-    /// When display configuration or the submission fails.
+    /// When display configuration or rendering fails.
     #[cfg(not(target_arch = "wasm32"))]
-    fn submit(
+    fn render_frame(
         &self,
         display: Display,
         target_time: FrameTime,
-    ) -> Result<HostedFrame, HostedLayerError> {
+    ) -> Result<RenderedFrame, HostedLayerError> {
         self.surface.display(display)?;
-        Ok(HostedFrame {
-            frame: self.engine.submit(target_time)?,
+        let next = self.engine.render(target_time)?;
+        Ok(RenderedFrame {
+            next,
             generation: self.context.generation(),
         })
     }
 
-    /// Runs one engine pass for `display` at `target_time`, resolving when
-    /// the render thread finishes it.
+    /// Runs one engine pass for `display` at `target_time`.
     ///
     /// # Errors
     /// When display configuration or rendering fails.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn render(
+        &self,
+        display: Display,
+        target_time: FrameTime,
+    ) -> impl core::future::Future<Output = Result<Next, HostedLayerError>> {
+        core::future::ready(
+            self.render_frame(display, target_time)
+                .map(|frame| frame.next),
+        )
+    }
+
+    /// # Errors
+    /// When display configuration or rendering fails.
+    #[cfg(target_arch = "wasm32")]
     #[expect(
         clippy::future_not_send,
         reason = "holds the !Send engine across its awaits; the future runs on the thread that owns the engine"
@@ -1279,14 +1297,8 @@ impl LayerHost {
         display: Display,
         target_time: FrameTime,
     ) -> Result<Next, HostedLayerError> {
-        #[cfg(not(target_arch = "wasm32"))]
-        let next = self.submit(display, target_time)?.await?.next;
-        #[cfg(target_arch = "wasm32")]
-        let next = {
-            self.surface.display(display)?;
-            self.engine.render(target_time).await?
-        };
-        Ok(next)
+        self.surface.display(display)?;
+        Ok(self.engine.render(target_time).await?)
     }
 
     /// Composites the surface's texture into a native host's texture,
@@ -1353,9 +1365,12 @@ impl GpuContentRenderer {
     ///
     /// # Errors
     /// When engine or surface creation fails.
-    #[expect(
-        clippy::future_not_send,
-        reason = "holds the !Send engine across its awaits; the future runs on the thread that owns the engine"
+    #[cfg_attr(
+        target_arch = "wasm32",
+        expect(
+            clippy::future_not_send,
+            reason = "holds the !Send engine across its awaits on the browser event loop"
+        )
     )]
     pub async fn new(
         runtime: &GpuRuntime,
@@ -1430,37 +1445,34 @@ impl GpuContentRenderer {
         Ok(())
     }
 
-    /// Submits a frame at `size` for the host's display and returns before
-    /// the render thread runs it; [`composite`](Self::composite) the frame
-    /// once it resolves. Engine, surface, producer and context stay in the
-    /// renderer: dropping the [`HostedFrame`] — a detached or replaced
-    /// native surface — discards only that frame's presentation.
+    /// Renders a frame at `size` for the host's display directly on the
+    /// owning UI/main thread; [`composite`](Self::composite) the returned
+    /// [`RenderedFrame`] into the host's texture. Dropping the
+    /// [`RenderedFrame`] discards only that frame's presentation.
     ///
     /// # Errors
-    /// When resizing, display configuration, or the submission fails.
+    /// When resizing, display configuration, or rendering fails.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn submit(
+    pub fn render_frame(
         &mut self,
         size: OffscreenSize,
         display: Display,
         target_time: FrameTime,
-    ) -> Result<HostedFrame, HostedLayerError> {
+    ) -> Result<RenderedFrame, HostedLayerError> {
         let _frame = self.host.surface.begin_frame();
         self.resize(size)?;
-        self.host.submit(display, target_time)
+        self.host.render_frame(display, target_time)
     }
 
-    /// Composites the frame that resolved into a native host's texture.
+    /// Composites a rendered frame into a native host's texture.
     /// Float targets carry extended linear Display P3; other targets carry
-    /// sRGB. A host composites each resolved frame before it submits the
-    /// next.
+    /// sRGB.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn composite(&mut self, _frame: &RenderedFrame, target: &wgpu::Texture, display: Display) {
         self.host.composite(target, display);
     }
 
-    /// Renders a frame at the current size for the host's display,
-    /// resolving when the render thread finishes it.
+    /// Renders a frame at the current size for the host's display.
     ///
     /// # Errors
     /// When resizing, display configuration, or rendering fails.
@@ -1479,8 +1491,7 @@ impl GpuContentRenderer {
         self.host.render(display, target_time).await
     }
 
-    /// Renders and composites into a native host's texture, resolving when
-    /// the render thread finishes the frame.
+    /// Renders and composites into a native host's texture.
     /// Float targets carry extended linear Display P3; other targets carry sRGB.
     ///
     /// # Errors
@@ -1504,53 +1515,7 @@ impl GpuContentRenderer {
     }
 }
 
-/// A frame a hosted renderer handed to its engine's render thread.
-///
-/// [`GpuContentRenderer::submit`] and [`ExternalFrameRenderer::submit`]
-/// return it; it resolves on the thread that polls it once the render
-/// thread replies — the reply's own wake reaches the poll's waker, with no
-/// timer and no readback.
-///
-/// It holds no device resource: the renderer keeps the engine, surface,
-/// producer and context generation it was submitted under. Dropping it
-/// discards the frame's presentation without waiting on the render thread.
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Debug)]
-#[must_use = "dropping a hosted frame discards its presentation"]
-pub struct HostedFrame {
-    frame: cherenkov::PendingFrame<Gpu>,
-    generation: u64,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl HostedFrame {
-    /// The context generation the frame was submitted under — its
-    /// renderer's.
-    #[must_use]
-    pub const fn generation(&self) -> u64 {
-        self.generation
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl core::future::Future for HostedFrame {
-    type Output = Result<RenderedFrame, HostedLayerError>;
-
-    fn poll(
-        mut self: core::pin::Pin<&mut Self>,
-        cx: &mut core::task::Context<'_>,
-    ) -> core::task::Poll<Self::Output> {
-        let generation = self.generation;
-        core::pin::Pin::new(&mut self.frame).poll(cx).map(|next| {
-            Ok(RenderedFrame {
-                next: next?,
-                generation,
-            })
-        })
-    }
-}
-
-/// A [`HostedFrame`] that resolved: what the engine asks for next, ready to
+/// A rendered hosted frame: what the engine asks for next, ready to
 /// composite into the host's texture.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug)]
@@ -1737,25 +1702,23 @@ impl ExternalFrameRenderer {
         Ok(())
     }
 
-    /// Installs the newest published frame and submits a frame at `size`
-    /// for the host's display, returning before the render thread runs it;
-    /// [`composite`](Self::composite) the frame once it resolves. Engine,
-    /// surface, producer, the stream's output and the context stay in the
-    /// renderer: dropping the [`HostedFrame`] discards only that frame's
-    /// presentation.
+    /// Installs the newest published frame and renders a frame at `size`
+    /// for the host's display directly on the owning UI/main thread;
+    /// [`composite`](Self::composite) the returned [`RenderedFrame`] into the
+    /// host's texture.
     ///
     /// # Errors
-    /// When resizing, display configuration, or the submission fails.
+    /// When resizing, display configuration, or rendering fails.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn submit(
+    pub fn render_frame(
         &mut self,
         size: OffscreenSize,
         display: Display,
         target_time: FrameTime,
-    ) -> Result<HostedFrame, HostedLayerError> {
+    ) -> Result<RenderedFrame, HostedLayerError> {
         let _frame = self.host.surface.begin_frame();
         self.prepare(size, display)?;
-        self.host.submit(display, target_time)
+        self.host.render_frame(display, target_time)
     }
 
     /// Composites the frame that resolved into a native host's texture.

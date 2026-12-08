@@ -18,8 +18,6 @@ use cocoa_ui::PlatformView;
 #[cfg(target_os = "ios")]
 use cocoa_ui::Retained;
 use cocoa_ui::bitmap::set_window_color_scheme;
-#[cfg(all(feature = "gpu_surface", render_server_capture))]
-use cocoa_ui::capture::collect_capturables;
 #[cfg(target_os = "ios")]
 use cocoa_ui::objc2_ui_kit::UIViewController;
 use cocoa_ui::view::window as view_window;
@@ -143,26 +141,26 @@ async fn capture_leaf_to_rgba(
     // after `host` so the scopes it opened end before the leaf unhosts.
     #[cfg(feature = "gpu_surface")]
     let drive = crate::capture_image::CaptureDrive::begin(view, env, mtm);
-    crate::content::await_content(ledger, view, request.content_deadline()).await?;
+    crate::content::await_content_with(ledger, view, request.content_deadline(), || {
+        #[cfg(feature = "gpu_surface")]
+        drive.ensure_pumping();
+    })
+    .await?;
     lay_out(view, request.size());
 
     #[cfg(all(feature = "gpu_surface", render_server_capture))]
-    let captured = {
-        let mut has_capturable = false;
-        collect_capturables(view, &mut |_| has_capturable = true);
-        if has_capturable {
-            drive
-                .capture_rgba()
-                .await
-                .map(|captured| (captured.pixels, captured.width, captured.height))
-                .map_err(render_error)
-        } else {
-            drop(drive);
-            capture::capture_presented(view)
-                .await
-                .map(RenderResult::into_parts)
-                .map_err(|error| RenderError::Capture(Box::new(error)))
-        }
+    let captured = if drive.has_capturable() {
+        drive
+            .capture_rgba()
+            .await
+            .map(|captured| (captured.pixels, captured.width, captured.height))
+            .map_err(render_error)
+    } else {
+        drop(drive);
+        capture::capture_presented(view)
+            .await
+            .map(RenderResult::into_parts)
+            .map_err(|error| RenderError::Capture(Box::new(error)))
     };
     #[cfg(all(feature = "gpu_surface", not(render_server_capture)))]
     let captured = {

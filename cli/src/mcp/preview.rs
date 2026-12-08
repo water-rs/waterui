@@ -276,7 +276,7 @@ impl PreviewTool {
             )
             .await?;
         } else {
-            render_preview_with_generic(
+            Box::pin(render_preview_with_generic(
                 GenericPreviewRequest {
                     host: &self.host,
                     project_path: &self.project_path,
@@ -295,7 +295,7 @@ impl PreviewTool {
                 },
                 output_path,
                 None,
-            )
+            ))
             .await?;
         }
         Ok(())
@@ -331,8 +331,13 @@ impl PreviewTool {
             None
         };
 
-        self.render_backend_preview(&request, &output_path, kotlin_toolchain.as_ref(), android)
-            .await?;
+        Box::pin(self.render_backend_preview(
+            &request,
+            &output_path,
+            kotlin_toolchain.as_ref(),
+            android,
+        ))
+        .await?;
 
         let bytes = smol::fs::read(&output_path).await?;
         Ok((output_path, bytes))

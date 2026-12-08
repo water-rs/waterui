@@ -56,11 +56,13 @@ mod vulkan_fast;
 use cherenkov::Instant;
 use std::collections::VecDeque;
 use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::time::Duration;
 
 use rustc_hash::{FxHashMap, FxHashSet};
-#[cfg(any(target_vendor = "apple", target_os = "android"))]
+#[cfg(target_os = "android")]
 use waterui_contract::contract_violation;
 use wgpu::util::DeviceExt;
 
@@ -1545,16 +1547,84 @@ struct FastTsRecord {
     format: &'static str,
 }
 
-/// All render-thread state.
-pub struct GpuRenderer {
+/// Thread-safe Metal shared event wrapper (`MTLSharedEvent` is explicitly
+/// designed for cross-thread and cross-queue signaling).
+#[cfg(target_vendor = "apple")]
+struct SharedReleaseEvent(
+    objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLSharedEvent>>,
+);
+
+// SAFETY: `MTLSharedEvent` is thread-safe per Apple's Metal specification;
+// only one thread owns `GpuCore` at a time and `GpuCore` moves only at init
+// adoption and teardown drop.
+#[cfg(target_vendor = "apple")]
+unsafe impl Send for SharedReleaseEvent {}
+
+#[cfg(target_vendor = "apple")]
+impl std::ops::Deref for SharedReleaseEvent {
+    type Target = objc2::runtime::ProtocolObject<dyn objc2_metal::MTLSharedEvent>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+/// A custom shader compiled on the background pool (`blocking::unblock`),
+/// ready to install into [`GpuCore`] on the UI/main thread.
+#[cfg(not(target_arch = "wasm32"))]
+enum CompiledShader {
+    Paint(u64, paint::Entry),
+    Backdrop(u64, BackdropShaderEntry),
+    Content(u64, ContentShaderEntry),
+}
+
+/// An in-flight background custom-shader compilation.
+#[cfg(not(target_arch = "wasm32"))]
+struct PendingShader {
+    rx: std::sync::mpsc::Receiver<Result<CompiledShader, ResourceError>>,
+    wakes: Arc<cherenkov::SurfaceWakes>,
+    ready: Arc<AtomicBool>,
+}
+
+/// A submitted surface readback waiting for GPU completion and pixel decode.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct PendingGpuReadback {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    tracker: Arc<SubmissionTracker>,
+    wait_timeout: Duration,
+    diag: Option<diag::Sink>,
+    size: (u32, u32),
+    format: wgpu::TextureFormat,
+    storage: cherenkov::BlendSpace,
+    bytes_per_row: u32,
+    buf: wgpu::Buffer,
+    submission: wgpu::SubmissionIndex,
+    rx: std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::fmt::Debug for PendingGpuReadback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingGpuReadback")
+            .field("size", &self.size)
+            .field("format", &self.format)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The transferable GPU state constructed by [`init`] (potentially on a
+/// background thread) and dropped during teardown (on the blocking pool in
+/// windowed hosts so queue waits and driver destroys never block the UI
+/// thread).
+pub struct GpuCore {
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
     preparation: rayon::ThreadPool,
     instance: wgpu::Instance,
     adapter: wgpu::Adapter,
     presenter: Option<present::Presenter>,
     /// The plane realization of every surface whose target exposes a
-    /// system-compositor parent. Platform objects stay on the render
-    /// thread, outside the surface states lowering moves to its workers.
+    /// system-compositor parent.
     #[cfg_attr(
         not(any(target_vendor = "apple", target_os = "android", target_arch = "wasm32")),
         expect(
@@ -1585,9 +1655,8 @@ pub struct GpuRenderer {
     /// metallib, or WGSL — decided once at init by the adapter backend.
     shader_delivery: shaders::ShaderDelivery,
     shaders: paint::Registry,
-    filters: filter::Registry,
-    /// The filter pipelines every registered effect on this device shares.
-    filter_pipelines: std::rc::Rc<filtrate::PipelineCache>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pending_shaders: FxHashMap<ResourceId, PendingShader>,
     /// The silhouette-morphology pipeline — `None` until a frame actually
     /// composes a shadow, so shadow-free engines pay nothing (#170).
     shadow_blur: Option<shadow::Blur>,
@@ -1739,9 +1808,7 @@ pub struct GpuRenderer {
     /// [`crate::interop::FrameRelease`] handles once GPU submissions sampling
     /// external frames finish on Apple (#2180), without requiring `device.poll`.
     #[cfg(target_vendor = "apple")]
-    apple_release_event: Option<
-        objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLSharedEvent>>,
-    >,
+    apple_release_event: Option<SharedReleaseEvent>,
     #[cfg(target_vendor = "apple")]
     apple_release_value: u64,
     /// The Vulkan native external-frame context (issue #166): descriptors,
@@ -1878,11 +1945,167 @@ pub struct GpuRenderer {
     frame_count: u64,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+const _: fn() = || {
+    const fn assert_send<T: Send>() {}
+    assert_send::<GpuCore>();
+    assert_send::<PendingGpuReadback>();
+};
+
+/// Main-thread GPU renderer: wraps the transferable [`GpuCore`] alongside
+/// `!Send` filter state (`filtrate` effects and shared pipeline cache).
+pub struct GpuRenderer {
+    filters: filter::Registry,
+    /// The filter pipelines every registered effect on this device shares.
+    filter_pipelines: std::rc::Rc<filtrate::PipelineCache>,
+    core: GpuCore,
+}
+
+impl GpuRenderer {
+    /// Adopts a prepared [`GpuCore`] onto the owning UI/main thread.
+    #[must_use]
+    pub fn adopt(core: GpuCore) -> Self {
+        let filter_pipelines = std::rc::Rc::new(filtrate::PipelineCache::with_driver_cache(
+            core.pipeline_cache.handle.clone(),
+        ));
+        Self {
+            filters: filter::Registry::default(),
+            filter_pipelines,
+            core,
+        }
+    }
+
+    pub fn add_filter(&mut self, id: cherenkov::FilterId, source: Box<dyn filter::Source>) {
+        self.filters.add(filter::FilterKey::Layer(id.raw()), source);
+    }
+
+    pub fn remove_filter(&mut self, id: cherenkov::FilterId) {
+        self.filters.remove(filter::FilterKey::Layer(id.raw()));
+    }
+
+    pub fn add_backdrop_group(
+        &mut self,
+        surface: SurfaceId,
+        id: cherenkov::BackdropId,
+        source: Option<Box<dyn filter::Source>>,
+        spec: cherenkov::BackdropSpec,
+    ) {
+        let Some(surf) = self.core.surfaces.get_mut(&surface) else {
+            return;
+        };
+        let filter = source.map(|source| {
+            let key = filter::FilterKey::Backdrop {
+                surface: surface.raw(),
+                group: id.raw(),
+            };
+            self.filters.add(key, source);
+            key
+        });
+        surf.backdrop_groups.insert(
+            id.raw(),
+            BackdropGroupState {
+                filter,
+                spec,
+                captures: Vec::new(),
+                resolves: Vec::new(),
+            },
+        );
+    }
+
+    pub fn remove_backdrop_group(&mut self, surface: SurfaceId, id: cherenkov::BackdropId) {
+        let core = &mut self.core;
+        let Some(surf) = core.surfaces.get_mut(&surface) else {
+            return;
+        };
+        if let Some(state) = surf.backdrop_groups.remove(&id.raw()) {
+            if !state.captures.is_empty() {
+                surf.bind_gen += 1;
+                retire_binds1(
+                    surf,
+                    &core.device,
+                    core.images_gen,
+                    core.atlas.mask_texture_generation(),
+                    "backdrop group removed",
+                    |key| matches!(key.0, Some(Source::Backdrop { group, .. }) if group == id.raw()),
+                );
+            }
+            if let Some(key) = state.filter {
+                self.release_backdrop_chain(key, "backdrop group removed");
+            }
+        }
+    }
+
+    /// Unregisters a backdrop group's capture chain and retires its targets.
+    fn release_backdrop_chain(&mut self, key: filter::FilterKey, reason: &'static str) {
+        let bytes = self.filters.remove(key);
+        if bytes > 0 {
+            diag::retire(
+                &self.core.device,
+                diag::RetireArgs {
+                    label: "filter targets",
+                    class: diag::Class::Target,
+                    bytes,
+                    used_in_latest_submit: true,
+                    reason,
+                },
+            );
+        }
+    }
+
+    /// Validates a user shader paint on the caller thread.
+    pub(crate) fn validate_shader(source: &cherenkov::ShaderSource) -> Result<(), ResourceError> {
+        paint::validate(source)
+    }
+
+    /// Validates a backdrop effect shader on the caller thread: the stock
+    /// module with the user's `backdrop_effect` parses and validates.
+    pub(crate) fn validate_backdrop_shader(
+        source: &cherenkov::BackdropShaderSource,
+    ) -> Result<(), ResourceError> {
+        // The member may draw under a union: both module shapes validate.
+        shaders::validate_wgsl(&backdrop_effect_text(&source.source, false))?;
+        shaders::validate_wgsl(&backdrop_effect_text(&source.source, true)).map(drop)
+    }
+
+    /// Validates a content effect shader on the caller thread against both
+    /// the standalone content contract (enforcing GPU/CPU parity) and the
+    /// engine module.
+    pub(crate) fn validate_content_shader(
+        source: &cherenkov::ContentShaderSource,
+    ) -> Result<(), ResourceError> {
+        shaders::validate_wgsl(&content_module(&source.source))?;
+        shaders::validate_wgsl(&content_effect_text(&source.source)).map(drop)
+    }
+}
+
+impl std::ops::Deref for GpuRenderer {
+    type Target = GpuCore;
+
+    fn deref(&self) -> &Self::Target {
+        &self.core
+    }
+}
+
+impl std::ops::DerefMut for GpuRenderer {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.core
+    }
+}
+
+impl std::fmt::Debug for GpuCore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GpuCore")
+            .field("instance", &self.instance)
+            .field("adapter", &self.adapter)
+            .finish_non_exhaustive()
+    }
+}
+
 impl std::fmt::Debug for GpuRenderer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GpuRenderer")
-            .field("instance", &self.instance)
-            .field("adapter", &self.adapter)
+            .field("instance", &self.core.instance)
+            .field("adapter", &self.core.adapter)
             .finish_non_exhaustive()
     }
 }
@@ -3526,13 +3749,17 @@ fn quad_index_buffer(device: &wgpu::Device) -> wgpu::Buffer {
     })
 }
 
-/// Creates GPU state on the shared engine render thread.
+/// Creates the transferable GPU core state (`init` may run synchronously on
+/// the calling thread or asynchronously on the blocking pool).
 ///
 /// # Errors
 /// Returns initialization and pipeline validation errors from the backend.
-#[expect(clippy::too_many_lines, reason = "moved into the render thread")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "adapter and device setup plus pipeline creation form one linear sequence"
+)]
 #[cfg(not(target_arch = "wasm32"))]
-pub fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineError> {
+pub fn init(config: GpuConfig) -> Result<(GpuCore, GpuInfo), EngineError> {
     let _diag_guard = diag::Guard::scope(config.alloc_diag.as_ref());
     create_device(&config).and_then(|(instance, adapter, device, queue)| {
         let info = adapter.get_info();
@@ -3864,7 +4091,7 @@ pub fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineError> {
             .flatten();
         let bound_instance_size = instances.size();
         let bound_stop_size = stops.size();
-        let renderer = GpuRenderer {
+        let renderer = GpuCore {
             #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
             preparation: rayon::ThreadPoolBuilder::new()
                 .num_threads(cherenkov::workers::count(None)?.get())
@@ -3891,12 +4118,10 @@ pub fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineError> {
             ready: FxHashSet::default(),
             shader_delivery,
             shaders: paint::Registry::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            pending_shaders: FxHashMap::default(),
             backdrop_shaders: FxHashMap::default(),
             content_shaders: FxHashMap::default(),
-            filters: filter::Registry::default(),
-            filter_pipelines: std::rc::Rc::new(filtrate::PipelineCache::with_driver_cache(
-                pipeline_cache.handle.clone(),
-            )),
             shadow_blur: None,
             resolve: None,
             reduce: None,
@@ -4037,7 +4262,7 @@ pub fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineError> {
     clippy::too_many_lines,
     reason = "adapter and device requests plus pipeline setup form one linear sequence"
 )]
-pub async fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineError> {
+pub async fn init(config: GpuConfig) -> Result<(GpuCore, GpuInfo), EngineError> {
     let _diag_guard = diag::Guard::scope(config.alloc_diag.as_ref());
     let (instance, adapter, device, queue) = create_device(&config).await?;
     let info = adapter.get_info();
@@ -4266,7 +4491,7 @@ pub async fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineErr
     let pipeline_cache = PipelineCache::new(pipeline_cache.as_ref(), &config);
     let bound_instance_size = instances.size();
     let bound_stop_size = stops.size();
-    let renderer = GpuRenderer {
+    let renderer = GpuCore {
         instance,
         adapter,
         presenter: None,
@@ -4290,10 +4515,6 @@ pub async fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineErr
         backdrop_shaders: FxHashMap::default(),
         content_shaders: FxHashMap::default(),
         lazy_modules: FxHashMap::default(),
-        filters: filter::Registry::default(),
-        filter_pipelines: std::rc::Rc::new(filtrate::PipelineCache::with_driver_cache(
-            pipeline_cache.handle.clone(),
-        )),
         shadow_blur: None,
         resolve: None,
         reduce: None,
@@ -4530,25 +4751,14 @@ fn plane_frames<'a>(
     frames
 }
 
-/// The frame's per-surface platform commits, in frame order: `()`s
-/// where every present happens on the render thread, the window
-/// surfaces' `CATransaction` payloads on Apple — opaque boxes, so the
-/// public `Renderer::FrameCommit` names no platform type.
-#[cfg(target_vendor = "apple")]
-pub(in crate::render) type FrameCommits = Vec<Option<Box<dyn planes::apple::CommitApply>>>;
-/// See the Apple variant above; no other platform commits off-thread.
-#[cfg(not(target_vendor = "apple"))]
-pub(in crate::render) type FrameCommits = Vec<()>;
-
-/// One surface's platform commit; its `Default` is the empty commit a
-/// surface that commits nothing off-thread produces (`None` on Apple).
-type PlatformCommit = <planes::Platform as planes::SystemPlanes>::Commit;
-
-impl GpuRenderer {
+impl GpuCore {
     /// [`Renderer::add_image`]'s work, awaiting the device's report.
-    #[expect(
-        clippy::future_not_send,
-        reason = "the renderer is not Send: native targets block on this future on the render thread, and the browser engine runs it on the page's event loop"
+    #[cfg_attr(
+        target_arch = "wasm32",
+        expect(
+            clippy::future_not_send,
+            reason = "the browser engine is single-threaded and runs on the page's event loop"
+        )
     )]
     async fn register_image(
         &mut self,
@@ -4564,9 +4774,12 @@ impl GpuRenderer {
     }
 
     /// [`Renderer::replace_image`]'s work, awaiting the device's report.
-    #[expect(
-        clippy::future_not_send,
-        reason = "the renderer is not Send: native targets block on this future on the render thread, and the browser engine runs it on the page's event loop"
+    #[cfg_attr(
+        target_arch = "wasm32",
+        expect(
+            clippy::future_not_send,
+            reason = "the browser engine is single-threaded and runs on the page's event loop"
+        )
     )]
     async fn swap_image(&mut self, id: ImageId, image: ImageUpload) -> Result<(), ResourceError> {
         let _diag_guard = diag::Guard::scope(self.diag.as_ref());
@@ -4640,28 +4853,12 @@ impl GpuRenderer {
 impl Renderer for GpuRenderer {
     type Target = GpuTarget;
     type Font = PreparedFont;
-    /// The frame's per-surface platform commits, in frame order.
-    type FrameCommit = FrameCommits;
+    type Teardown = GpuCore;
+    #[cfg(not(target_arch = "wasm32"))]
+    type PendingReadback = PendingGpuReadback;
 
-    /// Applies each surface's commit on the awaiting caller. Apple
-    /// window surfaces land their whole `CATransaction` — layer geometry
-    /// and every part's drawable present — inside this call on main, so
-    /// the reply hands it back before the next frame's acquire (#2261).
-    /// The marker is demanded only when the frame carried a commit: a
-    /// caller off-main that awaits a frame covering an Apple window
-    /// surface breaks the contract here and the frame is not presented,
-    /// while frames with nothing to commit apply to nothing.
-    #[cfg(all(not(target_arch = "wasm32"), target_vendor = "apple"))]
-    fn apply_frame_commit(commit: Self::FrameCommit) {
-        for commit in commit.into_iter().flatten() {
-            let Some(mtm) = objc2::MainThreadMarker::new() else {
-                contract_violation!(
-                    "an Apple window surface's frame must be awaited on the main thread; the commit is dropped and its drawables are released unpresented"
-                );
-                continue;
-            };
-            commit.apply(mtm);
-        }
+    fn into_teardown(self) -> Self::Teardown {
+        self.core
     }
 
     fn create_surface(
@@ -4754,16 +4951,17 @@ impl Renderer for GpuRenderer {
         reason = "rebuilds surface targets, parts, planes and swapchain on resize"
     )]
     fn resize_surface(&mut self, id: SurfaceId, size: (u32, u32)) {
-        let _diag_guard = diag::Guard::scope(self.diag.as_ref());
+        let core = &mut self.core;
+        let _diag_guard = diag::Guard::scope(core.diag.as_ref());
         diag::set_surface(Some(id.raw()));
-        let local_read = self.local_read_targets();
-        let Some(state) = self.surfaces.get_mut(&id) else {
+        let local_read = core.local_read_targets();
+        let Some(state) = core.surfaces.get_mut(&id) else {
             diag::set_surface(None);
             return;
         };
         let (target, view) = create_tile_target(
-            &self.device,
-            &self.adapter,
+            &core.device,
+            &core.adapter,
             local_read,
             "surface target",
             size,
@@ -4771,12 +4969,12 @@ impl Renderer for GpuRenderer {
             state.format,
         );
         if let Some(window) = &mut state.window {
-            window.resize(&self.device, size);
+            window.resize(&core.device, size);
         }
         notify_texture(state.textures.as_ref(), &target);
         let dropped = state.binds1.len() as u64;
         if dropped > 0 {
-            diag::bind_groups_dropped(&self.device, dropped, "resize");
+            diag::bind_groups_dropped(&core.device, dropped, "resize");
         }
         let scratch_bytes: u64 = state
             .scratch
@@ -4805,7 +5003,7 @@ impl Renderer for GpuRenderer {
         ] {
             if bytes > 0 {
                 diag::retire(
-                    &self.device,
+                    &core.device,
                     diag::RetireArgs {
                         label,
                         class: diag::Class::Target,
@@ -4818,17 +5016,17 @@ impl Renderer for GpuRenderer {
         }
         state.replace_target(size, target, view);
         #[cfg(target_vendor = "apple")]
-        if let Some(fast) = &mut self.metal_fast {
+        if let Some(fast) = &mut core.metal_fast {
             fast.invalidate_target(id);
         }
         #[cfg(all(unix, not(target_vendor = "apple")))]
-        if let Some(fast) = &mut self.vulkan_fast {
+        if let Some(fast) = &mut core.vulkan_fast {
             fast.invalidate_target(id);
         }
         for part in &mut state.parts {
             *part = create_tile_target(
-                &self.device,
-                &self.adapter,
+                &core.device,
+                &core.adapter,
                 local_read,
                 "engine part",
                 size,
@@ -4836,11 +5034,11 @@ impl Renderer for GpuRenderer {
                 state.format,
             );
         }
-        if let Some(system) = self.planes.get_mut(&id) {
+        if let Some(system) = core.planes.get_mut(&id) {
             planes::SystemPlanes::resize(system, size);
         }
         #[cfg(target_os = "linux")]
-        if let Some(export) = self.exports.get_mut(&id) {
+        if let Some(export) = core.exports.get_mut(&id) {
             export.resize(size);
         }
         state.coverage_depth = None;
@@ -4850,11 +5048,11 @@ impl Renderer for GpuRenderer {
         state.backdrop = Default::default();
         state.staging = Default::default();
         state.staging_bind = Default::default();
-        state.retire_binds(&self.device);
+        state.retire_binds(&core.device);
         state.painter_replays.clear();
         state.bind_gen += 1;
         diag::grow(
-            &self.device,
+            &core.device,
             "surface target",
             diag::Class::Target,
             old_target,
@@ -4991,10 +5189,10 @@ impl Renderer for GpuRenderer {
                 self.release_backdrop_chain(key, "destroy");
             }
         }
-        self.planes.remove(&id);
-        self.exports.remove(&id);
-        self.update_filter_activity();
-        self.update_producer_wakes();
+        self.core.planes.remove(&id);
+        self.core.exports.remove(&id);
+        self.core.update_filter_activity(&self.filters);
+        self.core.update_producer_wakes();
     }
 
     /// Validates font data and detects native colour-glyph formats.
@@ -5062,13 +5260,14 @@ impl Renderer for GpuRenderer {
         layer: LayerId,
         content: Option<ContentOp>,
     ) -> Option<cherenkov::Picture> {
-        let _diag_guard = diag::Guard::scope(self.diag.as_ref());
-        let state = self.surfaces.get_mut(&surface)?;
-        Self::unbind_producer(
+        let core = &mut self.core;
+        let _diag_guard = diag::Guard::scope(core.diag.as_ref());
+        let state = core.surfaces.get_mut(&surface)?;
+        GpuCore::unbind_producer(
             state,
-            &self.device,
-            self.images_gen,
-            self.atlas.mask_texture_generation(),
+            &core.device,
+            core.images_gen,
+            core.atlas.mask_texture_generation(),
             layer,
         );
         state.hosted.remove(&layer);
@@ -5106,18 +5305,19 @@ impl Renderer for GpuRenderer {
     }
 
     fn remove_layer(&mut self, surface: SurfaceId, layer: LayerId) {
-        let _diag_guard = diag::Guard::scope(self.diag.as_ref());
-        if let Some(state) = self.surfaces.get_mut(&surface) {
+        let core = &mut self.core;
+        let _diag_guard = diag::Guard::scope(core.diag.as_ref());
+        if let Some(state) = core.surfaces.get_mut(&surface) {
             state.layers.remove(&layer);
             state.static_layers.remove(&layer);
             state.projective.remove(&layer);
             state.composed.retain(|key| key.layer != layer);
             state.hosted.remove(&layer);
-            Self::unbind_producer(
+            GpuCore::unbind_producer(
                 state,
-                &self.device,
-                self.images_gen,
-                self.atlas.mask_texture_generation(),
+                &core.device,
+                core.images_gen,
+                core.atlas.mask_texture_generation(),
                 layer,
             );
         }
@@ -5177,10 +5377,11 @@ impl Renderer for GpuRenderer {
     }
 
     fn remove_image(&mut self, id: ImageId) {
-        let _diag_guard = diag::Guard::scope(self.diag.as_ref());
-        if let Some(image) = self.images.get(&id.raw()) {
+        let core = &mut self.core;
+        let _diag_guard = diag::Guard::scope(core.diag.as_ref());
+        if let Some(image) = core.images.get(&id.raw()) {
             diag::retire(
-                &self.device,
+                &core.device,
                 diag::RetireArgs {
                     label: "image",
                     class: diag::Class::Image,
@@ -5190,16 +5391,16 @@ impl Renderer for GpuRenderer {
                 },
             );
         }
-        self.images.remove(&id.raw());
-        self.images_gen += 1;
+        core.images.remove(&id.raw());
+        core.images_gen += 1;
         // #169 A4: drop unsubmitted bind groups holding the removed
         // image's view; submitted encoders keep it until completion.
-        let images_gen = self.images_gen;
-        let mask_gen = self.atlas.mask_texture_generation();
-        for surf in self.surfaces.values_mut() {
+        let images_gen = core.images_gen;
+        let mask_gen = core.atlas.mask_texture_generation();
+        for surf in core.surfaces.values_mut() {
             retire_binds1(
                 surf,
-                &self.device,
+                &core.device,
                 images_gen,
                 mask_gen,
                 "image removed",
@@ -5216,33 +5417,34 @@ impl Renderer for GpuRenderer {
         reason = "rebuilds every surface's scratch, bindings and buffers in pressure order"
     )]
     fn trim(&mut self, pressure: Pressure) {
-        let _diag_guard = diag::Guard::scope(self.diag.as_ref());
+        let core = &mut self.core;
+        let _diag_guard = diag::Guard::scope(core.diag.as_ref());
         diag::set_phase("trim");
         // TODO(water-rs/waterui#5446): restore idle command-pool reclamation
         // once upstream wgpu ships Vulkan command-pool resource release /
         // `CommandAllocator::free_encoders` trimming.
-        self.gpu_cov.trim();
-        if self.gpu_cov.arena_generation() != self.bound_arena_gen {
-            let atlas = &self.atlas;
-            self.bind0 = make_bind0(
-                &self.device,
-                &self.layout0,
+        core.gpu_cov.trim();
+        if core.gpu_cov.arena_generation() != core.bound_arena_gen {
+            let atlas = &core.atlas;
+            core.bind0 = make_bind0(
+                &core.device,
+                &core.layout0,
                 &EngineBuffers {
-                    globals: &self.globals,
-                    instances: &self.instances,
-                    stops: &self.stops,
-                    arena: self.arena_placeholder.as_ref(),
-                    image_decode: &self.image_decode,
+                    globals: &core.globals,
+                    instances: &core.instances,
+                    stops: &core.stops,
+                    arena: core.arena_placeholder.as_ref(),
+                    image_decode: &core.image_decode,
                 },
                 atlas,
             );
-            self.bound_arena_gen = self.gpu_cov.arena_generation();
-            self.glyph_fast_bind0 = None;
+            core.bound_arena_gen = core.gpu_cov.arena_generation();
+            core.glyph_fast_bind0 = None;
         }
-        if let Some(blur) = &mut self.shadow_blur {
+        if let Some(blur) = &mut core.shadow_blur {
             blur.trim();
         }
-        for surf in self.surfaces.values_mut() {
+        for surf in core.surfaces.values_mut() {
             let scratch_bytes: u64 = surf.scratch.values().map(ScratchTarget::bytes).sum();
             let backdrop_bytes: u64 = surf
                 .backdrop
@@ -5254,7 +5456,7 @@ impl Renderer for GpuRenderer {
             let staging_bytes = surf.staging_bytes();
             let dropped = surf.binds1.len() as u64;
             if dropped > 0 {
-                diag::bind_groups_dropped(&self.device, dropped, "trim");
+                diag::bind_groups_dropped(&core.device, dropped, "trim");
             }
             for (label, bytes) in [
                 ("isolation scratch", scratch_bytes),
@@ -5270,7 +5472,7 @@ impl Renderer for GpuRenderer {
             ] {
                 if bytes > 0 {
                     diag::retire(
-                        &self.device,
+                        &core.device,
                         diag::RetireArgs {
                             label,
                             class: diag::Class::Target,
@@ -5318,7 +5520,7 @@ impl Renderer for GpuRenderer {
             surf.projective.retain(|_, entries| !entries.is_empty());
             if bytes > 0 {
                 diag::retire(
-                    &self.device,
+                    &core.device,
                     diag::RetireArgs {
                         label: "projective image",
                         class: diag::Class::Target,
@@ -5332,7 +5534,7 @@ impl Renderer for GpuRenderer {
         let filter_bytes = self.filters.trim();
         if filter_bytes > 0 {
             diag::retire(
-                &self.device,
+                &core.device,
                 diag::RetireArgs {
                     label: "filter targets",
                     class: diag::Class::Target,
@@ -5345,18 +5547,18 @@ impl Renderer for GpuRenderer {
         // The commit batch's reusable lists are the same kind of
         // retained scratch: a trimmed engine keeps none of their peak
         // capacity, and the next commit regrows them as needed (#2711).
-        self.commit_writes = glyph::CellWrites::default();
+        core.commit_writes = glyph::CellWrites::default();
         if pressure != Pressure::Critical {
             return;
         }
-        self.atlas.clear();
-        self.bitmaps.clear();
-        self.images_gen += 1;
-        for font in self.fonts.values() {
+        core.atlas.clear();
+        core.bitmaps.clear();
+        core.images_gen += 1;
+        for font in core.fonts.values() {
             font.colr.borrow_mut().clear();
             font.clear_bounds();
         }
-        for surf in self.surfaces.values_mut() {
+        for surf in core.surfaces.values_mut() {
             for content in surf.layers.values_mut() {
                 content.trim();
             }
@@ -5369,49 +5571,49 @@ impl Renderer for GpuRenderer {
             surf.frame.passes.shrink_to_fit();
             surf.raster_scratch = path::EmitScratch::new();
         }
-        self.uploads = upload::Uploads::default();
+        core.uploads = upload::Uploads::default();
         let initial_instances = size_of::<instance::Instance>() as u64 * 16;
         diag::grow(
-            &self.device,
+            &core.device,
             "instances",
             diag::Class::Buffer,
-            self.instances.size(),
+            core.instances.size(),
             initial_instances,
             0,
             true,
         );
         diag::grow(
-            &self.device,
+            &core.device,
             "stops",
             diag::Class::Buffer,
-            self.stops.size(),
+            core.stops.size(),
             32 * 16,
             0,
             true,
         );
         diag::grow(
-            &self.device,
+            &core.device,
             "globals",
             diag::Class::Buffer,
-            self.globals.size(),
+            core.globals.size(),
             16,
             0,
             true,
         );
-        let use_storage = self.shader_delivery.uses_storage_buffers();
+        let use_storage = core.shader_delivery.uses_storage_buffers();
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(direct) = &mut self.direct_uploads {
-            *direct = upload::DirectUploads::new(&self.device, initial_instances, 32 * 16, 256);
+        if let Some(direct) = &mut core.direct_uploads {
+            *direct = upload::DirectUploads::new(&core.device, initial_instances, 32 * 16, 256);
             let (inst_buf, stop_buf, glob_buf) = direct.initial_buffers();
-            self.instances = FrameTable::Storage(inst_buf);
-            self.stops = FrameTable::Storage(stop_buf);
-            self.globals = glob_buf;
-            self.direct_bindings_synced = true;
+            core.instances = FrameTable::Storage(inst_buf);
+            core.stops = FrameTable::Storage(stop_buf);
+            core.globals = glob_buf;
+            core.direct_bindings_synced = true;
         } else {
-            self.instances =
-                FrameTable::new(&self.device, "instances", initial_instances, use_storage);
-            self.stops = FrameTable::new(&self.device, "stops", 32 * 16, use_storage);
-            self.globals = self.device.create_buffer(&wgpu::BufferDescriptor {
+            core.instances =
+                FrameTable::new(&core.device, "instances", initial_instances, use_storage);
+            core.stops = FrameTable::new(&core.device, "stops", 32 * 16, use_storage);
+            core.globals = core.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("globals"),
                 // One 256-byte stride slot: a single pass's Globals entry.
                 size: 256,
@@ -5421,10 +5623,10 @@ impl Renderer for GpuRenderer {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            self.instances =
-                FrameTable::new(&self.device, "instances", initial_instances, use_storage);
-            self.stops = FrameTable::new(&self.device, "stops", 32 * 16, use_storage);
-            self.globals = self.device.create_buffer(&wgpu::BufferDescriptor {
+            core.instances =
+                FrameTable::new(&core.device, "instances", initial_instances, use_storage);
+            core.stops = FrameTable::new(&core.device, "stops", 32 * 16, use_storage);
+            core.globals = core.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("globals"),
                 // One 256-byte stride slot: a single pass's Globals entry.
                 size: 256,
@@ -5432,45 +5634,47 @@ impl Renderer for GpuRenderer {
                 mapped_at_creation: false,
             });
         }
-        self.bound_instance_size = self.instances.size();
-        self.bound_stop_size = self.stops.size();
-        self.bound_globals_size = self.globals.size();
-        let atlas = &self.atlas;
-        diag::bind_groups_dropped(&self.device, 1, "trim");
-        self.bind0 = make_bind0(
-            &self.device,
-            &self.layout0,
+        core.bound_instance_size = core.instances.size();
+        core.bound_stop_size = core.stops.size();
+        core.bound_globals_size = core.globals.size();
+        let atlas = &core.atlas;
+        diag::bind_groups_dropped(&core.device, 1, "trim");
+        core.bind0 = make_bind0(
+            &core.device,
+            &core.layout0,
             &EngineBuffers {
-                globals: &self.globals,
-                instances: &self.instances,
-                stops: &self.stops,
-                arena: self.gpu_cov.arena().or(self.arena_placeholder.as_ref()),
-                image_decode: &self.image_decode,
+                globals: &core.globals,
+                instances: &core.instances,
+                stops: &core.stops,
+                arena: core.gpu_cov.arena().or(core.arena_placeholder.as_ref()),
+                image_decode: &core.image_decode,
             },
             atlas,
         );
-        self.bound_atlas = atlas.generation();
-        self.bound_arena_gen = self.gpu_cov.arena_generation();
-        self.glyph_fast_bind0 = None;
+        core.bound_atlas = atlas.generation();
+        core.bound_arena_gen = core.gpu_cov.arena_generation();
+        core.glyph_fast_bind0 = None;
         diag::set_phase("render");
     }
 
     fn owned_animations(&self, surface: SurfaceId) -> &[LayerId] {
-        self.planes
+        self.core
+            .planes
             .get(&surface)
             .map_or(&[], |planes| planes::SystemPlanes::owned_animations(planes))
     }
 
     fn idle_release_deadline(&self) -> Option<cherenkov::Instant> {
-        self.gpu_cov.idle_deadline(self.scratch_idle)
+        self.core.gpu_cov.idle_deadline(self.core.scratch_idle)
     }
 
     fn release_idle(&mut self, now: cherenkov::Instant) {
+        let core = &mut self.core;
         // The last submission that used the scratch still holds it until the
         // device triages completed submissions, which otherwise waits for the
         // next submit: an idle renderer would keep the memory it released.
-        if self.gpu_cov.release_idle(now, self.scratch_idle)
-            && let Err(error) = self.device.poll(wgpu::PollType::Poll)
+        if core.gpu_cov.release_idle(now, core.scratch_idle)
+            && let Err(error) = core.device.poll(wgpu::PollType::Poll)
         {
             tracing::error!(%error, "releasing idle coverage scratch failed");
         }
@@ -5511,7 +5715,7 @@ impl Renderer for GpuRenderer {
         MemoryUsage {
             cpu: cherenkov::Bytes(cpu),
             glyph_cache: cherenkov::Bytes(glyph_cache),
-            ..self.gpu_memory()
+            ..self.core.gpu_memory(&self.filters)
         }
     }
 
@@ -5520,12 +5724,14 @@ impl Renderer for GpuRenderer {
         &mut self,
         frame: &Frame<'_>,
         stats: &mut FrameStats,
-    ) -> Result<(FrameRedraw, Self::FrameCommit), RenderError> {
-        let _diag_guard = diag::Guard::scope(self.diag.as_ref());
+    ) -> Result<FrameRedraw, RenderError> {
+        let _diag_guard = diag::Guard::scope(self.core.diag.as_ref());
         diag::set_phase("render");
-        diag::frame_boundary(&self.device, frame.id.get(), true, false);
-        let outcome = self.render_inner(frame, stats);
-        diag::frame_boundary(&self.device, frame.id.get(), false, outcome.is_ok());
+        diag::frame_boundary(&self.core.device, frame.id.get(), true, false);
+        let outcome =
+            self.core
+                .render_inner(&mut self.filters, &self.filter_pipelines, frame, stats);
+        diag::frame_boundary(&self.core.device, frame.id.get(), false, outcome.is_ok());
         outcome
     }
 
@@ -5538,24 +5744,23 @@ impl Renderer for GpuRenderer {
         &mut self,
         frame: &Frame<'_>,
         stats: &mut FrameStats,
-    ) -> Result<(FrameRedraw, Self::FrameCommit), RenderError> {
-        let _diag_guard = diag::Guard::scope(self.diag.as_ref());
+    ) -> Result<FrameRedraw, RenderError> {
+        let _diag_guard = diag::Guard::scope(self.core.diag.as_ref());
         diag::set_phase("render");
-        diag::frame_boundary(&self.device, frame.id.get(), true, false);
-        let outcome = self.render_inner(frame, stats).await;
-        diag::frame_boundary(&self.device, frame.id.get(), false, outcome.is_ok());
+        diag::frame_boundary(&self.core.device, frame.id.get(), true, false);
+        let outcome = self
+            .core
+            .render_inner(&mut self.filters, &self.filter_pipelines, frame, stats)
+            .await;
+        diag::frame_boundary(&self.core.device, frame.id.get(), false, outcome.is_ok());
         outcome
     }
 
-    /// Waits for the GPU to finish every pending frame and returns their
-    /// timings, oldest first.
     #[cfg(not(target_arch = "wasm32"))]
-    fn finish_timings(&mut self) -> Result<Vec<FrameTiming>, RenderError> {
-        let _diag_guard = diag::Guard::scope(self.diag.as_ref());
-        // Tooling may wait; the frame path only polls. First complete draws
-        // so their resolves can be encoded, then complete the resolve copies.
+    fn begin_finish_timings_draws(&mut self) -> Option<cherenkov::BlockingWait> {
+        let mut waits: Vec<(wgpu::SubmissionIndex, &'static str)> = Vec::new();
         if let Some(last) = self.pending_queries.back().map(|p| p.submission.clone()) {
-            self.wait(&last, "timestamp draws")?;
+            waits.push((last, "timestamp draws"));
         }
         #[cfg(target_vendor = "apple")]
         if let Some(last) = self
@@ -5563,7 +5768,7 @@ impl Renderer for GpuRenderer {
             .as_ref()
             .and_then(metal_fast::MetalFastPass::last_submission)
         {
-            self.wait(&last, "fast timestamp draws")?;
+            waits.push((last, "fast timestamp draws"));
         }
         #[cfg(all(unix, not(target_vendor = "apple")))]
         if let Some(last) = self
@@ -5571,21 +5776,64 @@ impl Renderer for GpuRenderer {
             .as_ref()
             .and_then(vulkan_fast::VulkanFastPass::last_submission)
         {
-            self.wait(&last, "fast timestamp draws")?;
+            waits.push((last, "fast timestamp draws"));
         }
+        if waits.is_empty() {
+            return None;
+        }
+        let device = self.device.clone();
+        let queue = self.queue.clone();
+        let tracker = Arc::clone(&self.tracker);
+        let wait_timeout = self.wait_timeout;
+        let diag = self.diag.clone();
+        Some(Box::new(move || {
+            let _diag_guard = diag::Guard::scope(diag.as_ref());
+            for (submission, what) in waits {
+                wait_submission(&device, &queue, &tracker, wait_timeout, &submission, what)?;
+            }
+            Ok(())
+        }))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn finish_timings_draws_done(
+        &mut self,
+    ) -> Result<Option<cherenkov::BlockingWait>, RenderError> {
+        let _diag_guard = diag::Guard::scope(self.diag.as_ref());
         self.drain_timestamps();
         if !self.pending_queries.is_empty() {
             return Err(RenderError::Readback(
                 "timestamp draws: the completion callback did not run after the wait".into(),
             ));
         }
-        if let Some(last) = self.pending_timestamps.back().map(|p| p.submission.clone()) {
-            for pending in &mut self.pending_timestamps {
-                pending.request_map();
-            }
-            self.wait(&last, "timestamp resolve")?;
-            self.drain_timestamps();
+        let Some(last) = self.pending_timestamps.back().map(|p| p.submission.clone()) else {
+            return Ok(None);
+        };
+        for pending in &mut self.pending_timestamps {
+            pending.request_map();
         }
+        let device = self.device.clone();
+        let queue = self.queue.clone();
+        let tracker = Arc::clone(&self.tracker);
+        let wait_timeout = self.wait_timeout;
+        let diag = self.diag.clone();
+        Ok(Some(Box::new(move || {
+            let _diag_guard = diag::Guard::scope(diag.as_ref());
+            wait_submission(
+                &device,
+                &queue,
+                &tracker,
+                wait_timeout,
+                &last,
+                "timestamp resolve",
+            )
+        })))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn collect_timings(&mut self) -> Result<Vec<FrameTiming>, RenderError> {
+        let _diag_guard = diag::Guard::scope(self.diag.as_ref());
+        self.drain_timestamps();
         if self.pending_timestamps.is_empty() {
             let mut out = std::mem::take(&mut self.timings);
             out.sort_by_key(|t| t.frame.get());
@@ -5632,9 +5880,10 @@ impl Renderer for GpuRenderer {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn readback(&mut self, surface: SurfaceId) -> Result<Readback, RenderError> {
-        let _diag_guard = diag::Guard::scope(self.diag.as_ref());
-        let Some(state) = self.surfaces.get_mut(&surface) else {
+    fn start_readback(&mut self, surface: SurfaceId) -> Result<PendingGpuReadback, RenderError> {
+        let core = &mut self.core;
+        let _diag_guard = diag::Guard::scope(core.diag.as_ref());
+        let Some(state) = core.surfaces.get_mut(&surface) else {
             return Err(RenderError::Readback("unknown surface".into()));
         };
         #[cfg(all(unix, not(target_vendor = "apple")))]
@@ -5648,14 +5897,14 @@ impl Renderer for GpuRenderer {
         diag::set_surface(Some(surface.raw()));
         diag::set_phase("readback");
         let bytes_per_row = readback_pitch(format, w);
-        let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+        let buf = core.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("readback"),
             size: u64::from(bytes_per_row) * u64::from(h),
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
-        diag::create(&self.device, "readback", buf.size());
-        let mut encoder = self
+        diag::create(&core.device, "readback", buf.size());
+        let mut encoder = core
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("readback"),
@@ -5681,35 +5930,106 @@ impl Renderer for GpuRenderer {
                 depth_or_array_layers: 1,
             },
         );
-        let submission = self.queue.submit([encoder.finish()]);
-        track_submission(&self.queue, &self.tracker);
-        diag::submit(&self.device, &self.queue, "readback");
+        let submission = core.queue.submit([encoder.finish()]);
+        track_submission(&core.queue, &core.tracker);
+        diag::submit(&core.device, &core.queue, "readback");
         tracing::trace!(?surface, ?submission, "readback submitted");
-        let slice = buf.slice(..);
-        self.map_read(slice, &submission, "the pixel readback")?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        buf.slice(..).map_async(wgpu::MapMode::Read, move |result| {
+            let _ = tx.send(result);
+        });
+        diag::map(&core.device, "the pixel readback", 0);
+        diag::set_surface(None);
+        diag::set_phase("render");
+        Ok(PendingGpuReadback {
+            device: core.device.clone(),
+            queue: core.queue.clone(),
+            tracker: Arc::clone(&core.tracker),
+            wait_timeout: core.wait_timeout,
+            diag: core.diag.clone(),
+            size: (w, h),
+            format,
+            storage,
+            bytes_per_row,
+            buf,
+            submission,
+            rx,
+        })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn finish_readback(pending: PendingGpuReadback) -> Result<Readback, RenderError> {
+        let _diag_guard = diag::Guard::scope(pending.diag.as_ref());
+        wait_submission(
+            &pending.device,
+            &pending.queue,
+            &pending.tracker,
+            pending.wait_timeout,
+            &pending.submission,
+            "the pixel readback",
+        )?;
+        match pending.rx.try_recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                return Err(RenderError::Readback(format!(
+                    "the pixel readback: map failed: {e}"
+                )));
+            }
+            Err(_) => {
+                return Err(RenderError::Readback(
+                    "the pixel readback: the map callback did not run after the wait".into(),
+                ));
+            }
+        }
+        let slice = pending.buf.slice(..);
         let data = slice
             .get_mapped_range()
             .expect("buffer range is mapped and not overlapping");
-        let pixels = decode_readback(&data, (format, storage), (w, h), bytes_per_row);
+        let pixels = decode_readback(
+            &data,
+            (pending.format, pending.storage),
+            pending.size,
+            pending.bytes_per_row,
+        );
         drop(data);
-        buf.unmap();
+        pending.buf.unmap();
         diag::retire(
-            &self.device,
+            &pending.device,
             diag::RetireArgs {
                 label: "readback",
                 class: diag::Class::MapBuffer,
-                bytes: buf.size(),
+                bytes: pending.buf.size(),
                 used_in_latest_submit: true,
                 reason: "readback done",
             },
         );
-        diag::set_surface(None);
-        diag::set_phase("render");
         Ok(Readback {
-            width: w,
-            height: h,
+            width: pending.size.0,
+            height: pending.size.1,
             pixels,
         })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn poll_pending_resources(&mut self) -> Vec<(ResourceId, Result<(), ResourceError>)> {
+        self.poll_pending_shaders()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn wait_pending_resources(&mut self) -> Vec<(ResourceId, Result<(), ResourceError>)> {
+        self.wait_pending_shaders()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn pending_resources(&self) -> Vec<ResourceId> {
+        self.pending_shaders.keys().copied().collect()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn watch_pending_resource(&self, resource: ResourceId, waker: cherenkov::CompletionWaker) {
+        if let Some(pending) = self.pending_shaders.get(&resource) {
+            pending.wakes.watch(&waker, &pending.ready);
+        }
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -5907,7 +6227,7 @@ fn track_submission(queue: &wgpu::Queue, tracker: &Arc<SubmissionTracker>) {
     });
 }
 
-impl GpuRenderer {
+impl GpuCore {
     const fn target_size(&self, target: &GpuTarget) -> Result<(u32, u32), SurfaceError> {
         let size = match target {
             GpuTarget::Offscreen(offscreen) => offscreen.size,
@@ -6037,9 +6357,11 @@ impl GpuRenderer {
     )]
     async fn render_inner(
         &mut self,
+        filters: &mut filter::Registry,
+        filter_pipelines: &std::rc::Rc<filtrate::PipelineCache>,
         frame: &Frame<'_>,
         stats: &mut FrameStats,
-    ) -> Result<(FrameRedraw, FrameCommits), RenderError> {
+    ) -> Result<FrameRedraw, RenderError> {
         let instant = frame.time.instant();
         let origin = *self.origin.get_or_insert(instant);
         self.frame_count += 1;
@@ -6079,9 +6401,9 @@ impl GpuRenderer {
         let mut many_dirty: Vec<&SurfaceFrame<'_>>;
         let dirty: &[&SurfaceFrame<'_>] = if let [sf] = frame.surfaces {
             let surf = &self.surfaces[&sf.id];
-            let needs_draw = sf.changed || self.wants_redraw(surf);
+            let needs_draw = sf.changed || self.wants_redraw(filters, surf);
             if needs_draw {
-                if !prepared.contains_key(&sf.id) && self.plane_only_frames(sf) {
+                if !prepared.contains_key(&sf.id) && self.plane_only_frames(filters, sf) {
                     self.plane_only.push(sf.id);
                     self.surfaces
                         .get_mut(&sf.id)
@@ -6097,7 +6419,7 @@ impl GpuRenderer {
                 self.include_ready_planes(frame, &mut many_dirty);
                 if let [sf] = many_dirty.as_slice()
                     && !prepared.contains_key(&sf.id)
-                    && self.plane_only_frames(sf)
+                    && self.plane_only_frames(filters, sf)
                 {
                     self.plane_only.push(sf.id);
                     self.surfaces
@@ -6112,7 +6434,7 @@ impl GpuRenderer {
             many_dirty = frame
                 .surfaces
                 .iter()
-                .filter(|sf| sf.changed || self.wants_redraw(&self.surfaces[&sf.id]))
+                .filter(|sf| sf.changed || self.wants_redraw(filters, &self.surfaces[&sf.id]))
                 .collect();
             self.include_ready_planes(frame, &mut many_dirty);
             // A surface whose only change is new external frames on layers
@@ -6124,7 +6446,7 @@ impl GpuRenderer {
             let mut full = 0;
             for i in 0..many_dirty.len() {
                 let sf = many_dirty[i];
-                if !prepared.contains_key(&sf.id) && self.plane_only_frames(sf) {
+                if !prepared.contains_key(&sf.id) && self.plane_only_frames(filters, sf) {
                     self.plane_only.push(sf.id);
                     self.surfaces
                         .get_mut(&sf.id)
@@ -6165,7 +6487,7 @@ impl GpuRenderer {
         let t_lower = Instant::now();
         let mut inputs = std::mem::take(&mut self.inputs_scratch);
         inputs.clear();
-        inputs.extend(dirty.iter().map(|sf| self.projective_inputs(sf)));
+        inputs.extend(dirty.iter().map(|sf| self.projective_inputs(filters, sf)));
         let mut pending = std::mem::take(&mut self.pending_scratch);
         pending.clear();
         pending.extend(dirty.iter().map(|id| {
@@ -6176,7 +6498,14 @@ impl GpuRenderer {
         let mut results = std::mem::take(&mut self.results_scratch);
         results.clear();
         diag::set_phase("lower");
-        self.lower_all(&mut pending, dirty, &mut inputs, prepared, &mut results);
+        self.lower_all(
+            filters,
+            &mut pending,
+            dirty,
+            &mut inputs,
+            prepared,
+            &mut results,
+        );
         // GPU coverage generations count once per commit, wherever the
         // entry landed (water-rs/waterui#3081).
         stats.paths_rasterized += self.gpu_cov.generated();
@@ -6200,7 +6529,15 @@ impl GpuRenderer {
         )]
         for (sf, lowered) in dirty.iter().zip(results.drain(..)) {
             let id = sf.id;
-            result = self.lower_surface(id, stats, inst_base, stop_base, globals_base, lowered);
+            result = self.lower_surface(
+                filters,
+                id,
+                stats,
+                inst_base,
+                stop_base,
+                globals_base,
+                lowered,
+            );
             if result.is_err() {
                 break;
             }
@@ -6243,7 +6580,8 @@ impl GpuRenderer {
                         .saturating_duration_since(origin)
                         .as_secs_f32(),
                 )?;
-                self.prepare_filters(sf.id).await?;
+                self.prepare_filters(filters, filter_pipelines, sf.id)
+                    .await?;
                 // wasm cannot create pipelines inside encode — the
                 // variant-3 cells a union or outer-band member needs, and
                 // the effect pipelines built on first use, are prepared
@@ -6256,7 +6594,15 @@ impl GpuRenderer {
             for sf in dirty {
                 let count = self.frame_pass_count;
                 let meta = self.pass_meta.len();
-                if let Err(error) = self.encode_surface(sf.id, frame.id, timing, stats, false) {
+                if let Err(error) = self.encode_surface(
+                    filters,
+                    filter_pipelines,
+                    sf.id,
+                    frame.id,
+                    timing,
+                    stats,
+                    false,
+                ) {
                     self.frame_pass_count = count;
                     self.pass_meta.truncate(meta);
                     result = Err(error);
@@ -6326,15 +6672,15 @@ impl GpuRenderer {
             if result.is_ok() {
                 self.finish_picture_coverage();
             }
-            self.evict_projective(0, 0);
+            self.evict_projective(filters, 0, 0);
             // Set once the encode has consumed the filters' redraw
             // requests (`SurfaceWakes::set`).
-            self.update_filter_activity();
+            self.update_filter_activity(filters);
             #[cfg(not(target_arch = "wasm32"))]
-            if self.filters.has_preparing() {
+            if filters.has_preparing() {
                 stats.filters_pending = stats
                     .filters_pending
-                    .max(self.count_pending_filters(frame.surfaces));
+                    .max(self.count_pending_filters(filters, frame.surfaces));
             }
             stats.phases.encode_seconds = t.elapsed().as_secs_f64();
             stats.frame = Some(frame.id);
@@ -6342,9 +6688,9 @@ impl GpuRenderer {
         }
         result?;
         diag::set_phase("present");
-        let (mut redraw, commits) = self.present_windows(frame)?;
-        self.request_redraw(&mut redraw);
-        Ok((redraw, commits))
+        let mut redraw = self.present_windows(frame)?;
+        self.request_redraw(filters, &mut redraw);
+        Ok(redraw)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -6354,9 +6700,11 @@ impl GpuRenderer {
     )]
     fn render_inner(
         &mut self,
+        filters: &mut filter::Registry,
+        filter_pipelines: &std::rc::Rc<filtrate::PipelineCache>,
         frame: &Frame<'_>,
         stats: &mut FrameStats,
-    ) -> Result<(FrameRedraw, FrameCommits), RenderError> {
+    ) -> Result<FrameRedraw, RenderError> {
         let instant = frame.time.instant();
         let origin = *self.origin.get_or_insert(instant);
         self.frame_count += 1;
@@ -6380,7 +6728,7 @@ impl GpuRenderer {
         if flush_queries || !self.pending_timestamps.is_empty() || flush_fast {
             self.drain_timestamps_inner(flush_queries);
         }
-        self.filters.poll_preparing(&self.pipeline_cache);
+        filters.poll_preparing(&self.pipeline_cache);
         #[cfg(all(unix, not(target_vendor = "apple")))]
         self.flush_native_releases();
         self.plane_only.clear();
@@ -6399,9 +6747,9 @@ impl GpuRenderer {
         let mut many_dirty: Vec<&SurfaceFrame<'_>>;
         let dirty: &[&SurfaceFrame<'_>] = if let [sf] = frame.surfaces {
             let surf = &self.surfaces[&sf.id];
-            let needs_draw = sf.changed || self.wants_redraw(surf);
+            let needs_draw = sf.changed || self.wants_redraw(filters, surf);
             if needs_draw {
-                if !prepared.contains_key(&sf.id) && self.plane_only_frames(sf) {
+                if !prepared.contains_key(&sf.id) && self.plane_only_frames(filters, sf) {
                     self.plane_only.push(sf.id);
                     self.surfaces
                         .get_mut(&sf.id)
@@ -6417,7 +6765,7 @@ impl GpuRenderer {
                 self.include_ready_planes(frame, &mut many_dirty);
                 if let [sf] = many_dirty.as_slice()
                     && !prepared.contains_key(&sf.id)
-                    && self.plane_only_frames(sf)
+                    && self.plane_only_frames(filters, sf)
                 {
                     self.plane_only.push(sf.id);
                     self.surfaces
@@ -6432,7 +6780,7 @@ impl GpuRenderer {
             many_dirty = frame
                 .surfaces
                 .iter()
-                .filter(|sf| sf.changed || self.wants_redraw(&self.surfaces[&sf.id]))
+                .filter(|sf| sf.changed || self.wants_redraw(filters, &self.surfaces[&sf.id]))
                 .collect();
             self.include_ready_planes(frame, &mut many_dirty);
             // A surface whose only change is new external frames on layers
@@ -6444,7 +6792,7 @@ impl GpuRenderer {
             let mut full = 0;
             for i in 0..many_dirty.len() {
                 let sf = many_dirty[i];
-                if !prepared.contains_key(&sf.id) && self.plane_only_frames(sf) {
+                if !prepared.contains_key(&sf.id) && self.plane_only_frames(filters, sf) {
                     self.plane_only.push(sf.id);
                     self.surfaces
                         .get_mut(&sf.id)
@@ -6460,8 +6808,8 @@ impl GpuRenderer {
         };
         if dirty.is_empty() {
             self.drain_timestamps();
-            if self.filters.has_preparing() {
-                stats.filters_pending = self.count_pending_filters(frame.surfaces);
+            if filters.has_preparing() {
+                stats.filters_pending = self.count_pending_filters(filters, frame.surfaces);
             }
             diag::set_phase("present");
             return self.present_windows(frame);
@@ -6489,7 +6837,7 @@ impl GpuRenderer {
         let wait = stats.phases.wait_seconds;
         let mut inputs = std::mem::take(&mut self.inputs_scratch);
         inputs.clear();
-        inputs.extend(dirty.iter().map(|sf| self.projective_inputs(sf)));
+        inputs.extend(dirty.iter().map(|sf| self.projective_inputs(filters, sf)));
         let mut pending = std::mem::take(&mut self.pending_scratch);
         pending.clear();
         pending.extend(dirty.iter().map(|id| {
@@ -6575,7 +6923,14 @@ impl GpuRenderer {
         let mut results = std::mem::take(&mut self.results_scratch);
         results.clear();
         diag::set_phase("lower");
-        self.lower_all(&mut pending, dirty, &mut inputs, prepared, &mut results);
+        self.lower_all(
+            filters,
+            &mut pending,
+            dirty,
+            &mut inputs,
+            prepared,
+            &mut results,
+        );
         // GPU coverage generations count once per commit, wherever the
         // entry landed (water-rs/waterui#3081).
         stats.paths_rasterized += self.gpu_cov.generated();
@@ -6599,7 +6954,15 @@ impl GpuRenderer {
         )]
         for (sf, lowered) in dirty.iter().zip(results.drain(..)) {
             let id = sf.id;
-            result = self.lower_surface(id, stats, inst_base, stop_base, globals_base, lowered);
+            result = self.lower_surface(
+                filters,
+                id,
+                stats,
+                inst_base,
+                stop_base,
+                globals_base,
+                lowered,
+            );
             if result.is_err() {
                 break;
             }
@@ -6692,8 +7055,15 @@ impl GpuRenderer {
             for sf in dirty {
                 let count = self.frame_pass_count;
                 let meta = self.pass_meta.len();
-                if let Err(error) = self.encode_surface(sf.id, frame.id, timing, stats, allow_fast)
-                {
+                if let Err(error) = self.encode_surface(
+                    filters,
+                    filter_pipelines,
+                    sf.id,
+                    frame.id,
+                    timing,
+                    stats,
+                    allow_fast,
+                ) {
                     if let Some(surf) = self.surfaces.get_mut(&sf.id) {
                         surf.frame.instances.detach_direct();
                         surf.frame.compact_glyphs.detach();
@@ -6813,15 +7183,15 @@ impl GpuRenderer {
             if result.is_ok() {
                 self.finish_picture_coverage();
             }
-            self.evict_projective(0, 0);
+            self.evict_projective(filters, 0, 0);
             // Set once the encode has consumed the filters' redraw
             // requests (`SurfaceWakes::set`).
-            self.update_filter_activity();
+            self.update_filter_activity(filters);
             #[cfg(not(target_arch = "wasm32"))]
-            if self.filters.has_preparing() {
+            if filters.has_preparing() {
                 stats.filters_pending = stats
                     .filters_pending
-                    .max(self.count_pending_filters(frame.surfaces));
+                    .max(self.count_pending_filters(filters, frame.surfaces));
             }
             stats.phases.encode_seconds = t.elapsed().as_secs_f64();
             stats.frame = Some(frame.id);
@@ -6829,9 +7199,9 @@ impl GpuRenderer {
         }
         result?;
         diag::set_phase("present");
-        let (mut redraw, commits) = self.present_windows(frame)?;
-        self.request_redraw(&mut redraw);
-        Ok((redraw, commits))
+        let mut redraw = self.present_windows(frame)?;
+        self.request_redraw(filters, &mut redraw);
+        Ok(redraw)
     }
 
     fn filter_timing(&mut self, frame: &Frame<'_>, origin: Instant) -> filtrate::EffectFrameTiming {
@@ -6870,8 +7240,8 @@ impl GpuRenderer {
         }
     }
 
-    fn update_filter_activity(&self) {
-        if self.filters.is_empty() {
+    fn update_filter_activity(&self, filters: &filter::Registry) {
+        if filters.is_empty() {
             return;
         }
         // A retained local image keeps the filters its realization ran
@@ -6897,12 +7267,16 @@ impl GpuRenderer {
                 }
             }
         }
-        self.filters.set_surfaces(&uses);
+        filters.set_surfaces(&uses);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[cold]
-    fn count_pending_filters(&self, surfaces: &[cherenkov::SurfaceFrame<'_>]) -> u32 {
+    fn count_pending_filters(
+        &self,
+        filters: &filter::Registry,
+        surfaces: &[cherenkov::SurfaceFrame<'_>],
+    ) -> u32 {
         let count = surfaces
             .iter()
             .filter_map(|sf| self.surfaces.get(&sf.id))
@@ -6917,116 +7291,127 @@ impl GpuRenderer {
                     }),
                 )
             })
-            .filter(|key| self.filters.is_preparing(*key))
+            .filter(|key| filters.is_preparing(*key))
             .count();
         u32::try_from(count).unwrap_or(u32::MAX)
     }
 
-    pub fn add_filter(&mut self, id: cherenkov::FilterId, source: Box<dyn filter::Source>) {
-        self.filters.add(filter::FilterKey::Layer(id.raw()), source);
-    }
-    pub fn remove_filter(&mut self, id: cherenkov::FilterId) {
-        self.filters.remove(filter::FilterKey::Layer(id.raw()));
-    }
-    pub fn add_backdrop_group(
-        &mut self,
-        surface: SurfaceId,
-        id: cherenkov::BackdropId,
-        source: Option<Box<dyn filter::Source>>,
-        spec: cherenkov::BackdropSpec,
-    ) {
-        let Some(surf) = self.surfaces.get_mut(&surface) else {
-            return;
-        };
-        let filter = source.map(|source| {
-            let key = filter::FilterKey::Backdrop {
-                surface: surface.raw(),
-                group: id.raw(),
-            };
-            self.filters.add(key, source);
-            key
-        });
-        surf.backdrop_groups.insert(
-            id.raw(),
-            BackdropGroupState {
-                filter,
-                spec,
-                captures: Vec::new(),
-                resolves: Vec::new(),
-            },
-        );
-    }
-    pub fn remove_backdrop_group(&mut self, surface: SurfaceId, id: cherenkov::BackdropId) {
-        let Some(surf) = self.surfaces.get_mut(&surface) else {
-            return;
-        };
-        if let Some(state) = surf.backdrop_groups.remove(&id.raw()) {
-            if !state.captures.is_empty() {
-                surf.bind_gen += 1;
-                retire_binds1(
-                    surf,
-                    &self.device,
-                    self.images_gen,
-                    self.atlas.mask_texture_generation(),
-                    "backdrop group removed",
-                    |key| matches!(key.0, Some(Source::Backdrop { group, .. }) if group == id.raw()),
-                );
+    #[cfg(not(target_arch = "wasm32"))]
+    fn install_compiled_shader(&mut self, compiled: CompiledShader) {
+        match compiled {
+            CompiledShader::Paint(id, entry) => self.shaders.insert(id, entry),
+            CompiledShader::Backdrop(id, entry) => {
+                self.backdrop_shaders.insert(id, entry);
             }
-            if let Some(key) = state.filter {
-                self.release_backdrop_chain(key, "backdrop group removed");
+            CompiledShader::Content(id, entry) => {
+                self.content_shaders.insert(id, entry);
             }
         }
-    }
-    /// Unregisters a backdrop group's capture chain and retires its targets.
-    fn release_backdrop_chain(&mut self, key: filter::FilterKey, reason: &'static str) {
-        let bytes = self.filters.remove(key);
-        if bytes > 0 {
-            diag::retire(
-                &self.device,
-                diag::RetireArgs {
-                    label: "filter targets",
-                    class: diag::Class::Target,
-                    bytes,
-                    used_in_latest_submit: true,
-                    reason,
-                },
-            );
-        }
-    }
-    /// Validates a user shader paint on the caller thread.
-    pub(crate) fn validate_shader(source: &cherenkov::ShaderSource) -> Result<(), ResourceError> {
-        paint::validate(source)
-    }
-
-    /// Validates a backdrop effect shader on the caller thread: the stock
-    /// module with the user's `backdrop_effect` parses and validates.
-    pub(crate) fn validate_backdrop_shader(
-        source: &cherenkov::BackdropShaderSource,
-    ) -> Result<(), ResourceError> {
-        // The member may draw under a union: both module shapes validate.
-        shaders::validate_wgsl(&backdrop_effect_text(&source.source, false))?;
-        shaders::validate_wgsl(&backdrop_effect_text(&source.source, true)).map(drop)
-    }
-
-    /// Validates a content effect shader on the caller thread against both
-    /// the standalone content contract (enforcing GPU/CPU parity) and the
-    /// engine module.
-    pub(crate) fn validate_content_shader(
-        source: &cherenkov::ContentShaderSource,
-    ) -> Result<(), ResourceError> {
-        shaders::validate_wgsl(&content_module(&source.source))?;
-        shaders::validate_wgsl(&content_effect_text(&source.source)).map(drop)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    fn poll_pending_shaders(&mut self) -> Vec<(ResourceId, Result<(), ResourceError>)> {
+        let mut completed = Vec::new();
+        let mut ready_ids = Vec::new();
+        for (&id, pending) in &self.pending_shaders {
+            match pending.rx.try_recv() {
+                Ok(outcome) => {
+                    ready_ids.push(id);
+                    completed.push((id, outcome));
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    ready_ids.push(id);
+                    completed.push((
+                        id,
+                        Err(ResourceError::Shader(
+                            "shader compilation task exited unexpectedly".into(),
+                        )),
+                    ));
+                }
+            }
+        }
+        for id in ready_ids {
+            self.pending_shaders.remove(&id);
+        }
+        let mut outcomes = Vec::with_capacity(completed.len());
+        for (id, outcome) in completed {
+            match outcome {
+                Ok(compiled) => {
+                    self.install_compiled_shader(compiled);
+                    outcomes.push((id, Ok(())));
+                }
+                Err(error) => outcomes.push((id, Err(error))),
+            }
+        }
+        outcomes
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn wait_pending_shaders(&mut self) -> Vec<(ResourceId, Result<(), ResourceError>)> {
+        let pending = std::mem::take(&mut self.pending_shaders);
+        let mut outcomes = Vec::with_capacity(pending.len());
+        for (id, entry) in pending {
+            let outcome = match entry.rx.recv() {
+                Ok(Ok(compiled)) => {
+                    self.install_compiled_shader(compiled);
+                    Ok(())
+                }
+                Ok(Err(error)) => Err(error),
+                Err(_) => Err(ResourceError::Shader(
+                    "shader compilation task exited unexpectedly".into(),
+                )),
+            };
+            outcomes.push((id, outcome));
+        }
+        outcomes
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn spawn_shader_compile<F>(&mut self, resource: ResourceId, build: F)
+    where
+        F: FnOnce() -> Result<CompiledShader, ResourceError> + Send + 'static,
+    {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wakes = Arc::new(cherenkov::SurfaceWakes::default());
+        let ready = Arc::new(AtomicBool::new(false));
+        let wakes_bg = Arc::clone(&wakes);
+        let ready_bg = Arc::clone(&ready);
+        self.pending_shaders
+            .insert(resource, PendingShader { rx, wakes, ready });
+        blocking::unblock(move || {
+            let outcome = build();
+            let _ = tx.send(outcome);
+            ready_bg.store(true, Ordering::Release);
+            wakes_bg.wake();
+        })
+        .detach();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "matches the ShaderPaint backend contract; compilation errors surface via poll_pending_resources"
+    )]
     pub fn add_shader(
         &mut self,
         id: cherenkov::ShaderId,
         source: &cherenkov::ShaderSource,
     ) -> Result<(), ResourceError> {
-        let _diag_guard = diag::Guard::scope(self.diag.as_ref());
-        self.shaders
-            .add(&self.device, id.raw(), source, &self.pipeline_cache)
+        let device = self.device.clone();
+        let cache = self.pipeline_cache.clone();
+        let source = source.clone();
+        let raw = id.raw();
+        self.spawn_shader_compile(ResourceId::Shader(id), move || {
+            let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let entry = paint::Entry::new(&device, &source, &cache);
+            if let Some(error) = pollster::block_on(scope.pop()) {
+                return Err(ResourceError::Shader(error.to_string()));
+            }
+            cache.persist();
+            Ok(CompiledShader::Paint(raw, entry))
+        });
+        Ok(())
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -7055,70 +7440,68 @@ impl GpuRenderer {
         id: cherenkov::BackdropShaderId,
         source: &cherenkov::BackdropShaderSource,
     ) -> Result<(), ResourceError> {
-        // The scope covers module creation: invalid WGSL reports at
-        // module use, and `create_pipeline` scopes only itself.
-        let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        // The union-shaped text validates now — invalid WGSL still
-        // fails fast — but its module builds on the first union use.
+        // Validate union WGSL fast on the main thread so invalid WGSL fails
+        // synchronously before spawning background compilation.
         let validated_union = backdrop_effect_text(&source.source, true);
         let samples_blur = shaders::reads_backdrop_blur(shaders::validate_wgsl(&validated_union)?);
         let union_source: std::sync::Arc<str> = self
             .shader_delivery
             .backdrop_effect_text(&source.source, true)
             .into();
-        let module = self
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
+        let plain_source = self
+            .shader_delivery
+            .backdrop_effect_text(&source.source, false)
+            .into_owned();
+        let device = self.device.clone();
+        let pipeline_layout = self.pipeline_layout.clone();
+        let cache = self.pipeline_cache.clone();
+        let scratch_format = self.scratch_format;
+        let raw = id.raw();
+        self.spawn_shader_compile(ResourceId::BackdropShader(id), move || {
+            let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("backdrop effect"),
-                source: wgpu::ShaderSource::Wgsl(
-                    self.shader_delivery
-                        .backdrop_effect_text(&source.source, false),
-                ),
+                source: wgpu::ShaderSource::Wgsl(plain_source.into()),
             });
-        let make =
-            |module: &wgpu::ShaderModule, format| -> Result<wgpu::RenderPipeline, ResourceError> {
-                create_pipeline(
-                    &self.device,
-                    &self.config,
-                    &self.pipeline_layout,
-                    self.pipeline_cache.handle.as_ref(),
-                    &shaders::wgsl_painter_program(module),
-                    format,
-                    CoveragePass::Painter(false),
-                )
-                .map_err(|e| ResourceError::Shader(e.to_string()))
-            };
-        // One pipeline per distinct working or scratch format on the plain
-        // variant — equal formats share one slot (#170).
-        let mut pipelines: FormatCells<Option<Result<wgpu::RenderPipeline, ResourceError>>> =
-            Default::default();
-        for format in [WORKING_FORMAT, self.scratch_format] {
-            let slot = format_slot(format);
-            if pipelines[slot].is_none() {
-                pipelines[slot] = Some(make(&module, format));
+            let mut pipelines: FormatCells<Option<Result<wgpu::RenderPipeline, ResourceError>>> =
+                Default::default();
+            for format in [WORKING_FORMAT, scratch_format] {
+                let slot = format_slot(format);
+                if pipelines[slot].is_none() {
+                    pipelines[slot] = Some(
+                        compile_pipeline(
+                            &device,
+                            &pipeline_layout,
+                            cache.handle.as_ref(),
+                            &shaders::wgsl_painter_program(&module),
+                            format,
+                            CoveragePass::Painter(false),
+                        )
+                        .map_err(|e| ResourceError::Shader(e.to_string())),
+                    );
+                }
             }
-        }
-        let scope_error = pollster::block_on(scope.pop());
-        // An invalid module reports through the scope and fails the
-        // pipelines only as a consequence: surface it first.
-        if let Some(error) = scope_error {
-            return Err(ResourceError::Shader(format!("{error}")));
-        }
-        let mut plain = <[FormatCells<Option<wgpu::RenderPipeline>>; 2]>::default();
-        for (cell, built) in plain[0].iter_mut().zip(pipelines) {
-            *cell = built.transpose()?;
-        }
-        self.backdrop_shaders.insert(
-            id.raw(),
-            BackdropShaderEntry {
-                plain_module: module,
-                union_source,
-                samples_blur,
-                union_module: None,
-                plain,
-                union: Default::default(),
-            },
-        );
+            let scope_error = pollster::block_on(scope.pop());
+            if let Some(error) = scope_error {
+                return Err(ResourceError::Shader(format!("{error}")));
+            }
+            let mut plain = <[FormatCells<Option<wgpu::RenderPipeline>>; 2]>::default();
+            for (cell, built) in plain[0].iter_mut().zip(pipelines) {
+                *cell = built.transpose()?;
+            }
+            cache.persist();
+            Ok(CompiledShader::Backdrop(
+                raw,
+                BackdropShaderEntry {
+                    plain_module: module,
+                    union_source,
+                    samples_blur,
+                    union_module: None,
+                    plain,
+                    union: Default::default(),
+                },
+            ))
+        });
         Ok(())
     }
 
@@ -7203,56 +7586,70 @@ impl GpuRenderer {
     /// Frees a backdrop effect shader's pipelines. A member that still
     /// samples it fails at encode with a render error.
     pub fn remove_backdrop_shader(&mut self, id: cherenkov::BackdropShaderId) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.pending_shaders.remove(&ResourceId::BackdropShader(id));
         self.backdrop_shaders.remove(&id.raw());
     }
 
-    /// Compiles `source` into a content effect pipeline per target format.
+    /// Compiles `source` into a content effect pipeline per target format
+    /// on the background blocking pool so UI/main-thread callers never stall.
     #[cfg(not(target_arch = "wasm32"))]
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "matches the ContentShaders backend contract; compilation errors surface via poll_pending_resources"
+    )]
     pub fn add_content_shader(
         &mut self,
         id: cherenkov::ContentShaderId,
         source: &cherenkov::ContentShaderSource,
     ) -> Result<(), ResourceError> {
-        let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let module = self
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
+        let text = self
+            .shader_delivery
+            .content_effect_text(&source.source)
+            .into_owned();
+        let device = self.device.clone();
+        let pipeline_layout = self.pipeline_layout.clone();
+        let cache = self.pipeline_cache.clone();
+        let scratch_format = self.scratch_format;
+        let raw = id.raw();
+        self.spawn_shader_compile(ResourceId::ContentShader(id), move || {
+            let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("content effect"),
-                source: wgpu::ShaderSource::Wgsl(
-                    self.shader_delivery.content_effect_text(&source.source),
-                ),
+                source: wgpu::ShaderSource::Wgsl(text.into()),
             });
-        let make =
-            |module: &wgpu::ShaderModule, format| -> Result<wgpu::RenderPipeline, ResourceError> {
-                create_pipeline(
-                    &self.device,
-                    &self.config,
-                    &self.pipeline_layout,
-                    self.pipeline_cache.handle.as_ref(),
-                    &shaders::wgsl_painter_program(module),
-                    format,
-                    CoveragePass::Painter(false),
-                )
-                .map_err(|e| ResourceError::Shader(e.to_string()))
-            };
-        let mut built_cells: FormatCells<Option<Result<wgpu::RenderPipeline, ResourceError>>> =
-            Default::default();
-        for format in [WORKING_FORMAT, self.scratch_format] {
-            let slot = format_slot(format);
-            if built_cells[slot].is_none() {
-                built_cells[slot] = Some(make(&module, format));
+            let mut built_cells: FormatCells<Option<Result<wgpu::RenderPipeline, ResourceError>>> =
+                Default::default();
+            for format in [WORKING_FORMAT, scratch_format] {
+                let slot = format_slot(format);
+                if built_cells[slot].is_none() {
+                    built_cells[slot] = Some(
+                        compile_pipeline(
+                            &device,
+                            &pipeline_layout,
+                            cache.handle.as_ref(),
+                            &shaders::wgsl_painter_program(&module),
+                            format,
+                            CoveragePass::Painter(false),
+                        )
+                        .map_err(|e| ResourceError::Shader(e.to_string())),
+                    );
+                }
             }
-        }
-        let scope_error = pollster::block_on(scope.pop());
-        if let Some(error) = scope_error {
-            return Err(ResourceError::Shader(format!("{error}")));
-        }
-        let mut pipelines = <[FormatCells<Option<wgpu::RenderPipeline>>; 2]>::default();
-        for (cell, built) in pipelines[0].iter_mut().zip(built_cells) {
-            *cell = built.transpose()?;
-        }
-        self.content_shaders
-            .insert(id.raw(), ContentShaderEntry { module, pipelines });
+            let scope_error = pollster::block_on(scope.pop());
+            if let Some(error) = scope_error {
+                return Err(ResourceError::Shader(format!("{error}")));
+            }
+            let mut pipelines = <[FormatCells<Option<wgpu::RenderPipeline>>; 2]>::default();
+            for (cell, built) in pipelines[0].iter_mut().zip(built_cells) {
+                *cell = built.transpose()?;
+            }
+            cache.persist();
+            Ok(CompiledShader::Content(
+                raw,
+                ContentShaderEntry { module, pipelines },
+            ))
+        });
         Ok(())
     }
 
@@ -7311,11 +7708,15 @@ impl GpuRenderer {
 
     /// Frees a content effect shader's pipelines.
     pub fn remove_content_shader(&mut self, id: cherenkov::ContentShaderId) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.pending_shaders.remove(&ResourceId::ContentShader(id));
         self.content_shaders.remove(&id.raw());
     }
 
     pub fn remove_shader(&mut self, id: cherenkov::ShaderId) {
         let _diag_guard = diag::Guard::scope(self.diag.as_ref());
+        #[cfg(not(target_arch = "wasm32"))]
+        self.pending_shaders.remove(&ResourceId::Shader(id));
         self.shaders.remove(id.raw());
         for surface in self.surfaces.values_mut() {
             surface
@@ -7475,7 +7876,7 @@ impl GpuRenderer {
     /// its own entry: a filter, animated shader or producer source
     /// names exactly the surface it draws into — one animating surface
     /// never marks every other surface's deadline.
-    fn request_redraw(&self, redraw: &mut FrameRedraw) {
+    fn request_redraw(&self, filters: &filter::Registry, redraw: &mut FrameRedraw) {
         for (id, surface) in &self.surfaces {
             if surface.visibility != Visibility::Visible {
                 continue;
@@ -7484,7 +7885,7 @@ impl GpuRenderer {
                 .frame
                 .filters
                 .iter()
-                .any(|(_, id)| self.filters.wants_redraw(*id))
+                .any(|(_, id)| filters.wants_redraw(*id))
                 || surface
                     .shader_textures
                     .keys()
@@ -7945,7 +8346,7 @@ impl GpuRenderer {
         Ok(())
     }
 
-    fn gpu_memory(&self) -> MemoryUsage {
+    fn gpu_memory(&self, filters: &filter::Registry) -> MemoryUsage {
         #[cfg(not(target_arch = "wasm32"))]
         let table_bytes = self.direct_uploads.as_ref().map_or_else(
             || {
@@ -7993,8 +8394,8 @@ impl GpuRenderer {
             .values()
             .map(|surf| surf.backdrop_bytes())
             .sum();
-        let filter_targets = self.filters.target_bytes();
-        let filter_images = self.filters.image_bytes();
+        let filter_targets = filters.target_bytes();
+        let filter_images = filters.image_bytes();
         let capture_format = self
             .surfaces
             .values()
@@ -8068,18 +8469,18 @@ impl GpuRenderer {
 
     /// Every resident GPU byte except the local images, which are
     /// evictable and give way to everything else.
-    fn resident_bytes(&self) -> u64 {
-        self.gpu_memory().gpu.0 - self.projective_bytes()
+    fn resident_bytes(&self, filters: &filter::Registry) -> u64 {
+        self.gpu_memory(filters).gpu.0 - self.projective_bytes()
     }
 
     /// The bytes local images may hold: the GPU budget less every other
     /// resident resource.
-    fn projective_available(&self) -> u64 {
+    fn projective_available(&self, filters: &filter::Registry) -> u64 {
         self.config
             .budget
             .gpu
             .0
-            .saturating_sub(self.resident_bytes())
+            .saturating_sub(self.resident_bytes(filters))
     }
 
     /// What surface `sf`'s lowering needs to plan and reuse local images.
@@ -8088,7 +8489,11 @@ impl GpuRenderer {
     /// was replaced since. A resource released under #199's deferred
     /// release is drawn by no installed content, so every image that read
     /// it is among these: none outlives the frame of its release.
-    fn projective_inputs(&mut self, sf: &SurfaceFrame<'_>) -> projective::Inputs {
+    fn projective_inputs(
+        &mut self,
+        filters: &filter::Registry,
+        sf: &SurfaceFrame<'_>,
+    ) -> projective::Inputs {
         let replacements = self.image_replacements;
         let tree = sf.tree;
         retire_projective(
@@ -8109,13 +8514,13 @@ impl GpuRenderer {
         projective::Inputs {
             limits: cherenkov::lowering::projective::Limits {
                 max_dimension: self.max_texture,
-                max_bytes: self.projective_available(),
+                max_bytes: self.projective_available(filters),
             },
             replacements,
             interop: surf.interop,
-            stale: surf.stale_projective(&self.filters, &self.shaders, &self.producers),
+            stale: surf.stale_projective(filters, &self.shaders, &self.producers),
             picture_bytes: self
-                .projective_available()
+                .projective_available(filters)
                 .saturating_sub(self.gpu_cov.generation_reservation())
                 .min(self.config.budget.gpu.0 / PICTURE_BUDGET_SHARE),
         }
@@ -8127,6 +8532,7 @@ impl GpuRenderer {
     /// texture when the size is unchanged.
     fn allocate_projective(
         &mut self,
+        filters: &filter::Registry,
         id: SurfaceId,
         realize: Vec<projective::Realize>,
         composed: Vec<projective::LocalKey>,
@@ -8141,7 +8547,7 @@ impl GpuRenderer {
         if !realize.is_empty() {
             self.ensure_projective(&[WORKING_FORMAT])?;
         }
-        let available = self.projective_available();
+        let available = self.projective_available(filters);
         let Some(surf) = self.surfaces.get_mut(&id) else {
             return Ok(());
         };
@@ -8180,7 +8586,7 @@ impl GpuRenderer {
         surf.composed = composed;
         // Release unused images before allocating their replacements, rather
         // than holding both sets until this frame has been encoded.
-        self.evict_projective(incoming_bytes, incoming_pictures);
+        self.evict_projective(filters, incoming_bytes, incoming_pictures);
         let surf = self.surfaces.get_mut(&id).expect("registered surface");
         for r in &realize {
             let entries = surf.projective.entry(r.key.layer).or_default();
@@ -8258,14 +8664,21 @@ impl GpuRenderer {
     /// budget, and retained picture images together with the
     /// `incoming_pictures` among them fit the picture share; the images
     /// each surface's latest frame composed are required and never evicted.
-    fn evict_projective(&mut self, incoming_bytes: u64, incoming_pictures: u64) {
+    fn evict_projective(
+        &mut self,
+        filters: &filter::Registry,
+        incoming_bytes: u64,
+        incoming_pictures: u64,
+    ) {
         if incoming_bytes == 0
             && incoming_pictures == 0
             && self.surfaces.values().all(|s| s.projective.is_empty())
         {
             return;
         }
-        let available = self.projective_available().saturating_sub(incoming_bytes);
+        let available = self
+            .projective_available(filters)
+            .saturating_sub(incoming_bytes);
         let mut total = self.projective_bytes();
         let mut pictures: u64 = self
             .surfaces
@@ -8328,14 +8741,10 @@ impl GpuRenderer {
 
     /// Presents every window surface with a pending present, returning
     /// the requests of the surfaces whose present must be retried.
-    fn present_windows(
-        &mut self,
-        frame: &Frame<'_>,
-    ) -> Result<(FrameRedraw, FrameCommits), RenderError> {
+    fn present_windows(&mut self, frame: &Frame<'_>) -> Result<FrameRedraw, RenderError> {
         let mut redraw = FrameRedraw::default();
-        let mut commits = FrameCommits::default();
         if self.presenter.is_none() {
-            return Ok((redraw, commits));
+            return Ok(redraw);
         }
         let currents: FxHashMap<ProducerId, &external::Slot> = self
             .producers
@@ -8391,8 +8800,8 @@ impl GpuRenderer {
                     .transpose()?;
                 #[cfg(not(target_os = "linux"))]
                 let exported = None;
-                let (presentation, commit) = match exported {
-                    Some(presentation) => (presentation, PlatformCommit::default()),
+                let presentation = match exported {
+                    Some(presentation) => presentation,
                     None => Self::present_surface(
                         self.planes.get_mut(&sf.id),
                         self.plane_only.contains(&sf.id),
@@ -8407,7 +8816,6 @@ impl GpuRenderer {
                         &currents,
                     )?,
                 };
-                commits.push(commit);
                 surface.present_pending = presentation != planes::Presentation::Presented;
                 if presentation == planes::Presentation::Presented {
                     for capture in surface
@@ -8433,7 +8841,7 @@ impl GpuRenderer {
                 planes::SystemPlanes::animate(system, sf.tree, &surface.plan);
             }
         }
-        Ok((redraw, commits))
+        Ok(redraw)
     }
 
     /// A display move or a scale change re-runs the window's output
@@ -8539,7 +8947,7 @@ impl GpuRenderer {
         sf: &SurfaceFrame<'_>,
         time: FrameTime,
         currents: &FxHashMap<ProducerId, &external::Slot>,
-    ) -> Result<(planes::Presentation, PlatformCommit), RenderError> {
+    ) -> Result<planes::Presentation, RenderError> {
         let (device, queue, presenter) = present;
         if let Some(system) = system {
             // The frame's own `plane_frames` carries the update set —
@@ -8554,7 +8962,7 @@ impl GpuRenderer {
                     plane_stack(surface, sf.tree, currents, sf.plane_frames),
                     time,
                 )?;
-                Ok((planes::Presentation::Presented, PlatformCommit::default()))
+                Ok(planes::Presentation::Presented)
             } else {
                 let parts: Vec<_> = (0..surface.plan.parts())
                     .map(|n| planes::Part {
@@ -8595,7 +9003,7 @@ impl GpuRenderer {
                 .expect("pending window")
                 .content(device, surface.part_ranges[0])
                 .map_err(|error| RenderError::Render(error.to_string()))?;
-            Ok((
+            Ok(
                 if presenter.present(
                     device,
                     queue,
@@ -8607,8 +9015,7 @@ impl GpuRenderer {
                 } else {
                     planes::Presentation::Retry
                 },
-                PlatformCommit::default(),
-            ))
+            )
         }
     }
 
@@ -8648,13 +9055,14 @@ impl GpuRenderer {
     /// refill space just released by rejected images.
     fn lower_all(
         &mut self,
+        filters: &mut filter::Registry,
         pending: &mut [Box<SurfaceState>],
         frames: &[&SurfaceFrame<'_>],
         inputs: &mut [projective::Inputs],
         prepared: FxHashMap<SurfaceId, Lowered>,
         results: &mut Vec<Result<Lowered, RenderError>>,
     ) {
-        self.lower_batch(pending, frames, inputs, prepared, results);
+        self.lower_batch(filters, pending, frames, inputs, prepared, results);
         loop {
             let mut has_pictures = false;
             for result in results.iter() {
@@ -8688,7 +9096,7 @@ impl GpuRenderer {
                 }
                 pictures.push(picture_bytes);
             }
-            let resident = self.resident_bytes() + self.gpu_cov.planned_bytes()
+            let resident = self.resident_bytes(filters) + self.gpu_cov.planned_bytes()
                 - self.gpu_cov.bytes()
                 + pending
                     .iter()
@@ -8717,7 +9125,14 @@ impl GpuRenderer {
                     content.discard_emissions();
                 }
             }
-            self.lower_batch(pending, frames, inputs, FxHashMap::default(), results);
+            self.lower_batch(
+                filters,
+                pending,
+                frames,
+                inputs,
+                FxHashMap::default(),
+                results,
+            );
         }
         // Publish every surface's working set before any allocation can evict
         // a cached image that a later surface is about to reuse.
@@ -8743,6 +9158,7 @@ impl GpuRenderer {
     )]
     fn lower_batch(
         &mut self,
+        filters: &mut filter::Registry,
         pending: &mut [Box<SurfaceState>],
         frames: &[&SurfaceFrame<'_>],
         inputs: &[projective::Inputs],
@@ -8771,7 +9187,7 @@ impl GpuRenderer {
             let group_maps: Vec<FxHashMap<u64, BackdropGroupInfo>> = pending
                 .iter()
                 .zip(frames.iter())
-                .map(|(surf, sf)| surf.backdrop_info(&mut self.filters, sf.display.scale as f32))
+                .map(|(surf, sf)| surf.backdrop_info(filters, sf.display.scale as f32))
                 .collect();
             let coverage_options = (
                 coverage_options
@@ -8848,7 +9264,7 @@ impl GpuRenderer {
                 if surf.backdrop_groups.is_empty() {
                     None
                 } else {
-                    Some(surf.backdrop_info(&mut self.filters, sf.display.scale as f32))
+                    Some(surf.backdrop_info(filters, sf.display.scale as f32))
                 }
             });
             let groups = single_groups.as_ref().unwrap_or(&empty_groups);
@@ -8898,6 +9314,7 @@ impl GpuRenderer {
     )]
     fn lower_batch(
         &mut self,
+        filters: &mut filter::Registry,
         pending: &mut [Box<SurfaceState>],
         frames: &[&SurfaceFrame<'_>],
         inputs: &[projective::Inputs],
@@ -8914,7 +9331,7 @@ impl GpuRenderer {
         let group_maps: Vec<FxHashMap<u64, BackdropGroupInfo>> = pending
             .iter()
             .zip(frames.iter())
-            .map(|(surf, sf)| surf.backdrop_info(&mut self.filters, sf.display.scale as f32))
+            .map(|(surf, sf)| surf.backdrop_info(filters, sf.display.scale as f32))
             .collect();
         self.ready_planes(frames, pending);
         let currents: FxHashMap<ProducerId, &external::Slot> = self
@@ -8964,14 +9381,14 @@ impl GpuRenderer {
     /// Whether a surface needs a render for reasons outside the frame's
     /// commits: an active filter, a producer's new content, a stale
     /// projective image, or an animated shader texture.
-    fn wants_redraw(&self, surface: &SurfaceState) -> bool {
+    fn wants_redraw(&self, filters: &filter::Registry, surface: &SurfaceState) -> bool {
         surface
             .frame
             .filters
             .iter()
-            .any(|(_, id)| self.filters.wants_redraw(*id))
+            .any(|(_, id)| filters.wants_redraw(*id))
             || surface.content_wants_redraw(&self.producers)
-            || surface.projective_wants_redraw(&self.filters, &self.shaders, &self.producers)
+            || surface.projective_wants_redraw(filters, &self.shaders, &self.producers)
             || surface
                 .shader_textures
                 .keys()
@@ -9114,7 +9531,7 @@ impl GpuRenderer {
 
     /// Admit external-frame or promoted-pose updates only when the native
     /// stack and all engine-composited content stay unchanged.
-    fn plane_only_frames(&mut self, sf: &SurfaceFrame<'_>) -> bool {
+    fn plane_only_frames(&mut self, filters: &filter::Registry, sf: &SurfaceFrame<'_>) -> bool {
         if sf.present_pending || sf.display_moved {
             return false;
         }
@@ -9124,7 +9541,7 @@ impl GpuRenderer {
         if surface.plan_dirty {
             return false;
         }
-        if !surface.promotes || surface.present_pending || self.wants_redraw(surface) {
+        if !surface.promotes || surface.present_pending || self.wants_redraw(filters, surface) {
             return false;
         }
         let Some(system) = self.planes.get_mut(&sf.id) else {
@@ -10516,8 +10933,13 @@ impl GpuRenderer {
         clippy::too_many_lines,
         reason = "one surface's frame application and buffer growth"
     )]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "filters are passed separately from GpuCore to keep GpuCore: Send"
+    )]
     fn lower_surface(
         &mut self,
+        filters: &filter::Registry,
         id: SurfaceId,
         stats: &mut FrameStats,
         inst_base: u32,
@@ -10559,12 +10981,11 @@ impl GpuRenderer {
         stats.picture_tiles_composed +=
             u32::try_from(composed.iter().filter(|key| key.picture.is_some()).count())
                 .expect("frame tile count fits u32");
-        self.allocate_projective(id, realize, composed)?;
+        self.allocate_projective(filters, id, realize, composed)?;
         // What the backend's tile executor can hold, read before the
         // surface is borrowed for the frame's attachment planning.
         let tile_limits = self.tile_limits();
         // Apply this surface's frame and plan materialized image storage.
-        let filters = &self.filters;
         let local_read = self.local_read_targets();
         let Some(surf) = self.surfaces.get_mut(&id) else {
             return Ok(());
@@ -10649,7 +11070,7 @@ impl GpuRenderer {
                 _ => 0,
             });
         for (index, key) in &surf.frame.filters {
-            if self.filters.wants_redraw(*key) {
+            if filters.wants_redraw(*key) {
                 surf.command_damage.invalidate_pass(&surf.frame, *index);
             }
         }
@@ -11753,8 +12174,14 @@ impl GpuRenderer {
         clippy::cast_possible_truncation,
         reason = "pixel sizes and the validated display scale fit f32"
     )]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "filters and filter_pipelines are passed separately from GpuCore to keep GpuCore: Send"
+    )]
     fn encode_surface(
         &mut self,
+        filters: &mut filter::Registry,
+        filter_pipelines: &std::rc::Rc<filtrate::PipelineCache>,
         id: SurfaceId,
         // The frame this surface is encoded for: the composition
         // attribution's key (#2547), recorded for a planned frame.
@@ -12342,7 +12769,9 @@ impl GpuRenderer {
             });
             let format_i = format_slot(surface_format);
             if self.glyph_fast_pipelines[format_i].is_none() {
-                let program = self.shader_delivery.glyph_fast_program(&self.device);
+                let program = self
+                    .shader_delivery
+                    .glyph_fast_program(&self.device, surface_format);
                 let component = wgpu::BlendComponent {
                     src_factor: wgpu::BlendFactor::One,
                     dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
@@ -14200,11 +14629,11 @@ impl GpuRenderer {
                         local_to_input.as_coeffs().map(|c| c as f32)
                     },
                 );
-                match self.filters.apply(
+                match filters.apply(
                     *filter,
                     &self.device,
                     &self.queue,
-                    &self.filter_pipelines,
+                    filter_pipelines,
                     filter::Scope {
                         #[cfg(not(target_arch = "wasm32"))]
                         cache: &self.pipeline_cache,
@@ -14470,7 +14899,7 @@ impl GpuRenderer {
         } else {
             use objc2_metal::MTLDevice as _;
             let event = if let Some(event) = &self.apple_release_event {
-                event.clone()
+                event.0.clone()
             } else {
                 // SAFETY: `self.device` is a Metal device on Apple targets;
                 // the HAL guard drops immediately after creating the event.
@@ -14481,7 +14910,7 @@ impl GpuRenderer {
                     .ok_or_else(|| {
                         RenderError::Render("Metal refused an external-frame release event".into())
                     })?;
-                self.apple_release_event = Some(event.clone());
+                self.apple_release_event = Some(SharedReleaseEvent(event.clone()));
                 event
             };
             self.apple_release_value += 1;
@@ -14714,25 +15143,14 @@ impl GpuRenderer {
         submission: &wgpu::SubmissionIndex,
         what: &'static str,
     ) -> Result<(), RenderError> {
-        wait_with_progress(
-            what,
+        wait_submission(
+            &self.device,
+            &self.queue,
+            &self.tracker,
             self.wait_timeout,
             submission,
-            || {
-                let status = self.device.poll(wgpu::PollType::Wait {
-                    submission_index: Some(submission.clone()),
-                    timeout: Some(self.wait_timeout),
-                });
-                diag::poll(&self.device, status.is_ok());
-                status
-            },
-            || self.tracker.retired(),
+            what,
         )
-        .inspect_err(|error| {
-            if matches!(error, RenderError::Timeout { .. }) {
-                std::mem::forget(self.queue.clone());
-            }
-        })
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -14750,29 +15168,6 @@ impl GpuRenderer {
             let _ = tx.send(());
         });
         browser_wait(rx, self.wait_timeout, what).await
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn map_read(
-        &self,
-        slice: wgpu::BufferSlice<'_>,
-        submission: &wgpu::SubmissionIndex,
-        what: &'static str,
-    ) -> Result<(), RenderError> {
-        let (tx, rx) = std::sync::mpsc::channel();
-        tracing::trace!(what, "map requested");
-        slice.map_async(wgpu::MapMode::Read, move |result| {
-            let _ = tx.send(result);
-        });
-        diag::map(&self.device, what, 0);
-        self.wait(submission, what)?;
-        match rx.try_recv() {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(e)) => Err(RenderError::Readback(format!("{what}: map failed: {e}"))),
-            Err(_) => Err(RenderError::Readback(format!(
-                "{what}: the map callback did not run after the wait"
-            ))),
-        }
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -14793,83 +15188,6 @@ impl GpuRenderer {
         browser_wait(rx, self.wait_timeout, what)
             .await?
             .map_err(|error| RenderError::Readback(format!("{what}: {error}")))
-    }
-
-    /// Submits a pending external-frame retirement even when nothing else
-    /// is being drawn — an idle engine still releases the lease (#166).
-    /// Returns the release submission when one was made.
-    #[cfg(all(unix, not(target_vendor = "apple")))]
-    fn flush_native_releases(&mut self) -> Option<wgpu::SubmissionIndex> {
-        let native = self.native.as_mut()?;
-        let mut releases = external::vulkan::drain_releases(native);
-        if releases.is_empty() {
-            return None;
-        }
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("external frame release"),
-            });
-        // SAFETY: `encoder` is a live Vulkan encoder; its `cb` is
-        // recording while the release barriers are encoded.
-        unsafe {
-            encoder.as_hal_mut::<wgpu::hal::vulkan::Api, _, _>(|hal| {
-                let hal = hal.expect("vulkan encoder");
-                let cb = hal.raw_handle();
-                for release in &releases {
-                    release.encode_barrier(&native.shared, cb);
-                }
-            });
-        }
-        let submission = {
-            let _submit = self.submit_lock.lock().expect("submit guard");
-            // SAFETY: `self.queue` is the engine's own queue; Vulkan is
-            // asserted by `expect`.
-            let hal_queue =
-                unsafe { self.queue.as_hal::<wgpu::hal::vulkan::Api>() }.expect("vulkan queue");
-            for release in &releases {
-                for (semaphore, value) in release.signals() {
-                    hal_queue.add_signal_semaphore(semaphore, value);
-                }
-            }
-            self.queue.submit([encoder.finish()])
-        };
-        track_submission(&self.queue, &self.tracker);
-        let shared = native.shared.clone();
-        for release in &mut releases {
-            // Same ordering as the frame submit path: export while the
-            // release signal is still pending, before destruction.
-            release.export_fence(&shared);
-            if let Some(flag) = &release.submitted_flag {
-                flag.store(true, std::sync::atomic::Ordering::Release);
-            }
-            if let Some(state) = &release.state {
-                *state.lock().expect("generation state") =
-                    external::vulkan::State::ReleaseSubmitted;
-            }
-        }
-        // Deferred destroys run before `release.destroy` on the same
-        // completion: work-done callbacks fire in registration order, and
-        // an evicted set's `free_descriptor_sets` needs its pool alive —
-        // the pool dies in `release.destroy` below, not before.
-        let destroys = external::vulkan::drain_destroys(native);
-        if !destroys.is_empty() {
-            let device = native.shared.vk.device.clone();
-            self.queue.on_submitted_work_done(move || {
-                for item in destroys {
-                    // SAFETY: `item` was queued for deferred destroy and
-                    // runs once every referencing submission completed —
-                    // the contract the queue callback fires under.
-                    unsafe { item.destroy(&device) };
-                }
-            });
-        }
-        self.queue.on_submitted_work_done(move || {
-            for release in releases {
-                release.destroy(&shared);
-            }
-        });
-        Some(submission)
     }
 
     /// Encodes one batched resolve covering all completed `batch` frames into
@@ -15566,12 +15884,17 @@ async fn browser_wait<T>(
 }
 
 #[cfg(target_arch = "wasm32")]
-impl GpuRenderer {
+impl GpuCore {
     #[expect(
         clippy::future_not_send,
         reason = "the browser engine is single-threaded and its futures run on the page's event loop"
     )]
-    async fn prepare_filters(&mut self, surface: SurfaceId) -> Result<(), RenderError> {
+    async fn prepare_filters(
+        &self,
+        filters: &mut filter::Registry,
+        filter_pipelines: &std::rc::Rc<filtrate::PipelineCache>,
+        surface: SurfaceId,
+    ) -> Result<(), RenderError> {
         let surface = &self.surfaces[&surface];
         let uses: Vec<_> = surface
             .frame
@@ -15598,7 +15921,7 @@ impl GpuRenderer {
             })
             .collect();
         for (id, format) in uses {
-            self.filters
+            filters
                 .prepare(
                     id,
                     &filtrate::EffectContext {
@@ -15606,7 +15929,7 @@ impl GpuRenderer {
                         queue: &self.queue,
                         input_format: format,
                         output_format: format,
-                        pipelines: &self.filter_pipelines,
+                        pipelines: filter_pipelines,
                     },
                 )
                 .await?;
@@ -15995,8 +16318,133 @@ impl GpuRenderer {
 /// steady-state submissions only. Without this the imported images,
 /// memories and semaphores — and the driver-held fds behind them — outlive
 /// the engine until device destroy (#166 fd accounting).
+/// Waits for a submission's completion — a deadline on GPU progress,
+/// not on the wait itself. Each `wait_timeout` window that elapses is
+/// judged against [`SubmissionTracker`]: any submission retiring inside
+/// the window proves a slow adapter is still draining, so the wait
+/// warns and opens another window; a whole window with zero retirements
+/// is a wedged queue and fails as [`RenderError::Timeout`]. Device loss
+/// still surfaces immediately as [`RenderError::DeviceLost`].
+///
+/// A timed-out wait abandons a submission that may never retire, and
+/// wgpu destroys a queue only after its work completes: dropping the
+/// queue's last handle waits for idle without a bound. The caller
+/// therefore leaks one handle on a timeout, which keeps the queue
+/// alive until the process exits, so no later drop of the engine or
+/// of a host's [`SharedDevice`](crate::interop::SharedDevice) clones
+/// can wait on the abandoned submission (water-rs/waterui#3157).
+#[cfg(not(target_arch = "wasm32"))]
+fn wait_submission(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    tracker: &SubmissionTracker,
+    wait_timeout: Duration,
+    submission: &wgpu::SubmissionIndex,
+    what: &'static str,
+) -> Result<(), RenderError> {
+    wait_with_progress(
+        what,
+        wait_timeout,
+        submission,
+        || {
+            let status = device.poll(wgpu::PollType::Wait {
+                submission_index: Some(submission.clone()),
+                timeout: Some(wait_timeout),
+            });
+            diag::poll(device, status.is_ok());
+            status
+        },
+        || tracker.retired(),
+    )
+    .inspect_err(|error| {
+        if matches!(error, RenderError::Timeout { .. }) {
+            std::mem::forget(queue.clone());
+        }
+    })
+}
+
 #[cfg(all(unix, not(target_vendor = "apple")))]
-impl Drop for GpuRenderer {
+impl GpuCore {
+    fn flush_native_releases(&mut self) -> Option<wgpu::SubmissionIndex> {
+        let native = self.native.as_mut()?;
+        let mut releases = external::vulkan::drain_releases(native);
+        if releases.is_empty() {
+            return None;
+        }
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("external frame release"),
+            });
+        // SAFETY: `encoder` is a live Vulkan encoder; its `cb` is
+        // recording while the release barriers are encoded.
+        unsafe {
+            encoder.as_hal_mut::<wgpu::hal::vulkan::Api, _, _>(|hal| {
+                let hal = hal.expect("vulkan encoder");
+                let cb = hal.raw_handle();
+                for release in &releases {
+                    release.encode_barrier(&native.shared, cb);
+                }
+            });
+        }
+        let submission = {
+            let _submit = self.submit_lock.lock().expect("submit guard");
+            // SAFETY: `self.queue` is the engine's own queue; Vulkan is
+            // asserted by `expect`.
+            let hal_queue =
+                unsafe { self.queue.as_hal::<wgpu::hal::vulkan::Api>() }.expect("vulkan queue");
+            for release in &releases {
+                for (semaphore, value) in release.signals() {
+                    hal_queue.add_signal_semaphore(semaphore, value);
+                }
+            }
+            self.queue.submit([encoder.finish()])
+        };
+        track_submission(&self.queue, &self.tracker);
+        let shared = native.shared.clone();
+        for release in &mut releases {
+            // Same ordering as the frame submit path: export while the
+            // release signal is still pending, before destruction.
+            release.export_fence(&shared);
+            if let Some(flag) = &release.submitted_flag {
+                flag.store(true, std::sync::atomic::Ordering::Release);
+            }
+            if let Some(state) = &release.state {
+                *state.lock().expect("generation state") =
+                    external::vulkan::State::ReleaseSubmitted;
+            }
+        }
+        // Deferred destroys run before `release.destroy` on the same
+        // completion: work-done callbacks fire in registration order, and
+        // an evicted set's `free_descriptor_sets` needs its pool alive —
+        // the pool dies in `release.destroy` below, not before.
+        let destroys = external::vulkan::drain_destroys(native);
+        if !destroys.is_empty() {
+            let device = native.shared.vk.device.clone();
+            self.queue.on_submitted_work_done(move || {
+                for item in destroys {
+                    // SAFETY: `item` was queued for deferred destroy and
+                    // runs once every referencing submission completed —
+                    // the contract the queue callback fires under.
+                    unsafe { item.destroy(&device) };
+                }
+            });
+        }
+        self.queue.on_submitted_work_done(move || {
+            for release in releases {
+                release.destroy(&shared);
+            }
+        });
+        Some(submission)
+    }
+}
+
+/// Drop `GpuCore`: surfaces drop before fields so pending external-frame
+/// leases flush and join once while the native context and queue still live.
+/// In windowed hosts `Engine::Drop` moves `GpuCore` onto `blocking::unblock`,
+/// so this queue wait never runs on the UI/main thread (#3753).
+#[cfg(all(unix, not(target_vendor = "apple")))]
+impl Drop for GpuCore {
     fn drop(&mut self) {
         // Surfaces drop before fields: retire their frame leases while the
         // native context and queue still live.
@@ -16006,7 +16454,14 @@ impl Drop for GpuRenderer {
         {
             // Completion callbacks run under the poll; a timeout leaves
             // the releases queued — the device drop reclaims the objects.
-            drop(self.wait(&submission, "external frame teardown"));
+            drop(wait_submission(
+                &self.device,
+                &self.queue,
+                &self.tracker,
+                self.wait_timeout,
+                &submission,
+                "external frame teardown",
+            ));
         }
     }
 }
@@ -16023,38 +16478,6 @@ fn notify_texture(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A commit that records whether it was applied.
-    #[cfg(all(not(target_arch = "wasm32"), target_vendor = "apple"))]
-    struct Applied(Arc<std::sync::atomic::AtomicBool>);
-
-    #[cfg(all(not(target_arch = "wasm32"), target_vendor = "apple"))]
-    impl planes::apple::CommitApply for Applied {
-        fn apply(self: Box<Self>, _mtm: objc2::MainThreadMarker) {
-            self.0.store(true, Ordering::Relaxed);
-        }
-    }
-
-    /// A frame awaited off the main thread drops its commit unapplied.
-    #[cfg(all(not(target_arch = "wasm32"), target_vendor = "apple"))]
-    #[test]
-    #[cfg_attr(
-        debug_assertions,
-        should_panic(
-            expected = "an Apple window surface's frame must be awaited on the main thread"
-        )
-    )]
-    fn a_frame_commit_off_the_main_thread_is_dropped() {
-        let applied = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let commit: FrameCommits = vec![None, Some(Box::new(Applied(applied.clone())))];
-        // A spawned thread is never the main thread.
-        if let Err(panic) =
-            std::thread::spawn(move || GpuRenderer::apply_frame_commit(commit)).join()
-        {
-            std::panic::resume_unwind(panic);
-        }
-        assert!(!applied.load(Ordering::Relaxed), "the commit is dropped");
-    }
 
     /// Drives the window decision with scripted poll outcomes and a
     /// scripted retirement frontier — no device needed.
@@ -16141,7 +16564,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     fn trim_releases_the_reused_commit_lists() {
         let mut renderer = match init(GpuConfig::default()) {
-            Ok((renderer, _)) => renderer,
+            Ok((core, _)) => GpuRenderer::adopt(core),
             Err(EngineError::Backend(_)) => return,
             Err(e) => panic!("engine init failed: {e}"),
         };
@@ -16260,7 +16683,7 @@ mod tests {
             cherenkov::damage::Region::new((300, 400)),
             cherenkov::damage::Region::new((300, 400)),
         ];
-        GpuRenderer::compute_part_painted(&frame, &mut painted, (300, 400));
+        GpuCore::compute_part_painted(&frame, &mut painted, (300, 400));
         assert!(painted[0].is_empty());
         assert!(painted[1].is_empty());
         let rects: Vec<[u32; 4]> = painted[2]

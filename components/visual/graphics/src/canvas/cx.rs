@@ -33,8 +33,49 @@ use crate::canvas::resource::{GlyphRun, ImageSource};
 #[cfg(feature = "text")]
 use crate::canvas::text::TextPlacement;
 use crate::color::{Color, WorkingColor};
-use crate::draw::{Recorder, Region, ShapeData, kurbo};
+use crate::draw::{Instant, Recorder, Region, ShapeData, kurbo};
 use crate::host::{NextFrame, RedrawHandle};
+
+/// A discrete periodic clock created by [`Cx::every`].
+struct PeriodicClock {
+    interval: Duration,
+    /// First frame instant presented after the clock was created.
+    anchor: Option<Instant>,
+    cell: SignalCell<Duration>,
+}
+
+/// A one-shot delay clock created by [`Cx::after`].
+struct OneshotClock {
+    delay: Duration,
+    /// First frame instant presented after the clock was created.
+    anchor: Option<Instant>,
+    cell: SignalCell<bool>,
+}
+
+fn duration_from_nanos_u128(nanos: u128) -> Duration {
+    const NANOS_PER_SEC: u128 = 1_000_000_000;
+    let secs = u64::try_from(nanos / NANOS_PER_SEC).unwrap_or(u64::MAX);
+    let subsec_nanos =
+        u32::try_from(nanos % NANOS_PER_SEC).expect("subsecond nanoseconds fit in u32");
+    Duration::new(secs, subsec_nanos)
+}
+
+/// The stepped elapsed value (`steps * interval`) of a periodic clock at `now`.
+fn periodic_step(anchor: Instant, now: Instant, interval: Duration) -> Duration {
+    let interval_nanos = interval.as_nanos();
+    let elapsed_nanos = now.saturating_duration_since(anchor).as_nanos();
+    let steps = elapsed_nanos / interval_nanos;
+    duration_from_nanos_u128(steps.saturating_mul(interval_nanos))
+}
+
+/// The next instant after `now` at which a periodic clock advances.
+fn next_periodic_due(anchor: Instant, now: Instant, interval: Duration) -> Option<Instant> {
+    let interval_nanos = interval.as_nanos();
+    let elapsed_nanos = now.saturating_duration_since(anchor).as_nanos();
+    let next_steps = (elapsed_nanos / interval_nanos).saturating_add(1);
+    let next_offset = duration_from_nanos_u128(next_steps.saturating_mul(interval_nanos));
+    anchor.checked_add(next_offset)
+}
 
 /// What every context of one mounted canvas shares.
 pub struct Shared {
@@ -46,8 +87,15 @@ pub struct Shared {
     /// The clocks [`Cx::time_until`] handed out, each with the time it holds
     /// at.
     bounded_clocks: RefCell<Vec<(Duration, SignalCell<Duration>)>>,
-    /// The installed regions whose structure changed, to record again at
-    /// the host's next update, in the order they changed.
+    /// The discrete-cadence clocks [`Cx::every`] handed out.
+    periodic_clocks: RefCell<Vec<PeriodicClock>>,
+    /// The pending one-shot timers [`Cx::after`] handed out.
+    oneshot_clocks: RefCell<Vec<OneshotClock>>,
+    /// Regions whose retained structure (`Cx::scope` / `Cx::each`) changed and
+    /// needs refreshing before the next recording or accessibility read.
+    pending: RefCell<Vec<Stale>>,
+    /// The installed regions whose recording needs updating in place at the
+    /// host's next prepare pass, in the order they changed.
     stale: RefCell<Vec<Stale>>,
     /// Number of mounted child accessibility elements in this canvas.
     accessibility_count: Cell<usize>,
@@ -56,12 +104,29 @@ pub struct Shared {
     pub(crate) accessibility_revision: SignalCell<u64>,
 }
 
-/// An installed region whose structure changed.
+/// An installed region whose structure or resource binding changed.
 pub enum Stale {
-    /// A part to record again.
+    /// A part to refresh or record again.
     Part(Weak<Part>),
-    /// A collection whose items were inserted, removed or moved.
-    Each(Weak<RefCell<dyn Collection>>),
+    /// A collection whose items changed.
+    Each(Weak<dyn Collection>),
+}
+
+impl Stale {
+    fn clear_queued(&self) {
+        match self {
+            Self::Part(part) => {
+                if let Some(part) = part.upgrade() {
+                    part.clear_stale_queued();
+                }
+            }
+            Self::Each(list) => {
+                if let Some(list) = list.upgrade() {
+                    list.clear_stale_queued();
+                }
+            }
+        }
+    }
 }
 
 impl Shared {
@@ -75,6 +140,9 @@ impl Shared {
             scale_factor: SignalCell::new(1.0),
             clock: SignalCell::new(Duration::ZERO),
             bounded_clocks: RefCell::new(Vec::new()),
+            periodic_clocks: RefCell::new(Vec::new()),
+            oneshot_clocks: RefCell::new(Vec::new()),
+            pending: RefCell::new(Vec::new()),
             stale: RefCell::new(Vec::new()),
             accessibility_count: Cell::new(0),
             accessibility_revision: SignalCell::new(0),
@@ -127,29 +195,103 @@ impl Shared {
         clock
     }
 
-    /// Advances every observed clock to `elapsed` since the canvas mounted,
-    /// a bounded one no further than its end. A bounded clock no recording
-    /// holds any more is forgotten.
-    pub(crate) fn advance_clocks(&self, elapsed: Duration) {
+    /// A new discrete periodic clock stepping by `interval`.
+    fn periodic_clock(&self, interval: Duration) -> SignalCell<Duration> {
+        let cell = SignalCell::new(Duration::ZERO);
+        self.periodic_clocks.borrow_mut().push(PeriodicClock {
+            interval,
+            anchor: None,
+            cell: cell.clone(),
+        });
+        cell
+    }
+
+    /// A new one-shot clock flipping to `true` after `delay`.
+    fn oneshot_clock(&self, delay: Duration) -> SignalCell<bool> {
+        let cell = SignalCell::new(false);
+        self.oneshot_clocks.borrow_mut().push(OneshotClock {
+            delay,
+            anchor: None,
+            cell: cell.clone(),
+        });
+        cell
+    }
+
+    /// Advances every observed clock to `now` (with `mounted` as the canvas's
+    /// mount instant): the unbounded clock and bounded clocks to `now - mounted`,
+    /// periodic clocks to the latest completed step since their anchor, and
+    /// one-shot clocks whose delay has elapsed to `true`. Clocks no recording
+    /// holds any more (and fired one-shots) are forgotten.
+    pub(crate) fn advance_clocks(&self, now: Instant, mounted: Instant) {
+        let elapsed = now.saturating_duration_since(mounted);
         if self.clock.observed() && self.clock.snapshot() != elapsed {
             self.clock.set(&Context::from(elapsed));
         }
-        self.bounded_clocks
-            .borrow_mut()
-            .retain(|(_, clock)| clock.shared());
-        for (end, clock) in &*self.bounded_clocks.borrow() {
-            let now = elapsed.min(*end);
-            if clock.observed() && clock.snapshot() != now {
-                clock.set(&Context::from(now));
+
+        // Collect updates before releasing each borrow so watchers that
+        // re-record a scope and register new clocks never trip a `RefCell`
+        // borrow conflict.
+        let bounded_updates: Vec<(SignalCell<Duration>, Duration)> = {
+            let mut bounded = self.bounded_clocks.borrow_mut();
+            bounded.retain(|(_, clock)| clock.is_alive());
+            bounded
+                .iter()
+                .filter_map(|(end, clock)| {
+                    let clamped = elapsed.min(*end);
+                    (clock.observed() && clock.snapshot() != clamped)
+                        .then(|| (clock.clone(), clamped))
+                })
+                .collect()
+        };
+        for (clock, value) in bounded_updates {
+            clock.set(&Context::from(value));
+        }
+
+        let periodic_updates: Vec<(SignalCell<Duration>, Duration)> = {
+            let mut periodic = self.periodic_clocks.borrow_mut();
+            periodic.retain(|clock| clock.cell.is_alive());
+            periodic
+                .iter_mut()
+                .filter_map(|clock| {
+                    let anchor = *clock.anchor.get_or_insert(now);
+                    let stepped = periodic_step(anchor, now, clock.interval);
+                    (clock.cell.observed() && clock.cell.snapshot() != stepped)
+                        .then(|| (clock.cell.clone(), stepped))
+                })
+                .collect()
+        };
+        for (clock, value) in periodic_updates {
+            clock.set(&Context::from(value));
+        }
+
+        let oneshot_updates: Vec<SignalCell<bool>> = {
+            let mut oneshot = self.oneshot_clocks.borrow_mut();
+            let mut fired = Vec::new();
+            oneshot.retain_mut(|clock| {
+                if !clock.cell.is_alive() {
+                    return false;
+                }
+                let anchor = *clock.anchor.get_or_insert(now);
+                if now.saturating_duration_since(anchor) >= clock.delay {
+                    fired.push(clock.cell.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            fired
+        };
+        for clock in oneshot_updates {
+            if !clock.snapshot() {
+                clock.set(&Context::from(true));
             }
         }
     }
 
-    /// The frames the observed clocks still advance on: perpetual while
-    /// something observes the unbounded clock, finite while only bounded
-    /// ones short of their end are observed, idle otherwise.
-    pub(crate) fn frame_request(&self) -> NextFrame {
-        if self.clock.observed() {
+    /// The frames the observed clocks still advance on, merged across
+    /// unbounded, bounded, periodic, and one-shot clocks.
+    pub(crate) fn frame_request(&self, now: Instant) -> NextFrame {
+        let mut next = if self.clock.observed() {
             NextFrame::Perpetual
         } else if self
             .bounded_clocks
@@ -160,20 +302,107 @@ impl Shared {
             NextFrame::Finite
         } else {
             NextFrame::Idle
+        };
+
+        {
+            let mut periodic = self.periodic_clocks.borrow_mut();
+            periodic.retain(|clock| clock.cell.is_alive());
+            for clock in periodic.iter_mut() {
+                if clock.cell.observed() {
+                    let anchor = *clock.anchor.get_or_insert(now);
+                    if let Some(due) = next_periodic_due(anchor, now, clock.interval) {
+                        next = next.merge(NextFrame::At(due));
+                    }
+                }
+            }
         }
+
+        {
+            let mut oneshot = self.oneshot_clocks.borrow_mut();
+            oneshot.retain(|clock| clock.cell.is_alive());
+            for clock in oneshot.iter_mut() {
+                if clock.cell.observed() && !clock.cell.snapshot() {
+                    let anchor = *clock.anchor.get_or_insert(now);
+                    if let Some(due) = anchor.checked_add(clock.delay) {
+                        next = next.merge(NextFrame::At(due));
+                    }
+                }
+            }
+        }
+
+        next
     }
 
-    /// Queues `stale` to record again in place at the host's next update.
-    pub(crate) fn mark(&self, stale: Stale) {
+    /// Queues a structural refresh (`Cx::scope` / `Cx::each`) for the next
+    /// frame and asks the host for a pass.
+    pub(crate) fn queue_pending(&self, stale: Stale) {
+        self.pending.borrow_mut().push(stale);
+        self.invalidate();
+    }
+
+    /// Queues `stale` to record again in place without requesting an extra
+    /// invalidation (used when a pending structural refresh already requested
+    /// the frame).
+    fn queue_stale(&self, stale: Stale) {
+        self.stale.borrow_mut().push(stale);
+    }
+
+    /// Queues `stale` to record again in place at the host's next update and
+    /// asks the host for a pass.
+    pub(crate) fn mark_stale(&self, stale: Stale) {
         self.stale.borrow_mut().push(stale);
         self.invalidate();
+    }
+
+    /// Runs all pending `Cx::scope` refreshes and `Cx::each` reconciliations,
+    /// queueing every region whose recording changed into `stale`.
+    pub(crate) fn flush_structure(self: &Rc<Self>) {
+        let mut a11y_dirty = false;
+        loop {
+            let pending = core::mem::take(&mut *self.pending.borrow_mut());
+            if pending.is_empty() {
+                break;
+            }
+            for item in pending {
+                match item {
+                    Stale::Part(part) => {
+                        if let Some(part) = part.upgrade() {
+                            a11y_dirty |= part.refresh(self);
+                        }
+                    }
+                    Stale::Each(list) => {
+                        if let Some(list) = list.upgrade() {
+                            let (structural, changed_a11y) = list.reconcile(self);
+                            a11y_dirty |= changed_a11y;
+                            if structural && list.mark_stale_queued() {
+                                self.queue_stale(Stale::Each(Rc::downgrade(&list)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if a11y_dirty {
+            self.mark_accessibility_dirty();
+        }
     }
 
     /// The regions queued since the last call.
     pub(crate) fn take_stale(&self) -> Vec<Stale> {
         core::mem::take(&mut *self.stale.borrow_mut())
     }
+
+    /// Discards queued stale regions and resets their deduplication flags
+    /// before a fresh full-canvas recording installs every part anew.
+    pub(crate) fn clear_stale(&self) {
+        for stale in self.take_stale() {
+            stale.clear_queued();
+        }
+    }
 }
+
+/// Re-records a [`Cx::scope`] part against its signal's current value.
+type ScopeRefresh = dyn Fn(&Rc<Shared>) -> Recording;
 
 /// A part of the canvas recorded as a region of its own: a
 /// [`Cx::scope`] region, an item of a [`Cx::each`], or a single command
@@ -183,6 +412,12 @@ pub struct Part {
     pub(crate) recording: RefCell<Recording>,
     /// Its region in the installed recording, once installed.
     pub(crate) handle: RefCell<Option<Region>>,
+    /// Re-records this part's [`Cx::scope`] body when `refresh_pending` is set.
+    refresh: Option<Box<ScopeRefresh>>,
+    /// Whether this scope's signal changed since its last refresh.
+    refresh_pending: Cell<bool>,
+    /// Whether this part is currently queued in `Shared::stale`.
+    stale_queued: Cell<bool>,
 }
 
 impl Part {
@@ -190,17 +425,84 @@ impl Part {
         Rc::new(Self {
             recording: RefCell::new(recording),
             handle: RefCell::new(None),
+            refresh: None,
+            refresh_pending: Cell::new(false),
+            stale_queued: Cell::new(false),
         })
+    }
+
+    fn with_refresh(
+        recording: Recording,
+        refresh: impl Fn(&Rc<Shared>) -> Recording + 'static,
+    ) -> Rc<Self> {
+        Rc::new(Self {
+            recording: RefCell::new(recording),
+            handle: RefCell::new(None),
+            refresh: Some(Box::new(refresh)),
+            refresh_pending: Cell::new(false),
+            stale_queued: Cell::new(false),
+        })
+    }
+
+    /// Marks this [`Cx::scope`] part as needing a deferred refresh on the next
+    /// frame, deduplicating multiple writes before `prepare`.
+    fn mark_refresh(self: &Rc<Self>, shared: &Shared) {
+        if !self.refresh_pending.replace(true) {
+            shared.queue_pending(Stale::Part(Rc::downgrade(self)));
+        }
+    }
+
+    /// Marks this part's installed region as stale (for resource changes such
+    /// as image/font/text updates) and asks the host for a pass, deduplicating
+    /// repeated marks before `prepare`.
+    pub(crate) fn mark_stale(self: &Rc<Self>, shared: &Shared) {
+        if !self.stale_queued.replace(true) {
+            shared.mark_stale(Stale::Part(Rc::downgrade(self)));
+        }
+    }
+
+    /// Queues this part's installed region as stale without requesting another
+    /// invalidation.
+    fn enqueue_stale(self: &Rc<Self>, shared: &Shared) {
+        if !self.stale_queued.replace(true) {
+            shared.queue_stale(Stale::Part(Rc::downgrade(self)));
+        }
+    }
+
+    fn clear_stale_queued(&self) {
+        self.stale_queued.set(false);
+    }
+
+    /// Re-runs this [`Cx::scope`] body if dirty, swapping the retained
+    /// recording and queueing the region for re-recording. Returns whether
+    /// accessibility children may have changed.
+    fn refresh(self: &Rc<Self>, shared: &Rc<Shared>) -> bool {
+        if !self.refresh_pending.replace(false) {
+            return false;
+        }
+        let Some(refresh) = &self.refresh else {
+            return false;
+        };
+        let had_accessibility = shared.has_accessibility();
+        let next = refresh(shared);
+        // The replaced recording drops after the borrow ends: what it kept
+        // may observe the canvas.
+        let replaced = core::mem::replace(&mut *self.recording.borrow_mut(), next);
+        drop(replaced);
+        self.enqueue_stale(shared);
+        had_accessibility || shared.has_accessibility()
     }
 
     /// Records the part as a region of `recorder`, through `record`.
     pub(crate) fn install(self: &Rc<Self>, recorder: &mut Recorder, record: &mut RecordPart<'_>) {
+        self.stale_queued.set(false);
         let handle = recorder.region(|recorder| record(self, recorder));
         *self.handle.borrow_mut() = Some(handle);
     }
 
     /// Records the installed part again in place, through `record`.
     pub(crate) fn rerecord(self: &Rc<Self>, record: &mut RecordPart<'_>) {
+        self.stale_queued.set(false);
         let handle = self.handle.borrow_mut().take();
         if let Some(handle) = handle {
             handle.record(|recorder| record(self, recorder));
@@ -215,12 +517,20 @@ pub type RecordPart<'a> = dyn FnMut(&Rc<Part>, &mut Recorder) + 'a;
 /// A [`Cx::each`] as the scene installs it.
 pub trait Collection {
     /// Records the items, each a region of its own, inside one region.
-    fn install(&mut self, recorder: &mut Recorder, record: &mut RecordPart<'_>);
+    fn install(&self, recorder: &mut Recorder, record: &mut RecordPart<'_>);
+    /// Reconciles any pending collection change into entries and item signals.
+    /// Returns `(structural, accessibility_changed)`.
+    fn reconcile(&self, shared: &Rc<Shared>) -> (bool, bool);
     /// Brings the installed regions in line with the items: removed items
     /// leave, new ones record, moved ones move — and nothing else records.
-    fn apply(&mut self, record: &mut RecordPart<'_>);
+    fn apply(&self, record: &mut RecordPart<'_>);
     /// Visits every active item's part in collection order.
     fn visit_parts(&self, visit: &mut dyn FnMut(&Rc<Part>));
+    /// Marks this collection as queued in `Shared::stale`; returns `true` when
+    /// it was not already queued.
+    fn mark_stale_queued(&self) -> bool;
+    /// Resets the `Shared::stale` queued flag.
+    fn clear_stale_queued(&self);
 }
 
 /// One retained command, holding its operands as signals.
@@ -271,7 +581,7 @@ pub enum Node {
     /// A part recorded as a region of its own.
     Part(Rc<Part>),
     /// A keyed collection of regions ([`Cx::each`]).
-    Each(Rc<RefCell<dyn Collection>>),
+    Each(Rc<dyn Collection>),
     /// A child accessibility element ([`Cx::accessibility`]).
     Accessibility(ResolvedAccessibilityElement),
 }
@@ -334,7 +644,7 @@ impl Recording {
                         .collect_accessibility(transform, seen, out);
                 }
                 Node::Each(list) => {
-                    list.borrow().visit_parts(&mut |part| {
+                    list.visit_parts(&mut |part| {
                         part.recording
                             .borrow()
                             .collect_accessibility(transform, seen, out);
@@ -456,6 +766,41 @@ impl Cx {
     #[must_use]
     pub fn time_until(&self, end: Duration) -> Computed<Duration> {
         Computed::new(self.shared.bounded_clock(end))
+    }
+
+    /// A discrete clock that steps on multiples of `interval` (`0`, `interval`,
+    /// `2 * interval`, …), anchored to the first frame presented after this
+    /// clock is created.
+    ///
+    /// Between steps the canvas asks the host for a single wake at the next
+    /// step instant ([`NextFrame::At`]) rather than presenting continuous
+    /// display-link frames. Creating one inside a [`scope`](Self::scope) starts
+    /// cleanly at `0` whenever that scope re-records, and dropping it when the
+    /// scope leaves stops all wakes.
+    ///
+    /// A zero `interval` is a contract violation; in release builds it falls
+    /// back to [`Self::time`].
+    #[must_use]
+    pub fn every(&self, interval: Duration) -> Computed<Duration> {
+        if interval.is_zero() {
+            contract_violation!(
+                "Cx::every: interval must be non-zero; falling back to the per-frame clock"
+            );
+            return self.time();
+        }
+        Computed::new(self.shared.periodic_clock(interval))
+    }
+
+    /// A one-shot signal that starts `false` and flips permanently to `true`
+    /// once `delay` has elapsed from the first frame presented after this
+    /// signal is created.
+    ///
+    /// While observed and still `false`, the canvas asks the host for a single
+    /// wake at the due instant ([`NextFrame::At`]); once `true` or unobserved,
+    /// it asks for no frames.
+    #[must_use]
+    pub fn after(&self, delay: Duration) -> Computed<bool> {
+        Computed::new(self.shared.oneshot_clock(delay))
     }
 
     /// A thread-safe handle that asks the host for another frame from any thread.
@@ -664,7 +1009,11 @@ impl Cx {
     }
 
     /// Records `body` for the current value of `signal`, and records it again
-    /// — that region only — whenever the signal changes.
+    /// — that region only — on the next frame whenever the signal changes.
+    ///
+    /// Multiple changes to `signal` between frames coalesce into a single
+    /// re-recording during frame preparation, avoiding synchronous reentrancy
+    /// inside signal watchers.
     ///
     /// The tool for content whose shape, not just its operands, depends on a
     /// value: a formula re-typeset from its source. Everything else in the
@@ -675,28 +1024,23 @@ impl Cx {
         body: impl Fn(&mut Self, &T) + 'static,
     ) {
         let signal = signal.into().into_computed();
-        let part = {
+        let initial = {
             let mut cx = Self::new(Rc::clone(&self.shared));
             signal.with_ref(|value| body(&mut cx, value));
-            Part::new(cx.recording)
+            cx.recording
         };
+        let refresh_signal = signal.clone();
+        let part = Part::with_refresh(initial, move |shared| {
+            let mut cx = Self::new(Rc::clone(shared));
+            refresh_signal.with_ref(|value| body(&mut cx, value));
+            cx.recording
+        });
         let shared = Rc::downgrade(&self.shared);
         let weak = Rc::downgrade(&part);
-        let guard: BoxWatcherGuard = signal.watch(move |context| {
-            let (Some(shared), Some(part)) = (shared.upgrade(), weak.upgrade()) else {
-                return;
-            };
-            let had_accessibility = shared.has_accessibility();
-            let mut cx = Self::new(Rc::clone(&shared));
-            body(&mut cx, context.value());
-            // The replaced recording drops after the borrow ends: what it
-            // kept may observe the canvas.
-            let replaced = core::mem::replace(&mut *part.recording.borrow_mut(), cx.recording);
-            drop(replaced);
-            if had_accessibility || shared.has_accessibility() {
-                shared.mark_accessibility_dirty();
+        let guard: BoxWatcherGuard = signal.watch(move |_| {
+            if let (Some(shared), Some(part)) = (shared.upgrade(), weak.upgrade()) {
+                part.mark_refresh(&shared);
             }
-            shared.mark(Stale::Part(Rc::downgrade(&part)));
         });
         self.recording.kept.push(Box::new(guard));
         self.recording.nodes.push(Node::Part(part));
@@ -704,12 +1048,13 @@ impl Cx {
 
     /// Records `body` once per item of `items`, keyed by `key`.
     ///
-    /// When the collection changes, an item with a new key records, an item
-    /// whose key is gone drops, and moved items reorder — without recording
-    /// them again. An item whose value changes under the same key updates
-    /// through the `Computed` its body was handed: the operands bound to it
-    /// update in place, animated when the collection changed under an
-    /// animation.
+    /// When the collection changes, reconciliation is deferred to the next
+    /// frame (coalescing multiple changes between frames): an item with a new
+    /// key records, an item whose key is gone drops, and moved items reorder —
+    /// without recording them again. An item whose value changes under the same
+    /// key updates through the `Computed` its body was handed: the operands
+    /// bound to it update in place, animated when the collection changed under
+    /// an animation.
     ///
     /// Two items sharing a key is a contract violation: the later item is
     /// not recorded.
@@ -723,20 +1068,19 @@ impl Cx {
         K: Eq + Hash + Clone + fmt::Debug + 'static,
     {
         let items = items.into().into_computed();
-        let list = Rc::new(RefCell::new(Keyed::<T, K> {
-            entries: Vec::new(),
-            container: None,
-            installed: Vec::new(),
-            removed: Vec::new(),
-        }));
-        let key: Rc<dyn Fn(&T) -> K> = Rc::new(key);
-        let body: Rc<ItemBody<T>> = Rc::new(body);
-        list.borrow_mut().update(
-            &Context::from(items.snapshot()),
-            key.as_ref(),
-            body.as_ref(),
-            &self.shared,
-        );
+        let list = Rc::new(Keyed::<T, K> {
+            state: RefCell::new(KeyedState {
+                entries: Vec::new(),
+                container: None,
+                installed: Vec::new(),
+                removed: Vec::new(),
+            }),
+            pending: RefCell::new(None),
+            stale_queued: Cell::new(false),
+            key: Box::new(key),
+            body: Box::new(body),
+        });
+        list.reconcile_change(&Context::from(items.snapshot()), &self.shared);
         let guard: BoxWatcherGuard = {
             let list = Rc::downgrade(&list);
             let shared: Weak<Shared> = Rc::downgrade(&self.shared);
@@ -744,19 +1088,10 @@ impl Cx {
                 let (Some(list), Some(shared)) = (list.upgrade(), shared.upgrade()) else {
                     return;
                 };
-                let had_accessibility = shared.has_accessibility();
-                let (structural, dropped) =
-                    list.borrow_mut()
-                        .update(&change, key.as_ref(), body.as_ref(), &shared);
-                // Removed items drop outside the borrow: what they kept may
-                // observe the canvas.
-                drop(dropped);
-                if structural {
-                    if had_accessibility || shared.has_accessibility() {
-                        shared.mark_accessibility_dirty();
-                    }
-                    let list: Rc<RefCell<dyn Collection>> = list;
-                    shared.mark(Stale::Each(Rc::downgrade(&list)));
+                let was_pending = list.pending.borrow_mut().replace(change).is_some();
+                if !was_pending {
+                    let list: Rc<dyn Collection> = list;
+                    shared.queue_pending(Stale::Each(Rc::downgrade(&list)));
                 }
             })
         };
@@ -776,7 +1111,7 @@ struct Entry<T: 'static, K> {
     part: Rc<Part>,
 }
 
-struct Keyed<T: 'static, K> {
+struct KeyedState<T: 'static, K> {
     entries: Vec<Entry<T, K>>,
     /// The region the items are installed in, once installed.
     container: Option<Region>,
@@ -786,50 +1121,85 @@ struct Keyed<T: 'static, K> {
     removed: Vec<Region>,
 }
 
+struct Keyed<T: 'static, K> {
+    state: RefCell<KeyedState<T, K>>,
+    /// Latest unapplied collection change captured by `items.watch`.
+    pending: RefCell<Option<Context<Vec<T>>>>,
+    /// Whether this collection is currently queued in `Shared::stale`.
+    stale_queued: Cell<bool>,
+    key: Box<dyn Fn(&T) -> K>,
+    body: Box<ItemBody<T>>,
+}
+
 impl<T: Clone + PartialEq + 'static, K: Eq + Hash + Clone + fmt::Debug + 'static> Collection
     for Keyed<T, K>
 {
-    fn install(&mut self, recorder: &mut Recorder, record: &mut RecordPart<'_>) {
+    fn install(&self, recorder: &mut Recorder, record: &mut RecordPart<'_>) {
+        self.stale_queued.set(false);
+        let mut state = self.state.borrow_mut();
         // Regions installed before belong to a recording that is gone.
-        self.removed.clear();
-        let entries = &self.entries;
+        state.removed.clear();
         let container = recorder.region(|recorder| {
-            for entry in entries {
+            for entry in &state.entries {
                 entry.part.install(recorder, record);
             }
         });
-        self.container = Some(container);
-        self.installed = self.entries.iter().map(|entry| entry.key.clone()).collect();
+        state.container = Some(container);
+        state.installed = state
+            .entries
+            .iter()
+            .map(|entry| entry.key.clone())
+            .collect();
     }
 
-    fn apply(&mut self, record: &mut RecordPart<'_>) {
-        let Some(container) = &self.container else {
+    fn reconcile(&self, shared: &Rc<Shared>) -> (bool, bool) {
+        let Some(change) = self.pending.borrow_mut().take() else {
+            return (false, false);
+        };
+        let had_accessibility = shared.has_accessibility();
+        let structural = self.reconcile_change(&change, shared);
+        let a11y_changed = structural && (had_accessibility || shared.has_accessibility());
+        (structural, a11y_changed)
+    }
+
+    fn apply(&self, record: &mut RecordPart<'_>) {
+        self.stale_queued.set(false);
+        let mut state = self.state.borrow_mut();
+        let KeyedState {
+            entries,
+            container,
+            installed,
+            removed,
+        } = &mut *state;
+        let Some(container) = container.as_ref() else {
             return;
         };
-        for region in self.removed.drain(..) {
+        for region in removed.drain(..) {
             region.remove();
         }
-        let present: std::collections::HashSet<&K> =
-            self.entries.iter().map(|entry| &entry.key).collect();
-        self.installed.retain(|key| present.contains(key));
-        for (index, entry) in self.entries.iter().enumerate() {
+        let present: HashSet<&K> = entries
+            .iter()
+            .filter(|entry| entry.part.handle.borrow().is_some())
+            .map(|entry| &entry.key)
+            .collect();
+        installed.retain(|key| present.contains(key));
+        for (index, entry) in entries.iter().enumerate() {
             let handle = entry.part.handle.borrow();
             match handle.as_ref() {
                 None => {
                     drop(handle);
                     let region = container.insert(index, |recorder| record(&entry.part, recorder));
                     *entry.part.handle.borrow_mut() = Some(region);
-                    self.installed.insert(index, entry.key.clone());
+                    installed.insert(index, entry.key.clone());
                 }
-                Some(region) if self.installed[index] != entry.key => {
-                    let from = self
-                        .installed
+                Some(region) if installed[index] != entry.key => {
+                    let from = installed
                         .iter()
                         .position(|key| *key == entry.key)
                         .expect("`installed` lists the key of every entry that has a region");
                     region.move_to(index);
-                    let key = self.installed.remove(from);
-                    self.installed.insert(index, key);
+                    let key = installed.remove(from);
+                    installed.insert(index, key);
                 }
                 Some(_) => {}
             }
@@ -837,34 +1207,35 @@ impl<T: Clone + PartialEq + 'static, K: Eq + Hash + Clone + fmt::Debug + 'static
     }
 
     fn visit_parts(&self, visit: &mut dyn FnMut(&Rc<Part>)) {
-        for entry in &self.entries {
+        for entry in &self.state.borrow().entries {
             visit(&entry.part);
         }
+    }
+
+    fn mark_stale_queued(&self) -> bool {
+        !self.stale_queued.replace(true)
+    }
+
+    fn clear_stale_queued(&self) {
+        self.stale_queued.set(false);
     }
 }
 
 impl<T: Clone + PartialEq + 'static, K: Eq + Hash + Clone + fmt::Debug + 'static> Keyed<T, K> {
     /// Brings the entries in line with `change`'s items. Returns whether
-    /// the structure changed — an insert, a removal or a move — and the
-    /// entries that left, for the caller to drop.
-    fn update(
-        &mut self,
-        change: &Context<Vec<T>>,
-        key: &dyn Fn(&T) -> K,
-        body: &dyn Fn(&mut Cx, Computed<T>),
-        shared: &Rc<Shared>,
-    ) -> (bool, Vec<Entry<T, K>>) {
+    /// the structure changed — an insert, a removal or a move.
+    fn reconcile_change(&self, change: &Context<Vec<T>>, shared: &Rc<Shared>) -> bool {
         let items = change.value();
-        let before: Vec<K> = self.entries.iter().map(|entry| entry.key.clone()).collect();
-        let mut old: HashMap<K, Entry<T, K>> = self
-            .entries
-            .drain(..)
+        let old_entries = core::mem::take(&mut self.state.borrow_mut().entries);
+        let before: Vec<K> = old_entries.iter().map(|entry| entry.key.clone()).collect();
+        let mut old: HashMap<K, Entry<T, K>> = old_entries
+            .into_iter()
             .map(|entry| (entry.key.clone(), entry))
             .collect();
         let mut entries = Vec::with_capacity(items.len());
         let mut updates = Vec::new();
         for item in items {
-            let key = key(item);
+            let key = (self.key)(item);
             if entries.iter().any(|entry: &Entry<T, K>| entry.key == key) {
                 contract_violation!(
                     "Cx::each: two items share the key {key:?}; the later item is not recorded"
@@ -879,7 +1250,7 @@ impl<T: Clone + PartialEq + 'static, K: Eq + Hash + Clone + fmt::Debug + 'static
             } else {
                 let cell = SignalCell::new(item.clone());
                 let mut cx = Cx::new(Rc::clone(shared));
-                body(&mut cx, Computed::new(cell.clone()));
+                (self.body)(&mut cx, Computed::new(cell.clone()));
                 entries.push(Entry {
                     key,
                     item: cell,
@@ -887,24 +1258,30 @@ impl<T: Clone + PartialEq + 'static, K: Eq + Hash + Clone + fmt::Debug + 'static
                 });
             }
         }
-        // The regions of items that left are removed at the next update.
-        for entry in old.values() {
-            if let Some(region) = entry.part.handle.borrow_mut().take() {
-                self.removed.push(region);
-            }
-        }
         let structural = entries.len() != before.len()
             || entries
                 .iter()
                 .zip(&before)
                 .any(|(entry, key)| entry.key != *key);
-        self.entries = entries;
+        {
+            let mut state = self.state.borrow_mut();
+            // The regions of items that left are removed at the next update.
+            for entry in old.values() {
+                if let Some(region) = entry.part.handle.borrow_mut().take() {
+                    state.removed.push(region);
+                }
+            }
+            state.entries = entries;
+        }
+        // Removed items drop outside every borrow: what they kept may observe
+        // the canvas.
+        drop(old);
         // The changed items update after the entries are in place: their
         // watchers run against the new structure.
         let metadata = change.metadata().clone();
         for (cell, value) in updates {
             cell.set(&Context::new(value, metadata.clone()));
         }
-        (structural, old.into_values().collect())
+        structural
     }
 }

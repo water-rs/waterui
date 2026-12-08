@@ -20,7 +20,7 @@ mod input;
 #[cfg(target_os = "ios")]
 #[path = "uikit_input.rs"]
 mod input;
-pub(crate) mod run_loop;
+mod run_loop;
 mod semantics;
 
 use alloc::collections::{BTreeMap, VecDeque};
@@ -249,6 +249,30 @@ impl<H: SessionHost> AppleOffscreenSession<H> {
         at: Instant,
         capture: bool,
     ) -> Result<PumpOutcome<Duration>, H::Failure> {
+        self.pump_inner(at, capture, true)
+    }
+
+    /// Pumps the session for an image-only preview capture without walking the
+    /// platform accessibility tree, since image-only captures never inspect
+    /// `tree_update` or `ui_focus`.
+    ///
+    /// # Errors
+    /// The host's failure when `capture` asks for a frame it could not read
+    /// back.
+    pub(crate) fn pump_visual(
+        &mut self,
+        at: Instant,
+        capture: bool,
+    ) -> Result<PumpOutcome<Duration>, H::Failure> {
+        self.pump_inner(at, capture, false)
+    }
+
+    fn pump_inner(
+        &mut self,
+        at: Instant,
+        capture: bool,
+        collect_semantics: bool,
+    ) -> Result<PumpOutcome<Duration>, H::Failure> {
         let started = Instant::now();
         let first_pump = self.epoch.is_none();
         let (epoch, media_base) = *self
@@ -281,17 +305,22 @@ impl<H: SessionHost> AppleOffscreenSession<H> {
             (true, CaptureColor::HdrDisplayP3) => (None, Some(self.host.capture_hdr()?)),
             (true, color) => (Some(self.host.capture_sdr(color)?), None),
         };
-        let snapshot = accessibility::snapshot(window, view);
-        self.elements = snapshot.elements;
+        let (tree_update, ui_focus) = if collect_semantics {
+            let snapshot = accessibility::snapshot(window, view);
+            self.elements = snapshot.elements;
+            (Some(snapshot.update), snapshot.focus)
+        } else {
+            (None, None)
+        };
         Ok(PumpOutcome {
             rebuilt: first_pump || had_input || had_redraw,
             profile: started.elapsed(),
-            tree_update: Some(snapshot.update),
+            tree_update,
             content_types: BTreeMap::new(),
             frame,
             hdr_frame,
             device_lost: false,
-            ui_focus: snapshot.focus,
+            ui_focus,
         })
     }
 }
@@ -365,17 +394,18 @@ impl<H: SessionHost<Failure: 'static>> MountedSession for AppleOffscreenSession<
     /// the mounted views owe — a decoded photo, a loaded font — draining
     /// layout, display and the Core Animation transaction between polls.
     fn await_content(&mut self, at: Instant, deadline: Duration) -> Result<(), ContentError> {
-        let _ = self.pump_at(at, false);
-        run_loop::block_on(crate::content::await_content(
+        let _ = self.pump_visual(at, false);
+        run_loop::block_on(crate::content::await_content_with(
             &self.ledger,
             self.host.root(),
             deadline,
+            || self.host.on_content_drain(),
         ))
     }
 
     /// Every Apple readback is premultiplied.
     fn capture_at(&mut self, at: Instant) -> Result<Capture, H::Failure> {
-        let outcome = self.pump(at, true)?;
+        let outcome = self.pump_visual(at, true)?;
         let frame = match (outcome.frame, outcome.hdr_frame) {
             (_, Some(hdr)) => CapturedFrame::Hdr(hdr),
             (Some(sdr), None) => CapturedFrame::Sdr(sdr),

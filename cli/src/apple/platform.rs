@@ -872,9 +872,9 @@ pub async fn package_apple(
     let browser_runtime_plan = project
         .browser_runtime_plan(platform, TargetBackend::Apple, &triple)
         .await?;
-    // Crate-declared entitlements and `Info.plist` keys, collected from the
-    // graph the companion compiles with — a conflict fails before any
-    // bundle work.
+    // Crate-declared entitlements and `Info.plist` keys (collected from the
+    // graph the companion compiles with) merged with `Water.toml
+    // [apple.entitlements]` — a conflict fails before any bundle work.
     let mut apple_declarations = crate::assets::scan_apple_declarations(
         project,
         &project.apple_crate_path().join("Cargo.toml"),
@@ -913,14 +913,12 @@ pub async fn package_apple(
                     let team = project
                         .manifest()
                         .signing()
-                        .macos()
+                        .macos_distribution_team_id()
                         .ok_or_else(|| {
                             eyre::eyre!(
-                                "the app declares a packet tunnel provider, which ships as a system extension in a Developer ID package, but `Water.toml` has no `[signing.macos]` team"
+                                "the app declares a packet tunnel provider, which ships as a system extension in a Developer ID package, but `Water.toml` sets `team_id` in neither `[signing.apple]` nor `[signing.macos]`"
                             )
-                        })?
-                        .team_id()
-                        .to_owned();
+                        })?;
                     format!("{team}.{group}")
                 }
                 _ => group,

@@ -532,12 +532,13 @@ impl BrowserTemplateContext {
     }
 }
 
-/// `[signing.android]` rendered into the generated Gradle project: the
-/// keystore path and key alias from `Water.toml`, escaped for the Kotlin
-/// string literals they render into. Passwords never enter the context — the
-/// generated `signingConfig` reads them from the environment at build time.
+/// A single Android keystore entry rendered into the generated Gradle project.
+///
+/// Carries the keystore path and key alias from `Water.toml`, escaped for the
+/// Kotlin string literals they render into, paired with the environment
+/// variables its generated `signingConfig` reads passwords from at build time.
 #[derive(Debug, Clone)]
-pub struct AndroidSigningTemplateEntry {
+pub struct AndroidKeystoreTemplateEntry {
     /// The keystore path as declared in `Water.toml` (project-root-relative),
     /// escaped for the Kotlin literal it renders into.
     pub keystore: String,
@@ -550,18 +551,57 @@ pub struct AndroidSigningTemplateEntry {
     /// The environment variable the generated `signingConfig` reads the key
     /// password from.
     pub key_password_env: &'static str,
-    /// The environment variable `water package --unsigned` sets so the
-    /// generated release `signingConfig` stays unused.
-    pub unsigned_env: &'static str,
 }
 
-impl From<&crate::android::signing::AndroidSigningConfig> for AndroidSigningTemplateEntry {
-    fn from(config: &crate::android::signing::AndroidSigningConfig) -> Self {
+impl AndroidKeystoreTemplateEntry {
+    fn for_debug(config: &crate::android::signing::AndroidKeystoreConfig) -> Self {
+        Self {
+            keystore: kotlin_string_literal(&config.keystore().to_string_lossy()),
+            key_alias: kotlin_string_literal(config.key_alias()),
+            store_password_env: crate::android::signing::DEBUG_STORE_PASSWORD_ENV,
+            key_password_env: crate::android::signing::DEBUG_KEY_PASSWORD_ENV,
+        }
+    }
+
+    fn for_release(config: &crate::android::signing::AndroidKeystoreConfig) -> Self {
         Self {
             keystore: kotlin_string_literal(&config.keystore().to_string_lossy()),
             key_alias: kotlin_string_literal(config.key_alias()),
             store_password_env: crate::android::signing::STORE_PASSWORD_ENV,
             key_password_env: crate::android::signing::KEY_PASSWORD_ENV,
+        }
+    }
+}
+
+/// `[signing.android]` rendered into the generated Gradle project: optional
+/// debug and release keystore entries. Passwords never enter the context — the
+/// generated `signingConfigs` read them from the environment at build time.
+#[derive(Debug, Clone)]
+pub struct AndroidSigningTemplateEntry {
+    /// `[signing.android.debug]` entry, if configured.
+    pub debug: Option<AndroidKeystoreTemplateEntry>,
+    /// `[signing.android.release]` entry, if configured.
+    pub release: Option<AndroidKeystoreTemplateEntry>,
+    /// The environment variable `water package --unsigned` sets so the
+    /// generated release `signingConfig` stays unused.
+    pub unsigned_env: &'static str,
+}
+
+impl AndroidSigningTemplateEntry {
+    /// Whether neither debug nor release signing is configured.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.debug.is_none() && self.release.is_none()
+    }
+}
+
+impl From<&crate::android::signing::AndroidSigningConfig> for AndroidSigningTemplateEntry {
+    fn from(config: &crate::android::signing::AndroidSigningConfig) -> Self {
+        Self {
+            debug: config.debug().map(AndroidKeystoreTemplateEntry::for_debug),
+            release: config
+                .release()
+                .map(AndroidKeystoreTemplateEntry::for_release),
             unsigned_env: crate::android::signing::UNSIGNED_ENV,
         }
     }
@@ -662,9 +702,11 @@ pub struct TemplateContext {
     /// root for a frontend referenced in place. `None` renders the demo
     /// `lib.rs` instead.
     pub web_frontend_arg: Option<String>,
-    /// Android release signing rendered into the Gradle project, from
-    /// `[signing.android]` in `Water.toml`. `None` renders no
-    /// `signingConfig`, and release packaging then fails in
+    /// Android debug and release signing rendered into the Gradle project.
+    ///
+    /// Populated from `[signing.android.debug]` and `[signing.android.release]`
+    /// in `Water.toml`. `None` renders no `signingConfigs`, so debug keeps
+    /// Gradle's default debug keystore and release packaging fails in
     /// `crate::android::signing::PreparedSigning::resolve` unless the caller
     /// asked for unsigned output.
     pub android_signing: Option<AndroidSigningTemplateEntry>,
@@ -688,6 +730,10 @@ pub struct TemplateContext {
     /// (`[network]` in `Water.toml`), lowered into Android's manifest and
     /// `waterui_network_security_config.xml`.
     pub network: crate::network::NetworkConfig,
+    /// Cross-platform deep links, Universal Links / App Links, and Passkey /
+    /// Web Credentials configuration (`[links]` in `Water.toml`), lowered into
+    /// Android's manifest and `waterui_asset_statements.xml`.
+    pub links: crate::links::LinksConfig,
     /// `package.embedded` in `Water.toml` — the host links the backend's
     /// published artifact rather than the companion's sources, so the
     /// Apple companion's Cargo manifest enables `swiftui` only then.
@@ -769,6 +815,7 @@ impl TemplateContext {
             hydrolysis_android_embedded: None,
             hydrolysis_theme: crate::backend::HydrolysisTheme::Material3,
             network: crate::network::NetworkConfig::default(),
+            links: crate::links::LinksConfig::default(),
             embedded: false,
         }
     }
@@ -812,6 +859,7 @@ impl TemplateContext {
             android_signing: manifest
                 .signing()
                 .android()
+                .filter(|config| !config.is_empty())
                 .map(AndroidSigningTemplateEntry::from),
             launch: LaunchTemplateEntry::default(),
             hydrolysis_android: None,
@@ -822,6 +870,7 @@ impl TemplateContext {
                 .and_then(crate::backend::HydrolysisConfig::theme)
                 .unwrap_or_default(),
             network: manifest.network().clone(),
+            links: manifest.links().clone(),
         }
     }
 
@@ -877,6 +926,7 @@ impl TemplateContext {
             hydrolysis_android_embedded: None,
             hydrolysis_theme: crate::backend::HydrolysisTheme::Material3,
             network: crate::network::NetworkConfig::default(),
+            links: crate::links::LinksConfig::default(),
             embedded: false,
         }
     }
@@ -1016,8 +1066,10 @@ impl TemplateContext {
 
     /// The `[signing.android]` entry the Gradle templates render, if any.
     #[must_use]
-    pub const fn android_signing(&self) -> Option<&AndroidSigningTemplateEntry> {
-        self.android_signing.as_ref()
+    pub fn android_signing(&self) -> Option<&AndroidSigningTemplateEntry> {
+        self.android_signing
+            .as_ref()
+            .filter(|entry| !entry.is_empty())
     }
 
     /// Set transport-security / cleartext HTTP settings for template rendering.
@@ -1037,6 +1089,20 @@ impl TemplateContext {
     #[must_use]
     pub const fn android_has_network_security_config(&self) -> bool {
         self.network.has_android_cleartext_policy()
+    }
+
+    /// Set deep link / associated domain settings for template rendering.
+    #[must_use]
+    pub fn with_links(mut self, links: crate::links::LinksConfig) -> Self {
+        self.links = links;
+        self
+    }
+
+    /// Whether Android's `<application>` should declare `<meta-data
+    /// android:name="asset_statements" android:resource="@string/asset_statements" />`.
+    #[must_use]
+    pub const fn android_has_asset_statements(&self) -> bool {
+        self.links.has_android_asset_statements()
     }
 
     /// Set iOS permissions for template rendering.
@@ -1806,6 +1872,7 @@ mod tests {
             hydrolysis_android_embedded: None,
             hydrolysis_theme: crate::backend::HydrolysisTheme::Material3,
             network: crate::network::NetworkConfig::default(),
+            links: crate::links::LinksConfig::default(),
             embedded: false,
             launch: LaunchTemplateEntry::default(),
         }
@@ -2665,35 +2732,36 @@ mod tests {
         // arbitrary build-script code — so it must be escaped like `"` and `\`.
         let escaped = super::kotlin_string_literal("a\"b\\c${d}");
         assert_eq!(escaped, "a\\\"b\\\\c\\${d}");
-        let entry = super::AndroidSigningTemplateEntry::from(
-            &crate::android::signing::AndroidSigningConfig::new("keys/$store.jks", "up${evil}")
+        let config = crate::android::signing::AndroidSigningConfig::new(
+            Some(
+                crate::android::signing::AndroidKeystoreConfig::new(
+                    "keys/$debug.jks",
+                    "dbg${evil}",
+                )
                 .expect("a config without control characters"),
+            ),
+            Some(
+                crate::android::signing::AndroidKeystoreConfig::new("keys/$store.jks", "up${evil}")
+                    .expect("a config without control characters"),
+            ),
         );
-        assert_eq!(entry.keystore, "keys/\\$store.jks");
-        assert_eq!(entry.key_alias, "up\\${evil}");
+        let entry = super::AndroidSigningTemplateEntry::from(&config);
+        let debug = entry.debug.expect("debug entry");
+        assert_eq!(debug.keystore, "keys/\\$debug.jks");
+        assert_eq!(debug.key_alias, "dbg\\${evil}");
+        let release = entry.release.expect("release entry");
+        assert_eq!(release.keystore, "keys/\\$store.jks");
+        assert_eq!(release.key_alias, "up\\${evil}");
     }
 
-    #[test]
-    fn hydrolysis_android_build_gradle_renders_release_signing_config() {
-        // `[signing.android]` is an Android platform contract: the Hydrolysis
-        // host's generated app signs its release variant the same way the
-        // Android backend's does.
+    fn render_hydrolysis_android_build_gradle(
+        android_signing: Option<super::AndroidSigningTemplateEntry>,
+    ) -> String {
         let template = embedded::HYDROLYSIS_ANDROID
             .get_file("app/build.gradle.kts.tpl")
             .expect("hydrolysis android build.gradle template must exist")
             .contents_utf8()
             .expect("hydrolysis android build.gradle template must be utf-8");
-
-        let render = |ctx: &TemplateContext| {
-            render_scaffold_template(
-                TemplateNamespace::HydrolysisAndroid,
-                std::path::Path::new("app/build.gradle.kts.tpl"),
-                template,
-                ctx,
-            )
-            .expect("hydrolysis android build.gradle render")
-        };
-
         let mut ctx =
             project_ctx().with_hydrolysis_android(super::HydrolysisAndroidTemplateEntry {
                 native_library_name: "waterui_test_hydrolysis".to_string(),
@@ -2707,23 +2775,181 @@ mod tests {
                 painter_region_band_import: None,
                 painter_region_band_class: None,
             });
-        let unsigned = render(&ctx);
-        assert!(!unsigned.contains("signingConfigs"));
-        assert!(!unsigned.contains("signingConfig ="));
+        ctx.android_signing = android_signing;
+        render_scaffold_template(
+            TemplateNamespace::HydrolysisAndroid,
+            std::path::Path::new("app/build.gradle.kts.tpl"),
+            template,
+            &ctx,
+        )
+        .expect("hydrolysis android build.gradle render")
+    }
 
-        ctx.android_signing = Some(super::AndroidSigningTemplateEntry::from(
-            &crate::android::signing::AndroidSigningConfig::new("release.jks", "upload")
-                .expect("a config without control characters"),
-        ));
-        let signed = render(&ctx);
-        assert!(signed.contains(r#"storeFile = projectRoot.resolve("release.jks")"#));
-        assert!(signed.contains(r#"keyAlias = "upload""#));
+    #[test]
+    fn hydrolysis_android_build_gradle_omits_signing_configs_when_unconfigured() {
+        let none = render_hydrolysis_android_build_gradle(None);
+        assert!(!none.contains("signingConfigs"), "{none}");
+        assert!(!none.contains("signingConfig ="), "{none}");
+
+        let empty =
+            render_hydrolysis_android_build_gradle(Some(super::AndroidSigningTemplateEntry::from(
+                &crate::android::signing::AndroidSigningConfig::default(),
+            )));
+        assert!(!empty.contains("signingConfigs"), "{empty}");
+        assert!(!empty.contains("signingConfig ="), "{empty}");
+    }
+
+    #[test]
+    fn hydrolysis_android_build_gradle_renders_debug_only_signing_config() {
+        let debug_ks = crate::android::signing::AndroidKeystoreConfig::new(
+            "debug.keystore",
+            "androiddebugkey",
+        )
+        .expect("valid debug keystore config");
+        let debug_only =
+            render_hydrolysis_android_build_gradle(Some(super::AndroidSigningTemplateEntry::from(
+                &crate::android::signing::AndroidSigningConfig::new(Some(debug_ks), None),
+            )));
+        assert!(debug_only.contains("signingConfigs {"), "{debug_only}");
         assert!(
-            signed.contains(r#"storePassword = System.getenv("WATERUI_ANDROID_STORE_PASSWORD")"#)
+            debug_only.contains(r#"getByName("debug") {"#),
+            "{debug_only}"
         );
-        assert!(signed.contains(r#"keyPassword = System.getenv("WATERUI_ANDROID_KEY_PASSWORD")"#));
-        assert!(signed.contains(r#"System.getenv("WATERUI_ANDROID_UNSIGNED") != "1""#));
-        assert!(signed.contains(r#"signingConfig = signingConfigs.getByName("release")"#));
+        assert!(!debug_only.contains(r#"create("debug")"#), "{debug_only}");
+        assert!(!debug_only.contains(r#"create("release")"#), "{debug_only}");
+        assert!(
+            debug_only.contains(r#"storeFile = projectRoot.resolve("debug.keystore")"#),
+            "{debug_only}"
+        );
+        assert!(
+            debug_only.contains(r#"keyAlias = "androiddebugkey""#),
+            "{debug_only}"
+        );
+        assert!(
+            debug_only.contains(
+                r#"storePassword = System.getenv("WATERUI_ANDROID_DEBUG_STORE_PASSWORD")"#
+            ),
+            "{debug_only}"
+        );
+        assert!(
+            debug_only
+                .contains(r#"keyPassword = System.getenv("WATERUI_ANDROID_DEBUG_KEY_PASSWORD")"#),
+            "{debug_only}"
+        );
+        assert!(
+            debug_only.contains(r#"signingConfig = signingConfigs.getByName("debug")"#),
+            "{debug_only}"
+        );
+        assert!(
+            !debug_only.contains(r#"signingConfig = signingConfigs.getByName("release")"#),
+            "{debug_only}"
+        );
+        assert!(
+            !debug_only.contains("WATERUI_ANDROID_UNSIGNED"),
+            "{debug_only}"
+        );
+    }
+
+    #[test]
+    fn hydrolysis_android_build_gradle_renders_release_only_signing_config() {
+        let release_ks =
+            crate::android::signing::AndroidKeystoreConfig::new("release.jks", "upload")
+                .expect("valid release keystore config");
+        let release_only =
+            render_hydrolysis_android_build_gradle(Some(super::AndroidSigningTemplateEntry::from(
+                &crate::android::signing::AndroidSigningConfig::new(None, Some(release_ks)),
+            )));
+        assert!(release_only.contains("signingConfigs {"), "{release_only}");
+        assert!(
+            !release_only.contains(r#"getByName("debug") {"#),
+            "{release_only}"
+        );
+        assert!(
+            release_only.contains(r#"create("release") {"#),
+            "{release_only}"
+        );
+        assert!(
+            release_only.contains(r#"storeFile = projectRoot.resolve("release.jks")"#),
+            "{release_only}"
+        );
+        assert!(
+            release_only.contains(r#"keyAlias = "upload""#),
+            "{release_only}"
+        );
+        assert!(
+            release_only
+                .contains(r#"storePassword = System.getenv("WATERUI_ANDROID_STORE_PASSWORD")"#),
+            "{release_only}"
+        );
+        assert!(
+            release_only.contains(r#"keyPassword = System.getenv("WATERUI_ANDROID_KEY_PASSWORD")"#),
+            "{release_only}"
+        );
+        assert!(
+            release_only.contains(r#"System.getenv("WATERUI_ANDROID_UNSIGNED") != "1""#),
+            "{release_only}"
+        );
+        assert!(
+            release_only.contains(r#"signingConfig = signingConfigs.getByName("release")"#),
+            "{release_only}"
+        );
+        assert!(
+            !release_only.contains(r#"signingConfig = signingConfigs.getByName("debug")"#),
+            "{release_only}"
+        );
+    }
+
+    #[test]
+    fn hydrolysis_android_build_gradle_renders_both_debug_and_release_signing_configs() {
+        let debug_ks = crate::android::signing::AndroidKeystoreConfig::new(
+            "debug.keystore",
+            "androiddebugkey",
+        )
+        .expect("valid debug keystore config");
+        let release_ks =
+            crate::android::signing::AndroidKeystoreConfig::new("release.jks", "upload")
+                .expect("valid release keystore config");
+        let both =
+            render_hydrolysis_android_build_gradle(Some(super::AndroidSigningTemplateEntry::from(
+                &crate::android::signing::AndroidSigningConfig::new(
+                    Some(debug_ks),
+                    Some(release_ks),
+                ),
+            )));
+        assert!(both.contains("signingConfigs {"), "{both}");
+        assert!(both.contains(r#"getByName("debug") {"#), "{both}");
+        assert!(!both.contains(r#"create("debug")"#), "{both}");
+        assert!(both.contains(r#"create("release") {"#), "{both}");
+        assert!(
+            both.contains(r#"storeFile = projectRoot.resolve("debug.keystore")"#),
+            "{both}"
+        );
+        assert!(
+            both.contains(r#"storeFile = projectRoot.resolve("release.jks")"#),
+            "{both}"
+        );
+        assert!(
+            both.contains(
+                r#"storePassword = System.getenv("WATERUI_ANDROID_DEBUG_STORE_PASSWORD")"#
+            ),
+            "{both}"
+        );
+        assert!(
+            both.contains(r#"storePassword = System.getenv("WATERUI_ANDROID_STORE_PASSWORD")"#),
+            "{both}"
+        );
+        assert!(
+            both.contains(r#"signingConfig = signingConfigs.getByName("debug")"#),
+            "{both}"
+        );
+        assert!(
+            both.contains(r#"signingConfig = signingConfigs.getByName("release")"#),
+            "{both}"
+        );
+        assert!(
+            both.contains(r#"System.getenv("WATERUI_ANDROID_UNSIGNED") != "1""#),
+            "{both}"
+        );
     }
 
     #[test]
@@ -3928,6 +4154,30 @@ mod tests {
         assert_eq!(
             super::feature_forwards("video", &older_tables),
             Vec::<String>::new()
+        );
+
+        // `webview-cef` must not forward `waterui-apple/webview-cef` unless the
+        // manifest also links `waterui-browser-cef`, otherwise Cargo's lockfile
+        // resolver pulls the optional CEF dependency tree into non-CEF Apple apps.
+        let mut non_cef_tables = super::FeatureTables::new();
+        non_cef_tables.insert(
+            "waterui-apple".to_string(),
+            std::collections::BTreeSet::from(["webview-cef".to_string()]),
+        );
+        assert_eq!(
+            super::feature_forwards("webview-cef", &non_cef_tables),
+            Vec::<String>::new()
+        );
+        non_cef_tables.insert(
+            "waterui-browser-cef".to_string(),
+            std::collections::BTreeSet::from(["webview".to_string()]),
+        );
+        assert_eq!(
+            super::feature_forwards("webview-cef", &non_cef_tables),
+            vec![
+                "waterui-browser-cef/webview".to_string(),
+                "waterui-apple/webview-cef".to_string(),
+            ]
         );
     }
 
@@ -8113,6 +8363,14 @@ fn hydrolysis_android_rendered_outputs(
             xml.into_bytes(),
         ));
     }
+    if matches!(namespace, TemplateNamespace::HydrolysisAndroid)
+        && let Some(xml) = ctx.links.render_android_asset_statements()?
+    {
+        outputs.push((
+            PathBuf::from(crate::links::ANDROID_ASSET_STATEMENTS_PATH),
+            xml.into_bytes(),
+        ));
+    }
     Ok(outputs)
 }
 
@@ -8138,6 +8396,16 @@ async fn scaffold_hydrolysis_android_project(
         && !ctx.android_has_network_security_config()
     {
         let stale = base_dir.join(crate::network::ANDROID_NETWORK_SECURITY_CONFIG_PATH);
+        match fs::remove_file(&stale).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    if matches!(namespace, TemplateNamespace::HydrolysisAndroid)
+        && !ctx.android_has_asset_statements()
+    {
+        let stale = base_dir.join(crate::links::ANDROID_ASSET_STATEMENTS_PATH);
         match fs::remove_file(&stale).await {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -9297,6 +9565,14 @@ fn declares(tables: &FeatureTables, dep: &str, feature: &str) -> bool {
 /// the facade side never declared the feature: `map` still reaches
 /// `waterui-apple/map` when an older facade drops out of the forward.
 fn feature_forwards(name: &str, tables: &FeatureTables) -> Vec<String> {
+    // `webview-cef` activates `waterui-apple/webview-cef`, which pulls the
+    // optional `waterui-browser-cef` crate into Cargo's lockfile resolution
+    // whenever the generated manifest declares the feature at all. Forward it
+    // only when the manifest itself declares `waterui-browser-cef` (i.e. CEF
+    // runtime is enabled for the project).
+    if name == "webview-cef" && !declares(tables, "waterui-browser-cef", "webview") {
+        return Vec::new();
+    }
     let mut forwards = Vec::new();
     // The `waterui` facade forwards ride with the native runtime the
     // generated crate links — Apple's, or the Hydrolysis launcher's `gpu`

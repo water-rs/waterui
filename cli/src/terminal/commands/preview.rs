@@ -514,7 +514,7 @@ pub async fn run(shell: &Shell, args: Args) -> Result<()> {
     }
 
     let spinner = shell.spinner(format!("Building and rendering with {}...", backend.name()));
-    render_preview_with_generic(
+    Box::pin(render_preview_with_generic(
         GenericPreviewRequest {
             host: &host,
             project_path: &project_path,
@@ -533,7 +533,7 @@ pub async fn run(shell: &Shell, args: Args) -> Result<()> {
         },
         &args.output,
         scenario.as_ref(),
-    )
+    ))
     .await?;
     if let Some(s) = spinner {
         s.finish_and_clear();

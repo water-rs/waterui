@@ -47,7 +47,7 @@ pub use android_manifest::ManifestComponents;
 #[cfg(test)]
 pub use android_manifest::assert_component_markers_inside_application;
 pub use app_values::{AppValuesConfig, RequiredAppValues};
-pub use apple_metadata::{AppleDeclarations, SigningEnvironment};
+pub use apple_metadata::{AppleDeclarations, DeclaredValue, EntitlementKey, SigningEnvironment};
 pub use gradle_plugins::GradlePlugins;
 #[cfg(test)]
 pub use gradle_plugins::{assert_module_plugin_markers, assert_settings_plugin_markers};
@@ -930,12 +930,13 @@ fn collect_android_declarations(
 
 /// Scans `build_manifest`'s dependency graph for
 /// `[package.metadata.waterui.apple]` declarations via `cargo metadata` —
-/// the same channel the Android declarations travel.
+/// the same channel the Android declarations travel — and merges any app-level
+/// entitlements declared under `[apple.entitlements]` in `Water.toml`.
 ///
 /// # Errors
 ///
 /// Returns an error when `cargo metadata` fails, a table is malformed, or two
-/// crates declare one key with values that cannot merge.
+/// declarations give one key values that cannot merge.
 pub async fn scan_apple_declarations(
     project: &Project,
     build_manifest: &Path,
@@ -950,7 +951,17 @@ pub async fn scan_apple_declarations(
                 build_manifest.display()
             )
         })?;
-    collect_apple_declarations(&metadata)
+    let mut declarations = collect_apple_declarations(&metadata)?;
+    declarations.merge_manifest_entitlements(project.manifest().apple().entitlements())?;
+    let links = project.manifest().links();
+    if !links.is_empty() {
+        let bundle_id = project
+            .bundle_identifier()
+            .apple_bundle_identifier()
+            .map_err(|error| eyre::eyre!("{error}"))?;
+        declarations.apply_links(links, bundle_id.as_str())?;
+    }
+    Ok(declarations)
 }
 
 /// The graph walk of [`scan_apple_declarations`], split from the

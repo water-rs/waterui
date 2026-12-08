@@ -151,6 +151,14 @@ pub struct Readback {
     mapping: wgpu::hal::BufferMapping,
 }
 
+#[expect(
+    clippy::non_send_fields_in_send_ty,
+    reason = "BufferMapping holds a raw pointer into owned gpu buffer; exclusive ownership moves cleanly across threads"
+)]
+// SAFETY: `Readback` uniquely owns both the `wgpu::Buffer` and its persistent
+// HAL mapping; moving it across threads transfers exclusive ownership of both.
+unsafe impl Send for Readback {}
+
 impl Readback {
     pub fn bytes(&self) -> u64 {
         self.gpu.size()
