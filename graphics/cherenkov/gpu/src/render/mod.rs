@@ -999,6 +999,19 @@ impl SurfaceState {
                 .sum::<u64>()
     }
 
+    #[cold]
+    #[inline(never)]
+    fn materialize_compact_for_partial_clear(&mut self) {
+        if self.frame.passes.first().is_some_and(|pass| {
+            pass.clear.is_some()
+                && !self.draw_demand.pass(0).is_empty()
+                && self.draw_demand.pass(0).pixel_area()
+                    < u64::from(pass.region[2]) * u64::from(pass.region[3])
+        }) {
+            self.frame.materialize_compact_glyphs();
+        }
+    }
+
     fn classify_parts(
         &mut self,
         frame: &SurfaceFrame<'_>,
@@ -10715,15 +10728,8 @@ impl GpuRenderer {
             );
             stats.surface_pixels += u64::from(surf.size.0) * u64::from(surf.size.1);
             stats.damaged_surface_pixels += surf.draw_demand.surface_pixels(&surf.frame, surf.size);
-            if surf.frame.compact_glyphs.is_active()
-                && surf.frame.passes.first().is_some_and(|pass| {
-                    pass.clear.is_some()
-                        && !surf.draw_demand.pass(0).is_empty()
-                        && surf.draw_demand.pass(0).pixel_area()
-                            < u64::from(pass.region[2]) * u64::from(pass.region[3])
-                })
-            {
-                surf.frame.materialize_compact_glyphs();
+            if surf.frame.compact_glyphs.is_active() {
+                surf.materialize_compact_for_partial_clear();
             }
             surf.repaint_clears
                 .prepare(&mut surf.frame, &surf.draw_demand);

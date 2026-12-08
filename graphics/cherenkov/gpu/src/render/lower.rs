@@ -7179,34 +7179,7 @@ impl<'a> Lowering<'a> {
                 }
             }
             if !streamed && self.frame.compact_glyphs.is_active() {
-                let (ops_len, range) = {
-                    let (ops, _, source) = content.retained.prepared_source();
-                    (
-                        ops.len(),
-                        self.try_stream_commands_compact(id, source, glyphs, false)?,
-                    )
-                };
-                if let Some(range) = range {
-                    if ops_len > 1 {
-                        if std::mem::take(&mut content.replaced_this_frame) {
-                            content.replace_streak = content.replace_streak.saturating_add(1);
-                        } else {
-                            content.replace_streak = 0;
-                        }
-                        if content.last_transform == Some(self.transform) {
-                            content.transform_streak = 0;
-                        } else {
-                            if content.last_transform.is_some() {
-                                content.transform_streak =
-                                    content.transform_streak.saturating_add(1);
-                            }
-                            content.last_transform = Some(self.transform);
-                        }
-                    }
-                    content.range = Some(range);
-                    self.layers_composed += 1;
-                    streamed = true;
-                }
+                streamed = self.try_lower_retained_compact(id, content, glyphs)?;
             }
             if !streamed {
                 let (ops, emissions, source) = content.retained.prepared_source();
@@ -10435,6 +10408,44 @@ impl<'a> Lowering<'a> {
     /// Dedicated compact 32-byte solid-glyph streaming loop for single-pass
     /// pure-glyph frames. Materializes and delegates to [`Self::stream_commands`]
     /// if any command requires full 176-byte `Instance` records.
+    #[inline(never)]
+    fn try_lower_retained_compact(
+        &mut self,
+        id: LayerId,
+        content: &mut ContentData,
+        glyphs: &GlyphContext<'_>,
+    ) -> Result<bool, RenderError> {
+        let (ops_len, range) = {
+            let (ops, _, source) = content.retained.prepared_source();
+            (
+                ops.len(),
+                self.try_stream_commands_compact(id, source, glyphs, false)?,
+            )
+        };
+        let Some(range) = range else {
+            return Ok(false);
+        };
+        if ops_len > 1 {
+            if std::mem::take(&mut content.replaced_this_frame) {
+                content.replace_streak = content.replace_streak.saturating_add(1);
+            } else {
+                content.replace_streak = 0;
+            }
+            if content.last_transform == Some(self.transform) {
+                content.transform_streak = 0;
+            } else {
+                if content.last_transform.is_some() {
+                    content.transform_streak = content.transform_streak.saturating_add(1);
+                }
+                content.last_transform = Some(self.transform);
+            }
+        }
+        content.range = Some(range);
+        self.layers_composed += 1;
+        Ok(true)
+    }
+
+    #[inline(never)]
     #[expect(
         clippy::too_many_lines,
         reason = "compact solid-glyph streaming loop with exact rollback to standard streaming"
