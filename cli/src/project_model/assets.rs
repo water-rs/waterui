@@ -953,6 +953,14 @@ pub async fn scan_apple_declarations(
         })?;
     let mut declarations = collect_apple_declarations(&metadata)?;
     declarations.merge_manifest_entitlements(project.manifest().apple().entitlements())?;
+    let links = project.manifest().links();
+    if !links.is_empty() {
+        let bundle_id = project
+            .bundle_identifier()
+            .apple_bundle_identifier()
+            .map_err(|error| eyre::eyre!("{error}"))?;
+        declarations.apply_links(links, bundle_id.as_str())?;
+    }
     Ok(declarations)
 }
 

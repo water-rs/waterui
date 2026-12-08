@@ -2572,6 +2572,7 @@ impl Project {
                 .map(|scaffold| web::WebConfig::new(scaffold.package_manager)),
             apple,
             network: crate::network::NetworkConfig::default(),
+            links: crate::links::LinksConfig::default(),
             signing: SigningConfig::default(),
             assets: None,
             app_values: crate::assets::AppValuesConfig::default(),
@@ -4331,6 +4332,10 @@ pub struct Manifest {
         skip_serializing_if = "crate::network::NetworkConfig::is_empty"
     )]
     network: crate::network::NetworkConfig,
+    /// Cross-platform custom URL schemes, Universal Links / App Links, and
+    /// Passkey / Web Credentials declarations (`[links]`).
+    #[serde(default, skip_serializing_if = "crate::links::LinksConfig::is_empty")]
+    links: crate::links::LinksConfig,
     /// Assets the project bundles beyond what dependency crates declare for
     /// themselves (`[assets]`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4417,6 +4422,19 @@ impl Manifest {
     /// Replace the transport-security and cleartext HTTP configuration.
     pub fn set_network(&mut self, network: crate::network::NetworkConfig) {
         self.network = network;
+    }
+
+    /// Deep link, Universal Link, App Link, and Passkey associated-domain
+    /// configuration (`[links]`).
+    #[must_use]
+    pub const fn links(&self) -> &crate::links::LinksConfig {
+        &self.links
+    }
+
+    /// Replace the deep link, Universal Link, App Link, and Passkey
+    /// associated-domain configuration.
+    pub fn set_links(&mut self, links: crate::links::LinksConfig) {
+        self.links = links;
     }
 
     /// App-only configuration.
@@ -4787,6 +4805,7 @@ impl Manifest {
             web: None,
             apple: AppleConfig::default(),
             network: crate::network::NetworkConfig::default(),
+            links: crate::links::LinksConfig::default(),
             assets: None,
             signing: SigningConfig::default(),
             app_values: crate::assets::AppValuesConfig::default(),
