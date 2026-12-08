@@ -6,18 +6,22 @@
 //! overrides — and resolve them through the functions here, so the two can
 //! never drift apart.
 
+use std::collections::BTreeMap;
+use std::fmt;
 use std::path::Path;
+use std::str::FromStr;
 use std::time::Duration;
 
 use clap::ValueEnum;
 use eyre::{Result, bail};
 use schemars::JsonSchema;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
+use crate::framework::{PreviewBackendCoordinates, default_preview_backends};
 use crate::platform::{TargetBackend, TargetPlatform};
 use crate::preview::protocol::function_path_to_symbol;
 use crate::preview::{HydrolysisPreviewTheme, PreviewSource};
-use crate::project::{Manifest, resolve_backend};
+use crate::project::Manifest;
 use crate::toolchain_checks;
 pub use waterui_preview_protocol::run::{
     DEFAULT_CONTENT_DEADLINE, DEFAULT_PREVIEW_SCALE, PreviewColorScheme,
@@ -47,6 +51,30 @@ pub enum CliPreviewPlatform {
 }
 
 impl CliPreviewPlatform {
+    /// The lowercase platform name matching `[package.metadata.waterui.preview-backends.*.platforms]`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ios => "ios",
+            Self::Macos => "macos",
+            Self::Android => "android",
+            Self::Linux => "linux",
+            Self::Windows => "windows",
+        }
+    }
+
+    /// The target platform this CLI platform maps to before backend-specific
+    /// refinement (e.g. Apple iOS preview builds for `IOSSimulator`).
+    const fn target(self) -> TargetPlatform {
+        match self {
+            Self::Ios => TargetPlatform::IOS,
+            Self::Macos => TargetPlatform::MacOS,
+            Self::Android => TargetPlatform::Android,
+            Self::Linux => TargetPlatform::Linux,
+            Self::Windows => TargetPlatform::Windows,
+        }
+    }
+
     /// The desktop OS this platform renders on, if it is one. iOS and
     /// Android previews carry their own triples and return `None`.
     const fn desktop_os(self) -> Option<&'static str> {
@@ -59,41 +87,125 @@ impl CliPreviewPlatform {
     }
 }
 
-/// Rendering backend for preview.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Deserialize, JsonSchema)]
-#[serde(rename_all = "lowercase")]
-#[non_exhaustive]
-pub enum CliPreviewBackend {
-    /// Apple native backend — `AppKit` on macOS, headless `UIKit` on
-    /// `aarch64-apple-ios-sim` for iOS.
-    Apple,
-    /// Hydrolysis direct renderer — the desktop binary for desktop
-    /// platforms, the preview host instrumentation for Android.
-    Hydrolysis,
+/// Rendering backend identifier for preview.
+///
+/// Open-ended: any backend declared under
+/// `[package.metadata.waterui.preview-backends]` (such as `apple`,
+/// `hydrolysis`, `gtk4`, `winui`, `tui`, or a custom backend) is accepted
+/// without changing the CLI.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "String", into = "String")]
+pub struct CliPreviewBackend(String);
+
+impl CliPreviewBackend {
+    /// Validates and constructs a preview backend name.
+    ///
+    /// # Errors
+    /// Returns an error if the name is empty or contains characters outside
+    /// ASCII alphanumerics, `-`, and `_`.
+    pub fn new(name: impl AsRef<str>) -> Result<Self> {
+        let normalized = name.as_ref().trim().to_ascii_lowercase();
+        if normalized.is_empty()
+            || !normalized
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+        {
+            bail!(
+                "Invalid preview backend name `{}`: expected lowercase ASCII letters, digits, `-`, or `_`",
+                name.as_ref()
+            );
+        }
+        Ok(Self(normalized))
+    }
+
+    /// The normalized lowercase backend name.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
-/// The preview execution path `resolve_preview_backend` resolved, carrying
-/// the target each path builds for.
-///
-/// A Hydrolysis render compiles a managed backend for a desktop
-/// [`TargetPlatform`] — or for `TargetPlatform::Android`, where the launcher
-/// cdylib registers `preview_runtime::run` on `JNI_OnLoad` inside the
-/// preview host's instrumentation; an Apple render builds the in-process
-/// preview binary for the [`TargetPlatform`] it carries. Carrying the
-/// target on the variant keeps call sites from re-deriving it from the CLI
-/// platform label.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum ResolvedPreviewBackend {
-    /// Hydrolysis render for the given target — a desktop binary, or the
-    /// Android preview host's instrumentation for `TargetPlatform::Android`.
-    Hydrolysis(TargetPlatform),
-    /// The in-process Apple preview binary, built for the given target and
-    /// run on this Mac: `TargetPlatform::MacOS` renders the `AppKit`
-    /// realization, `TargetPlatform::IOSSimulator` renders the `UIKit` one
-    /// headlessly against the installed iOS Simulator runtime without booting
-    /// `CoreSimulator` or opening any macOS window.
-    Apple(TargetPlatform),
+impl fmt::Display for CliPreviewBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl FromStr for CliPreviewBackend {
+    type Err = eyre::Report;
+
+    fn from_str(s: &str) -> Result<Self> {
+        Self::new(s)
+    }
+}
+
+impl TryFrom<String> for CliPreviewBackend {
+    type Error = eyre::Report;
+
+    fn try_from(value: String) -> Result<Self> {
+        Self::new(value)
+    }
+}
+
+impl From<CliPreviewBackend> for String {
+    fn from(value: CliPreviewBackend) -> Self {
+        value.0
+    }
+}
+
+/// The preview execution path `resolve_preview_backend` resolved from
+/// `Water.toml`, `--backend`, and `[package.metadata.waterui.preview-backends]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedPreviewBackend {
+    coordinates: PreviewBackendCoordinates,
+    platform: TargetPlatform,
+}
+
+impl ResolvedPreviewBackend {
+    /// Constructs a resolved preview backend from its metadata coordinates and target platform.
+    #[must_use]
+    pub const fn new(coordinates: PreviewBackendCoordinates, platform: TargetPlatform) -> Self {
+        Self {
+            coordinates,
+            platform,
+        }
+    }
+
+    /// The backend's metadata name (e.g. `"apple"`, `"hydrolysis"`, `"gtk4"`).
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.coordinates.name
+    }
+
+    /// The resolved target platform.
+    #[must_use]
+    pub const fn platform(&self) -> TargetPlatform {
+        self.platform
+    }
+
+    /// The backend's coordinates from `[package.metadata.waterui.preview-backends]`.
+    #[must_use]
+    pub const fn coordinates(&self) -> &PreviewBackendCoordinates {
+        &self.coordinates
+    }
+
+    /// Whether this resolved backend is the Apple backend.
+    #[must_use]
+    pub fn is_apple(&self) -> bool {
+        self.coordinates.name == "apple"
+    }
+
+    /// Whether this resolved backend is the Hydrolysis backend.
+    #[must_use]
+    pub fn is_hydrolysis(&self) -> bool {
+        self.coordinates.name == "hydrolysis"
+    }
+
+    /// Whether this resolved backend is the Hydrolysis Android instrumentation path.
+    #[must_use]
+    pub fn is_hydrolysis_android(&self) -> bool {
+        self.is_hydrolysis() && self.platform == TargetPlatform::Android
+    }
 }
 
 /// Theme package for Hydrolysis preview.
@@ -260,8 +372,8 @@ impl PreviewRequest {
 
     /// Resolved rendering backend and the target it builds for or serves.
     #[must_use]
-    pub const fn backend(&self) -> ResolvedPreviewBackend {
-        self.backend
+    pub const fn backend(&self) -> &ResolvedPreviewBackend {
+        &self.backend
     }
 
     /// Hydrolysis theme package — `Some` iff `backend` is
@@ -420,12 +532,17 @@ fn is_rust_ident(segment: &str) -> bool {
         && chars.all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
 }
 
-/// Resolve the rendering backend for a platform, applying the override when
-/// given.
-///
-/// The result carries the target the resolved path needs: the desktop
-/// [`TargetPlatform`] Hydrolysis builds for, or the Apple target the
-/// in-process Apple preview binary builds for.
+const fn target_backend_name(backend: TargetBackend) -> &'static str {
+    match backend {
+        TargetBackend::Apple => "apple",
+        TargetBackend::Gtk4 => "gtk4",
+        TargetBackend::Hydrolysis => "hydrolysis",
+        TargetBackend::WinUi => "winui",
+    }
+}
+
+/// Resolve the rendering backend for a platform using the built-in default
+/// preview backend coordinates.
 ///
 /// # Errors
 /// Returns an error for a conflicting project declaration or a backend
@@ -433,49 +550,78 @@ fn is_rust_ident(segment: &str) -> bool {
 pub fn resolve_preview_backend(
     project: &Manifest,
     platform: CliPreviewPlatform,
-    backend_override: Option<CliPreviewBackend>,
+    backend_override: Option<&CliPreviewBackend>,
 ) -> Result<ResolvedPreviewBackend> {
-    let target = match platform {
-        CliPreviewPlatform::Ios => TargetPlatform::IOS,
-        CliPreviewPlatform::Macos => TargetPlatform::MacOS,
-        CliPreviewPlatform::Android => TargetPlatform::Android,
-        CliPreviewPlatform::Linux => TargetPlatform::Linux,
-        CliPreviewPlatform::Windows => TargetPlatform::Windows,
-    };
-    let backend = resolve_backend(
+    resolve_preview_backend_with(
         project,
-        target,
-        backend_override.map(|backend| match backend {
-            CliPreviewBackend::Apple => TargetBackend::Apple,
-            CliPreviewBackend::Hydrolysis => TargetBackend::Hydrolysis,
-        }),
-    )?;
+        platform,
+        backend_override,
+        &default_preview_backends(),
+    )
+}
 
-    Ok(match (platform, backend) {
-        (CliPreviewPlatform::Ios, TargetBackend::Apple) => {
-            ResolvedPreviewBackend::Apple(TargetPlatform::IOSSimulator)
-        }
-        (CliPreviewPlatform::Macos, TargetBackend::Apple) => {
-            ResolvedPreviewBackend::Apple(TargetPlatform::MacOS)
-        }
-        (CliPreviewPlatform::Macos, TargetBackend::Hydrolysis) => {
-            ResolvedPreviewBackend::Hydrolysis(TargetPlatform::MacOS)
-        }
-        (CliPreviewPlatform::Linux, TargetBackend::Hydrolysis) => {
-            ResolvedPreviewBackend::Hydrolysis(TargetPlatform::Linux)
-        }
-        (CliPreviewPlatform::Windows, TargetBackend::Hydrolysis) => {
-            ResolvedPreviewBackend::Hydrolysis(TargetPlatform::Windows)
-        }
-        (CliPreviewPlatform::Android, TargetBackend::Hydrolysis) => {
-            ResolvedPreviewBackend::Hydrolysis(TargetPlatform::Android)
-        }
-        (platform, backend) => {
-            bail!(
-                "Preview backend {backend:?} does not support platform {platform:?}. Valid combinations: ios/apple, macos/apple, macos/hydrolysis, linux/hydrolysis, windows/hydrolysis, android/hydrolysis"
-            );
-        }
-    })
+/// Resolve the rendering backend for a platform against the framework's
+/// `[package.metadata.waterui.preview-backends]` table, applying the override
+/// when given.
+///
+/// # Errors
+/// Returns an error for a conflicting project declaration, an undeclared
+/// preview backend, or a backend that does not support `platform`.
+pub fn resolve_preview_backend_with(
+    project: &Manifest,
+    platform: CliPreviewPlatform,
+    backend_override: Option<&CliPreviewBackend>,
+    registry: &BTreeMap<String, PreviewBackendCoordinates>,
+) -> Result<ResolvedPreviewBackend> {
+    let target = platform.target();
+    let declared = project
+        .platforms()
+        .iter()
+        .find(|(name, _)| name.target() == target)
+        .map(|(_, config)| target_backend_name(*config.backend()));
+    let explicit = backend_override.map(CliPreviewBackend::as_str);
+    if let (Some(explicit), Some(declared)) = (explicit, declared)
+        && explicit != declared
+    {
+        bail!(
+            "Explicit backend `{explicit}` conflicts with Water.toml backend `{declared}` \
+             for platform `{}`",
+            platform.as_str()
+        );
+    }
+    let backend_name = explicit
+        .or(declared)
+        .unwrap_or_else(|| target_backend_name(target.default_backend()));
+
+    let Some(coordinates) = registry.get(backend_name) else {
+        let valid: Vec<&str> = registry.keys().map(String::as_str).collect();
+        bail!(
+            "Preview backend `{backend_name}` is not declared in `[package.metadata.waterui.preview-backends]`. Available preview backends: {}",
+            valid.join(", ")
+        );
+    };
+
+    let platform_name = platform.as_str();
+    if !coordinates
+        .platforms
+        .iter()
+        .any(|supported| supported == platform_name)
+    {
+        bail!(
+            "Preview backend `{backend_name}` does not support platform `{platform_name}`. Supported platforms for `{backend_name}`: {}",
+            coordinates.platforms.join(", ")
+        );
+    }
+
+    let resolved_target = if platform == CliPreviewPlatform::Ios && backend_name == "apple" {
+        TargetPlatform::IOSSimulator
+    } else {
+        target
+    };
+    Ok(ResolvedPreviewBackend::new(
+        coordinates.clone(),
+        resolved_target,
+    ))
 }
 
 /// Resolve the preview platform, defaulting to this host's native preview
@@ -510,25 +656,53 @@ fn native_preview_platform_for_os(os: &str) -> Option<CliPreviewPlatform> {
     }
 }
 
-/// `water preview test` renders through Hydrolysis only — resolve the
-/// desktop target it builds for.
+/// Resolve the preview backend for `water preview test`, requiring a backend
+/// whose metadata declares a `session-entry` and rejecting Android
+/// instrumentation targets.
 ///
 /// # Errors
-/// Returns an error when `platform` does not support the Hydrolysis backend.
-pub fn resolve_hydrolysis_test_platform(
+/// Returns an error when the resolved backend does not support semantic
+/// preview tests on `platform`.
+pub fn resolve_preview_test_backend_with(
     project: &Manifest,
     platform: CliPreviewPlatform,
-) -> Result<TargetPlatform> {
-    match resolve_preview_backend(project, platform, Some(CliPreviewBackend::Hydrolysis))? {
-        ResolvedPreviewBackend::Hydrolysis(TargetPlatform::Android) => Err(eyre::eyre!(
-            "`water preview test` runs on desktop Hydrolysis only; \
-             --platform android renders through the preview host instrumentation"
-        )),
-        ResolvedPreviewBackend::Hydrolysis(target) => Ok(target),
-        ResolvedPreviewBackend::Apple(_) => {
-            unreachable!("a forced Hydrolysis backend resolves to Hydrolysis")
-        }
+    backend_override: Option<&CliPreviewBackend>,
+    registry: &BTreeMap<String, PreviewBackendCoordinates>,
+) -> Result<ResolvedPreviewBackend> {
+    let resolved = resolve_preview_backend_with(project, platform, backend_override, registry)?;
+    if resolved.platform() == TargetPlatform::Android {
+        bail!(
+            "`water preview test` does not run on `--platform android`; \
+             Android renders through the preview host instrumentation"
+        );
     }
+    if resolved.coordinates().session_entry.is_none() {
+        bail!(
+            "Preview backend `{}` does not declare `session-entry` in \
+             `[package.metadata.waterui.preview-backends]` and cannot run `water preview test`",
+            resolved.name()
+        );
+    }
+    Ok(resolved)
+}
+
+/// Resolve the preview backend for `water preview test` against the built-in
+/// default backend coordinates.
+///
+/// # Errors
+/// Returns an error when the resolved backend does not support semantic
+/// preview tests on `platform`.
+pub fn resolve_preview_test_backend(
+    project: &Manifest,
+    platform: CliPreviewPlatform,
+    backend_override: Option<&CliPreviewBackend>,
+) -> Result<ResolvedPreviewBackend> {
+    resolve_preview_test_backend_with(
+        project,
+        platform,
+        backend_override,
+        &default_preview_backends(),
+    )
 }
 
 /// Resolve the Hydrolysis theme: defaulted for the Hydrolysis backend,
@@ -541,17 +715,17 @@ pub fn resolve_hydrolysis_test_platform(
 /// # Errors
 /// Returns an error if the theme is set for a non-Hydrolysis backend.
 pub fn resolve_hydrolysis_preview_theme(
-    backend: ResolvedPreviewBackend,
+    backend: &ResolvedPreviewBackend,
     theme: Option<CliHydrolysisPreviewTheme>,
 ) -> Result<Option<HydrolysisPreviewTheme>> {
-    match (backend, theme) {
-        (ResolvedPreviewBackend::Hydrolysis(_), theme) => Ok(Some(
+    if backend.is_hydrolysis() {
+        Ok(Some(
             theme.unwrap_or(CliHydrolysisPreviewTheme::Material3).into(),
-        )),
-        (_, Some(_)) => {
-            bail!("`--theme` is only supported with `--backend hydrolysis`.");
-        }
-        (_, None) => Ok(None),
+        ))
+    } else if theme.is_some() {
+        bail!("`--theme` is only supported with `--backend hydrolysis`.");
+    } else {
+        Ok(None)
     }
 }
 
@@ -566,19 +740,13 @@ pub fn resolve_hydrolysis_preview_theme(
 pub async fn check_toolchain_for_backend(
     host: &crate::toolchain::Host,
     project_root: &Path,
-    backend: ResolvedPreviewBackend,
+    backend: &ResolvedPreviewBackend,
 ) -> Result<Option<crate::android::KotlinToolchain>> {
-    match backend {
-        // Cargo validates the Apple SDK and target while building. Diagnose
-        // missing tools if that build fails, rather than launch SDK probes
-        // before every successful no-op preview.
-        ResolvedPreviewBackend::Apple(_) => {}
-        ResolvedPreviewBackend::Hydrolysis(TargetPlatform::Android) => {
-            return toolchain_checks::check_android_run(host).await.map(Some);
-        }
-        ResolvedPreviewBackend::Hydrolysis(_) => {
-            toolchain_checks::check_hydrolysis(host, project_root).await?;
-        }
+    if backend.is_hydrolysis_android() {
+        return toolchain_checks::check_android_run(host).await.map(Some);
+    }
+    if backend.is_hydrolysis() {
+        toolchain_checks::check_hydrolysis(host, project_root).await?;
     }
     Ok(None)
 }
@@ -594,21 +762,64 @@ mod tests {
             crate::project::PlatformName::Macos,
             crate::project::PlatformConfig::new(TargetBackend::Hydrolysis),
         )]));
-        assert_eq!(
-            resolve_preview_backend(&project, CliPreviewPlatform::Macos, None).unwrap(),
-            ResolvedPreviewBackend::Hydrolysis(TargetPlatform::MacOS)
-        );
-        let error = resolve_preview_backend(
-            &project,
-            CliPreviewPlatform::Macos,
-            Some(CliPreviewBackend::Apple),
-        )
-        .unwrap_err();
+        let resolved = resolve_preview_backend(&project, CliPreviewPlatform::Macos, None).unwrap();
+        assert!(resolved.is_hydrolysis());
+        assert_eq!(resolved.platform(), TargetPlatform::MacOS);
+        let apple = CliPreviewBackend::new("apple").unwrap();
+        let error =
+            resolve_preview_backend(&project, CliPreviewPlatform::Macos, Some(&apple)).unwrap_err();
         assert!(error.to_string().contains("conflicts"));
+        let hydrolysis = CliPreviewBackend::new("hydrolysis").unwrap();
         assert!(
-            resolve_hydrolysis_test_platform(
+            resolve_preview_test_backend(
                 &project_manifest_with_apple(),
-                CliPreviewPlatform::Macos
+                CliPreviewPlatform::Macos,
+                Some(&hydrolysis),
+            )
+            .is_err()
+        );
+        // Apple supports `water preview test` through its `session-entry`.
+        let apple_test = resolve_preview_test_backend(
+            &project_manifest_with_apple(),
+            CliPreviewPlatform::Macos,
+            None,
+        )
+        .unwrap();
+        assert!(apple_test.is_apple());
+        assert_eq!(apple_test.platform(), TargetPlatform::MacOS);
+    }
+
+    #[test]
+    fn metadata_declared_custom_preview_backend_resolves_without_enum_variant() {
+        let mut registry = default_preview_backends();
+        registry.insert(
+            "tui".to_string(),
+            PreviewBackendCoordinates {
+                name: "tui".to_string(),
+                crate_name: "waterui-tui".to_string(),
+                feature: "preview".to_string(),
+                entry: "waterui_tui::preview::run".to_string(),
+                session_entry: Some("waterui_tui::preview::run_session".to_string()),
+                preamble: None,
+                platforms: vec!["linux".to_string(), "macos".to_string()],
+            },
+        );
+        let plain =
+            Manifest::parse("[package]\nname = 'Demo'\nbundle_identifier = 'dev.example.demo'\n")
+                .unwrap();
+        let tui = CliPreviewBackend::new("tui").unwrap();
+        let resolved =
+            resolve_preview_backend_with(&plain, CliPreviewPlatform::Linux, Some(&tui), &registry)
+                .unwrap();
+        assert_eq!(resolved.name(), "tui");
+        assert_eq!(resolved.platform(), TargetPlatform::Linux);
+        assert_eq!(resolved.coordinates().crate_name, "waterui-tui");
+        assert!(
+            resolve_preview_backend_with(
+                &plain,
+                CliPreviewPlatform::Windows,
+                Some(&tui),
+                &registry
             )
             .is_err()
         );
@@ -663,49 +874,44 @@ mod tests {
             (CliPreviewPlatform::Linux, TargetPlatform::Linux),
             (CliPreviewPlatform::Windows, TargetPlatform::Windows),
         ] {
-            assert_eq!(
-                resolve_preview_backend(&project_manifest(), platform, None).unwrap(),
-                ResolvedPreviewBackend::Hydrolysis(target)
-            );
+            let resolved = resolve_preview_backend(&project_manifest(), platform, None).unwrap();
+            assert!(resolved.is_hydrolysis());
+            assert_eq!(resolved.platform(), target);
         }
     }
 
     #[test]
     fn apple_platforms_resolve_to_the_in_process_preview_binary() {
-        assert_eq!(
-            resolve_preview_backend(&project_manifest(), CliPreviewPlatform::Macos, None).unwrap(),
-            ResolvedPreviewBackend::Apple(TargetPlatform::MacOS)
-        );
+        let macos =
+            resolve_preview_backend(&project_manifest(), CliPreviewPlatform::Macos, None).unwrap();
+        assert!(macos.is_apple());
+        assert_eq!(macos.platform(), TargetPlatform::MacOS);
+        let apple = CliPreviewBackend::new("apple").unwrap();
+        let hydrolysis = CliPreviewBackend::new("hydrolysis").unwrap();
         // `--platform ios` renders the UIKit realization headlessly on
         // `aarch64-apple-ios-sim` — the default backend, an explicit `apple`,
         // and an `[platforms.ios]` declaration all resolve there.
-        let ios_sim = ResolvedPreviewBackend::Apple(TargetPlatform::IOSSimulator);
-        assert_eq!(
-            resolve_preview_backend(&project_manifest(), CliPreviewPlatform::Ios, None).unwrap(),
-            ios_sim
-        );
-        assert_eq!(
-            resolve_preview_backend(
-                &project_manifest(),
-                CliPreviewPlatform::Ios,
-                Some(CliPreviewBackend::Apple)
-            )
-            .unwrap(),
-            ios_sim
-        );
+        let ios_default =
+            resolve_preview_backend(&project_manifest(), CliPreviewPlatform::Ios, None).unwrap();
+        assert!(ios_default.is_apple());
+        assert_eq!(ios_default.platform(), TargetPlatform::IOSSimulator);
+        let ios_explicit =
+            resolve_preview_backend(&project_manifest(), CliPreviewPlatform::Ios, Some(&apple))
+                .unwrap();
+        assert_eq!(ios_explicit, ios_default);
         let declared = Manifest::parse(
             "[package]\nname = 'Demo'\nbundle_identifier = 'dev.example.demo'\n[platforms.ios]\nbackend = 'apple'",
         )
         .unwrap();
         assert_eq!(
             resolve_preview_backend(&declared, CliPreviewPlatform::Ios, None).unwrap(),
-            ios_sim
+            ios_default
         );
         assert!(
             resolve_preview_backend(
                 &project_manifest(),
                 CliPreviewPlatform::Ios,
-                Some(CliPreviewBackend::Hydrolysis)
+                Some(&hydrolysis),
             )
             .is_err()
         );
@@ -713,19 +919,19 @@ mod tests {
 
     #[test]
     fn android_resolves_to_the_hydrolysis_preview_host() {
-        assert_eq!(
+        let hydrolysis = CliPreviewBackend::new("hydrolysis").unwrap();
+        let resolved =
             resolve_preview_backend(&project_manifest(), CliPreviewPlatform::Android, None)
-                .unwrap(),
-            ResolvedPreviewBackend::Hydrolysis(TargetPlatform::Android)
-        );
+                .unwrap();
+        assert!(resolved.is_hydrolysis_android());
         assert_eq!(
             resolve_preview_backend(
                 &project_manifest(),
                 CliPreviewPlatform::Android,
-                Some(CliPreviewBackend::Hydrolysis)
+                Some(&hydrolysis),
             )
             .unwrap(),
-            ResolvedPreviewBackend::Hydrolysis(TargetPlatform::Android)
+            resolved
         );
     }
 
@@ -760,17 +966,18 @@ mod tests {
     }
 
     #[test]
-    fn hydrolysis_test_platform_rejects_device_platforms() {
-        assert_eq!(
-            resolve_hydrolysis_test_platform(&project_manifest(), CliPreviewPlatform::Windows)
-                .unwrap(),
-            TargetPlatform::Windows
-        );
+    fn preview_test_backend_rejects_android_and_allows_apple_and_hydrolysis() {
+        let windows =
+            resolve_preview_test_backend(&project_manifest(), CliPreviewPlatform::Windows, None)
+                .unwrap();
+        assert!(windows.is_hydrolysis());
+        assert_eq!(windows.platform(), TargetPlatform::Windows);
+        let ios = resolve_preview_test_backend(&project_manifest(), CliPreviewPlatform::Ios, None)
+            .unwrap();
+        assert!(ios.is_apple());
+        assert_eq!(ios.platform(), TargetPlatform::IOSSimulator);
         assert!(
-            resolve_hydrolysis_test_platform(&project_manifest(), CliPreviewPlatform::Ios).is_err()
-        );
-        assert!(
-            resolve_hydrolysis_test_platform(&project_manifest(), CliPreviewPlatform::Android)
+            resolve_preview_test_backend(&project_manifest(), CliPreviewPlatform::Android, None)
                 .is_err()
         );
     }
@@ -844,14 +1051,15 @@ mod tests {
         smol::block_on(async {
             // The gate `water preview` runs, then the build-context
             // resolution the launcher's cargo build performs.
-            let kotlin = check_toolchain_for_backend(
-                &host,
-                machine.root(),
-                ResolvedPreviewBackend::Hydrolysis(TargetPlatform::Android),
-            )
-            .await
-            .expect("the fake host satisfies the Android preview toolchain")
-            .expect("the Android preview check resolves a Kotlin toolchain");
+            let backends = default_preview_backends();
+            let android_backend = ResolvedPreviewBackend::new(
+                backends["hydrolysis"].clone(),
+                TargetPlatform::Android,
+            );
+            let kotlin = check_toolchain_for_backend(&host, machine.root(), &android_backend)
+                .await
+                .expect("the fake host satisfies the Android preview toolchain")
+                .expect("the Android preview check resolves a Kotlin toolchain");
             let abi = AndroidAbi::Arm64V8a;
             resolve_android_build_context(&host, abi, &abi.triple(), API_LEVEL, &kotlin)
                 .await
@@ -871,33 +1079,29 @@ mod tests {
 
     #[test]
     fn hydrolysis_preview_theme_defaults_to_material3() {
+        let backends = default_preview_backends();
+        let hyd_macos =
+            ResolvedPreviewBackend::new(backends["hydrolysis"].clone(), TargetPlatform::MacOS);
+        let hyd_android =
+            ResolvedPreviewBackend::new(backends["hydrolysis"].clone(), TargetPlatform::Android);
+        let apple_ios =
+            ResolvedPreviewBackend::new(backends["apple"].clone(), TargetPlatform::IOSSimulator);
         assert_eq!(
-            resolve_hydrolysis_preview_theme(
-                ResolvedPreviewBackend::Hydrolysis(TargetPlatform::MacOS),
-                None
-            )
-            .unwrap(),
+            resolve_hydrolysis_preview_theme(&hyd_macos, None).unwrap(),
             Some(HydrolysisPreviewTheme::Material3)
         );
         assert_eq!(
-            resolve_hydrolysis_preview_theme(
-                ResolvedPreviewBackend::Hydrolysis(TargetPlatform::Android),
-                None
-            )
-            .unwrap(),
+            resolve_hydrolysis_preview_theme(&hyd_android, None).unwrap(),
             Some(HydrolysisPreviewTheme::Material3)
         );
         assert_eq!(
-            resolve_hydrolysis_preview_theme(
-                ResolvedPreviewBackend::Hydrolysis(TargetPlatform::Android),
-                Some(CliHydrolysisPreviewTheme::Glass)
-            )
-            .unwrap(),
+            resolve_hydrolysis_preview_theme(&hyd_android, Some(CliHydrolysisPreviewTheme::Glass))
+                .unwrap(),
             Some(HydrolysisPreviewTheme::Glass)
         );
         assert!(
             resolve_hydrolysis_preview_theme(
-                ResolvedPreviewBackend::Apple(TargetPlatform::IOSSimulator),
+                &apple_ios,
                 Some(CliHydrolysisPreviewTheme::Material3)
             )
             .is_err()

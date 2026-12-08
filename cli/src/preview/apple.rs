@@ -23,20 +23,23 @@ use eyre::{Context as _, Result};
 use crate::apple::platform::apple_rust_build;
 use crate::artifact_symbols::ArtifactSymbols;
 use crate::build::{BuildOptions, BuildProgress};
+use crate::framework::PreviewBackendCoordinates;
 use crate::platform::{TargetBackend, TargetPlatform};
 use crate::preview::hydrolysis::scenario_frame_path;
 use crate::preview::ios_sim::{IosSimPreviewLaunch, run_ios_sim_preview};
 use crate::preview::run::{self, absolute_output_path, expect_nonempty_output, write_run_config};
 use crate::preview::{
-    PreviewScenario, PreviewSource, PreviewTargetTemplate, effective_preview_frame,
-    encode_raw_frame_stream_to_mp4,
+    PreviewScenario, PreviewSource, PreviewTargetTemplate, PreviewVideoOptions,
+    effective_preview_frame, encode_raw_frame_stream_to_mp4,
 };
 use crate::project::Project;
 use crate::project_model::assets;
 use crate::toolchain::Host;
+use waterui_meta::PreviewMeta;
 
 use waterui_preview_protocol::run::{
-    PreviewColorScheme, PreviewRunConfig, PreviewRunMode, VideoCaptureConfig,
+    DEFAULT_CONTENT_DEADLINE, DEFAULT_PREVIEW_SCALE, PreviewColorScheme, PreviewRunConfig,
+    PreviewRunMode, VideoCaptureConfig,
 };
 
 /// Request for Apple in-process preview rendering.
@@ -78,11 +81,20 @@ pub struct ApplePreviewRequest<'a> {
 ///
 /// Written through `write_file_if_changed`: a run that repeats a target
 /// leaves the binary's own unit alone in the shared target directory.
-async fn write_apple_preview_target(project: &Project, source: &PreviewSource<'_>) -> Result<()> {
+async fn write_apple_preview_target(
+    project: &Project,
+    source: &PreviewSource<'_>,
+    automation_body: Option<&str>,
+) -> Result<()> {
     let crate_name_ident = project.crate_name().rust_ident();
-    let rendered = PreviewTargetTemplate::apple(*source, crate_name_ident.as_str())
-        .render()
-        .map_err(eyre::Report::new)?;
+    let rendered = PreviewTargetTemplate::standalone(
+        "Apple",
+        *source,
+        crate_name_ident.as_str(),
+        automation_body,
+    )
+    .render()
+    .map_err(eyre::Report::new)?;
     crate::project_model::templates::write_file_if_changed(
         &project
             .apple_preview_crate_path()
@@ -315,7 +327,22 @@ impl ApplePreviewBinary {
 pub async fn build_preview_with_apple(
     request: ApplePreviewRequest<'_>,
 ) -> Result<ApplePreviewBinary> {
+    build_preview_with_apple_mode(request, None)
+        .await
+        .map(|(binary, _)| binary)
+}
+
+async fn build_preview_with_apple_mode(
+    request: ApplePreviewRequest<'_>,
+    automation_body: Option<&str>,
+) -> Result<(ApplePreviewBinary, ArtifactSymbols)> {
     let project = Project::open_for_preview_build(request.host, request.project_path).await?;
+    let framework = project.resolved_framework().await?;
+    let backends = framework.preview_backends()?;
+    let coordinates: &PreviewBackendCoordinates = backends
+        .get("apple")
+        .ok_or_else(|| eyre::eyre!("framework declares no `apple` preview backend coordinates"))?;
+    let semantic_test = automation_body.is_some();
     // The Apple companion is scaffolded too: its manifest owns the shared
     // runtime's feature forwards and the font declarations the resources
     // scan reads, and its build already lives in the shared target
@@ -324,9 +351,9 @@ pub async fn build_preview_with_apple(
     // avoids serializing their manifest and patch resolution.
     futures_util::try_join!(
         Box::pin(project.scaffold_apple_companion()),
-        Box::pin(project.scaffold_apple_preview_companion()),
+        Box::pin(project.scaffold_apple_preview_companion(coordinates, semantic_test)),
     )?;
-    write_apple_preview_target(&project, &request.source).await?;
+    write_apple_preview_target(&project, &request.source, automation_body).await?;
 
     let triple = request.platform.triple();
     // The preview binary compiles under the configuration `water run`
@@ -369,7 +396,7 @@ pub async fn build_preview_with_apple(
     );
     let staging_started = Instant::now();
 
-    let (executable, effective_frame) =
+    let (executable, (effective_frame, symbols)) =
         futures_util::try_join!(staging::prepare_runtime(&project, &built, &triple), async {
             let symbols = built.app_symbols().await?;
             let frame = effective_preview_frame(
@@ -380,19 +407,118 @@ pub async fn build_preview_with_apple(
                 request.height,
             )?;
             stage_apple_preview_resources(&project, request.platform, &symbols).await?;
-            eyre::Ok(frame)
+            eyre::Ok((frame, symbols))
         },)?;
     tracing::info!(
         phase = "staging",
         elapsed_ms = staging_started.elapsed().as_millis(),
         "Apple preview phase"
     );
-    Ok(ApplePreviewBinary {
-        project,
-        platform: request.platform,
-        executable,
-        effective_frame,
-    })
+    Ok((
+        ApplePreviewBinary {
+            project,
+            platform: request.platform,
+            executable,
+            effective_frame,
+        },
+        symbols,
+    ))
+}
+
+/// Enumerate the `#[preview]` `.wmeta` records the project crate carries by
+/// probe-building the Apple preview binary.
+///
+/// # Errors
+/// Returns an error when the preview build fails or its artifact cannot be parsed.
+pub async fn discover_apple_previews(
+    host: &Host,
+    project_path: &Path,
+    platform: TargetPlatform,
+    stow_path: Option<PathBuf>,
+    progress: Option<BuildProgress>,
+) -> Result<Vec<PreviewMeta>> {
+    let request = ApplePreviewRequest {
+        host,
+        project_path,
+        platform,
+        source: PreviewSource::Expression("text(\"\")"),
+        width: 0.0,
+        height: 0.0,
+        explicit_frame: false,
+        content_deadline: DEFAULT_CONTENT_DEADLINE,
+        color_scheme: None,
+        scale: DEFAULT_PREVIEW_SCALE,
+        hdr: false,
+        stow_path,
+        progress,
+    };
+    let (_binary, symbols) = build_preview_with_apple_mode(request, None).await?;
+    symbols.preview_records()
+}
+
+/// Run a semantic preview test session via the Apple in-process preview binary.
+///
+/// # Errors
+/// Returns an error if the Apple preview binary cannot be built, staged, or executed.
+pub async fn test_preview_with_apple(
+    request: ApplePreviewRequest<'_>,
+    automation_body: &str,
+    video: Option<&PreviewVideoOptions>,
+) -> Result<String> {
+    let (content_deadline, color_scheme, scale, hdr) = (
+        request.content_deadline,
+        request.color_scheme,
+        request.scale,
+        request.hdr,
+    );
+    let (binary, _symbols) = build_preview_with_apple_mode(request, Some(automation_body)).await?;
+    let (width, height) = binary.effective_frame;
+    let host = binary.project.host();
+    let crate_dir = binary.project.apple_preview_crate_path();
+    let video_target = video
+        .map(|video| -> Result<_> {
+            let raw_dir =
+                tempfile::tempdir().wrap_err("Failed to create temp dir for preview test video")?;
+            let raw_path = raw_dir.path().join("frames.wuirf");
+            let output = absolute_output_path(host, video.output_path());
+            Ok((raw_dir, raw_path, output, video.fps()))
+        })
+        .transpose()?;
+    let run_config = PreviewRunConfig::new(
+        width,
+        height,
+        PreviewRunMode::Semantic {
+            video: video_target
+                .as_ref()
+                .map(|(_, raw_path, _, fps)| VideoCaptureConfig::new(raw_path.clone(), *fps)),
+        },
+        content_deadline,
+    )
+    .with_optional_color_scheme(color_scheme)
+    .with_scale(scale)
+    .with_hdr(hdr);
+    let run_config_path = write_run_config(&crate_dir, &run_config).await?;
+    let fps = video_target.as_ref().map(|(_, _, _, fps)| *fps);
+    let output = binary
+        .execute_preview_binary(
+            host,
+            &crate_dir,
+            &run_config_path,
+            width,
+            height,
+            scale,
+            fps,
+        )
+        .await?;
+    if let Some((_raw_dir, raw_path, video_output, _)) = video_target {
+        let video_output_for_encode = video_output.clone();
+        let _ = smol::unblock(move || {
+            encode_raw_frame_stream_to_mp4(&raw_path, &video_output_for_encode)
+        })
+        .await?;
+        expect_nonempty_output(&video_output, "preview test video").await?;
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
 /// Render a preview with the Apple backend in-process: build the binary,

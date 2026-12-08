@@ -3132,8 +3132,8 @@ mod tests {
                 })
             })
             .expect("preview_test_runtime.rs exists");
-        assert!(preview_test_runtime.contains("config.hdr()"));
-        assert!(!preview_test_runtime.contains("!config.hdr()"));
+        assert!(preview_test_runtime.contains("hydrolysis::preview::run_session("));
+        assert!(preview_test_runtime.contains("waterui_testing::preview::drive_semantic("));
     }
 
     #[test]
@@ -7516,6 +7516,7 @@ pub mod hydrolysis {
                 vec![
                     "dep:waterui-testing".to_string(),
                     "dep:waterui-preview-protocol".to_string(),
+                    "hydrolysis/preview".to_string(),
                 ],
             ),
             (
@@ -7946,7 +7947,7 @@ pub mod hydrolysis {
                         ctx,
                         NativeBackendDependencySpec::new(
                             "waterui-testing",
-                            &[],
+                            &["session"],
                             NativeBackendDependencySource::WorkspaceSubdir("testing"),
                         ),
                     )?
@@ -10017,30 +10018,36 @@ pub mod apple_companion {
 /// deliberate feature addition on the `waterui-apple` edge; the companion
 /// build never enables it, so the two manifests describe deliberately
 /// different `waterui-apple` units while everything they share stays
-/// identical.
+/// Unified `main.rs` template for standalone generated preview binaries
+/// (`apple`, `gtk4`, `winui`, `tui`, and any metadata-declared backend).
+#[derive(askama::Template)]
+#[template(path = "src/templates/preview_main.rs.tpl", escape = "none")]
+struct PreviewMainTemplate<'a> {
+    backend_label: &'a str,
+    crate_name_ident: &'a str,
+    preamble: Option<&'a str>,
+    entry: &'a str,
+    semantic_session_entry: Option<&'a str>,
+}
+
+/// Scaffolding for the Apple in-process preview binary.
 pub mod apple_preview {
     use askama::Template;
     use cargo_toml::{Dependency, Manifest, Package};
 
+    use crate::framework::PreviewBackendCoordinates;
+
     use super::{
-        NativeBackendDependencySource, NativeBackendDependencySpec, Path, TemplateContext,
-        cargo_semver, fs, generated_dependency_from_spec, generated_profiles, io,
+        NativeBackendDependencySource, NativeBackendDependencySpec, Path, PreviewMainTemplate,
+        TemplateContext, cargo_semver, fs, generated_dependency_from_spec, generated_profiles, io,
         write_file_if_changed,
     };
 
-    /// `main` for the generated preview binary, typed like every generated
-    /// entry point.
-    #[derive(Template)]
-    #[template(path = "src/templates/apple_preview_main.rs.tpl", escape = "none")]
-    struct ApplePreviewMainTemplate<'a> {
-        crate_name_ident: &'a str,
-    }
-
     /// Write the preview package's manifest and entry source to `base_dir`.
     ///
-    /// `main` is rendered from the askama template and the generated files
-    /// go through `write_file_if_changed`, so a re-scaffold that produced
-    /// nothing new dirties no unit.
+    /// `main` is rendered from the shared `preview_main.rs.tpl` template using
+    /// `coordinates`, and generated files go through `write_file_if_changed`,
+    /// so a re-scaffold that produced nothing new dirties no unit.
     ///
     /// # Errors
     ///
@@ -10050,11 +10057,39 @@ pub mod apple_preview {
         base_dir: &Path,
         ctx: &TemplateContext,
         package_name: &str,
+        coordinates: &PreviewBackendCoordinates,
+        semantic_test: bool,
     ) -> io::Result<()> {
-        generate_cargo_toml(facts, base_dir, ctx, package_name).await?;
+        generate_cargo_toml(
+            facts,
+            base_dir,
+            ctx,
+            package_name,
+            coordinates,
+            semantic_test,
+        )
+        .await?;
         let crate_name_ident = ctx.crate_name.rust_ident();
-        let rendered = ApplePreviewMainTemplate {
+        let semantic_session_entry = if semantic_test {
+            let entry = coordinates.session_entry.as_deref().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "preview backend `{}` declares no `session-entry` for semantic preview tests",
+                        coordinates.name
+                    ),
+                )
+            })?;
+            Some(entry)
+        } else {
+            None
+        };
+        let rendered = PreviewMainTemplate {
+            backend_label: coordinates.name.as_str(),
             crate_name_ident: crate_name_ident.as_str(),
+            preamble: coordinates.preamble.as_deref(),
+            entry: coordinates.entry.as_str(),
+            semantic_session_entry,
         }
         .render()
         .map_err(io::Error::other)?;
@@ -10067,6 +10102,8 @@ pub mod apple_preview {
         base_dir: &Path,
         ctx: &TemplateContext,
         package_name: &str,
+        coordinates: &PreviewBackendCoordinates,
+        semantic_test: bool,
     ) -> io::Result<()> {
         let mut manifest = Manifest::<()>::default();
         let mut package = Package::new(package_name.to_string(), cargo_semver("0.1.0"));
@@ -10091,7 +10128,25 @@ pub mod apple_preview {
             Dependency::Detailed(Box::new(preview_protocol)),
         );
 
-        super::configure_apple_target_tables(facts, &mut manifest, ctx, base_dir, &["preview"])
+        if semantic_test {
+            let testing = generated_dependency_from_spec(
+                ctx,
+                NativeBackendDependencySpec::new(
+                    "waterui-testing",
+                    &["session"],
+                    NativeBackendDependencySource::WorkspaceSubdir("testing"),
+                ),
+            )?
+            .with_default_features(false)
+            .into_cargo();
+            manifest.dependencies.insert(
+                "waterui-testing".to_string(),
+                Dependency::Detailed(Box::new(testing)),
+            );
+        }
+
+        let feature = coordinates.feature.as_str();
+        super::configure_apple_target_tables(facts, &mut manifest, ctx, base_dir, &[feature])
             .await?;
 
         let toml_string = toml::to_string_pretty(&manifest)
@@ -10105,26 +10160,229 @@ pub mod apple_preview {
     mod tests {
         use askama::Template as _;
 
-        use super::ApplePreviewMainTemplate;
+        use crate::framework::default_preview_backends;
+
+        use super::PreviewMainTemplate;
 
         #[test]
-        fn apple_preview_main_template_extracts_env_via_into_parts() {
-            let rendered = ApplePreviewMainTemplate {
+        fn preview_main_template_extracts_env_via_into_parts_for_apple_and_generic_backends() {
+            let apple = &default_preview_backends()["apple"];
+            let rendered = PreviewMainTemplate {
+                backend_label: apple.name.as_str(),
                 crate_name_ident: "demo_app",
+                preamble: apple.preamble.as_deref(),
+                entry: apple.entry.as_str(),
+                semantic_session_entry: None,
             }
             .render()
             .expect("render Apple preview main template");
             assert!(
-                rendered.contains(
-                    "demo_app::app(waterui::configure_environment!(env)).into_parts().into_env()"
-                ),
+                rendered.contains("waterui_apple::preview_info_plist!();"),
                 "{rendered}"
             );
             assert!(
-                !rendered.contains("demo_app::app(waterui::configure_environment!(env)).env"),
+                rendered.contains("waterui_apple::preview::run("),
                 "{rendered}"
             );
+            assert!(
+                rendered.contains("demo_app::app(waterui::configure_environment!(env))"),
+                "{rendered}"
+            );
+            assert!(rendered.contains(".into_parts()"), "{rendered}");
+            assert!(!rendered.contains("demo_app::app(waterui::configure_environment!(env)).env"));
+
+            let semantic = PreviewMainTemplate {
+                backend_label: "tui",
+                crate_name_ident: "demo_app",
+                preamble: None,
+                entry: "waterui_tui::preview::run",
+                semantic_session_entry: Some("waterui_tui::preview::run_session"),
+            }
+            .render()
+            .expect("render generic semantic preview main template");
+            assert!(
+                semantic.contains("waterui_tui::preview::run_session("),
+                "{semantic}"
+            );
+            assert!(
+                semantic.contains("waterui_testing::preview::drive_semantic("),
+                "{semantic}"
+            );
         }
+    }
+}
+
+/// Scaffolding for any standalone preview binary driven purely from its
+/// `[package.metadata.waterui.preview-backends]` coordinates.
+pub mod generic_preview {
+    use askama::Template;
+    use cargo_toml::{Dependency, DependencyDetail, Manifest, Package};
+
+    use crate::framework::PreviewBackendCoordinates;
+
+    use super::{
+        NativeBackendDependencySource, NativeBackendDependencySpec, Path, PreviewMainTemplate,
+        TemplateContext, cargo_semver, fs, generated_dependency_from_spec, generated_profiles, io,
+        write_file_if_changed,
+    };
+
+    /// Write a standalone preview binary crate for `coordinates` to `base_dir`.
+    ///
+    /// # Errors
+    /// Returns an error if the backend dependency cannot be resolved or file
+    /// operations fail.
+    pub async fn scaffold(
+        base_dir: &Path,
+        ctx: &TemplateContext,
+        package_name: &str,
+        coordinates: &PreviewBackendCoordinates,
+        semantic_test: bool,
+    ) -> io::Result<()> {
+        generate_cargo_toml(base_dir, ctx, package_name, coordinates, semantic_test).await?;
+        let crate_name_ident = ctx.crate_name.rust_ident();
+        let semantic_session_entry = if semantic_test {
+            let entry = coordinates.session_entry.as_deref().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "preview backend `{}` declares no `session-entry` for semantic preview tests",
+                        coordinates.name
+                    ),
+                )
+            })?;
+            Some(entry)
+        } else {
+            None
+        };
+        let rendered = PreviewMainTemplate {
+            backend_label: coordinates.name.as_str(),
+            crate_name_ident: crate_name_ident.as_str(),
+            preamble: coordinates.preamble.as_deref(),
+            entry: coordinates.entry.as_str(),
+            semantic_session_entry,
+        }
+        .render()
+        .map_err(io::Error::other)?;
+        fs::create_dir_all(base_dir.join("src")).await?;
+        write_file_if_changed(&base_dir.join("src/main.rs"), rendered.as_bytes()).await
+    }
+
+    async fn generate_cargo_toml(
+        base_dir: &Path,
+        ctx: &TemplateContext,
+        package_name: &str,
+        coordinates: &PreviewBackendCoordinates,
+        semantic_test: bool,
+    ) -> io::Result<()> {
+        let mut manifest = Manifest::<()>::default();
+        let mut package = Package::new(package_name.to_string(), cargo_semver("0.1.0"));
+        package.edition = cargo_toml::Inheritable::Set(cargo_toml::Edition::E2024);
+        manifest.package = Some(package);
+        manifest.profile = generated_profiles(ctx.project_packages.as_ref())?;
+
+        manifest.dependencies.insert(
+            ctx.crate_name.to_string(),
+            Dependency::Detailed(Box::new(DependencyDetail {
+                path: Some(ctx.project_root_relative_path()),
+                ..Default::default()
+            })),
+        );
+
+        let waterui = generated_dependency_from_spec(
+            ctx,
+            NativeBackendDependencySpec::new(
+                "waterui",
+                &[],
+                NativeBackendDependencySource::WateruiRoot,
+            ),
+        )?
+        .with_default_features(false)
+        .into_cargo();
+        manifest.dependencies.insert(
+            "waterui".to_string(),
+            Dependency::Detailed(Box::new(waterui)),
+        );
+
+        let preview_protocol = generated_dependency_from_spec(
+            ctx,
+            NativeBackendDependencySpec::new(
+                "waterui-preview-protocol",
+                &[],
+                NativeBackendDependencySource::WorkspaceSubdir(
+                    "components/devtools/preview/protocol",
+                ),
+            ),
+        )?
+        .with_default_features(false)
+        .into_cargo();
+        manifest.dependencies.insert(
+            "waterui-preview-protocol".to_string(),
+            Dependency::Detailed(Box::new(preview_protocol)),
+        );
+
+        if semantic_test {
+            let testing = generated_dependency_from_spec(
+                ctx,
+                NativeBackendDependencySpec::new(
+                    "waterui-testing",
+                    &["session"],
+                    NativeBackendDependencySource::WorkspaceSubdir("testing"),
+                ),
+            )?
+            .with_default_features(false)
+            .into_cargo();
+            manifest.dependencies.insert(
+                "waterui-testing".to_string(),
+                Dependency::Detailed(Box::new(testing)),
+            );
+        }
+
+        let backend_dep = resolve_backend_crate_dependency(ctx, coordinates)?;
+        manifest.dependencies.insert(
+            coordinates.crate_name.clone(),
+            Dependency::Detailed(Box::new(backend_dep)),
+        );
+
+        manifest.workspace = Some(cargo_toml::Workspace::default());
+        manifest.patch = super::with_project_patches(
+            super::framework_crate_patches(ctx)?,
+            ctx.project_root_path.as_deref(),
+        )?;
+
+        let toml_string = toml::to_string_pretty(&manifest)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        fs::create_dir_all(base_dir).await?;
+        write_file_if_changed(&base_dir.join("Cargo.toml"), toml_string.as_bytes()).await?;
+        Ok(())
+    }
+
+    fn resolve_backend_crate_dependency(
+        ctx: &TemplateContext,
+        coordinates: &PreviewBackendCoordinates,
+    ) -> io::Result<DependencyDetail> {
+        let pkg = coordinates.crate_name.as_str();
+        let feature = coordinates.feature.as_str();
+        if let Some(member) = ctx
+            .local_sources
+            .workspace_members()
+            .iter()
+            .find(|member| member.name == pkg)
+        {
+            return Ok(DependencyDetail {
+                path: Some(super::normalize_path_for_config(&member.dir)),
+                features: vec![feature.to_string()],
+                ..Default::default()
+            });
+        }
+        Ok(generated_dependency_from_spec(
+            ctx,
+            NativeBackendDependencySpec::new(
+                pkg,
+                &[feature],
+                NativeBackendDependencySource::WorkspaceDependency,
+            ),
+        )?
+        .into_cargo())
     }
 }
 

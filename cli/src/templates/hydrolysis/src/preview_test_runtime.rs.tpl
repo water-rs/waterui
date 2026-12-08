@@ -3,7 +3,7 @@
 use std::io::Write as _;
 
 use crate::preview_test;
-use waterui_preview_protocol::run::{PreviewColorScheme, PreviewRunConfig, PreviewRunMode};
+use waterui_preview_protocol::run::{PreviewColorScheme, PreviewRunConfig};
 
 pub(crate) fn run() {
     // `app(env)` runs inside `app_environment` below; the subscriber must be
@@ -17,36 +17,29 @@ pub(crate) fn run() {
         PreviewColorScheme::Light => waterui::theme::ColorScheme::Light,
         PreviewColorScheme::Dark => waterui::theme::ColorScheme::Dark,
     });
-    match config.mode() {
-        PreviewRunMode::Semantic { video } => {
-            let mut env = preview_test::app_environment(color_scheme);
-            if let Some(scheme) = color_scheme {
-                waterui::theme::install_color_scheme(&mut env, waterui::Computed::constant(scheme));
-            }
-            env.insert(hydrolysis::DeclaredFonts::default());
-            preview_test::run_preview_test(
-                env,
-                dimension_to_u32(config.width()),
-                dimension_to_u32(config.height()),
-                f64::from(config.scale()),
-                color_scheme,
-                video.as_ref(),
-                config.hdr(),
-            );
-            write_status("semantic ok");
-        }
-        PreviewRunMode::Image { .. } | PreviewRunMode::Scenario { .. } => panic!(
-            "hydrolysis preview test: render runs require the preview binary (waterui-preview-mode)"
-        ),
+    let mut env = preview_test::app_environment(color_scheme);
+    if let Some(scheme) = color_scheme {
+        waterui::theme::install_color_scheme(&mut env, waterui::Computed::constant(scheme));
     }
-}
-
-fn dimension_to_u32(value: f32) -> u32 {
-    assert!(
-        value.is_finite() && value > 0.0,
-        "hydrolysis preview test dimension must be finite and positive"
-    );
-    value.round() as u32
+    env.insert(hydrolysis::DeclaredFonts::default());
+    hydrolysis::preview::run_session(
+        env,
+        preview_test::preview_style(color_scheme),
+        preview_test::load_preview_view,
+        &config,
+        |session, config| {
+            waterui_testing::preview::drive_semantic(
+                session,
+                config,
+                preview_test::run_semantic_automation,
+            )
+        },
+    )
+    .unwrap_or_else(|error| match std::error::Error::source(&error) {
+        Some(source) => panic!("hydrolysis preview test: {error}: {source}"),
+        None => panic!("hydrolysis preview test: {error}"),
+    });
+    write_status("semantic ok");
 }
 
 fn write_status(message: &str) {

@@ -137,7 +137,7 @@ pub async fn render_preview_with_hydrolysis_android(
     // waits until the first finishes; the lease is held for the whole run.
     let _project_lease = water_dir::android_preview_project_lock(host, project.root()).await?;
 
-    write_preview_bindings(&project, request.source, request.theme, None, false).await?;
+    write_preview_bindings(&project, request.source, request.theme, None).await?;
 
     // Everything local — the host APK and the launcher payload — builds
     // before the device is claimed, so a second preview waiting on this

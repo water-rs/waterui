@@ -649,6 +649,13 @@ impl Project {
         generated_crate_name(&self.crate_name, "apple-preview", &self.root)
     }
 
+    /// Get the generated preview binary crate name for a metadata-declared backend.
+    #[must_use]
+    pub fn generic_preview_crate_name(&self, backend: &str) -> CrateName {
+        let suffix = format!("{backend}-preview");
+        generated_crate_name(&self.crate_name, &suffix, &self.root)
+    }
+
     /// Get configured or default GTK backend crate name.
     #[must_use]
     pub fn gtk_backend_crate_name(&self) -> CrateName {
@@ -771,6 +778,12 @@ impl Project {
     #[must_use]
     pub fn apple_preview_crate_path(&self) -> PathBuf {
         self.managed_backends_root.join("apple-preview")
+    }
+
+    /// Get the full path to a metadata-declared preview backend's generated package.
+    #[must_use]
+    pub fn generic_preview_crate_path(&self, backend: &str) -> PathBuf {
+        self.managed_backends_root.join("preview").join(backend)
     }
 
     /// The canonical local backend sources the `waterui_path` checkout
@@ -2273,6 +2286,8 @@ impl Project {
     /// Returns an error when the generated crate cannot be written.
     pub(crate) async fn scaffold_apple_preview_companion(
         &self,
+        coordinates: &crate::framework::PreviewBackendCoordinates,
+        semantic_test: bool,
     ) -> Result<(), crate::backend::FailToInitBackend> {
         let (ctx, framework) = self
             .apple_managed_crate_context(
@@ -2295,6 +2310,67 @@ impl Project {
             &crate_path,
             &ctx,
             &self.apple_preview_crate_name(),
+            coordinates,
+            semantic_test,
+        )
+        .await
+        .map_err(crate::backend::FailToInitBackend::Io)?;
+
+        Ok(())
+    }
+
+    /// Scaffold the standalone preview binary crate for a metadata-declared
+    /// preview backend.
+    ///
+    /// # Errors
+    /// Returns an error when the framework cannot be resolved or the generated
+    /// crate cannot be written.
+    pub(crate) async fn scaffold_generic_preview_companion(
+        &self,
+        coordinates: &crate::framework::PreviewBackendCoordinates,
+        semantic_test: bool,
+    ) -> Result<(), crate::backend::FailToInitBackend> {
+        let crate_path = self.generic_preview_crate_path(&coordinates.name);
+        let framework = self
+            .resolved_framework()
+            .await
+            .map_err(|error| crate::backend::FailToInitBackend::Io(std::io::Error::other(error)))?;
+        let app_name = self
+            .manifest()
+            .package()
+            .name()
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect::<String>();
+        let ctx = templates::TemplateContext::for_project_manifest(
+            self.host(),
+            self.manifest(),
+            self.crate_name().clone(),
+            app_name,
+            framework,
+            self.local_sources(),
+        )
+        .with_backend_project_path(crate_path.clone())
+        .with_project_root_path(self.root().to_path_buf())
+        .with_project_packages(
+            self.project_packages(framework, &[target_lexicon::Triple::host()])
+                .await
+                .map_err(|error| {
+                    crate::backend::FailToInitBackend::Io(std::io::Error::other(error))
+                })?,
+        );
+
+        smol::fs::create_dir_all(&crate_path)
+            .await
+            .map_err(crate::backend::FailToInitBackend::Io)?;
+        self.seed_managed_crate_lock(&crate_path, framework).await?;
+
+        templates::generic_preview::scaffold(
+            &crate_path,
+            &ctx,
+            &self.generic_preview_crate_name(&coordinates.name),
+            coordinates,
+            semantic_test,
         )
         .await
         .map_err(crate::backend::FailToInitBackend::Io)?;
