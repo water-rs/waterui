@@ -20,7 +20,7 @@ mod input;
 #[cfg(target_os = "ios")]
 #[path = "uikit_input.rs"]
 mod input;
-pub(crate) mod run_loop;
+mod run_loop;
 mod semantics;
 
 use alloc::collections::{BTreeMap, VecDeque};
@@ -224,10 +224,11 @@ impl<H: SessionHost> AppleOffscreenSession<H> {
         &self,
         deadline: Duration,
     ) -> Result<(), waterui_capture::content_ledger::ContentError> {
-        run_loop::block_on(crate::content::await_content(
+        run_loop::block_on(crate::content::await_content_with(
             &self.ledger,
             self.host.root(),
             deadline,
+            || self.host.on_content_drain(),
         ))
     }
 
@@ -241,6 +242,31 @@ impl<H: SessionHost> AppleOffscreenSession<H> {
         &mut self,
         at: Instant,
         capture: bool,
+    ) -> Result<PumpOutcome<Duration>, H::Failure> {
+        self.pump_inner(at, capture, true)
+    }
+
+    /// Pumps the session for an image-only preview capture without walking the
+    /// platform accessibility tree, since single-image previews never inspect
+    /// `tree_update` or `ui_focus`.
+    ///
+    /// # Errors
+    /// The host's failure when `capture` asks for a frame it could not read
+    /// back.
+    #[cfg(preview_entry)]
+    pub(crate) fn pump_visual(
+        &mut self,
+        at: Instant,
+        capture: bool,
+    ) -> Result<PumpOutcome<Duration>, H::Failure> {
+        self.pump_inner(at, capture, false)
+    }
+
+    fn pump_inner(
+        &mut self,
+        at: Instant,
+        capture: bool,
+        collect_semantics: bool,
     ) -> Result<PumpOutcome<Duration>, H::Failure> {
         let started = Instant::now();
         let (epoch, media_base) = *self
@@ -272,17 +298,22 @@ impl<H: SessionHost> AppleOffscreenSession<H> {
             (true, false) => (Some(self.host.capture_sdr()?), None),
             (true, true) => (None, Some(self.host.capture_hdr()?)),
         };
-        let snapshot = accessibility::snapshot(window, view);
-        self.elements = snapshot.elements;
+        let (tree_update, ui_focus) = if collect_semantics {
+            let snapshot = accessibility::snapshot(window, view);
+            self.elements = snapshot.elements;
+            (Some(snapshot.update), snapshot.focus)
+        } else {
+            (None, None)
+        };
         Ok(PumpOutcome {
             rebuilt: had_input,
             profile: started.elapsed(),
-            tree_update: Some(snapshot.update),
+            tree_update,
             content_types: BTreeMap::new(),
             frame,
             hdr_frame,
             device_lost: false,
-            ui_focus: snapshot.focus,
+            ui_focus,
         })
     }
 }

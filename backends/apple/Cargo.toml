@@ -98,6 +98,7 @@ camera = ["gpu_surface", "waterui-backend-core/camera"]
 preview = [
     "dep:cc",
     "dep:half",
+    "dep:pollster",
     "dep:waterui-preview-protocol",
     "cocoa-ui/render-server-capture",
     "objc2-core-graphics/CGEvent",
@@ -206,6 +207,7 @@ async-channel = { workspace = true }
 # production code never sees it (native-test only).
 blocking = { workspace = true, optional = true }
 futures = { workspace = true, optional = true }
+pollster = { workspace = true, optional = true }
 native-executor = { workspace = true }
 kurbo = { workspace = true }
 # Reads a variable font's `fvar` and `avar` so a glyph run's normalized

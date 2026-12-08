@@ -329,7 +329,9 @@ pub(super) fn write_image<H: PreviewHost>(
     output: &Path,
     render_started: Instant,
 ) -> Result<(), PreviewError> {
-    let outcome = session.pump(Instant::now(), hdr).map_err(Into::into)?;
+    let outcome = session
+        .pump_visual(Instant::now(), hdr)
+        .map_err(Into::into)?;
     tracing::info!(
         phase = "render",
         elapsed_ms = render_started.elapsed().as_millis(),

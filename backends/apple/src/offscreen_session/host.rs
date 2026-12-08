@@ -36,6 +36,11 @@ pub trait SessionHost {
     /// # Errors
     /// [`Self::Failure`] when the frame cannot be read back.
     fn capture_hdr(&self) -> Result<HdrFrame, Self::Failure>;
+
+    /// Hook run after each layout/display drain pass while awaiting owed
+    /// content.
+    #[cfg(preview_entry)]
+    fn on_content_drain(&self) {}
 }
 
 /// Why an [`OffscreenHost`] capture failed: the capture drive's failure
@@ -77,9 +82,7 @@ impl OffscreenHost {
     /// drive composites.
     #[cfg(all(feature = "gpu_surface", render_server_capture))]
     fn has_capturable(&self) -> bool {
-        let mut has_capturable = false;
-        cocoa_ui::capture::collect_capturables(self.leaf.view(), &mut |_| has_capturable = true);
-        has_capturable
+        self.drive.has_capturable()
     }
 
     /// The current frame in Display P3, what `water preview` encodes.
@@ -177,5 +180,11 @@ impl SessionHost for OffscreenHost {
     )))]
     fn capture_hdr(&self) -> Result<HdrFrame, CaptureFailure> {
         unreachable!("`mount` refuses an HDR session without an HDR capture")
+    }
+
+    #[cfg(preview_entry)]
+    fn on_content_drain(&self) {
+        #[cfg(feature = "gpu_surface")]
+        self.drive.ensure_pumping();
     }
 }

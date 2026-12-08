@@ -21,7 +21,6 @@ use waterui_backend_core::Environment;
 #[cfg(feature = "inspector")]
 use waterui_backend_core::inspector::{InspectorRuntime, install as install_inspector};
 use waterui_backend_core::offscreen::HdrFrame;
-use waterui_backend_core::task::sleep;
 use waterui_capture::ContentLedger;
 use waterui_capture::view_renderer::RenderResult;
 use waterui_core::layout::Size;
@@ -34,9 +33,9 @@ use crate::dispatch::install as install_dispatch;
 use crate::embedding::mount_content;
 use crate::fonts::FontRegistrations;
 #[cfg(feature = "gpu_surface")]
-use crate::gpu_runtime::prepare as prepare_gpu;
+use crate::gpu_runtime::install_lazy as install_lazy_gpu;
 use crate::locale::install as install_locale;
-use crate::offscreen_session::{self, AppleOffscreenSession, SessionHost, run_loop};
+use crate::offscreen_session::{self, AppleOffscreenSession, SessionHost};
 use crate::preview::{
     ComposeFn, PreviewError, PreviewHost, RunTask, ScenarioRun, ViewFn, render_scenario,
     write_image,
@@ -206,9 +205,8 @@ extern "C" fn on_scene_ready(window_ptr: *mut c_void, user_data: *mut c_void) {
     keepers.keep(install_reduce_motion(&mut env, mtm));
     crate::accessibility_announcer::install(&mut env);
     keepers.keep(fonts);
-
-    let env_box = Box::new(env);
-    let env_ptr = Box::into_raw(env_box);
+    #[cfg(feature = "gpu_surface")]
+    install_lazy_gpu(&mut env, mtm);
 
     let compose = payload.compose;
     let view = payload.view;
@@ -218,48 +216,35 @@ extern "C" fn on_scene_ready(window_ptr: *mut c_void, user_data: *mut c_void) {
     let task = payload.task;
     let load_started = payload.load_started;
 
-    let launch = move || {
-        // SAFETY: `env_ptr` stays allocated until `launch` reclaims it here,
-        // once.
-        let base_env = unsafe { Box::from_raw(env_ptr) };
-        let env = compose(*base_env);
-        tracing::info!(
-            phase = "load",
-            elapsed_ms = load_started.elapsed().as_millis(),
-            "Apple iOS Simulator preview phase"
+    let env = compose(env);
+    tracing::info!(
+        phase = "load",
+        elapsed_ms = load_started.elapsed().as_millis(),
+        "Apple iOS Simulator preview phase"
+    );
+    perform_on_run_loop(move || {
+        let result = execute(
+            &env,
+            mtm,
+            window,
+            &installed_theme,
+            view,
+            SceneRun {
+                color_scheme,
+                content_deadline,
+                hdr,
+                task,
+            },
         );
-        perform_on_run_loop(move || {
-            let result = execute(
-                &env,
-                mtm,
-                window,
-                &installed_theme,
-                view,
-                SceneRun {
-                    color_scheme,
-                    content_deadline,
-                    hdr,
-                    task,
-                },
-            );
-            drop(keepers);
-            match result {
-                Ok(()) => process::exit(0),
-                Err(error) => {
-                    tracing::error!("preview run failed: {error}");
-                    process::exit(1);
-                }
+        drop(keepers);
+        match result {
+            Ok(()) => process::exit(0),
+            Err(error) => {
+                tracing::error!("preview run failed: {error}");
+                process::exit(1);
             }
-        });
-    };
-
-    #[cfg(feature = "gpu_surface")]
-    // SAFETY: `env_ptr` remains valid until `launch` reclaims it.
-    unsafe {
-        prepare_gpu(env_ptr, launch);
-    }
-    #[cfg(not(feature = "gpu_surface"))]
-    launch();
+        }
+    });
 }
 
 /// Runs `work` from the main run loop's own block queue rather than from a
@@ -413,14 +398,11 @@ impl SimSceneHost {
     fn present(&self) -> Result<(), PreviewError> {
         // The scene's `CALayerHost` contexts attach once; every capture
         // after the first finds them attached.
-        run_loop::block_on(wait_for_hosted_layers(self.content_deadline))?;
+        wait_for_hosted_layers(self.content_deadline)?;
         let seq_before = frame_count();
         // SAFETY: called on the main thread after CAWindowServer initialized.
         unsafe { waterui_ios_sim_request_present() };
-        run_loop::block_on(wait_for_frames(
-            seq_before.saturating_add(1),
-            self.content_deadline,
-        ))
+        wait_for_frames(seq_before.saturating_add(1), self.content_deadline)
     }
 }
 
@@ -499,33 +481,43 @@ fn has_hosted_layers() -> bool {
     unsafe { waterui_ios_sim_has_hosted_layers() }
 }
 
-async fn wait_for_hosted_layers(deadline: Duration) -> Result<(), PreviewError> {
+fn wait_for_hosted_layers(deadline: Duration) -> Result<(), PreviewError> {
     let start = Instant::now();
     let max_wait = deadline.max(Duration::from_secs(5));
+    // SAFETY: `kCFRunLoopDefaultMode` is a CoreFoundation constant.
+    let mode = unsafe { kCFRunLoopDefaultMode };
     while !has_hosted_layers() {
-        if start.elapsed() >= max_wait {
+        let Some(remaining) = max_wait
+            .checked_sub(start.elapsed())
+            .filter(|remaining| !remaining.is_zero())
+        else {
             return Err(PreviewError::SimulatorFramebuffer(format!(
                 "scene layers did not attach to CAWindowServer after {}ms",
                 start.elapsed().as_millis()
             )));
-        }
-        sleep(Duration::from_millis(8)).await;
+        };
+        CFRunLoop::run_in_mode(mode, remaining.as_secs_f64(), true);
     }
     Ok(())
 }
 
-async fn wait_for_frames(target_seq: u64, deadline: Duration) -> Result<(), PreviewError> {
+fn wait_for_frames(target_seq: u64, deadline: Duration) -> Result<(), PreviewError> {
     let start = Instant::now();
     let max_wait = deadline.max(Duration::from_secs(5));
+    // SAFETY: `kCFRunLoopDefaultMode` is a CoreFoundation constant.
+    let mode = unsafe { kCFRunLoopDefaultMode };
     while frame_count() < target_seq {
-        if start.elapsed() >= max_wait {
+        let Some(remaining) = max_wait
+            .checked_sub(start.elapsed())
+            .filter(|remaining| !remaining.is_zero())
+        else {
             return Err(PreviewError::SimulatorFramebuffer(format!(
                 "SimFramebuffer produced {} frame(s) after {}ms (expected >= {target_seq})",
                 frame_count(),
                 start.elapsed().as_millis()
             )));
-        }
-        sleep(Duration::from_millis(8)).await;
+        };
+        CFRunLoop::run_in_mode(mode, remaining.as_secs_f64(), true);
     }
     Ok(())
 }
