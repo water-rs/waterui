@@ -22,12 +22,12 @@ runs:
     - uses: ./.github/actions/cargo-semver-checks
     # Built from the fork at a pinned commit and cached by that commit, so
     # the compile is paid once per rev. Bump `rev` after rebasing the fork's
-    # `waterui/commit-too-old-before-packaging` branch onto a newer upstream tag.
+    # `waterui/v0.3.161-fixes` branch onto a newer upstream commit or tag.
     - uses: taiki-e/cache-cargo-install-action@v3
       with:
         tool: release-plz
         git: https://github.com/water-rs/release-plz
-        rev: a3866aac4bce3aeca968b06ff133cbc62057fc1e
+        rev: adf81af3801adeb5c435952cfe145338ea07b591
         locked: true
     - uses: release-plz/git-config@v0.1.2
     # `-o json` puts the report on stdout and leaves the progress log on
