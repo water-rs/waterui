@@ -342,6 +342,7 @@ fn samples_content_shader(tree: &SurfaceTree, id: ContentShaderId) -> bool {
 pub(super) struct ProducerWakeTable {
     wakes: FxHashMap<ProducerId, Arc<SurfaceWakes>>,
     bindings: FxHashMap<(SurfaceId, LayerId), ProducerId>,
+    scratch: Vec<(LayerId, Option<ProducerId>)>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -808,7 +809,7 @@ fn replaced<B: Backend>(
 fn commit<B: Backend>(
     renderer: &mut B::Renderer,
     surfaces: &mut FxHashMap<SurfaceId, SurfaceState>,
-    producer_wakes: Option<&mut ProducerWakeTable>,
+    mut producer_wakes: Option<&mut ProducerWakeTable>,
     surface: SurfaceId,
     changes: &mut ChangeSet<B>,
 ) {
@@ -835,12 +836,20 @@ fn commit<B: Backend>(
         state.commits = Commits::Other;
     }
     state.content_animating = *animating;
-    let mut wake_updates: Vec<(LayerId, Option<ProducerId>)> = Vec::new();
+    let mut track_unbinds = producer_wakes
+        .as_ref()
+        .is_some_and(|table| !table.bindings.is_empty());
+    let mut scratch = producer_wakes.as_mut().map_or_default(|table| {
+        table.scratch.clear();
+        std::mem::take(&mut table.scratch)
+    });
     for op in ops.drain(..) {
         let invalidates = match state.tree.apply_op(op) {
             Realize::Remove(layer) => {
                 renderer.remove_layer(surface, layer);
-                wake_updates.push((layer, None));
+                if track_unbinds {
+                    scratch.push((layer, None));
+                }
                 true
             }
             Realize::Content(layer, content) => {
@@ -849,7 +858,9 @@ fn commit<B: Backend>(
                     _ => None,
                 };
                 let previous = renderer.set_content(surface, layer, content);
-                wake_updates.push((layer, None));
+                if track_unbinds {
+                    scratch.push((layer, None));
+                }
                 let invalidates = replacement
                     .as_ref()
                     .zip(previous.as_ref())
@@ -864,7 +875,12 @@ fn commit<B: Backend>(
             Realize::Install(layer, install) => {
                 let (opaque, producer) = install.into_inner()(&mut *renderer, surface, layer);
                 state.tree.note_installed(layer, opaque.unwrap_or(false));
-                wake_updates.push((layer, producer));
+                if producer.is_some() {
+                    track_unbinds = true;
+                    scratch.push((layer, producer));
+                } else if track_unbinds {
+                    scratch.push((layer, None));
+                }
                 true
             }
             Realize::Applied => true,
@@ -874,12 +890,14 @@ fn commit<B: Backend>(
         }
     }
     if let Some(table) = producer_wakes {
-        for (layer, producer) in wake_updates {
+        for &(layer, producer) in &scratch {
             match producer {
                 Some(producer) => table.bind(surfaces, surface, layer, producer),
                 None => table.unbind(surfaces, surface, layer),
             }
         }
+        scratch.clear();
+        table.scratch = scratch;
     }
 }
 
