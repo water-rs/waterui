@@ -4097,6 +4097,9 @@ where
 #[cfg(all(target_arch = "wasm32", feature = "web"))]
 pub mod web_impl;
 
+#[cfg(any(all(target_arch = "wasm32", feature = "web"), test))]
+pub mod web_pointer;
+
 #[cfg(all(target_arch = "wasm32", feature = "web"))]
 pub mod web_appearance;
 

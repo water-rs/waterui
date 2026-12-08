@@ -2094,7 +2094,7 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         self.hit_test.active_pointer_drag_owner = Weak::new();
         self.hit_test.active_pointer_drag_dirty = None;
         self.hit_test.active_pointer_drag_signature = None;
-        self.clear_scrollbar_drag();
+        visual_changed |= self.clear_scrollbar_drag();
         self.hit_test.active_pointer_target = None;
         self.hit_test.pending_pointer_press = None;
         #[cfg(feature = "menu")]
@@ -2764,7 +2764,7 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         self.hit_test.active_pointer_drag_owner = Weak::new();
         self.hit_test.active_pointer_drag_dirty = None;
         self.hit_test.active_pointer_drag_signature = None;
-        self.clear_scrollbar_drag();
+        changed |= self.clear_scrollbar_drag();
         self.hit_test.active_pointer_target = None;
         #[cfg(feature = "menu")]
         {
@@ -4150,7 +4150,7 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         self.hit_test.active_pointer_drag_owner = Weak::new();
         self.hit_test.active_pointer_drag_dirty = None;
         self.hit_test.active_pointer_drag_signature = None;
-        self.clear_scrollbar_drag();
+        let _ = self.clear_scrollbar_drag();
         self.text_editing.active_text_selection_drag = None;
         self.hit_test.active_press_bounds = None;
         self.hit_test.active_press_origin = None;
@@ -4276,7 +4276,7 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         self.hit_test.active_pointer_drag_owner = Weak::new();
         self.hit_test.active_pointer_drag_dirty = None;
         self.hit_test.active_pointer_drag_signature = None;
-        self.clear_scrollbar_drag();
+        refresh_requested |= self.clear_scrollbar_drag();
         self.cancel_tracked_press();
         self.hit_test.active_pointer_target = None;
         self.hit_test.active_embedded_target = None;
@@ -5129,6 +5129,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
     /// the registry rather than asking the reader.
     pub(crate) fn begin_scrollbar_drag(&mut self, key: usize, grab: f64) {
         let owner = self.scroll_target_owner(key);
+        Self::mark_owner(&owner, Dirty::PAINT);
         self.hit_test.active_scrollbar_drag = Some(ScrollbarDrag { key, grab, owner });
     }
 
@@ -5728,10 +5729,14 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
     }
 
     /// Ends any in-flight scrollbar-thumb drag; the thumb draws widened while
-    /// dragged, so ending one schedules a re-encode to restore it.
-    fn clear_scrollbar_drag(&mut self) {
+    /// dragged, so ending one schedules a re-encode to restore it and returns
+    /// whether a drag was active.
+    fn clear_scrollbar_drag(&mut self) -> bool {
         if let Some(drag) = self.hit_test.active_scrollbar_drag.take() {
             Self::mark_owner(&drag.owner, Dirty::PAINT);
+            true
+        } else {
+            false
         }
     }
 
