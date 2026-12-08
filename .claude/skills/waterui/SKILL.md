@@ -31,7 +31,7 @@ beyond pointers.
 | Translations, plurals, locale switching, formatting, RTL | [references/i18n.md](references/i18n.md) |
 | `#[waterui::test]`, `#[waterui::bench]`, `#[preview]`, snapshots | [references/testing.md](references/testing.md) |
 | `water mcp` tool surface, animation stepping, agent drive loop | [references/mcp.md](references/mcp.md) |
-| `water` CLI, `Water.toml`, Cargo features, assets, permissions, platforms, embedded | [references/project.md](references/project.md) |
+| `water` CLI, packaged services, `Water.toml`, Cargo features, assets, permissions, platforms, embedded | [references/project.md](references/project.md) |
 | Compile errors, silent bugs, and their fixes | [references/troubleshooting.md](references/troubleshooting.md) |
 
 When an API is still unclear, the compiled examples in `examples/*/src/lib.rs` of the
