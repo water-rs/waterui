@@ -4322,7 +4322,7 @@ pub struct Manifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     web: Option<web::WebConfig>,
     /// Apple platform declarations (`[apple]`): the deployment targets the
-    /// project runs on.
+    /// project runs on and any app-level entitlements it claims.
     #[serde(default, skip_serializing_if = "AppleConfig::is_empty")]
     apple: AppleConfig,
     /// Cross-platform transport-security and cleartext HTTP declarations (`[network]`).
@@ -4477,12 +4477,16 @@ impl Manifest {
 
 /// Signing configuration (`[signing]`).
 ///
-/// Each platform reads its own subsection; a project that needs no custom
-/// signing leaves the table out. Entries carry no secrets — passwords are read
-/// from the environment at package time.
+/// Shared Apple team selection lives under `[signing.apple]`; platform signing
+/// reads `[signing.macos]` and `[signing.android]` (`debug` / `release`).
+/// A project that relies on host defaults leaves the table out; entries carry
+/// no secrets — passwords and credentials live in the keychain or environment.
 #[derive(Debug, Default, Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct SigningConfig {
+    /// Shared Apple development & provisioning team (`[signing.apple]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    apple: Option<AppleSigningConfig>,
     /// macOS Developer ID distribution signing (`[signing.macos]`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     macos: Option<MacosSigningConfig>,
@@ -4504,10 +4508,21 @@ impl SigningConfig {
     /// A `SigningConfig` carrying each of its fields.
     #[must_use]
     pub const fn new(
+        apple: Option<AppleSigningConfig>,
         macos: Option<MacosSigningConfig>,
         android: Option<AndroidSigningConfig>,
     ) -> Self {
-        Self { macos, android }
+        Self {
+            apple,
+            macos,
+            android,
+        }
+    }
+
+    /// Shared Apple development & provisioning signing (`[signing.apple]`).
+    #[must_use]
+    pub const fn apple(&self) -> Option<&AppleSigningConfig> {
+        self.apple.as_ref()
     }
 
     /// macOS Developer ID distribution signing (`[signing.macos]`).
@@ -4527,36 +4542,131 @@ impl SigningConfig {
     /// Whether no platform carries signing configuration.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.macos.is_none() && option_android_signing_is_empty(&self.android)
+        self.apple.is_none()
+            && self.macos.is_none()
+            && option_android_signing_is_empty(&self.android)
+    }
+
+    /// The Apple Developer team configured under `[signing.apple]`, when set.
+    #[must_use]
+    pub fn apple_team_id(&self) -> Option<&str> {
+        self.apple.as_ref().map(AppleSigningConfig::team_id)
+    }
+
+    /// The Apple Developer team for macOS distribution signing:
+    /// `[signing.macos].team_id` when set, otherwise inherited from
+    /// `[signing.apple].team_id`.
+    #[must_use]
+    pub fn macos_distribution_team_id(&self) -> Option<&str> {
+        self.macos
+            .as_ref()
+            .and_then(MacosSigningConfig::team_id)
+            .or_else(|| self.apple_team_id())
+    }
+}
+
+/// Validate an Apple Developer Team ID (`[signing.apple].team_id` or
+/// `[signing.macos].team_id`): non-empty uppercase ASCII letters and digits.
+fn validate_apple_team_id(section: &str, value: &str) -> eyre::Result<()> {
+    if value.is_empty() {
+        eyre::bail!("{section}.team_id cannot be empty");
+    }
+    if !value
+        .bytes()
+        .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+    {
+        eyre::bail!(
+            "{section}.team_id `{value}` must contain only uppercase ASCII letters and digits"
+        );
+    }
+    Ok(())
+}
+
+fn deserialize_apple_team_id<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = String::deserialize(deserializer)?;
+    validate_apple_team_id("[signing.apple]", &value).map_err(serde::de::Error::custom)?;
+    Ok(value)
+}
+
+fn deserialize_optional_macos_team_id<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<String>::deserialize(deserializer)?;
+    if let Some(team_id) = &value {
+        validate_apple_team_id("[signing.macos]", team_id).map_err(serde::de::Error::custom)?;
+    }
+    Ok(value)
+}
+
+/// Shared Apple signing configuration (`[signing.apple]`).
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AppleSigningConfig {
+    /// The Apple Developer team ID used for Apple development signing and
+    /// provisioning, and inherited by `[signing.macos]` when omitted there.
+    #[serde(deserialize_with = "deserialize_apple_team_id")]
+    team_id: String,
+}
+
+impl AppleSigningConfig {
+    /// Build an `AppleSigningConfig`, validating `team_id`.
+    ///
+    /// # Errors
+    /// Returns an error when `team_id` is empty or contains invalid characters.
+    pub fn new(team_id: impl Into<String>) -> eyre::Result<Self> {
+        let team_id = team_id.into();
+        validate_apple_team_id("[signing.apple]", &team_id)?;
+        Ok(Self { team_id })
+    }
+
+    /// The Apple Developer team ID.
+    #[must_use]
+    pub fn team_id(&self) -> &str {
+        &self.team_id
     }
 }
 
 /// macOS Developer ID distribution signing (`[signing.macos]`).
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct MacosSigningConfig {
     /// The Apple Developer team the package signs for — matched against the
     /// Developer ID Application certificate's subject organizational unit.
-    team_id: String,
+    /// When omitted, inherits `[signing.apple].team_id`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_macos_team_id"
+    )]
+    team_id: Option<String>,
     /// The `notarytool` keychain profile the submission authenticates with,
     /// created with `xcrun notarytool store-credentials`.
     notary_profile: String,
 }
 impl MacosSigningConfig {
     /// A `MacosSigningConfig` carrying each of its fields.
-    #[must_use]
-    pub const fn new(team_id: String, notary_profile: String) -> Self {
-        Self {
+    ///
+    /// # Errors
+    /// Returns an error when `team_id` is `Some` and invalid.
+    pub fn new(team_id: Option<String>, notary_profile: String) -> eyre::Result<Self> {
+        if let Some(team_id) = &team_id {
+            validate_apple_team_id("[signing.macos]", team_id)?;
+        }
+        Ok(Self {
             team_id,
             notary_profile,
-        }
+        })
     }
 
-    /// The Apple Developer team the package signs for — matched against the
-    /// Developer ID Application certificate's subject organizational unit.
+    /// The Apple Developer team explicitly configured on `[signing.macos]`,
+    /// when overriding `[signing.apple].team_id`.
     #[must_use]
-    pub fn team_id(&self) -> &str {
-        &self.team_id
+    pub fn team_id(&self) -> Option<&str> {
+        self.team_id.as_deref()
     }
 
     /// The `notarytool` keychain profile the submission authenticates with,
@@ -8556,5 +8666,148 @@ waterui = { workspace = true }
                 vec![canonicalize(&client_app), canonicalize(&host_app)]
             );
         });
+    }
+
+    #[test]
+    fn signing_apple_parses_valid_team_and_marks_non_empty() {
+        use super::{AppleSigningConfig, Manifest};
+
+        let manifest = Manifest::parse(
+            r#"
+[package]
+name = "Demo"
+bundle_identifier = "dev.waterui.demo"
+
+[signing.apple]
+team_id = "4AZ53N9R83"
+"#,
+        )
+        .expect("manifest with [signing.apple] parses");
+        assert!(!manifest.signing().is_empty());
+        assert_eq!(manifest.signing().apple_team_id(), Some("4AZ53N9R83"));
+        assert_eq!(
+            manifest.signing().apple().map(AppleSigningConfig::team_id),
+            Some("4AZ53N9R83")
+        );
+        assert!(manifest.signing().macos().is_none());
+    }
+
+    #[test]
+    fn signing_macos_inherits_apple_team_and_allows_override() {
+        use super::{MacosSigningConfig, Manifest};
+
+        let inherited = Manifest::parse(
+            r#"
+[package]
+name = "Demo"
+bundle_identifier = "dev.waterui.demo"
+
+[signing.apple]
+team_id = "4AZ53N9R83"
+
+[signing.macos]
+notary_profile = "waterui-notary"
+"#,
+        )
+        .expect("manifest inheriting [signing.apple].team_id parses");
+        assert_eq!(
+            inherited
+                .signing()
+                .macos()
+                .and_then(MacosSigningConfig::team_id),
+            None
+        );
+        assert_eq!(
+            inherited.signing().macos_distribution_team_id(),
+            Some("4AZ53N9R83")
+        );
+
+        let overridden = Manifest::parse(
+            r#"
+[package]
+name = "Demo"
+bundle_identifier = "dev.waterui.demo"
+
+[signing.apple]
+team_id = "4AZ53N9R83"
+
+[signing.macos]
+team_id = "DISTTEAM99"
+notary_profile = "waterui-notary"
+"#,
+        )
+        .expect("manifest overriding [signing.macos].team_id parses");
+        assert_eq!(
+            overridden.signing().macos_distribution_team_id(),
+            Some("DISTTEAM99")
+        );
+        assert_eq!(overridden.signing().apple_team_id(), Some("4AZ53N9R83"));
+
+        let missing_team = Manifest::parse(
+            r#"
+[package]
+name = "Demo"
+bundle_identifier = "dev.waterui.demo"
+
+[signing.macos]
+notary_profile = "waterui-notary"
+"#,
+        )
+        .expect("[signing.macos] without team_id parses; resolved lazily");
+        assert_eq!(missing_team.signing().macos_distribution_team_id(), None);
+    }
+
+    #[test]
+    fn signing_apple_and_macos_reject_invalid_team_and_unknown_fields() {
+        use super::Manifest;
+
+        for invalid in ["", "4az53n9r83", "TEAM ID123", "TEAM-12345", "TEAM\n1234"] {
+            let toml = format!(
+                "[package]\nname = \"Demo\"\nbundle_identifier = \"dev.waterui.demo\"\n\n[signing.apple]\nteam_id = {invalid:?}\n"
+            );
+            assert!(
+                Manifest::parse(&toml).is_err(),
+                "invalid [signing.apple].team_id `{invalid:?}` must fail"
+            );
+            let macos_toml = format!(
+                "[package]\nname = \"Demo\"\nbundle_identifier = \"dev.waterui.demo\"\n\n[signing.macos]\nteam_id = {invalid:?}\nnotary_profile = \"p\"\n"
+            );
+            assert!(
+                Manifest::parse(&macos_toml).is_err(),
+                "invalid [signing.macos].team_id `{invalid:?}` must fail"
+            );
+        }
+
+        let unknown_apple = r#"
+[package]
+name = "Demo"
+bundle_identifier = "dev.waterui.demo"
+
+[signing.apple]
+team_id = "4AZ53N9R83"
+extra = "nope"
+"#;
+        assert!(Manifest::parse(unknown_apple).is_err());
+
+        let unknown_macos = r#"
+[package]
+name = "Demo"
+bundle_identifier = "dev.waterui.demo"
+
+[signing.macos]
+notary_profile = "p"
+extra = "nope"
+"#;
+        assert!(Manifest::parse(unknown_macos).is_err());
+
+        let unknown_signing = r#"
+[package]
+name = "Demo"
+bundle_identifier = "dev.waterui.demo"
+
+[signing.ios]
+team_id = "4AZ53N9R83"
+"#;
+        assert!(Manifest::parse(unknown_signing).is_err());
     }
 }

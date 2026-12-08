@@ -599,7 +599,7 @@ mod tests {
 
     #[test]
     fn empty_android_signing_counts_as_empty_and_skips_serialization() {
-        let signing = SigningConfig::new(None, Some(AndroidSigningConfig::default()));
+        let signing = SigningConfig::new(None, None, Some(AndroidSigningConfig::default()));
         assert!(signing.is_empty());
         let text = "[package]\n\
                     name = \"Test\"\n\

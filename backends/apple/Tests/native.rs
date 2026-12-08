@@ -4480,6 +4480,10 @@ mod gpu_surface {
                 "gpu_surface::an_input_surface_is_told_its_size_once_before_its_first_frame_and_once_per_change",
                 an_input_surface_is_told_its_size_once_before_its_first_frame_and_once_per_change,
             ),
+            Trial::test(
+                "gpu_surface::an_input_surface_sizes_its_input_overlay_to_cover_the_surface",
+                an_input_surface_sizes_its_input_overlay_to_cover_the_surface,
+            ),
         ]
         .into_iter()
         .chain(paint_mask_trials())
@@ -4565,6 +4569,52 @@ mod gpu_surface {
         mounted.set_view_frame(300.0, 100.0);
         mounted.layout();
         assert_eq!(resizes()[before..], [(200.0, 100.0), (300.0, 100.0)]);
+        Ok(())
+    }
+
+    /// An input-enabled GPU surface sizes its responder overlay to cover the
+    /// surface content rect on layout and resize so hit-testing reaches it.
+    pub fn an_input_surface_sizes_its_input_overlay_to_cover_the_surface()
+    -> Result<(), libtest_mimic::Failed> {
+        let mtm = mtm();
+        let (mounted, _events) = pollster::block_on(MountedGpuSurface::mount_recording_input(mtm))
+            .map_err(|error| format!("a mounted input surface: {error}"))?;
+        mounted.ensure_fixture_window();
+
+        mounted.set_view_frame(200.0, 100.0);
+        let subviews = cocoa_ui::view::subviews(mounted.leaf.view());
+        assert_eq!(
+            subviews.len(),
+            1,
+            "an input-enabled surface installs one responder overlay subview"
+        );
+        let input_overlay = &subviews[0];
+        assert_eq!(
+            cocoa_ui::view::frame(input_overlay),
+            cocoa_ui::Rect::new(0.0, 0.0, 200.0, 100.0),
+            "the input overlay must cover the laid-out surface"
+        );
+
+        mounted.set_view_frame(300.0, 150.0);
+        assert_eq!(
+            cocoa_ui::view::frame(input_overlay),
+            cocoa_ui::Rect::new(0.0, 0.0, 300.0, 150.0),
+            "resizing the surface must resize the input overlay"
+        );
+
+        #[cfg(target_os = "macos")]
+        {
+            let hit = mounted
+                .leaf
+                .view()
+                .hitTest(cocoa_ui::objc2_foundation::NSPoint::new(150.0, 75.0))
+                .expect("the surface center must hit-test");
+            assert!(
+                std::ptr::eq(&raw const *hit, &raw const **input_overlay),
+                "hit-testing the surface center must land on the input overlay"
+            );
+        }
+
         Ok(())
     }
 
