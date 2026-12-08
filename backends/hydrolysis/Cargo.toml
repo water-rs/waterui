@@ -27,6 +27,8 @@ waterui-layout.workspace = true
 waterui-controls.workspace = true
 waterui-icon = { workspace = true, optional = true }
 waterui-capture = { workspace = true, optional = true }
+waterui-preview-host = { workspace = true, optional = true }
+waterui-preview-protocol = { workspace = true, optional = true }
 waterui-form = { workspace = true, optional = true }
 waterkit-clipboard = { workspace = true, optional = true }
 waterkit-deeplink = { workspace = true, optional = true }
@@ -544,6 +546,9 @@ testing = []
 # `waterui-backend-core`'s `OffscreenSession` for the headless and semantic
 # runtimes, which `waterui-testing` and the preview host drive.
 offscreen-session = ["accessibility", "dep:waterui-capture", "waterui-backend-core/offscreen-session"]
+# `preview::run`, the entry a generated preview binary calls: the view
+# mounts in an offscreen session that `waterui-preview-host` drives.
+preview = ["offscreen-session", "dep:waterui-preview-host", "dep:waterui-preview-protocol"]
 # Per-frame CPU/GPU stage timing: wgpu timestamp queries around the
 # layer-content and compositor submits plus the CPU stage split the window
 # pump measures.

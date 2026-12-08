@@ -4542,6 +4542,8 @@ dependencies = [
  "waterui-locale",
  "waterui-map-gpu",
  "waterui-navigation",
+ "waterui-preview-host",
+ "waterui-preview-protocol",
  "waterui-shape",
  "waterui-signal",
  "waterui-structural-transition",

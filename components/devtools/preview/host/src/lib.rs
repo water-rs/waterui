@@ -42,6 +42,15 @@ pub enum PreviewHostError<F> {
     /// Recording raw video frames or planning the scenario timeline failed.
     #[error(transparent)]
     RawFrame(#[from] RawFrameError),
+    /// The scenario's capture directory could not be created.
+    #[error("failed to create the scenario capture directory `{}`", .path.display())]
+    OutputDir {
+        /// The directory.
+        path: std::path::PathBuf,
+        /// Why it could not be created.
+        #[source]
+        source: std::io::Error,
+    },
 }
 
 /// The surface a run's session mounts: the run's size and scale, Display P3
@@ -131,6 +140,14 @@ fn render_scenario<S: MountedSession>(
     scenario: &Scenario<'_>,
 ) -> Result<(), PreviewHostError<S::Failure>> {
     let samples = plan_scenario_timeline(scenario.captures_ms, scenario.video, scenario.events)?;
+    if let Some(output_dir) = scenario.output_dir
+        && !scenario.captures_ms.is_empty()
+    {
+        std::fs::create_dir_all(output_dir).map_err(|source| PreviewHostError::OutputDir {
+            path: output_dir.to_path_buf(),
+            source,
+        })?;
+    }
     let mut video_writer = None;
     let start = Instant::now();
     let _ = session.pump_at(start, false);

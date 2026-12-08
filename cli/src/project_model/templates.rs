@@ -2894,6 +2894,15 @@ mod tests {
                 "{mode} must enable the optional protocol dep: {features:?}"
             );
         }
+        let preview_mode = manifest["features"]["waterui-preview-mode"]
+            .as_array()
+            .expect("the preview mode feature should be an array");
+        assert!(
+            preview_mode
+                .iter()
+                .any(|feature| feature.as_str() == Some("hydrolysis/preview")),
+            "the preview binary runs on `hydrolysis::preview`: {preview_mode:?}"
+        );
         // Each of these is a separately versioned package. Borrowing a sibling's
         // pin reads fine while the numbers happen to coincide and emits an
         // unresolvable requirement the moment one of them bumps on its own.
@@ -3112,11 +3121,8 @@ mod tests {
             })
             .expect("preview_runtime.rs exists");
         assert!(preview_runtime.contains("config.color_scheme()"));
-        assert!(preview_runtime.contains("config.scale()"));
-        assert!(preview_runtime.contains("HeadlessColorFormat::HdrLinearDisplayP3"));
-        assert!(preview_runtime.contains("write_hdr_png"));
-        assert!(preview_runtime.contains("RawFrameStreamWriter::create_hdr"));
-        assert!(!preview_runtime.contains("assert!(\n        !config.hdr()"));
+        assert!(preview_runtime.contains("hydrolysis::preview::run("));
+        assert!(preview_runtime.contains("&config,"));
 
         let preview_test_runtime = with_glass
             .iter()
@@ -7500,7 +7506,10 @@ pub mod hydrolysis {
             // support-app crate.
             (
                 "waterui-preview-mode".to_string(),
-                vec!["dep:waterui-preview-protocol".to_string()],
+                vec![
+                    "dep:waterui-preview-protocol".to_string(),
+                    "hydrolysis/preview".to_string(),
+                ],
             ),
             (
                 "waterui-preview-test-mode".to_string(),
