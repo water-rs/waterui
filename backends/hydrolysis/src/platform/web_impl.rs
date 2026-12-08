@@ -230,6 +230,17 @@ impl BrowserSurface {
         drop(probe_surface);
 
         let info = adapter.get_info();
+        // `force_fallback_adapter: false` does not forbid a fallback adapter
+        // when the browser has no other WebGPU adapter. wgpu maps the web
+        // adapter's `isFallbackAdapter` to `DeviceType::Cpu`. That fallback
+        // is not a usable presentation path: Chrome's SwiftShader adapter
+        // accepts the canvas configuration, then destroys the device on the
+        // first presented frame, leaving the accessibility tree alive over a
+        // blank canvas (water-rs/waterui#1602). Treat it as no usable WebGPU
+        // and let `open_generation` select WebGL2.
+        if backends == wgpu::Backends::BROWSER_WEBGPU && info.device_type == wgpu::DeviceType::Cpu {
+            return Err(GpuUnavailable::FallbackWebGpu { adapter: info.name });
+        }
         let required_target_usages = wgpu::TextureUsages::RENDER_ATTACHMENT
             | wgpu::TextureUsages::COPY_SRC
             | wgpu::TextureUsages::COPY_DST
