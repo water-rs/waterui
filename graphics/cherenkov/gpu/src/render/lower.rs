@@ -1822,6 +1822,10 @@ pub struct ContentData {
     replaced_this_frame: bool,
     transform_streak: u8,
     last_transform: Option<Affine>,
+    /// Last `(revision, transform)` emitted through streaming or compact-glyph
+    /// lowering without content replacement, so partial damage retains matching
+    /// command signatures on unchanged frames.
+    stream_revision: Option<(u64, Affine)>,
 }
 
 impl ContentData {
@@ -1837,6 +1841,7 @@ impl ContentData {
             replaced_this_frame: true,
             transform_streak: 0,
             last_transform: None,
+            stream_revision: None,
         }
     }
 
@@ -1850,6 +1855,7 @@ impl ContentData {
 
     pub(crate) fn flush_stream(&mut self) {
         self.stream_verified = None;
+        self.stream_revision = None;
         if let Some(pic) = self.stream.take() {
             let _ = self.retained.replace(pic);
         }
@@ -1861,6 +1867,7 @@ impl ContentData {
             let previous = self.stream.replace(list).expect("checked above");
             if changed {
                 self.stream_verified = None;
+                self.stream_revision = None;
                 self.replaced_this_frame = true;
                 self.reset_storage();
             }
@@ -1874,6 +1881,7 @@ impl ContentData {
             self.stream = Some(list);
             self.stream_verified = None;
             if changed {
+                self.stream_revision = None;
                 self.replaced_this_frame = true;
                 self.reset_storage();
             }
@@ -1881,6 +1889,7 @@ impl ContentData {
         }
         let (previous, changed) = self.retained.replace(list);
         if changed {
+            self.stream_revision = None;
             self.replaced_this_frame = true;
             self.reset_storage();
         }
@@ -1892,6 +1901,7 @@ impl ContentData {
     pub fn edit(&mut self, edit: cherenkov::Edit) {
         self.flush_stream();
         self.retained.edit(edit);
+        self.stream_revision = None;
         self.reset_storage();
     }
 
@@ -1960,6 +1970,7 @@ impl ContentData {
             replaced_this_frame: false,
             transform_streak: 0,
             last_transform: None,
+            stream_revision: None,
         }
     }
 
@@ -1969,6 +1980,7 @@ impl ContentData {
             // A patch can retire realizations — and their geometry
             // digests — without `ops` reporting a changed leaf.
             self.storage.geometry.flag_reconcile();
+            self.stream_revision = None;
         }
         self.retained.update(updates);
         self.range = None;
@@ -1977,6 +1989,7 @@ impl ContentData {
     pub fn invalidate(&mut self) {
         self.flush_stream();
         self.retained.invalidate();
+        self.stream_revision = None;
         self.range = None;
         self.storage = EmissionStorage::default();
     }
@@ -1985,6 +1998,7 @@ impl ContentData {
     /// Compiled operations and prepared geometry do not depend on that target.
     pub fn discard_emissions(&mut self) {
         self.retained.trim();
+        self.stream_revision = None;
         self.storage = EmissionStorage {
             gpu_paths: std::mem::take(&mut self.storage.gpu_paths),
             picture_domains: std::mem::take(&mut self.storage.picture_domains),
@@ -2015,6 +2029,7 @@ impl ContentData {
             self.flush_stream();
         }
         if self.retained.invalidate_image(id) {
+            self.stream_revision = None;
             self.range = None;
             self.storage = EmissionStorage::default();
         }
@@ -2022,6 +2037,7 @@ impl ContentData {
 
     pub fn trim(&mut self) {
         self.retained.trim();
+        self.stream_revision = None;
         self.range = None;
         self.storage = EmissionStorage::default();
     }
@@ -7074,6 +7090,7 @@ impl<'a> Lowering<'a> {
                 let saved_replaced = content.replaced_this_frame;
                 let saved_streak = content.replace_streak;
                 let saved_last_transform = content.last_transform;
+                let saved_stream_revision = content.stream_revision;
                 let prev_commands = self.frame.commands.len();
                 let prev_sources = self.frame.command_sources.len();
                 let prev_instances = self.frame.instance_len();
@@ -7100,6 +7117,10 @@ impl<'a> Lowering<'a> {
                 let prev_paths = self.paths;
                 let prev_has_volatile = self.has_volatile_glyphs;
                 let prev_run_misses = self.run_misses;
+                let stream_rev = match content.stream_revision {
+                    Some((rev, tf)) if !content.replaced_this_frame && tf == self.transform => rev,
+                    _ => self.frame.revision,
+                };
                 if std::mem::take(&mut content.replaced_this_frame) {
                     content.replace_streak = content.replace_streak.saturating_add(1);
                 } else {
@@ -7107,8 +7128,13 @@ impl<'a> Lowering<'a> {
                 }
                 content.last_transform = Some(self.transform);
                 self.stream_needs_retained = false;
-                let range =
-                    self.stream_commands(id, pic.display_list(), &mut content.storage, glyphs)?;
+                let range = self.stream_commands(
+                    id,
+                    pic.display_list(),
+                    &mut content.storage,
+                    glyphs,
+                    stream_rev,
+                )?;
                 if self.stream_needs_retained {
                     self.stream_needs_retained = false;
                     self.frame.commands.truncate(prev_commands);
@@ -7161,6 +7187,7 @@ impl<'a> Lowering<'a> {
                     content.replaced_this_frame = saved_replaced;
                     content.replace_streak = saved_streak;
                     content.last_transform = saved_last_transform;
+                    content.stream_revision = saved_stream_revision;
                     content.stream_rejected = true;
                     content.flush_stream();
                     let empty_text = cherenkov::TextLayouts::default();
@@ -7173,6 +7200,7 @@ impl<'a> Lowering<'a> {
                         &empty_text,
                     )?;
                 } else {
+                    content.stream_revision = Some((stream_rev, self.transform));
                     content.range = Some(range);
                     self.layers_composed += 1;
                     streamed = true;
@@ -7213,6 +7241,7 @@ impl<'a> Lowering<'a> {
                     self.layer_volatile = saved_volatile;
                     result?
                 } else {
+                    content.replaced_this_frame = false;
                     self.ops(
                         source,
                         ops,
@@ -9691,9 +9720,17 @@ impl<'a> Lowering<'a> {
         source: &cherenkov::DisplayList,
         storage: &mut EmissionStorage,
         glyphs: &GlyphContext<'_>,
+        command_revision: u64,
     ) -> Result<super::present::ColorRange, RenderError> {
         if self.frame.compact_glyphs.is_active()
-            && let Some(range) = self.try_stream_commands_compact(layer, source, glyphs, true)?
+            && let Some(range) = self.try_stream_commands_compact(
+                layer,
+                source,
+                glyphs,
+                true,
+                None,
+                command_revision,
+            )?
         {
             return Ok(range);
         }
@@ -10374,7 +10411,7 @@ impl<'a> Lowering<'a> {
                 .map(|inst| super::damage::instance_signature(inst, &self.frame.stops));
             self.frame.commands.push(super::damage::Command {
                 instances_end: self.frame.instances.len(),
-                revision: self.frame.revision,
+                revision: command_revision,
                 bounds: self.command_bounds,
                 first_sig,
             });
@@ -10415,18 +10452,30 @@ impl<'a> Lowering<'a> {
         content: &mut ContentData,
         glyphs: &GlyphContext<'_>,
     ) -> Result<bool, RenderError> {
+        let fallback_rev = match content.stream_revision {
+            Some((rev, tf)) if !content.replaced_this_frame && tf == self.transform => rev,
+            _ => self.frame.revision,
+        };
         let (ops_len, range) = {
-            let (ops, _, source) = content.retained.prepared_source();
+            let (ops, emissions, source) = content.retained.prepared_source();
             (
                 ops.len(),
-                self.try_stream_commands_compact(id, source, glyphs, false)?,
+                self.try_stream_commands_compact(
+                    id,
+                    source,
+                    glyphs,
+                    false,
+                    Some(emissions),
+                    fallback_rev,
+                )?,
             )
         };
         let Some(range) = range else {
             return Ok(false);
         };
+        let replaced = std::mem::take(&mut content.replaced_this_frame);
         if ops_len > 1 {
-            if std::mem::take(&mut content.replaced_this_frame) {
+            if replaced {
                 content.replace_streak = content.replace_streak.saturating_add(1);
             } else {
                 content.replace_streak = 0;
@@ -10440,6 +10489,7 @@ impl<'a> Lowering<'a> {
                 content.last_transform = Some(self.transform);
             }
         }
+        content.stream_revision = Some((fallback_rev, self.transform));
         content.range = Some(range);
         self.layers_composed += 1;
         Ok(true)
@@ -10456,6 +10506,8 @@ impl<'a> Lowering<'a> {
         source: &cherenkov::DisplayList,
         glyphs: &GlyphContext<'_>,
         allow_stream_needs_retained: bool,
+        revisions: Option<&[Realization<Emission>]>,
+        fallback_revision: u64,
     ) -> Result<Option<super::present::ColorRange>, RenderError> {
         let commands = source.commands();
         let saved_clip = if self.clip.is_some() && self.clip_covers_viewport() {
@@ -10498,11 +10550,13 @@ impl<'a> Lowering<'a> {
             )
         });
         let saved_transform = self.transform;
+        let size_bits = [self.width, self.height].map(f32::to_bits);
         self.frame.commands.reserve(commands.len());
         let mut layer_range = super::present::ColorRange::Standard;
         let mut transform_stack = [Affine::IDENTITY; 8];
         let mut transform_depth = 0_usize;
         let mut glyph_cache = StreamGlyphCacheTable::new();
+        let mut glyph_cmd_idx = 0_usize;
         let mut err = None;
         let mut fallback = false;
         for (i, cmd) in commands.iter().enumerate() {
@@ -10534,6 +10588,9 @@ impl<'a> Lowering<'a> {
                         fallback = true;
                         break;
                     }
+                    if run.glyphs.is_empty() {
+                        continue;
+                    }
                     let c = color.components;
                     let r = super::content_range::working(c, 1.0);
                     layer_range = layer_range.max(r);
@@ -10544,40 +10601,47 @@ impl<'a> Lowering<'a> {
                     }
                     self.command_bounds = super::damage::UNSET_BOUNDS;
                     self.frame.compact_glyphs.arm_command_first();
-                    if !run.glyphs.is_empty() {
-                        let before = self.frame.compact_glyphs.len();
-                        let resolved = ResolvedPaint::Solid(c);
-                        let res = self.glyph_run_inner(
-                            run,
-                            &resolved,
-                            glyphs,
-                            Some((&commands[i..], &transform_stack[..transform_depth])),
-                            Some(&mut glyph_cache),
-                        );
-                        if let Err(e) = res {
-                            err = Some(e);
+                    let before = self.frame.compact_glyphs.len();
+                    let resolved = ResolvedPaint::Solid(c);
+                    let res = self.glyph_run_inner(
+                        run,
+                        &resolved,
+                        glyphs,
+                        Some((&commands[i..], &transform_stack[..transform_depth])),
+                        Some(&mut glyph_cache),
+                    );
+                    if let Err(e) = res {
+                        err = Some(e);
+                        break;
+                    }
+                    if self.stream_needs_retained {
+                        if allow_stream_needs_retained {
                             break;
                         }
-                        if self.stream_needs_retained {
-                            if allow_stream_needs_retained {
-                                break;
-                            }
-                            self.stream_needs_retained = false;
-                            fallback = true;
-                            break;
-                        }
-                        if !self.frame.compact_glyphs.is_active() {
-                            fallback = true;
-                            break;
-                        }
-                        if self.frame.compact_glyphs.len() > before {
-                            self.has_volatile_glyphs = true;
-                        }
+                        self.stream_needs_retained = false;
+                        fallback = true;
+                        break;
+                    }
+                    if !self.frame.compact_glyphs.is_active() {
+                        fallback = true;
+                        break;
+                    }
+                    if self.frame.compact_glyphs.len() > before {
+                        self.has_volatile_glyphs = true;
                     }
                     let first_sig = self.frame.compact_glyphs.take_captured_first_sig();
+                    let revision = revisions
+                        .and_then(|ems| ems.get(glyph_cmd_idx))
+                        .filter(|r| r.valid)
+                        .and_then(|r| r.data.as_ref())
+                        .filter(|e| {
+                            e.transform == saved_transform && e.size.map(f32::to_bits) == size_bits
+                        })
+                        .map_or(fallback_revision, |e| e.revision);
+                    glyph_cmd_idx += 1;
                     self.frame.commands.push(super::damage::Command {
                         instances_end: self.frame.compact_glyphs.len(),
-                        revision: self.frame.revision,
+                        revision,
                         bounds: self.command_bounds,
                         first_sig,
                     });
