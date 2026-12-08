@@ -1636,7 +1636,7 @@ fn clocks_merge_earliest_deadline_and_respect_continuous_precedence() {
         let t = cx.time();
         let tick = cx.every(Duration::from_millis(500));
         cx.transform(t.map(|d| Affine2::translate(d.as_secs_f32(), 0.0)), |cx| {
-            cx.fill(Rect::from_size(Size::new(1.0, 1.0)), red())
+            cx.fill(Rect::from_size(Size::new(1.0, 1.0)), red());
         });
         cx.transform(
             tick.map(|d| Affine2::translate(d.as_secs_f32(), 0.0)),
