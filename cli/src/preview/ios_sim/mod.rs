@@ -19,8 +19,11 @@ use crate::toolchain::Host;
 pub struct IosSimPreviewLaunch<'a> {
     /// Working directory for the preview process.
     pub working_dir: &'a Path,
-    /// Built `aarch64-apple-ios-sim` preview executable.
+    /// Built `aarch64-apple-ios-sim` preview runner executable.
     pub binary_path: &'a Path,
+    /// Staged `aarch64-apple-ios-sim` preview payload `cdylib` passed in
+    /// `WATERUI_PREVIEW_PAYLOAD_LIB`.
+    pub payload_path: &'a Path,
     /// Path to `preview-run.json` passed in `WATERUI_PREVIEW_RUN_CONFIG`.
     pub run_config_path: &'a Path,
     /// Logical viewport width in points.
@@ -93,6 +96,10 @@ pub async fn run_ios_sim_preview(host: &Host, launch: IosSimPreviewLaunch<'_>) -
         launch.binary_path.as_os_str(),
     ]);
     child.env(PREVIEW_RUN_CONFIG_ENV, launch.run_config_path);
+    child.env(
+        crate::preview::run::PREVIEW_PAYLOAD_LIB_ENV,
+        launch.payload_path,
+    );
     child.env("WATERUI_SIMHOST_RUNTIME_ROOT", &runtime.runtime_root);
     child.env("WATERUI_SIMHOST_CONTAINER", container.path());
     child.env("SIMULATOR_ARCHS", "arm64");
@@ -139,13 +146,22 @@ pub async fn run_ios_sim_preview(_host: &Host, launch: IosSimPreviewLaunch<'_>) 
     let IosSimPreviewLaunch {
         working_dir,
         binary_path,
+        payload_path,
         run_config_path,
         width,
         height,
         scale,
         fps,
     } = launch;
-    let _ = (working_dir, run_config_path, width, height, scale, fps);
+    let _ = (
+        working_dir,
+        payload_path,
+        run_config_path,
+        width,
+        height,
+        scale,
+        fps,
+    );
     bail!(
         "`water preview --platform ios` (for {}) requires a macOS host with an iOS Simulator runtime",
         binary_path.display()
