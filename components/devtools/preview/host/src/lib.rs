@@ -194,7 +194,8 @@ fn render_scenario<S: MountedSession>(
 }
 
 /// The PNG alpha convention of a captured frame.
-const fn png_alpha(alpha: FrameAlpha) -> Alpha {
+#[must_use]
+pub const fn png_alpha(alpha: FrameAlpha) -> Alpha {
     match alpha {
         FrameAlpha::Premultiplied => Alpha::Premultiplied,
         FrameAlpha::Straight => Alpha::Straight,

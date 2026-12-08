@@ -25,15 +25,19 @@ rayon = { version = "1.12.0", default-features = false, optional = true }
 # Optional: self-contained static HTML gallery rendering (`gallery` feature).
 askama = { version = "0.16", default-features = false, features = ["derive", "std"], optional = true }
 
-# Optional: headless Hydrolysis UI testing harness (`harness` feature).
+# Optional: backend-generic semantic session driver (`session` feature) and Hydrolysis harness (`harness` feature).
 hydrolysis = { workspace = true, features = ["accessibility", "offscreen-session", "testing", "all-controls"], optional = true }
 waterui-core = { workspace = true, optional = true }
 waterui-backend-core = { workspace = true, default-features = false, features = ["offscreen-session"], optional = true }
+waterui-capture = { workspace = true, optional = true }
+waterui-controls = { workspace = true, features = ["toggle"], optional = true }
 waterui = { workspace = true, features = ["assets", "canvas", "dialog", "effects", "snackbar", "highlight", "locale-datetime", "locale-list", "toggle"], optional = true }
 accesskit = { version = "0.25", optional = true }
+keyboard-types = { workspace = true, optional = true }
 pollster = { workspace = true, optional = true }
 executor-core = { workspace = true, optional = true }
 sysinfo = { workspace = true, optional = true }
+waterui-preview-host = { workspace = true, optional = true }
 waterui-preview-protocol = { workspace = true, optional = true }
 # The package under test's declared crate-local font files, read from its
 # Cargo metadata the way the `water` CLI reads them for an application.
@@ -42,17 +46,27 @@ waterui-assets-planner = { workspace = true, features = ["font-declarations"], o
 
 [features]
 default = ["harness", "gpu", "cpu", "flip"]
+# Backend-generic semantic test driver (`SemanticApp<R>`, `Query`, `Selector`,
+# `TreeSnapshot`) over any `OffscreenSession`, without pulling `hydrolysis`,
+# `waterui`, or `wgpu`.
+session = [
+    "dep:waterui-backend-core",
+    "dep:waterui-capture",
+    "dep:waterui-controls",
+    "dep:accesskit",
+    "dep:keyboard-types",
+    "dep:waterui-preview-host",
+    "dep:waterui-preview-protocol",
+]
 # Headless Hydrolysis UI test harness (`ui`, `SemanticApp`, `OffscreenApp`, queries, perf).
 harness = [
+    "session",
     "dep:hydrolysis",
     "dep:waterui-core",
-    "dep:waterui-backend-core",
     "dep:waterui",
-    "dep:accesskit",
     "dep:pollster",
     "dep:executor-core",
     "dep:sysinfo",
-    "dep:waterui-preview-protocol",
     "dep:cargo_metadata",
     "dep:waterui-assets-planner",
 ]

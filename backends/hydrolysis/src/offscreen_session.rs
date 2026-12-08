@@ -163,6 +163,10 @@ fn poll_settled(
 impl MountedSession for HydrolysisSession {
     type Failure = CaptureFailure;
 
+    fn frame_alpha(&self) -> FrameAlpha {
+        FrameAlpha::Straight
+    }
+
     /// Pumps at `at` until a pump stops rebuilding, then, while the ledger
     /// reports content owed, blocks on the local executor's wake edge — a
     /// load re-queues its task when it completes — and pumps what arrived.

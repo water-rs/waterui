@@ -25,7 +25,7 @@ use waterui_backend_core::task::sleep;
 use waterui_capture::ContentLedger;
 use waterui_capture::view_renderer::RenderResult;
 use waterui_core::layout::Size;
-use waterui_preview_protocol::run::{PreviewColorScheme, PreviewRunConfig, PreviewRunMode};
+use waterui_preview_protocol::run::{PreviewColorScheme, PreviewRunConfig};
 use waterui_resources::ResourceContext;
 use waterui_text::install_system_font_collection;
 
@@ -37,7 +37,7 @@ use crate::fonts::FontRegistrations;
 use crate::gpu_runtime::prepare as prepare_gpu;
 use crate::locale::install as install_locale;
 use crate::offscreen_session::{self, AppleOffscreenSession, SessionHost, run_loop};
-use crate::preview::{ComposeFn, PreviewError, ViewFn};
+use crate::preview::{ComposeFn, DriveFn, PreviewError, ViewFn};
 use crate::reduce_motion::install as install_reduce_motion;
 use crate::resources::install_application;
 use crate::startup::initialize_for_preview;
@@ -86,9 +86,9 @@ struct LaunchPayload {
     view: ViewFn,
     resources: ResourceContext,
     color_scheme: Option<ColorScheme>,
-    content_deadline: Duration,
     color: CaptureColor,
-    task: PreviewRunMode,
+    config: PreviewRunConfig,
+    drive: DriveFn,
     load_started: Instant,
     #[cfg(feature = "inspector")]
     inspector: Option<InspectorRuntime>,
@@ -100,6 +100,7 @@ pub(super) fn drive(
     view: ViewFn,
     resources: ResourceContext,
     config: PreviewRunConfig,
+    drive: DriveFn,
 ) -> Result<(), PreviewError> {
     let load_started = Instant::now();
     let _mtm = MainThreadMarker::new().ok_or(PreviewError::NotMainThread)?;
@@ -107,7 +108,6 @@ pub(super) fn drive(
     let logical_width = f64::from(config.width());
     let logical_height = f64::from(config.height());
     let scale = f64::from(config.scale().round().max(1.0));
-    let content_deadline = config.content_deadline();
     let color_scheme = config.color_scheme().map(|scheme| match scheme {
         PreviewColorScheme::Light => ColorScheme::Light,
         PreviewColorScheme::Dark => ColorScheme::Dark,
@@ -119,10 +119,6 @@ pub(super) fn drive(
     };
 
     let color = waterui_preview_host::mount_request(&config).color();
-    let task = config.into_mode();
-    if matches!(task, PreviewRunMode::Semantic { .. }) {
-        return Err(PreviewError::UnsupportedMode("semantic"));
-    }
 
     // Bootstrap CAWindowServer + BKS/FBS interposers BEFORE `initialize_for_preview()`
     // so `UIScreen.mainScreen` binds to our SimFramebuffer CADisplay on first access.
@@ -146,9 +142,9 @@ pub(super) fn drive(
         view,
         resources,
         color_scheme,
-        content_deadline,
         color,
-        task,
+        config,
+        drive,
         load_started,
         #[cfg(feature = "inspector")]
         inspector,
@@ -199,9 +195,9 @@ extern "C" fn on_scene_ready(window_ptr: *mut c_void, user_data: *mut c_void) {
     let compose = payload.compose;
     let view = payload.view;
     let color_scheme = payload.color_scheme;
-    let content_deadline = payload.content_deadline;
     let color = payload.color;
-    let task = payload.task;
+    let config = payload.config;
+    let drive = payload.drive;
     let load_started = payload.load_started;
 
     let launch = move || {
@@ -223,9 +219,9 @@ extern "C" fn on_scene_ready(window_ptr: *mut c_void, user_data: *mut c_void) {
                 view,
                 SceneRun {
                     color_scheme,
-                    content_deadline,
                     color,
-                    task,
+                    config,
+                    drive,
                 },
             );
             drop(keepers);
@@ -271,9 +267,9 @@ fn perform_on_run_loop(work: impl FnOnce() + 'static) {
 /// What a scene run captures, decided before the scene connected.
 struct SceneRun {
     color_scheme: Option<ColorScheme>,
-    content_deadline: Duration,
     color: CaptureColor,
-    task: PreviewRunMode,
+    config: PreviewRunConfig,
+    drive: DriveFn,
 }
 
 /// Mounts the preview in the scene's `window` and runs its task on the
@@ -302,21 +298,17 @@ fn execute(
         })
     });
 
-    let mut session = SimSceneHost::mount(
+    let session = SimSceneHost::mount(
         env,
         mtm,
         window,
         controller,
         root,
         view,
-        run.content_deadline,
+        run.config.content_deadline(),
         run.color,
     );
-    Ok(waterui_preview_host::drive(
-        &mut session,
-        &run.task,
-        run.content_deadline,
-    )?)
+    Ok((run.drive)(session, run.config)?)
 }
 
 /// Reading a frame the simulator composited failed or timed out.

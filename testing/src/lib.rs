@@ -127,14 +127,14 @@
 //! environment, where the application's bundle loader installs the runtime,
 //! and does not read the variable.
 
-#[cfg(feature = "harness")]
+#[cfg(feature = "session")]
 mod app;
 mod artifacts;
 #[cfg(feature = "harness")]
 pub mod bench;
 #[cfg(feature = "harness")]
 mod declared_fonts;
-#[cfg(feature = "harness")]
+#[cfg(feature = "session")]
 pub(crate) mod driver;
 pub mod error;
 #[cfg(feature = "harness")]
@@ -144,29 +144,35 @@ pub mod flip;
 pub mod image;
 #[cfg(feature = "harness")]
 mod perf;
+#[cfg(feature = "session")]
+pub mod preview;
 #[cfg(feature = "harness")]
 pub mod protocol;
-#[cfg(feature = "harness")]
+#[cfg(feature = "session")]
 mod query;
 #[cfg(feature = "gallery")]
 pub mod report;
-#[cfg(feature = "harness")]
+#[cfg(feature = "session")]
 mod selector;
-#[cfg(feature = "harness")]
+#[cfg(feature = "session")]
 mod semantics;
 mod snapshot;
 #[cfg(feature = "ts")]
 mod ts;
-#[cfg(feature = "harness")]
+#[cfg(feature = "session")]
 pub(crate) mod wait;
 
-#[cfg(feature = "harness")]
+#[cfg(feature = "session")]
 pub use accesskit::Role as AccessKitRole;
+#[cfg(feature = "session")]
+pub use app::SemanticApp;
 #[cfg(feature = "harness")]
-pub use app::{DragOptions, OffscreenApp, SemanticApp, UiBuilder, mount_app, ui};
+pub use app::{DragOptions, OffscreenApp, UiBuilder, mount_app, ui};
 pub use artifacts::{CapturedSnapshot, TestArtifacts, artifact_root};
 #[cfg(feature = "harness")]
-pub use driver::{FrameTiming, VIRTUAL_FRAME};
+pub use driver::FrameTiming;
+#[cfg(feature = "session")]
+pub use driver::VIRTUAL_FRAME;
 pub use error::VisualDiffError;
 #[cfg(feature = "harness")]
 pub use executor::drain_parked_local_work;
@@ -180,10 +186,7 @@ pub use flip::{
 #[cfg(feature = "harness")]
 pub use hydrolysis::testing::TestStyle;
 #[cfg(feature = "harness")]
-pub use hydrolysis::{
-    AccessibilityActivationPointError, HeadlessRuntime, KeyCode, Modifiers, PointerKind,
-    SemanticRuntime, Style,
-};
+pub use hydrolysis::{AccessibilityActivationPointError, HeadlessRuntime, SemanticRuntime, Style};
 pub use image::{
     BlankFrameAnalysis, BlankFrameReason, CICP_DISPLAY_P3_PQ, CICP_DISPLAY_P3_SDR,
     HDR_REFERENCE_WHITE_NITS, RgbaImage, analyze_blank_frame,
@@ -191,24 +194,29 @@ pub use image::{
 #[cfg(feature = "harness")]
 pub use perf::{PerfApp, PerfConfig, PerfMeasurement, PerfReport, PerfRun, PerfStats};
 #[cfg(feature = "harness")]
-pub use query::{Query, QueryMode, Queued, RenderedQueryMode, Settled};
+pub use query::RenderedQueryMode;
+#[cfg(feature = "session")]
+pub use query::{Query, QueryMode, Queued, Settled};
 #[cfg(feature = "gallery")]
 pub use report::{
     CaseReport, GalleryArtifactPaths, GalleryReport, GallerySummary, REPORT_SCHEMA_VERSION,
     StageComparison, StageReport, SuiteReport, sanitize_artifact_segment, write_gallery_artifacts,
 };
-#[cfg(feature = "harness")]
+#[cfg(feature = "session")]
 pub use selector::{ElementAnchor, ElementRef, ElementSet, Selector};
-#[cfg(feature = "harness")]
+#[cfg(feature = "session")]
 pub use semantics::{CheckedState, NodeBounds, NodeId, NodeSnapshot, Role, TreeSnapshot};
 pub use snapshot::{HdrSnapshot, Snapshot};
-#[cfg(feature = "harness")]
+#[cfg(feature = "session")]
 pub use wait::{Expectation, WaitOptions, WaitResult};
+#[cfg(feature = "session")]
+pub use waterui_backend_core::input::{KeyCode, Modifiers, PointerKind};
+#[cfg(feature = "session")]
+pub use waterui_backend_core::offscreen::OffscreenSession;
 /// The content-type vocabulary `NodeSnapshot::content_type`,
 /// `Selector::content_type` and `Query::content_type` speak.
-#[cfg(feature = "harness")]
-pub use waterui::component::input::ContentType;
-pub use waterui_backend_core::offscreen::OffscreenSession;
+#[cfg(feature = "session")]
+pub use waterui_controls::input::ContentType;
 
 /// Internal async bridge used by `#[waterui::test(...)]` expansion.
 #[cfg(feature = "harness")]

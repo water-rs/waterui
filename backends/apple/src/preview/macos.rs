@@ -34,7 +34,7 @@ use crate::fonts::FontRegistrations;
 use crate::gpu_runtime::prepare as prepare_gpu;
 use crate::locale::install as install_locale;
 use crate::offscreen_session::AppleOffscreenSession;
-use crate::preview::{ComposeFn, PreviewError, ViewFn, raster};
+use crate::preview::{ComposeFn, DriveFn, PreviewError, ViewFn, raster};
 use crate::reduce_motion::install as install_reduce_motion;
 use crate::resources::install_application;
 use crate::startup::initialize_for_preview;
@@ -147,6 +147,7 @@ pub(super) fn drive(
     view: ViewFn,
     resources: ResourceContext,
     config: PreviewRunConfig,
+    drive: DriveFn,
 ) -> Result<(), PreviewError> {
     let load_started = Instant::now();
     let launched = launch(compose, resources, config.color_scheme().map(color_scheme))?;
@@ -156,14 +157,8 @@ pub(super) fn drive(
         "Apple preview phase"
     );
     let request = waterui_preview_host::mount_request(&config);
-    let content_deadline = config.content_deadline();
-    let mode = config.into_mode();
-    let mut session = launched.mount(view, request)?;
-    Ok(waterui_preview_host::drive(
-        &mut session,
-        &mode,
-        content_deadline,
-    )?)
+    let session = launched.mount(view, request)?;
+    Ok(drive(session, config)?)
 }
 
 fn prepare(

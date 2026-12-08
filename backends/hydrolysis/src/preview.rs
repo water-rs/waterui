@@ -9,8 +9,12 @@ use waterui_core::handler::ViewBuilder;
 use waterui_preview_host::PreviewHostError;
 use waterui_preview_protocol::run::PreviewRunConfig;
 
+use crate::offscreen_session::HydrolysisSession;
 use crate::view_renderer::HydrolysisOffscreenRenderer;
 use crate::{CaptureFailure, FontFamilyResolution, RuntimeStyle, Style};
+
+/// The mounted offscreen session a Hydrolysis preview binary drives.
+pub type PreviewSession = HydrolysisSession;
 
 /// Why a Hydrolysis preview run failed.
 #[derive(Debug, thiserror::Error)]
@@ -35,20 +39,36 @@ pub enum PreviewError {
 /// [`PreviewError`] when the view cannot be mounted, or the run cannot settle,
 /// capture or write its output.
 pub fn run(
+    env: Environment,
+    style: impl Style,
+    view: impl ViewBuilder,
+    config: &PreviewRunConfig,
+) -> Result<(), PreviewError> {
+    run_session(env, style, view, config, |mut session, config| {
+        waterui_preview_host::drive(&mut session, config.mode(), config.content_deadline())
+    })
+}
+
+/// Mounts the tree `view` builds under `env` and hands the live
+/// [`PreviewSession`] to `drive`.
+///
+/// # Errors
+/// [`PreviewError`] when the view cannot be mounted or `drive` fails.
+pub fn run_session(
     mut env: Environment,
     style: impl Style,
     view: impl ViewBuilder,
     config: &PreviewRunConfig,
+    drive: impl FnOnce(
+        PreviewSession,
+        &PreviewRunConfig,
+    ) -> Result<(), PreviewHostError<CaptureFailure>>,
 ) -> Result<(), PreviewError> {
     let style: Rc<dyn Style> = Rc::new(style);
     if env.get::<RuntimeStyle>().is_none() {
         env.insert(RuntimeStyle::from_rc(Rc::clone(&style)));
     }
     let renderer = HydrolysisOffscreenRenderer::new(style, FontFamilyResolution::Lenient);
-    let mut session = renderer.mount(view, &env, waterui_preview_host::mount_request(config))?;
-    Ok(waterui_preview_host::drive(
-        &mut session,
-        config.mode(),
-        config.content_deadline(),
-    )?)
+    let session = renderer.mount(view, &env, waterui_preview_host::mount_request(config))?;
+    Ok(drive(session, config)?)
 }

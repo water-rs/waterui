@@ -151,6 +151,9 @@ pub trait MountedSession: OffscreenSession {
     /// Why a frame could not be read back.
     type Failure: core::error::Error + 'static;
 
+    /// How pixels this session captures relate their color channels to alpha.
+    fn frame_alpha(&self) -> FrameAlpha;
+
     /// Pumps at `at` until the tree stops changing and its views owe no
     /// content, without moving the instant.
     ///

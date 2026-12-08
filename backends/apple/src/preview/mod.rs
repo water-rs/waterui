@@ -54,6 +54,13 @@ type HostFailure = CaptureFailure;
 #[cfg(ios_sim_preview)]
 type HostFailure = ios_sim::SimFramebufferError;
 
+/// The mounted offscreen session an Apple preview binary drives.
+#[cfg(target_os = "macos")]
+pub type PreviewSession = crate::offscreen_session::AppleOffscreenSession;
+/// See the macOS alias.
+#[cfg(ios_sim_preview)]
+pub type PreviewSession = crate::offscreen_session::AppleOffscreenSession<ios_sim::SimSceneHost>;
+
 /// The iOS Simulator preview binary's `Info.plist`: a bundle identity,
 /// `UIDeviceFamily` 1 (iPhone idiom), and `UIApplicationSceneManifest`.
 #[cfg(ios_sim_preview)]
@@ -132,6 +139,13 @@ pub enum PreviewError {
 
 pub(super) type ComposeFn = Box<dyn FnOnce(Environment) -> Environment>;
 pub(super) type ViewFn = Box<dyn Fn() -> AnyView>;
+#[cfg(any(target_os = "macos", ios_sim_preview))]
+pub(super) type DriveFn = Box<
+    dyn FnOnce(
+        PreviewSession,
+        PreviewRunConfig,
+    ) -> Result<(), waterui_preview_host::PreviewHostError<HostFailure>>,
+>;
 
 /// Runs one preview capture and answers its result.
 ///
@@ -151,19 +165,50 @@ pub fn run(
     resources: ResourceContext,
     config: PreviewRunConfig,
 ) -> Result<(), PreviewError> {
-    run_erased(Box::new(compose), Box::new(view), resources, config)
+    run_session(compose, view, resources, config, |mut session, config| {
+        waterui_preview_host::drive(&mut session, config.mode(), config.content_deadline())
+    })
 }
 
+/// Brings up the Apple preview runtime, mounts `view` under the composed
+/// environment, and hands the live [`PreviewSession`] to `drive`.
+///
+/// # Errors
+///
+/// Returns a [`PreviewError`] if platform bring-up, mounting, or `drive` fails.
+#[cfg(any(target_os = "macos", ios_sim_preview))]
+pub fn run_session(
+    compose: impl FnOnce(Environment) -> Environment + 'static,
+    view: impl Fn() -> AnyView + 'static,
+    resources: ResourceContext,
+    config: PreviewRunConfig,
+    drive: impl FnOnce(
+        PreviewSession,
+        PreviewRunConfig,
+    ) -> Result<(), waterui_preview_host::PreviewHostError<HostFailure>>
+    + 'static,
+) -> Result<(), PreviewError> {
+    run_erased(
+        Box::new(compose),
+        Box::new(view),
+        resources,
+        config,
+        Box::new(drive),
+    )
+}
+
+#[cfg(any(target_os = "macos", ios_sim_preview))]
 fn run_erased(
     compose: ComposeFn,
     view: ViewFn,
     resources: ResourceContext,
     config: PreviewRunConfig,
+    drive: DriveFn,
 ) -> Result<(), PreviewError> {
     #[cfg(target_os = "macos")]
-    let result = macos::drive(compose, view, resources, config);
+    let result = macos::drive(compose, view, resources, config, drive);
     #[cfg(ios_sim_preview)]
-    let result = ios_sim::drive(compose, view, resources, config);
+    let result = ios_sim::drive(compose, view, resources, config, drive);
     if let Err(error) = &result {
         tracing::error!("preview run failed: {error}");
     }

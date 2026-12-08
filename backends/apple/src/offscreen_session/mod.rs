@@ -250,6 +250,7 @@ impl<H: SessionHost> AppleOffscreenSession<H> {
         capture: bool,
     ) -> Result<PumpOutcome<Duration>, H::Failure> {
         let started = Instant::now();
+        let first_pump = self.epoch.is_none();
         let (epoch, media_base) = *self
             .epoch
             .get_or_insert_with(|| (at, objc2_quartz_core::CACurrentMediaTime()));
@@ -265,7 +266,8 @@ impl<H: SessionHost> AppleOffscreenSession<H> {
         }
         self.timeline.tick(media_base + offset);
         run_loop::drain();
-        if core::mem::take(&mut self.redraw) {
+        let had_redraw = core::mem::take(&mut self.redraw);
+        if had_redraw {
             #[cfg(target_os = "macos")]
             view.setNeedsDisplay(true);
             #[cfg(target_os = "ios")]
@@ -282,7 +284,7 @@ impl<H: SessionHost> AppleOffscreenSession<H> {
         let snapshot = accessibility::snapshot(window, view);
         self.elements = snapshot.elements;
         Ok(PumpOutcome {
-            rebuilt: had_input,
+            rebuilt: first_pump || had_input || had_redraw,
             profile: started.elapsed(),
             tree_update: Some(snapshot.update),
             content_types: BTreeMap::new(),
@@ -354,6 +356,10 @@ impl<H: SessionHost> OffscreenSession for AppleOffscreenSession<H> {
 
 impl<H: SessionHost<Failure: 'static>> MountedSession for AppleOffscreenSession<H> {
     type Failure = H::Failure;
+
+    fn frame_alpha(&self) -> FrameAlpha {
+        FrameAlpha::Premultiplied
+    }
 
     /// Lays the tree out at `at`, then waits up to `deadline` for the content
     /// the mounted views owe — a decoded photo, a loaded font — draining

@@ -1,5 +1,8 @@
+#[cfg(feature = "harness")]
 use core::cell::OnceCell;
+#[cfg(feature = "harness")]
 use std::path::Path;
+#[cfg(feature = "harness")]
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -7,7 +10,9 @@ use accesskit::{
     Action as AccessibilityAction, ActionData as AccessibilityActionData,
     ActionRequest as AccessibilityActionRequest, TreeId as AccessibilityTreeId,
 };
+#[cfg(feature = "harness")]
 use hydrolysis::draw::{BlendSpace, MaterialRegistry};
+#[cfg(feature = "harness")]
 use hydrolysis::theme::{
     AvatarLook, BadgeLook, ButtonLook, ButtonSpec, CardLook, CheckboxLook, CodeLook, DialogLook,
     DisclosureLook, DisclosureSpec, FloatingLook, GlassLook, IndicatorLook, LinearProgressLook,
@@ -17,35 +22,72 @@ use hydrolysis::theme::{
     SnackbarLook, StepperLook, StepperSpec, SwitchLook, TableLook, TabsLook, TabsSpec,
     TextFieldLook, TextFieldSpec, ToggleSpec, WheelPickerLook, WidgetTheme,
 };
+#[cfg(feature = "harness")]
 use hydrolysis::{
     AccessibilityActivationPointError, FontFamilyResolution, HeadlessColorFormat, HeadlessRuntime,
-    KeyCode, Modifiers, OffscreenPainter, PainterUnavailable, PointerKind, PreparedHeadlessState,
-    SemanticRuntime, Style,
+    OffscreenPainter, PainterUnavailable, PreparedHeadlessState, SemanticRuntime, Style,
 };
+#[cfg(feature = "harness")]
 use waterui::app::{App, AppMenuBar, WindowSink, Windows};
+#[cfg(feature = "harness")]
 use waterui::background::Glass;
+#[cfg(feature = "harness")]
 use waterui::widget::CardStyle;
+#[cfg(feature = "harness")]
 use waterui::window::{Window, WindowChannel, WindowState, WindowToolbar};
-use waterui::{ContentLedger, Plugin, ViewExt as _};
+#[cfg(feature = "harness")]
+use waterui::{Plugin, ViewExt as _};
+#[cfg(feature = "harness")]
+use waterui_backend_core::input::PointerKind;
+use waterui_backend_core::input::{KeyCode, Modifiers};
+use waterui_backend_core::offscreen::OffscreenSession;
+use waterui_capture::ContentLedger;
+#[cfg(feature = "harness")]
 use waterui_core::handler::{AnyViewBuilder, ViewBuilder};
+#[cfg(feature = "harness")]
 use waterui_core::{AnyView, Environment, View};
 
-use crate::artifacts::{CapturedSnapshot, TestArtifacts};
-use crate::driver::{self, DriverPumpResult, FrameTiming, ResourceSampler, VIRTUAL_FRAME};
-use crate::executor::drain_parked_local_work;
+#[cfg(feature = "harness")]
+use crate::artifacts::CapturedSnapshot;
+use crate::artifacts::TestArtifacts;
+use crate::driver::{self, DriverPumpResult, VIRTUAL_FRAME};
+#[cfg(feature = "harness")]
+use crate::driver::{FrameTiming, ResourceSampler};
+#[cfg(feature = "harness")]
 use crate::perf::{PerfApp, PerfConfig, PerfReport};
 use crate::query::Query;
 use crate::selector::{ElementAnchor, ElementRef, ElementSet, Selector};
 use crate::semantics::{NodeId, TreeSnapshot};
 use crate::snapshot::{HdrSnapshot, Snapshot};
 use crate::wait::{Expectation, ExpectationKind, WaitOptions, WaitResult};
-use waterui_backend_core::offscreen::OffscreenSession;
+
+#[cfg(feature = "harness")]
+fn drain_local_work() -> usize {
+    crate::executor::drain_parked_local_work()
+}
+
+#[cfg(not(feature = "harness"))]
+const fn drain_local_work() -> usize {
+    0
+}
+
+#[cfg(feature = "harness")]
+fn wait_local_work(timeout: Duration) -> Option<bool> {
+    crate::executor::wait_parked_local_work(timeout)
+}
+
+#[cfg(not(feature = "harness"))]
+const fn wait_local_work(_timeout: Duration) -> Option<bool> {
+    None
+}
 
 /// Type-erased `hydrolysis` [`Style`] held by [`UiBuilder`] so every test
 /// signature stays a plain `UiBuilder` regardless of which theme it mounts.
+#[cfg(feature = "harness")]
 #[derive(Clone)]
 struct ErasedStyle(Rc<dyn Style>);
 
+#[cfg(feature = "harness")]
 impl WidgetTheme for ErasedStyle {
     fn register_backdrop_shaders(&self, registry: &mut MaterialRegistry) {
         self.0.register_backdrop_shaders(registry);
@@ -176,6 +218,7 @@ impl WidgetTheme for ErasedStyle {
     }
 }
 
+#[cfg(feature = "harness")]
 impl Style for ErasedStyle {
     fn install_tokens(&self, env: &mut Environment) {
         self.0.install_tokens(env);
@@ -188,6 +231,7 @@ impl Style for ErasedStyle {
 /// runtime through [`UiBuilder::mount`] — no style package is involved, so a
 /// test cannot read geometry, dispatch pointer gestures or capture snapshots.
 /// [`UiBuilder::theme`] attaches a [`Style`] for rendered mounts.
+#[cfg(feature = "harness")]
 #[must_use]
 pub fn ui() -> UiBuilder {
     UiBuilder::new()
@@ -211,6 +255,7 @@ pub fn ui() -> UiBuilder {
 ///
 /// Panics if the app declares no window, or if the initial Hydrolysis
 /// offscreen frame does not produce an accessibility tree.
+#[cfg(feature = "harness")]
 #[must_use]
 #[track_caller]
 pub fn mount_app<W: Windows, M: AppMenuBar>(
@@ -223,6 +268,7 @@ pub fn mount_app<W: Windows, M: AppMenuBar>(
 
 /// Converts a window's declared frame extent — positive logical points —
 /// into the pixel count the headless runtime takes.
+#[cfg(feature = "harness")]
 #[expect(
     clippy::cast_possible_truncation,
     reason = "a window frame is a small positive logical size; the clamp keeps the value inside u32 range"
@@ -246,6 +292,7 @@ fn frame_points_as_u32(points: f32) -> u32 {
 ///
 /// Framework tokens are installed by the runtimes themselves; the builder's
 /// environment carries only what the test installs into it.
+#[cfg(feature = "harness")]
 #[derive(Clone)]
 pub struct UiBuilder {
     env: Environment,
@@ -258,6 +305,7 @@ pub struct UiBuilder {
     pub(crate) painter: Rc<OnceCell<OffscreenPainter>>,
 }
 
+#[cfg(feature = "harness")]
 impl core::fmt::Debug for UiBuilder {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("UiBuilder")
@@ -272,12 +320,14 @@ impl core::fmt::Debug for UiBuilder {
     }
 }
 
+#[cfg(feature = "harness")]
 impl Default for UiBuilder {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(feature = "harness")]
 impl UiBuilder {
     /// Creates a default semantic UI test builder (390x844 viewport).
     #[must_use]
@@ -476,8 +526,10 @@ impl UiBuilder {
 /// view reproduces the rendered runtime's ordering — framework defaults
 /// first, then [`Style::install_tokens`] — on the environment the view tree
 /// actually resolves.
+#[cfg(feature = "harness")]
 struct StyleTokens(ErasedStyle);
 
+#[cfg(feature = "harness")]
 impl Plugin for StyleTokens {
     fn install(self, env: &mut Environment) {
         self.0.install_tokens(env);
@@ -485,6 +537,7 @@ impl Plugin for StyleTokens {
 }
 
 /// Where the viewport of a mounted app's window comes from.
+#[cfg(feature = "harness")]
 #[derive(Debug, Clone, Copy)]
 enum Viewport {
     /// The builder's configured viewport.
@@ -494,6 +547,7 @@ enum Viewport {
 }
 
 /// Mounts the first window an app declares and drops the rest.
+#[cfg(feature = "harness")]
 struct FirstWindow {
     builder: Option<UiBuilder>,
     env: Option<Environment>,
@@ -502,6 +556,7 @@ struct FirstWindow {
     mounted: Option<OffscreenApp>,
 }
 
+#[cfg(feature = "harness")]
 impl WindowSink for FirstWindow {
     fn window<C: ViewBuilder, T: WindowToolbar>(&mut self, window: Window<C, T>) {
         if window.current_state() == WindowState::Closed {
@@ -538,6 +593,7 @@ impl WindowSink for FirstWindow {
     }
 }
 
+#[cfg(feature = "harness")]
 impl UiBuilder {
     #[track_caller]
     fn require_style(&self, method: &str) {
@@ -791,6 +847,7 @@ impl UiBuilder {
 }
 
 /// Options controlling synthetic drag gestures.
+#[cfg(feature = "harness")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DragOptions {
@@ -809,6 +866,7 @@ pub struct DragOptions {
     pointer: PointerKind,
 }
 
+#[cfg(feature = "harness")]
 impl DragOptions {
     /// Number of intermediate pointer-move samples (at least 1).
     #[must_use]
@@ -836,6 +894,7 @@ impl DragOptions {
     }
 }
 
+#[cfg(feature = "harness")]
 impl Default for DragOptions {
     fn default() -> Self {
         Self {
@@ -846,6 +905,7 @@ impl Default for DragOptions {
     }
 }
 
+#[cfg(feature = "harness")]
 impl DragOptions {
     /// Replaces the number of intermediate pointer-move samples.
     #[must_use]
@@ -876,11 +936,13 @@ impl DragOptions {
 /// input) is shared with the style-free session, and this wrapper adds what
 /// only a rendered runtime can answer — geometry queries, pointer gestures,
 /// magnification, and framebuffer snapshots.
+#[cfg(feature = "harness")]
 #[derive(Debug)]
 pub struct OffscreenApp {
     pub(crate) app: SemanticApp<HeadlessRuntime>,
 }
 
+#[cfg(feature = "harness")]
 impl OffscreenApp {
     /// Returns the semantic app API shared with non-rendering tests.
     #[must_use]
@@ -896,21 +958,8 @@ impl OffscreenApp {
 
     /// Advances the animation clock by exactly `duration`, pumping one frame
     /// per virtual display interval.
-    ///
-    /// The clock is virtual: each pump advances it by a fixed frame step (with
-    /// an exact remainder step at the end), so `pump_for(60ms)` always lands
-    /// on the 60ms point of a transition regardless of host scheduling. No
-    /// wall-clock time is slept and no snapshot readback happens unless frame
-    /// recording is active; call [`Self::snapshot`] to capture the phase the
-    /// clock landed on.
     pub fn pump_for(&mut self, duration: Duration) {
-        let step_cap = self.app.recording_step_cap();
-        let mut remaining = duration;
-        while !remaining.is_zero() {
-            let step = step_cap.min(remaining);
-            remaining -= step;
-            self.app.pump_step(step);
-        }
+        self.app.pump_for(duration);
     }
 
     /// Starts recording rendered snapshots at a fixed `fps` across subsequent
@@ -924,22 +973,9 @@ impl OffscreenApp {
     pub fn start_frame_recording(
         &mut self,
         fps: u32,
-        mut sink: impl FnMut(Snapshot, Duration) + 'static,
+        sink: impl FnMut(Snapshot, Duration) + 'static,
     ) {
-        assert!(
-            fps > 0,
-            "waterui-testing frame recording fps must be greater than zero"
-        );
-        let origin = self.app.clock.unwrap_or_else(Instant::now);
-        self.app.clock = Some(origin);
-        let initial = self.app.capture_frame_at(origin);
-        sink(initial, Duration::ZERO);
-        self.app.frame_recorder = Some(FrameRecorder {
-            fps,
-            origin,
-            next_frame_index: 1,
-            sink: FrameSink::Sdr(Box::new(sink)),
-        });
+        self.app.start_frame_recording(fps, sink);
     }
 
     /// Starts recording unclamped extended linear Display P3 HDR snapshots at a
@@ -954,27 +990,14 @@ impl OffscreenApp {
     pub fn start_hdr_frame_recording(
         &mut self,
         fps: u32,
-        mut sink: impl FnMut(HdrSnapshot, Duration) + 'static,
+        sink: impl FnMut(HdrSnapshot, Duration) + 'static,
     ) {
-        assert!(
-            fps > 0,
-            "waterui-testing frame recording fps must be greater than zero"
-        );
-        let origin = self.app.clock.unwrap_or_else(Instant::now);
-        self.app.clock = Some(origin);
-        let initial = self.app.capture_hdr_frame_at(origin);
-        sink(initial, Duration::ZERO);
-        self.app.frame_recorder = Some(FrameRecorder {
-            fps,
-            origin,
-            next_frame_index: 1,
-            sink: FrameSink::Hdr(Box::new(sink)),
-        });
+        self.app.start_hdr_frame_recording(fps, sink);
     }
 
     /// Stops active fixed-FPS frame recording and drops the frame sink.
     pub fn finish_frame_recording(&mut self) {
-        self.app.frame_recorder = None;
+        self.app.finish_frame_recording();
     }
 
     /// Pumps frames, running work `spawn_local` parked, until `ready`
@@ -1071,6 +1094,7 @@ impl OffscreenApp {
     }
 }
 
+#[cfg(feature = "harness")]
 impl core::ops::Deref for OffscreenApp {
     type Target = SemanticApp<HeadlessRuntime>;
 
@@ -1079,6 +1103,7 @@ impl core::ops::Deref for OffscreenApp {
     }
 }
 
+#[cfg(feature = "harness")]
 impl core::ops::DerefMut for OffscreenApp {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.app
@@ -1188,7 +1213,7 @@ impl FrameRecorder {
 /// carries the split — a semantic query has no `bounds()` method because the
 /// semantic session's element handles and pointer entry points exist only on
 /// `SemanticApp<HeadlessRuntime>`.
-pub struct SemanticApp<R = SemanticRuntime> {
+pub struct SessionApp<R> {
     pub(crate) runtime: R,
     pub(crate) tree: TreeSnapshot,
     pub(crate) ui_focus: Option<NodeId>,
@@ -1199,14 +1224,22 @@ pub struct SemanticApp<R = SemanticRuntime> {
     /// scheduling. Perf pumps overwrite it so interleaved clocks stay
     /// monotone.
     pub(crate) clock: Option<Instant>,
+    #[cfg(feature = "harness")]
     pub(crate) resources: ResourceSampler,
     /// The content the mounted views owe: settling waits on it.
     pub(crate) ledger: ContentLedger,
-    /// Optional fixed-FPS frame recorder attached by `OffscreenApp::start_frame_recording`.
+    /// Optional fixed-FPS frame recorder attached by `start_frame_recording`.
     pub(crate) frame_recorder: Option<FrameRecorder>,
 }
 
-impl<R> core::fmt::Debug for SemanticApp<R> {
+/// Mounted semantic app session used in `#[waterui::test(...)]` and preview tests.
+#[cfg(feature = "harness")]
+pub type SemanticApp<R = SemanticRuntime> = SessionApp<R>;
+/// Mounted semantic app session used in preview tests.
+#[cfg(not(feature = "harness"))]
+pub type SemanticApp<R> = SessionApp<R>;
+
+impl<R> core::fmt::Debug for SessionApp<R> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("SemanticApp")
             .field("revision", &self.tree.revision())
@@ -1216,7 +1249,7 @@ impl<R> core::fmt::Debug for SemanticApp<R> {
 }
 
 /// Snapshot reads every session exposes, whatever its runtime.
-impl<R> SemanticApp<R> {
+impl<R> SessionApp<R> {
     /// Returns the latest accessibility tree snapshot.
     #[must_use]
     pub const fn tree(&self) -> &TreeSnapshot {
@@ -1231,6 +1264,10 @@ impl<R> SemanticApp<R> {
 
     /// Creates a canonical artifact helper rooted at the provided suite.
     #[must_use]
+    #[expect(
+        clippy::unused_self,
+        reason = "keeps artifact helper creation ergonomic directly on mounted app handles"
+    )]
     pub fn artifacts(&self, suite: impl AsRef<str>) -> TestArtifacts {
         TestArtifacts::new(suite.as_ref())
     }
@@ -1246,7 +1283,18 @@ impl<R> SemanticApp<R> {
     clippy::missing_panics_doc,
     reason = "assertion helpers intentionally panic with WaterUI-specific diagnostics"
 )]
-impl<R: OffscreenSession> SemanticApp<R> {
+impl<R: OffscreenSession> SessionApp<R> {
+    /// Wraps an already-mounted [`OffscreenSession`] in a [`SemanticApp`],
+    /// pumping and settling it before returning.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the initial pump does not produce a semantic tree.
+    #[track_caller]
+    pub fn from_session(runtime: R, viewport: (u32, u32)) -> Self {
+        Self::new(runtime, viewport, ContentLedger::new())
+    }
+
     /// Mounts `runtime` and settles to quiescence so async-mounted content
     /// (spawned setup tasks, chrome that appears once a controller reports
     /// ready) is part of the initial tree, mirroring `XCUITest`'s
@@ -1264,6 +1312,7 @@ impl<R: OffscreenSession> SemanticApp<R> {
             revision: 1,
             viewport,
             clock: None,
+            #[cfg(feature = "harness")]
             resources: ResourceSampler::new(),
             ledger,
             frame_recorder: None,
@@ -1275,6 +1324,102 @@ impl<R: OffscreenSession> SemanticApp<R> {
         );
         app.settle();
         app
+    }
+
+    /// Advances the virtual animation clock by `duration`, pumping one frame
+    /// per virtual display interval.
+    pub fn pump_for(&mut self, duration: Duration) {
+        let step_cap = self.recording_step_cap();
+        let mut remaining = duration;
+        while !remaining.is_zero() {
+            let step = step_cap.min(remaining);
+            remaining -= step;
+            self.pump_step(step);
+        }
+    }
+
+    /// Starts recording rendered SDR snapshots at a fixed `fps` across
+    /// subsequent virtual-clock pumps, emitting the initial settled frame
+    /// immediately at `Duration::ZERO`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `fps` is zero.
+    #[track_caller]
+    pub fn start_frame_recording(
+        &mut self,
+        fps: u32,
+        mut sink: impl FnMut(Snapshot, Duration) + 'static,
+    ) {
+        assert!(
+            fps > 0,
+            "waterui-testing frame recording fps must be greater than zero"
+        );
+        let origin = self.clock.unwrap_or_else(Instant::now);
+        self.clock = Some(origin);
+        let initial = self.capture_frame_at(origin);
+        sink(initial, Duration::ZERO);
+        self.frame_recorder = Some(FrameRecorder {
+            fps,
+            origin,
+            next_frame_index: 1,
+            sink: FrameSink::Sdr(Box::new(sink)),
+        });
+    }
+
+    /// Starts recording extended linear Display P3 HDR snapshots at a fixed
+    /// `fps` across subsequent virtual-clock pumps, emitting the initial
+    /// settled frame immediately at `Duration::ZERO`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `fps` is zero or if the session does not capture HDR frames.
+    #[track_caller]
+    pub fn start_hdr_frame_recording(
+        &mut self,
+        fps: u32,
+        mut sink: impl FnMut(HdrSnapshot, Duration) + 'static,
+    ) {
+        assert!(
+            fps > 0,
+            "waterui-testing frame recording fps must be greater than zero"
+        );
+        let origin = self.clock.unwrap_or_else(Instant::now);
+        self.clock = Some(origin);
+        let initial = self.capture_hdr_frame_at(origin);
+        sink(initial, Duration::ZERO);
+        self.frame_recorder = Some(FrameRecorder {
+            fps,
+            origin,
+            next_frame_index: 1,
+            sink: FrameSink::Hdr(Box::new(sink)),
+        });
+    }
+
+    /// Stops active fixed-FPS frame recording and drops the frame sink.
+    pub fn finish_frame_recording(&mut self) {
+        self.frame_recorder = None;
+    }
+
+    /// Captures the latest RGBA snapshot from the mounted session.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the session does not produce frames on capture pumps.
+    #[track_caller]
+    pub fn snapshot(&mut self) -> Snapshot {
+        self.capture_frame()
+    }
+
+    /// Captures the latest extended linear Display P3 HDR snapshot from the
+    /// mounted session.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the session does not produce HDR frames on capture pumps.
+    #[track_caller]
+    pub fn snapshot_hdr(&mut self) -> HdrSnapshot {
+        self.capture_hdr_frame()
     }
 
     /// Starts a chainable semantic query.
@@ -2038,8 +2183,7 @@ impl<R: OffscreenSession> SemanticApp<R> {
     /// [`crate::install_test_executor`] installed it, the runtime's own
     /// executor otherwise — returning whether one arrived within `timeout`.
     fn wait_for_local_work(&self, timeout: Duration) -> bool {
-        crate::executor::wait_parked_local_work(timeout)
-            .unwrap_or_else(|| self.runtime.wait_for_local_work(timeout))
+        wait_local_work(timeout).unwrap_or_else(|| self.runtime.wait_for_local_work(timeout))
     }
 
     /// Pumps one frame without advancing the virtual clock, returning whether
@@ -2084,7 +2228,7 @@ impl<R: OffscreenSession> SemanticApp<R> {
     /// instant, and applies the produced tree update. Returns whether the
     /// frame rebuilt the tree.
     fn pump_step(&mut self, step: Duration) -> bool {
-        let _ = crate::executor::drain_parked_local_work();
+        let _ = drain_local_work();
         let at = self.tick(step);
         let should_capture = self
             .frame_recorder
@@ -2118,7 +2262,7 @@ impl<R: OffscreenSession> SemanticApp<R> {
     /// skipped it.
     #[track_caller]
     pub(crate) fn capture_frame(&mut self) -> Snapshot {
-        let _ = drain_parked_local_work();
+        let _ = drain_local_work();
         let at = self.tick(self.recording_step_cap());
         let (_rebuilt, frame) = self.pump_capture_at(at);
         if let Some(recorder) = &mut self.frame_recorder
@@ -2131,7 +2275,7 @@ impl<R: OffscreenSession> SemanticApp<R> {
 
     #[track_caller]
     pub(crate) fn capture_hdr_frame(&mut self) -> HdrSnapshot {
-        let _ = drain_parked_local_work();
+        let _ = drain_local_work();
         let at = self.tick(self.recording_step_cap());
         let (_rebuilt, frame) = self.pump_capture_at(at);
         if let Some(recorder) = &mut self.frame_recorder
@@ -2144,14 +2288,14 @@ impl<R: OffscreenSession> SemanticApp<R> {
 
     #[track_caller]
     pub(crate) fn capture_frame_at(&mut self, at: Instant) -> Snapshot {
-        let _ = drain_parked_local_work();
+        let _ = drain_local_work();
         let (_rebuilt, frame) = self.pump_capture_at(at);
         frame.into_sdr()
     }
 
     #[track_caller]
     pub(crate) fn capture_hdr_frame_at(&mut self, at: Instant) -> HdrSnapshot {
-        let _ = drain_parked_local_work();
+        let _ = drain_local_work();
         let (_rebuilt, frame) = self.pump_capture_at(at);
         frame.into_hdr()
     }
@@ -2234,6 +2378,7 @@ impl<R: OffscreenSession> SemanticApp<R> {
 /// semantic pipeline's accessibility tree is a product of the view tree and
 /// widgets' semantics and carries no layout, so none of this exists on
 /// `SemanticApp<SemanticRuntime>`.
+#[cfg(feature = "harness")]
 #[allow(
     clippy::missing_panics_doc,
     reason = "assertion helpers intentionally panic with WaterUI-specific diagnostics"
@@ -2646,6 +2791,7 @@ const fn wait_bound_outcome(all_non_inverted: bool) -> WaitResult {
 /// Fails a rendered mount whose host has no painter Hydrolysis can render
 /// with — no usable GPU, or a CPU engine that cannot start: a rendered test
 /// cannot run without one.
+#[cfg(feature = "harness")]
 #[track_caller]
 fn no_painter(error: PainterUnavailable) -> ! {
     panic!(

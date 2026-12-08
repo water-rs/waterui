@@ -245,7 +245,14 @@ impl Walk<'_> {
         let value: Option<Retained<AnyObject>> = unsafe { msg_send![object, accessibilityValue] };
         let Some(value) = value else { return };
         if let Some(text) = value.downcast_ref::<NSString>() {
-            node.set_value(text.to_string());
+            let text = text.to_string();
+            // AppKit exposes `AXStaticText` content through `accessibilityValue`
+            // rather than `accessibilityLabel`; mirror it onto AccessKit's
+            // `label` so `Role::Label` queries match UIKit and Hydrolysis.
+            if role == Role::Label && node.label().is_none() && !text.is_empty() {
+                node.set_label(text.clone());
+            }
+            node.set_value(text);
         } else if let Some(number) = value.downcast_ref::<NSNumber>() {
             let number = number.doubleValue();
             match role {

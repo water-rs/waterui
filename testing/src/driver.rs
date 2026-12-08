@@ -1,17 +1,24 @@
+use std::collections::BTreeMap;
+#[cfg(feature = "harness")]
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use accesskit::TreeUpdate as AccessibilityTreeUpdate;
-use hydrolysis::{
-    AccessibilityContentTypes, FrameProfile, InputEvent, KeyCode, KeyState, Modifiers,
-    PointerButton, PointerKind, TouchPhase,
-};
+use accesskit::{NodeId as AccessKitNodeId, TreeUpdate as AccessibilityTreeUpdate};
+#[cfg(feature = "harness")]
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, get_current_pid};
+use waterui_backend_core::input::{InputEvent, KeyCode, KeyState, Modifiers};
+#[cfg(feature = "harness")]
+use waterui_backend_core::input::{PointerButton, PointerKind, TouchPhase};
 use waterui_backend_core::offscreen::OffscreenSession;
+use waterui_controls::input::ContentType;
+
+/// Per-node input content types carried by a session pump.
+pub type AccessibilityContentTypes = BTreeMap<AccessKitNodeId, ContentType>;
 
 use crate::semantics::NodeId;
 use crate::snapshot::{HdrSnapshot, Snapshot};
 
+#[cfg(feature = "harness")]
 const TEST_POINTER_ID: u64 = 0;
 
 /// Virtual frame step applied per pump.
@@ -27,9 +34,12 @@ pub const VIRTUAL_FRAME: Duration = Duration::from_millis(16);
 /// device was lost during the pump, and the UI focus target when the runtime
 /// tracks one.
 #[derive(Debug)]
-pub struct DriverPumpResult<P = FrameProfile> {
+pub struct DriverPumpResult<P> {
     pub(crate) rebuilt: bool,
+    #[cfg(feature = "harness")]
     pub(crate) profile: P,
+    #[cfg(not(feature = "harness"))]
+    _profile: core::marker::PhantomData<P>,
     pub(crate) tree_update: Option<AccessibilityTreeUpdate>,
     pub(crate) content_types: AccessibilityContentTypes,
     pub(crate) snapshot: Option<Snapshot>,
@@ -50,7 +60,10 @@ pub fn pump<R: OffscreenSession>(
     let outcome = session.pump_at(at, capture_snapshot);
     DriverPumpResult {
         rebuilt: outcome.rebuilt,
+        #[cfg(feature = "harness")]
         profile: outcome.profile,
+        #[cfg(not(feature = "harness"))]
+        _profile: core::marker::PhantomData,
         tree_update: outcome.tree_update,
         content_types: outcome.content_types,
         snapshot: outcome.frame.map(|frame| {
@@ -67,11 +80,12 @@ pub fn pump<R: OffscreenSession>(
     }
 }
 
-/// Timing collected for one complete offscreen Hydrolysis frame.
+/// Timing collected for one complete offscreen frame.
+#[cfg(feature = "harness")]
 #[derive(Clone, Copy, Debug, Default)]
 #[non_exhaustive]
-pub struct FrameTiming<P = FrameProfile> {
-    /// Wall-clock duration spent advancing one offscreen Hydrolysis frame.
+pub struct SessionFrameTiming<P> {
+    /// Wall-clock duration spent advancing one offscreen frame.
     total: std::time::Duration,
     /// Whether the frame rebuilt scene/layout state.
     rebuilt: bool,
@@ -81,7 +95,12 @@ pub struct FrameTiming<P = FrameProfile> {
     resources: ResourceSample,
 }
 
-impl<P: Copy> FrameTiming<P> {
+/// Timing collected for one complete offscreen frame.
+#[cfg(feature = "harness")]
+pub type FrameTiming<P = hydrolysis::FrameProfile> = SessionFrameTiming<P>;
+
+#[cfg(feature = "harness")]
+impl<P: Copy> SessionFrameTiming<P> {
     /// Creates a `FrameTiming` from its parts.
     #[must_use]
     pub const fn new(
@@ -124,6 +143,7 @@ impl<P: Copy> FrameTiming<P> {
 }
 
 /// Host process resource sample captured during a perf run.
+#[cfg(feature = "harness")]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ResourceSample {
     /// Process CPU usage percentage reported by the operating system.
@@ -133,11 +153,13 @@ pub struct ResourceSample {
 }
 
 /// Samples process CPU and memory for perf frames.
+#[cfg(feature = "harness")]
 pub struct ResourceSampler {
     system: Option<System>,
     pid: Option<sysinfo::Pid>,
 }
 
+#[cfg(feature = "harness")]
 impl ResourceSampler {
     pub const fn new() -> Self {
         Self {
@@ -178,6 +200,7 @@ impl ResourceSampler {
 /// real device's finger produces: the scroll claim (`arm_touch_scroll`),
 /// the touch slop and the fling all key on the pointer kind, which
 /// `PointerKind::Mouse` never reaches.
+#[cfg(feature = "harness")]
 pub const fn pointer_move_event(kind: PointerKind, x: f32, y: f32) -> InputEvent {
     InputEvent::PointerMove {
         id: TEST_POINTER_ID,
@@ -187,6 +210,7 @@ pub const fn pointer_move_event(kind: PointerKind, x: f32, y: f32) -> InputEvent
     }
 }
 
+#[cfg(feature = "harness")]
 pub const fn pointer_down_event(kind: PointerKind, x: f32, y: f32) -> InputEvent {
     InputEvent::PointerDown {
         id: TEST_POINTER_ID,
@@ -197,6 +221,7 @@ pub const fn pointer_down_event(kind: PointerKind, x: f32, y: f32) -> InputEvent
     }
 }
 
+#[cfg(feature = "harness")]
 pub const fn pointer_up_event(kind: PointerKind, x: f32, y: f32) -> InputEvent {
     InputEvent::PointerUp {
         id: TEST_POINTER_ID,
@@ -209,6 +234,7 @@ pub const fn pointer_up_event(kind: PointerKind, x: f32, y: f32) -> InputEvent {
 
 /// Presses and releases the secondary button, which is what opens a context
 /// menu.
+#[cfg(feature = "harness")]
 pub const fn secondary_click_events(x: f32, y: f32) -> [InputEvent; 2] {
     [
         InputEvent::PointerDown {
@@ -228,6 +254,7 @@ pub const fn secondary_click_events(x: f32, y: f32) -> [InputEvent; 2] {
     ]
 }
 
+#[cfg(feature = "harness")]
 pub const fn scroll_event(x: f32, y: f32, dx: f32, dy: f32, is_line_delta: bool) -> InputEvent {
     InputEvent::Scroll {
         x,
@@ -254,7 +281,7 @@ fn key_event(key: KeyCode, modifiers: Modifiers, state: KeyState) -> InputEvent 
     InputEvent::Key {
         logical_key: key.to_w3c_key(),
         // A synthesized keystroke has no physical key behind it.
-        physical_code: hydrolysis::keyboard_types::Code::Unidentified,
+        physical_code: keyboard_types::Code::Unidentified,
         repeat: false,
         key,
         state,
@@ -264,24 +291,28 @@ fn key_event(key: KeyCode, modifiers: Modifiers, state: KeyState) -> InputEvent 
 
 /// One file of an OS file drag hovering the window — winit `HoveredFile`,
 /// emitted once per path the drag carries.
+#[cfg(feature = "harness")]
 pub const fn file_hovered_event(path: PathBuf) -> InputEvent {
     InputEvent::FileHovered { path }
 }
 
 /// One file of an OS file drag dropped on the window — winit `DroppedFile`,
 /// emitted once per path after the `HoveredFile` batch.
+#[cfg(feature = "harness")]
 pub const fn file_dropped_event(path: PathBuf) -> InputEvent {
     InputEvent::FileDropped { path }
 }
 
 /// An OS file drag left the window or ended without a drop — winit
 /// `HoveredFileCancelled`.
+#[cfg(feature = "harness")]
 pub const fn file_hover_cancelled_event() -> InputEvent {
     InputEvent::FileHoverCancelled
 }
 
 /// The `Started`/`Moved`/`Ended` sequence one magnification (pinch) gesture
 /// dispatches; `factor` is the gesture's cumulative scale.
+#[cfg(feature = "harness")]
 pub fn magnification_events(x: f32, y: f32, factor: f32) -> [InputEvent; 3] {
     [
         InputEvent::Magnification {
