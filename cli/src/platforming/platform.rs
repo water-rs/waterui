@@ -744,6 +744,22 @@ pub struct PackageOptions {
     /// Sink compile progress is reported to while packaging runs cargo —
     /// asset-manifest planning compiles the project rlib for its symbol table.
     progress: Option<BuildProgress>,
+
+    /// The package format a Linux package is written as.
+    linux_format: LinuxPackageFormat,
+}
+
+/// The package format `water package --platform linux` writes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LinuxPackageFormat {
+    /// The staged app directory, unpackaged.
+    #[default]
+    Dir,
+    /// A Debian package.
+    Deb,
+    /// An RPM package.
+    Rpm,
 }
 
 /// How a build for a physical device is code-signed.
@@ -788,6 +804,7 @@ impl PackageOptions {
             shared_rust_runtime: true,
             web_frontend: WebFrontendMode::Stage,
             progress: None,
+            linux_format: LinuxPackageFormat::Dir,
         }
     }
 
@@ -802,6 +819,7 @@ impl PackageOptions {
             shared_rust_runtime: false,
             web_frontend: WebFrontendMode::Stage,
             progress: None,
+            linux_format: LinuxPackageFormat::Dir,
         }
     }
 
@@ -825,6 +843,19 @@ impl PackageOptions {
     pub fn with_device_udid(mut self, device_udid: Option<String>) -> Self {
         self.device_udid = device_udid;
         self
+    }
+
+    /// Write a Linux package as `format`.
+    #[must_use]
+    pub const fn with_linux_format(mut self, format: LinuxPackageFormat) -> Self {
+        self.linux_format = format;
+        self
+    }
+
+    /// The format a Linux package is written as.
+    #[must_use]
+    pub const fn linux_format(&self) -> LinuxPackageFormat {
+        self.linux_format
     }
 
     /// The hardware UDID of the device the package targets, if any.

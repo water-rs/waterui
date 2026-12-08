@@ -7366,7 +7366,7 @@ pub mod hydrolysis {
         let patch = super::generated_crate_patches(ctx)?;
         outputs.push((
             std::path::PathBuf::from("Cargo.toml"),
-            super::render_generated_cargo_toml(&generated_manifest(
+            manifest_text(&generated_manifest(
                 ctx,
                 package_name,
                 patch,
@@ -7375,6 +7375,21 @@ pub mod hydrolysis {
             .into_bytes(),
         ));
         Ok(outputs)
+    }
+
+    /// The rendered manifest, ending with the empty managed block the build
+    /// fills with one `[[bin]]` per declared service
+    /// (`assets::stage_services`).
+    fn manifest_text(
+        manifest: &GeneratedCargoManifest<GeneratedDependencyValue>,
+    ) -> io::Result<String> {
+        let mut text = super::render_generated_cargo_toml(manifest)?;
+        text.push('\n');
+        text.push_str(crate::project_model::assets::services::SERVICES_BEGIN);
+        text.push('\n');
+        text.push_str(crate::project_model::assets::services::SERVICES_END);
+        text.push('\n');
+        Ok(text)
     }
 
     /// Painter and diagnostic capabilities selected on the generated launcher.
@@ -7582,7 +7597,7 @@ pub mod hydrolysis {
             smol::unblock(move || super::generated_crate_patches(&ctx)).await?
         };
         let manifest = generated_manifest(ctx, package_name, patch, painter_tables)?;
-        write_generated_cargo_toml(base_dir, super::render_generated_cargo_toml(&manifest)?).await
+        write_generated_cargo_toml(base_dir, manifest_text(&manifest)?).await
     }
 
     fn cargo_dependencies(

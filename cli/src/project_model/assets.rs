@@ -39,6 +39,7 @@ mod apple_metadata;
 mod gradle_plugins;
 pub mod icon;
 mod keep_rules;
+pub mod services;
 mod unified;
 mod web;
 
@@ -167,6 +168,9 @@ struct WaterUIMetadata {
     /// `[[package.metadata.waterui.app-value]]`.
     #[serde(default, rename = "app-value")]
     app_value: Vec<app_values::AppValueRequest>,
+    /// Background services, from `[[package.metadata.waterui.service]]`.
+    #[serde(default)]
+    service: Vec<services::ServiceDeclaration>,
 }
 
 /// One crate's `[package.metadata.waterui.android]` table: an unconditional
@@ -787,6 +791,40 @@ pub async fn scan_android_declarations(
             )
         })?;
     collect_android_declarations(&metadata)
+}
+
+/// Scans `manifest`'s dependency graph for
+/// `[[package.metadata.waterui.service]]` declarations via `cargo metadata`.
+///
+/// `manifest` is the project crate's own `Cargo.toml`: the generated backend
+/// crate declares a `[[bin]]` per service, so the services are known before
+/// that crate is written, and only the app's dependencies declare services.
+///
+/// # Errors
+///
+/// Returns an error when `cargo metadata` fails, or a declaration is
+/// malformed or conflicts with another.
+pub async fn scan_services(
+    project: &Project,
+    manifest: &Path,
+    features: &[String],
+) -> eyre::Result<services::Services> {
+    let metadata = project_crate_metadata(project, manifest, features)
+        .await
+        .wrap_err_with(|| format!("Failed to run cargo metadata on {}", manifest.display()))?;
+    collect_services(&metadata)
+}
+
+/// The graph walk of [`scan_services`], split from the `cargo metadata` call
+/// so collection runs against any resolved graph.
+fn collect_services(metadata: &cargo_metadata::Metadata) -> eyre::Result<services::Services> {
+    let mut services = services::Services::default();
+    for package in &metadata.packages {
+        if let Some(parsed) = parse_waterui_metadata(package)? {
+            services.merge(package.name.as_str(), parsed.service)?;
+        }
+    }
+    Ok(services)
 }
 
 /// A `feature.<name>` subtable must name a cargo feature the declaring crate

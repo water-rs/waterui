@@ -1,0 +1,6 @@
+[package]
+name = "acme-hydrolysis"
+
+[[bin]]
+name = "acme-hydrolysis"
+path = "src/main.rs"

@@ -1,4 +1,6 @@
 pub mod backend;
+#[cfg(unix)]
+pub mod linux_package;
 pub mod linux_share;
 pub mod macos_bundle;
 pub mod package_output;

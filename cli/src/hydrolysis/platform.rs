@@ -73,6 +73,86 @@ fn hydrolysis_cef_helper_name(backend_crate_name: &str) -> String {
     crate::project_model::project_types::cef_helper_binary_name(backend_crate_name)
 }
 
+/// The generated manifest declares the CEF helper as a second `[[bin]]`
+/// when the application links the CEF engine crate; a `--bin <main>`
+/// build never emits it, so it needs its own build before packaging can
+/// bundle it. The gate is the manifest's own predicate — a
+/// `waterui-chromium` link alone declares no helper bin, and asking
+/// Cargo for it would fail with `no bin target`. Packaging resolves the
+/// helper through its own `BuiltTarget`, kept here on the application's
+/// — the marked `deps/` artifact path it reports is the only spelling
+/// that names this variant's helper.
+async fn build_cef_helper(
+    project: &Project,
+    build: &RustBuild,
+    options: &BuildOptions,
+) -> eyre::Result<BuiltTarget> {
+    // Packaging reads the helper's marked `deps/` artifact; nothing
+    // execs its shared `<profile>/<name>` uplift, so the artifact lock
+    // is released once the marked link exists rather than held while
+    // this `BuiltTarget` rides through packaging.
+    Box::pin(
+        build
+            .clone()
+            .with_artifact_lock_scope(ArtifactLockScope::UntilMarked)
+            .build_binary(
+                &hydrolysis_cef_helper_name(project.hydrolysis_backend_crate_name().as_str()),
+                options.is_release(),
+            ),
+    )
+    .await
+    .wrap_err("Failed to build the hydrolysis CEF helper with cargo")
+}
+
+/// Stages and builds the `[[bin]]` of each service the app's graph declares.
+///
+/// Each service ships as its own `[[bin]]`, staged into the manifest's
+/// managed block right before it builds; the block only adds targets, so the
+/// graph the app built against is the same one.
+async fn build_services(
+    project: &Project,
+    build: &RustBuild,
+    cargo_toml: &Path,
+    backend_path: &Path,
+    options: &BuildOptions,
+) -> eyre::Result<Vec<(String, BuiltTarget)>> {
+    let features: Vec<String> = options.app_features(project).collect();
+    let services = assets::scan_services(project, cargo_toml, &features).await?;
+    let app_binary = project.hydrolysis_backend_crate_name();
+    assets::services::stage_services(
+        backend_path,
+        &services,
+        project.crate_name().rust_ident().as_str(),
+        app_binary.as_str(),
+    )
+    .await?;
+    let mut services_built = Vec::new();
+    for service in services.iter() {
+        let name = assets::services::service_binary_name(app_binary.as_str(), service.name());
+        let target = Box::pin(
+            build
+                .clone()
+                .with_artifact_lock_scope(ArtifactLockScope::UntilMarked)
+                .build_binary(&name, options.is_release()),
+        )
+        .await
+        .wrap_err_with(|| {
+            format!(
+                "Failed to build the `{}` service with cargo",
+                service.name()
+            )
+        })?;
+        services_built.push((service.name().to_owned(), target));
+    }
+    Ok(services_built)
+}
+
+/// Whether `platform`'s package installs the services the app's graph
+/// declares.
+const fn packages_services(platform: TargetPlatform) -> bool {
+    matches!(platform, TargetPlatform::Linux)
+}
+
 /// Build hydrolysis binary for the host platform.
 ///
 /// # Errors
@@ -329,31 +409,14 @@ pub async fn build_hydrolysis_with_envs_and_features(
     .await
     .wrap_err("Failed to build hydrolysis backend with cargo")?;
 
-    // The generated manifest declares the CEF helper as a second `[[bin]]`
-    // when the application links the CEF engine crate; a `--bin <main>`
-    // build never emits it, so it needs its own build before packaging can
-    // bundle it. The gate is the manifest's own predicate — a
-    // `waterui-chromium` link alone declares no helper bin, and asking
-    // Cargo for it would fail with `no bin target`. Packaging resolves the
-    // helper through its own `BuiltTarget`, kept here on the application's
-    // — the marked `deps/` artifact path it reports is the only spelling
-    // that names this variant's helper.
     if project.declares_cef_helper(&platform.triple()).await? {
-        // Packaging reads the helper's marked `deps/` artifact; nothing
-        // execs its shared `<profile>/<name>` uplift, so the artifact lock
-        // is released once the marked link exists rather than held while
-        // this `BuiltTarget` rides through packaging.
-        let helper = Box::pin(
-            build
-                .with_artifact_lock_scope(ArtifactLockScope::UntilMarked)
-                .build_binary(
-                    &hydrolysis_cef_helper_name(project.hydrolysis_backend_crate_name().as_str()),
-                    options.is_release(),
-                ),
-        )
-        .await
-        .wrap_err("Failed to build the hydrolysis CEF helper with cargo")?;
-        built_target.cef_helper = Some(Box::new(helper));
+        built_target.cef_helper =
+            Some(Box::new(build_cef_helper(project, &build, &options).await?));
+    }
+
+    if packages_services(platform) {
+        built_target.services =
+            build_services(project, &build, &cargo_toml, &backend_path, &options).await?;
     }
 
     // An iOS bundle stages its assets through the Apple asset catalog while
@@ -618,9 +681,105 @@ pub async fn package_hydrolysis(
             &runtime_dir.join("share"),
         )
         .await?;
+        #[cfg(unix)]
+        if let Some(package) =
+            package_linux(project, built, &options, &runtime_dir, binary_name.as_str()).await?
+        {
+            return Ok(Artifact::new(project.bundle_identifier(), package));
+        }
     }
 
     Ok(Artifact::new(project.bundle_identifier(), packaged_binary))
+}
+
+/// Stages each declared service's executable beside the app in
+/// `runtime_dir` and, for a deb or rpm format, writes the package into the
+/// dist directory. `None` for the directory format.
+#[cfg(unix)]
+async fn package_linux(
+    project: &Project,
+    built: &BuiltTarget,
+    options: &PackageOptions,
+    runtime_dir: &Path,
+    binary: &str,
+) -> eyre::Result<Option<std::path::PathBuf>> {
+    use crate::platforming::linux_package::{
+        LinuxPackage, LinuxPackageFormat, collect_entries, package_version,
+    };
+    let backend_path = project.backend_path::<HydrolysisBackend>();
+    let cargo_toml = backend_path.join("Cargo.toml");
+    let features: Vec<String> = built.features.clone();
+    let services = assets::scan_services(project, &cargo_toml, &features).await?;
+    let bundle_id = project.bundle_identifier().to_string();
+    let bundle_id = bundle_id.as_str();
+    let mut units = Vec::new();
+    let mut policies = Vec::new();
+    for service in services.iter() {
+        let (_, service_built) = built
+            .services
+            .iter()
+            .find(|(name, _)| name == service.name())
+            .ok_or_else(|| {
+                eyre::eyre!(
+                    "the `{}` service was declared but not built",
+                    service.name()
+                )
+            })?;
+        let executable = assets::services::service_binary_name(binary, service.name());
+        crate::platforming::packaging::stage_binary_as(
+            &service_built.artifact,
+            runtime_dir,
+            &executable,
+        )
+        .await?;
+        units.push((
+            assets::services::systemd_unit_name(bundle_id, service),
+            assets::services::systemd_unit(
+                bundle_id,
+                service,
+                &format!("/opt/{bundle_id}/{executable}"),
+            )?,
+        ));
+        if let Some(policy) = assets::services::polkit_policy(bundle_id, service)? {
+            policies.push(policy);
+        }
+    }
+    let format = options.linux_format();
+    if format == LinuxPackageFormat::Dir {
+        return Ok(None);
+    }
+    let metadata = project.distribution_metadata().await?;
+    let required = |field: Option<String>, key: &str| {
+        field.ok_or_else(|| {
+            eyre::eyre!("a Linux package carries the app crate's `[package] {key}`, which its Cargo.toml does not set")
+        })
+    };
+    let package = LinuxPackage {
+        name: bundle_id.to_owned(),
+        version: package_version(&project.crate_version().await?),
+        // Hydrolysis builds Linux for the host triple only.
+        architecture: Triple::host().architecture,
+        maintainer: required(metadata.authors.first().cloned(), "authors")?,
+        license: required(metadata.license, "license")?,
+        summary: required(metadata.description, "description")?,
+        units: units.iter().map(|(unit, _)| unit.clone()).collect(),
+        entries: Vec::new(),
+    };
+    let runtime_dir = runtime_dir.to_path_buf();
+    let dist = runtime_dir
+        .parent()
+        .ok_or_else(|| eyre::eyre!("the staged app directory has no parent"))?
+        .to_path_buf();
+    let binary = binary.to_owned();
+    let bundle_id = bundle_id.to_owned();
+    smol::unblock(move || {
+        let package = LinuxPackage {
+            entries: collect_entries(&runtime_dir, &bundle_id, &binary, units, policies)?,
+            ..package
+        };
+        package.write(format, &dist).map(Some)
+    })
+    .await
 }
 
 /// The inputs `package_hydrolysis_macos` assembles the `.app` from.

@@ -461,6 +461,7 @@ fn packaged_binary_finds_every_shared_library_it_records() -> std::io::Result<()
             app_library: None,
             library_rlibs: Vec::new(),
             cef_helper: None,
+            services: Vec::new(),
         };
         let project = Project::open(&host, &app_dir, ManagedBackends::NONE)
             .await

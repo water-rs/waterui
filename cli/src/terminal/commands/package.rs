@@ -49,6 +49,28 @@ pub enum TargetPlatform {
     Web,
 }
 
+/// The package a Linux build is written as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum LinuxFormat {
+    /// The staged app directory.
+    #[default]
+    Dir,
+    /// A Debian package installing the app and its services.
+    Deb,
+    /// An RPM package installing the app and its services.
+    Rpm,
+}
+
+impl LinuxFormat {
+    const fn lib(self) -> waterui_cli::platform::LinuxPackageFormat {
+        match self {
+            Self::Dir => waterui_cli::platform::LinuxPackageFormat::Dir,
+            Self::Deb => waterui_cli::platform::LinuxPackageFormat::Deb,
+            Self::Rpm => waterui_cli::platform::LinuxPackageFormat::Rpm,
+        }
+    }
+}
+
 /// Target backend for packaging.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum TargetBackend {
@@ -180,6 +202,12 @@ pub struct Args {
     /// packaging instead of being fetched.
     #[arg(long)]
     offline: bool,
+
+    /// The package a Linux build is written as: the staged directory, or a
+    /// deb or rpm that installs the app and enables the services its
+    /// dependencies declare. Only valid with `--platform linux`.
+    #[arg(long, value_enum)]
+    format: Option<LinuxFormat>,
 
     /// Skip the confirmation prompt required by experimental backends
     /// (needed in non-interactive environments).
@@ -319,6 +347,9 @@ async fn prepare_packaging_context(shell: &Shell, args: &Args) -> Result<Option<
         .cli_backend()
         .lib_backend()
         .validate_host_support(lib_platform(args.platform))?;
+    if args.format.is_some() && args.platform != TargetPlatform::Linux {
+        bail!("--format only applies to `--platform linux`");
+    }
     if args.painter.is_some()
         && !(args.platform == TargetPlatform::Android && backend == TargetBackend::Hydrolysis)
     {
@@ -346,6 +377,7 @@ async fn prepare_packaging_context(shell: &Shell, args: &Args) -> Result<Option<
         DeviceSigning::Automatic
     })
     .with_device_udid(args.device.clone())
+    .with_linux_format(args.format.unwrap_or_default().lib())
     .with_progress(shell.build_progress());
     let prepared_signing = (lib_platform(args.platform) == LibTargetPlatform::Android)
         .then(|| {
