@@ -171,10 +171,52 @@ If some state must survive, that state was owned at the wrong level: lift it int
 caches, hook-like slots, or position-keyed storage. Those do not exist in WaterUI and
 adding them is an architectural error.
 
+## Design for each platform, not one-size-fits-all
+
+WaterUI shares one reactive model and semantic component vocabulary across platforms,
+like SwiftUI — the goal is **not** identical pixel chrome everywhere, but adapting each
+app to each target platform's idioms so every platform feels native (`apple` AppKit on
+macOS and UIKit on iOS/iPadOS; `hydrolysis` with Material 3 or Glass on Android, Linux,
+Windows, and Web; optional `gtk4`/`winui` where chosen).
+
+- **Declare chrome, never hand-draw it.** Put titles, subtitles, search fields, and bar
+  actions in `NavigationView` (`.navigation_title`, `.navigation_toolbar`, `.searchable`),
+  `NavigationStack`, `NavigationSplitView`, `Tabs`, and `Window::toolbar` — never imitate a
+  title bar or toolbar with an `hstack` + `Divider`.
+- **Adapt the shell per platform.** Use adaptive containers (`Tabs` with
+  `TabStyle::Automatic` becomes a bottom bar on phones and a sidebar on wide windows;
+  `NavigationSplitView` collapses on compact widths), add desktop ergonomics (`App::menu_bar`,
+  `MenuItem::CloseWindow`/`Quit`, `Shortcut`, `.control_size(...)`, `Window::state`) and
+  mobile ergonomics (`.large_title()`, `Sheet` detents, `TabRole::Search`), and use
+  `#[cfg(...)]` where platform conventions genuinely differ — such as `SfSymbol` on Apple vs
+  `waterui-icons-lucide`/`waterui-icons-material-icon` elsewhere, or macOS window-level
+  toolbars vs Android/mobile app bars.
+- **Use semantic primitives and theme tokens.** Read theme color tokens (`Foreground`,
+  `MutedForeground`, `Surface`, `SurfaceVariant`, `Accent`, `Border`, `Error`) instead of
+  hardcoding RGB values so light/dark and platform palettes work automatically; use native
+  `Sheet`, `Dialog`, `AnchoredOverlay`, `Menu`, `List`, and `Table` instead of hand-rolled
+  modals or card-stacked `vstack`s.
+
+## Performance by default
+
+- **Optimize dependencies in dev; judge feel in `--release`.** Unoptimized (`-O0`) builds of
+  wgpu, text shaping, and layout drop frames. Add `[profile.dev.package."*"] opt-level = 2`
+  (and `debug = false`) in the app workspace for smooth development runs, and always evaluate
+  scrolling, animations, GPU views, or video with `water run --release` /
+  `water package --release`.
+- **Keep reactive writes minimal.** Follow rules 1, 2, and 4. In background pollers or status
+  loops, skip `Binding::set` when the value has not changed, and debounce/throttle
+  high-frequency streams (resize, hover, search) so idle updates never trigger layout churn.
+- **Stay zero-copy on GPU and media paths.** Feed hardware-decoded or GPU-resident frames
+  (`CVPixelBuffer`, `AHardwareBuffer`, dmabuf) through `ExternalFrameView` rather than
+  reading pixels back to CPU for `Image::new`; prefer native `PropertyTransition` over
+  pixel-capture transitions unless a pixel effect is specifically needed.
+
 ## Quick start
 
 ```rust
 use waterui::app::{App, Windows};
+use waterui::navigation::{NavigationToolbar, NavigationToolbarItem, NavigationToolbarPlacement};
 use waterui::prelude::*;
 
 fn counter() -> impl View {
@@ -183,11 +225,20 @@ fn counter() -> impl View {
     vstack((
         text!("Count: {count}").headline(),
         button("+1")
+            .bordered_prominent()
             .action(|State(count): State<Binding<i32>>| *count.get_mut() += 1)
             .state(&count),
     ))
     .spacing(8.0)
     .padding()
+    .navigation_title("Counter")
+    .navigation_toolbar(NavigationToolbar::default().item(NavigationToolbarItem::new(
+        NavigationToolbarPlacement::PrimaryAction,
+        button("Reset")
+            .borderless()
+            .action(|State(count): State<Binding<i32>>| count.set(0))
+            .state(&count),
+    )))
 }
 
 pub fn app(env: Environment) -> App<impl Windows> {
@@ -217,7 +268,7 @@ use waterui::task::{sleep, spawn_local};               // async utilities
 Components behind cargo features are also absent until you enable them. `waterui`'s
 defaults are `canvas`, `gpu`, `assets`, `dialog`, `snackbar`, `highlight` (the `Code` widget),
 `avatar`, `cpu-time`, `link`, `list`, `table`, `navigation`, `menu`, the standard form/control
-features, and the `locale-datetime` / `locale-list` formatters. Everything else is opt-in in
+features, and the `locale-datetime` / `locale-list` / `locale-relative-time` formatters. Everything else is opt-in in
 `Cargo.toml`: `image` (`Photo`, `MediaPicker`), `video` (`Video`, `VideoPlayer`; the
 generated project's own `video` feature forwards to it), `video-gpu`, `map`, `map-gpu`
 (Hydrolysis GPU vector maps), `remote` (web URLs for `Photo`,
@@ -553,7 +604,7 @@ web, graphics, and data rows live in [references/media.md](references/media.md).
 | Text | `text` `text!` `StyledStr` `Code` `RichText` `include_markdown!` `FlowMarkdown` |
 | Collections | `List` `ForEach` `Lazy` `BindingList` `SignalCollection` `ScrollController` `Table` `TableColumn` `TableSort` `SortDirection` `table` `col` |
 | Content | `Avatar` `Link` `Disclosure` `.badge(n)` `loading()` |
-| Navigation | `Tabs` `Tab` `NavigationStack` `NavigationLink` `NavigationSplitView` `Window` |
+| Navigation | `NavigationView` `NavigationToolbar` `NavigationToolbarItem` `NavigationToolbarPlacement` `Tabs` `Tab` `NavigationStack` `NavigationLink` `NavigationSplitView` `Window` `Window::toolbar` |
 | Forms | `#[form]` `form()` `DatePicker` `Calendar` `ColorPicker` `FilePicker` |
 | Overlays | `.snackbar_host` `.snackbar_host_with_icons` `Snackbar` `SnackbarManager` `.sheet` `Sheet` `SheetDetent` `Dismiss` `Card` `suspense` `.anchored_overlay` `AnchoredOverlay` `.dialog` `Dialog` `DialogAction` |
 | Media | `Photo` `Image` `VideoPlayer` `PlaybackSession` `MediaPicker` |
@@ -569,13 +620,17 @@ view renders. Neither of these needs a device.
 ```bash
 water preview my_view --backend hydrolysis --theme material3 --output preview.png
 cargo nextest run -p my-app
+water bench --max-rebuild-ratio 0.2      # frame-time and structural-rebuild budgets
 ```
 
 `#[preview] fn my_view() -> impl View` renders a view to PNG. `#[waterui::test]` drives
 the real accessibility tree with taps and assertions — it is simultaneously an
 interaction test and an accessibility check, which is why a component that cannot be
-tested this way is a bug rather than a gap. Details in
-[references/testing.md](references/testing.md).
+tested this way is a bug rather than a gap. `#[waterui::bench]` + `water bench` verify
+frame times and catch unintended structural rebuilds (`max_rebuild_ratio`), and
+`water inspector` attaches to a running debug build to inspect frame timings, main-thread
+occupancy, live accessibility bounds, and the reactive graph. Details in
+[references/testing.md](references/testing.md) and [references/project.md](references/project.md).
 
 Backend selection uses `[platforms.<platform>] backend = "..."` in `Water.toml`;
 `--backend` may confirm, but not contradict, that declaration. Without either,
