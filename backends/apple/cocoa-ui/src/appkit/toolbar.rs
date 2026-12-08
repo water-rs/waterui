@@ -717,10 +717,29 @@ impl WindowToolbar {
         identifiers
     }
 
+    fn has_chrome(&self) -> bool {
+        self.ivars().content_owner.borrow().is_some()
+            || self.ivars().tabs_view.borrow().is_some()
+            || self
+                .ivars()
+                .sidebar_split
+                .borrow()
+                .as_ref()
+                .and_then(objc2::rc::Weak::load)
+                .is_some()
+            || !self.ivars().window_items.borrow().is_empty()
+    }
+
     fn rebuild(&self) {
         let toolbar = &self.ivars().toolbar;
         while !toolbar.items().is_empty() {
             toolbar.removeItemAtIndex((toolbar.items().count() - 1).cast_signed());
+        }
+        if !self.has_chrome() {
+            toolbar.setCenteredItemIdentifiers(&NSSet::new());
+            toolbar.setVisible(false);
+            self.update_search_accessory();
+            return;
         }
         let identifiers = self.current_identifiers();
         for (index, identifier) in identifiers.iter().enumerate() {
@@ -730,6 +749,7 @@ impl WindowToolbar {
         toolbar.setCenteredItemIdentifiers(&NSSet::from_slice(
             &centered.iter().map(|s| &**s).collect::<Vec<_>>(),
         ));
+        toolbar.setVisible(true);
         if let (Some(window), Some(title)) =
             (self.window(), self.ivars().content.borrow().title.clone())
         {
