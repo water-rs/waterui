@@ -1,6 +1,10 @@
 // Specialized compact glyph pass shader: 32-byte per-glyph records with
 // straight working-space f32 colour, zero fragment storage reads, and direct
-// texel loads from the glyph atlas.
+// texel loads from the glyph atlas. Colour precision matches `shared.wgsl`
+// (`f16` on `SHADER_F16` non-`Rgba32Float` targets, `f32` otherwise).
+
+alias Color = vec4<f32>;
+alias ColorScalar = f32;
 
 struct Globals {
     size: vec2<f32>,
@@ -24,7 +28,7 @@ struct CompactGlyph {
 struct GlyphOut {
     @builtin(position) position: vec4<f32>,
     @location(0) tex_pos: vec2<f32>,
-    @location(1) @interpolate(flat) color: vec4<f32>,
+    @location(1) @interpolate(flat) color: Color,
 }
 
 @vertex
@@ -42,13 +46,16 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> 
     var out: GlyphOut;
     out.position = vec4<f32>(ndc.x, -ndc.y, 0.0, 1.0);
     out.tex_pos = vec2<f32>(ax, ay) + offset;
-    out.color = g.color;
+    if g.color.a == 0.0 {
+        out.color = Color(vec4<f32>(0.0));
+    } else {
+        out.color = Color(vec4<f32>(g.color.rgb * g.color.a, g.color.a));
+    }
     return out;
 }
 
 @fragment
 fn fs_main(in: GlyphOut) -> @location(0) vec4<f32> {
-    let cov = textureLoad(atlas, vec2<i32>(in.tex_pos), 0).r;
-    let a = in.color.a * cov;
-    return vec4<f32>(in.color.rgb * a, a);
+    let cov = textureLoad(atlas, vec2<i32>(floor(in.tex_pos)), 0).r;
+    return vec4<f32>(in.color * ColorScalar(cov));
 }

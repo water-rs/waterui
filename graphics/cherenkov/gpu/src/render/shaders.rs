@@ -442,8 +442,11 @@ pub mod spirv {
     pub const SHADOW: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shadow.spv"));
     /// The space fragment plus `space_convert.wgsl`.
     pub const SPACE_CONVERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/space_convert.spv"));
-    /// `glyph_fast.wgsl`: compact 32-byte solid-glyph fast path.
+    /// `glyph_fast.wgsl`: compact 32-byte solid-glyph fast path (half-precision colour).
     pub const GLYPH_FAST: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/glyph_fast.spv"));
+    /// `glyph_fast.wgsl`: compact 32-byte solid-glyph fast path (full-precision colour).
+    pub const GLYPH_FAST_F32: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/glyph_fast_f32.spv"));
     // Per-entry compacted SPIR-V modules for `coverage.wgsl` + `stroke.wgsl`.
     include!(concat!(env!("OUT_DIR"), "/coverage_spirv.rs"));
     pub const COVERAGE: &[u8] = &[];
@@ -569,6 +572,11 @@ const SPACE_CONVERT_METALLIB: &[u8] = &[];
 const GLYPH_FAST_METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/glyph_fast.metallib"));
 #[cfg(not(target_vendor = "apple"))]
 const GLYPH_FAST_METALLIB: &[u8] = &[];
+#[cfg(target_vendor = "apple")]
+const GLYPH_FAST_F32_METALLIB: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/glyph_fast_f32.metallib"));
+#[cfg(not(target_vendor = "apple"))]
+const GLYPH_FAST_F32_METALLIB: &[u8] = &[];
 
 #[cfg(target_vendor = "apple")]
 const HEADROOM_METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/headroom.metallib"));
@@ -864,9 +872,9 @@ const SPACE_CONVERT: Fixed = Fixed {
     entries: entries::SPACE_CONVERT,
 };
 
-/// `glyph_fast.wgsl`: compact 32-byte solid-glyph fast path.
+/// `glyph_fast.wgsl`: compact 32-byte solid-glyph fast path (half-precision colour).
 const GLYPH_FAST: Fixed = Fixed {
-    wgsl: include_str!("glyph_fast.wgsl"),
+    wgsl: include_str!(concat!(env!("OUT_DIR"), "/glyph_fast.wgsl")),
     #[cfg(cherenkov_spirv)]
     spirv: spirv::GLYPH_FAST,
     metallib: GLYPH_FAST_METALLIB,
@@ -874,6 +882,19 @@ const GLYPH_FAST: Fixed = Fixed {
     dxil: dxil::GLYPH_FAST,
     programs: programs::MAIN,
     entries: entries::GLYPH_FAST,
+};
+
+/// `glyph_fast.wgsl`: compact 32-byte solid-glyph fast path (full-precision colour,
+/// for `Rgba32Float` targets and devices without `SHADER_F16`).
+const GLYPH_FAST_F32: Fixed = Fixed {
+    wgsl: include_str!(concat!(env!("OUT_DIR"), "/glyph_fast_f32.wgsl")),
+    #[cfg(cherenkov_spirv)]
+    spirv: spirv::GLYPH_FAST_F32,
+    metallib: GLYPH_FAST_F32_METALLIB,
+    #[cfg(cherenkov_dxil)]
+    dxil: dxil::GLYPH_FAST_F32,
+    programs: programs::MAIN,
+    entries: entries::GLYPH_FAST_F32,
 };
 
 const COVERAGE: Fixed = Fixed {
@@ -1093,8 +1114,20 @@ impl ShaderDelivery {
 
     /// The compact solid-glyph fast path program.
     #[must_use]
-    pub fn glyph_fast_program(self, device: &wgpu::Device) -> RenderProgram {
-        self.render_program(device, "cherenkov glyph fast", &GLYPH_FAST)
+    pub fn glyph_fast_program(
+        self,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+    ) -> RenderProgram {
+        let fixed = if format == wgpu::TextureFormat::Rgba32Float
+            || !self.uses_storage_buffers()
+            || !device.features().contains(wgpu::Features::SHADER_F16)
+        {
+            &GLYPH_FAST_F32
+        } else {
+            &GLYPH_FAST
+        };
+        self.render_program(device, "cherenkov glyph fast", fixed)
     }
 
     #[cfg(target_vendor = "apple")]
