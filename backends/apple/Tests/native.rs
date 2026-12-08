@@ -201,6 +201,13 @@ fn navigation_trials() -> Vec<Trial> {
                 Ok(())
             },
         ),
+        Trial::test(
+            "navigation::dynamic_navigation_view_replacement_reuses_window_toolbar",
+            || {
+                navigation::dynamic_navigation_view_replacement_reuses_window_toolbar();
+                Ok(())
+            },
+        ),
     ];
     trials.extend(toolbar_reach_trials());
     trials
@@ -3593,6 +3600,125 @@ mod navigation {
             }),
             "showing the toolbar item restores it with its icon and enabled state"
         );
+    }
+
+    /// Replacing a `NavigationView` dynamically inside `watch(...)` drops the
+    /// old view's keep-alive before the replacement attaches. The window must
+    /// keep retaining its `WindowToolbar` coordinator across that gap rather
+    /// than installing a second `NSToolbar` with a colliding identifier, and
+    /// independent windows must receive distinct toolbar identifiers.
+    pub fn dynamic_navigation_view_replacement_reuses_window_toolbar() {
+        use waterui::prelude::watch;
+
+        const STATUS: &str = "dev.cocoaui.navigation.status";
+        const TRAILING: &str = "dev.cocoaui.navigation.trailing";
+
+        let screen = binding(0u8);
+        let leaf = resolve::render(watch(screen.clone(), |step| {
+            if step == 0 {
+                dynamic_toolbar_nav("Devices", "devices", Some("Ready"), "Add")
+            } else {
+                dynamic_toolbar_nav("Connecting", "connecting", None, "Cancel")
+            }
+        }));
+        let window = leaf::attach(mtm(), leaf.view());
+        let has_item = |identifier: &str| {
+            window.native().toolbar().is_some_and(|toolbar| {
+                toolbar
+                    .items()
+                    .iter()
+                    .any(|item| item.itemIdentifier().to_string() == identifier)
+            })
+        };
+        assert!(
+            pump_main_until(MAIN_QUEUE_DEADLINE, || {
+                has_item(STATUS) && has_item(TRAILING)
+            }),
+            "the initial NavigationView populates status and trailing toolbar items"
+        );
+        let initial_toolbar = window
+            .native()
+            .toolbar()
+            .expect("the window owns an NSToolbar");
+        let initial_id = initial_toolbar.identifier().to_string();
+
+        screen.set(1);
+        assert!(
+            pump_main_until(MAIN_QUEUE_DEADLINE, || {
+                !has_item(STATUS) && has_item(TRAILING)
+            }),
+            "switching to the second NavigationView updates the window toolbar without crashing"
+        );
+        let second_toolbar = window
+            .native()
+            .toolbar()
+            .expect("the window keeps its NSToolbar across watch replacement");
+        assert!(
+            std::ptr::eq(&raw const *initial_toolbar, &raw const *second_toolbar),
+            "the window retains and reuses the same NSToolbar across NavigationView replacements"
+        );
+
+        screen.set(0);
+        assert!(
+            pump_main_until(MAIN_QUEUE_DEADLINE, || {
+                has_item(STATUS) && has_item(TRAILING)
+            }),
+            "switching back restores the status and trailing items on the retained toolbar"
+        );
+        let restored_toolbar = window
+            .native()
+            .toolbar()
+            .expect("the window still owns its NSToolbar");
+        assert!(
+            std::ptr::eq(&raw const *initial_toolbar, &raw const *restored_toolbar),
+            "the restored NavigationView still reuses the original NSToolbar"
+        );
+
+        let other_leaf = resolve::render(NavigationView::new("Other", text("other")));
+        let other_window = leaf::attach(mtm(), other_leaf.view());
+        assert!(
+            pump_main_until(MAIN_QUEUE_DEADLINE, || {
+                other_window.native().toolbar().is_some()
+            }),
+            "a second window installs its own NSToolbar"
+        );
+        let other_id = other_window
+            .native()
+            .toolbar()
+            .expect("the second window owns an NSToolbar")
+            .identifier()
+            .to_string();
+        assert_ne!(
+            initial_id, other_id,
+            "distinct windows receive unique NSToolbar identifiers"
+        );
+    }
+
+    /// Builds a `NavigationView` with an optional status item and a primary toolbar action.
+    fn dynamic_toolbar_nav(
+        title: &'static str,
+        body: &'static str,
+        status: Option<&'static str>,
+        action: &'static str,
+    ) -> waterui::AnyView {
+        let nav = NavigationView::new(title, text(body));
+        let primary =
+            NavigationToolbarItem::action(NavigationToolbarPlacement::PrimaryAction, action, || {});
+        match status {
+            Some(status) => waterui::AnyView::new(
+                nav.navigation_toolbar(
+                    NavigationToolbar::default()
+                        .item(NavigationToolbarItem::new(
+                            NavigationToolbarPlacement::Status,
+                            text(status),
+                        ))
+                        .item(primary),
+                ),
+            ),
+            None => waterui::AnyView::new(
+                nav.navigation_toolbar(NavigationToolbar::default().item(primary)),
+            ),
+        }
     }
 
     /// The segmented control the window toolbar is hosting, when it has one.
