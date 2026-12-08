@@ -386,7 +386,10 @@ pub fn assemble_app_environment(
 
 /// Resolves the [`WidgetTheme`] a Hydrolysis runner mounts its renderers with:
 /// the [`RuntimeStyle`](crate::RuntimeStyle) the application installed in `env`,
-/// falling back to `fallback` when the application installed none.
+/// falling back to `fallback` when the application installed none. Either way
+/// `env` carries the resolved style as its `RuntimeStyle` afterwards, so a
+/// renderer mounted from it later — an offscreen session — draws with the
+/// same style.
 ///
 /// When the application inserted [`RuntimeStyle`](crate::RuntimeStyle) directly
 /// via `Environment::insert` instead of `Environment::install`, its tokens are
@@ -397,6 +400,9 @@ pub fn resolve_runtime_style(
     fallback: std::rc::Rc<dyn crate::Style>,
 ) -> std::rc::Rc<dyn WidgetTheme> {
     let Some(installed) = env.get::<crate::RuntimeStyle>().cloned() else {
+        env.insert(
+            crate::RuntimeStyle::from_rc(std::rc::Rc::clone(&fallback)).mark_tokens_installed(),
+        );
         return fallback;
     };
     if !installed.tokens_installed() {
