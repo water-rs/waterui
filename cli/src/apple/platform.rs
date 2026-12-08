@@ -931,6 +931,7 @@ pub async fn package_apple(
     if let Some((_, bundle, app_group)) = &packet_tunnel {
         apple_declarations.add_packet_tunnel_provider(
             super::network_extension::host_entitlements(*bundle, app_group),
+            app_group,
         )?;
     }
 

@@ -410,6 +410,16 @@ store. From the main app, open `waterui::widgets::shared_store()`, write values 
 `store.set(key, &value)`, and trigger a refresh with `waterui::widgets::reload("tasks")` (or
 `waterui::widgets::reload_all()`).
 
+## Packet tunnel providers
+
+A crate that exports a packet tunnel provider (`waterkit_vpn::export!`) declares it in its
+library artifact; Apple packaging bundles the provider as an app extension (`.appex`) on iOS
+and App Store macOS builds, and as a system extension (`.systemextension`) in Developer ID
+macOS packages, which need a `[signing.macos]` team. The app and its provider share an App
+Group, `group.<bundle id>`, team-prefixed for a system extension; both `Info.plist` files name
+it under `WaterUINetworkExtensionAppGroup`, so the two processes can share Keychain items
+through it.
+
 ## Running and building
 
 ```bash

@@ -17,6 +17,11 @@ use crate::artifact_symbols::ArtifactSymbols;
 /// The extension point a packet tunnel provider serves.
 pub const PACKET_TUNNEL_EXTENSION_POINT: &str = "com.apple.networkextension.packet-tunnel";
 
+/// The `Info.plist` key naming the App Group a packet tunnel app and its
+/// provider share, read at run time: a system extension's group carries the
+/// signing team, which only the CLI knows.
+pub const APP_GROUP_INFO_PLIST_KEY: &str = "WaterUINetworkExtensionAppGroup";
+
 /// The Network Extension entitlement key.
 pub const NETWORK_EXTENSION_ENTITLEMENT: &str = "com.apple.developer.networking.networkextension";
 
@@ -146,7 +151,8 @@ pub fn host_entitlements(bundle: ProviderBundle, app_group: &str) -> plist::Dict
 ///
 /// An app extension carries `NSExtension`; a system extension carries
 /// `NetworkExtension`, whose Mach service is named under the team-prefixed
-/// App Group as Network Extension requires.
+/// App Group as Network Extension requires. Both carry the App Group under
+/// [`APP_GROUP_INFO_PLIST_KEY`].
 #[must_use]
 pub fn provider_info_plist_keys(
     bundle: ProviderBundle,
@@ -155,6 +161,10 @@ pub fn provider_info_plist_keys(
     provider_bundle_id: &str,
 ) -> plist::Dictionary {
     let mut keys = plist::Dictionary::new();
+    keys.insert(
+        APP_GROUP_INFO_PLIST_KEY.to_owned(),
+        plist::Value::String(app_group.to_owned()),
+    );
     match bundle {
         ProviderBundle::AppExtension => {
             let mut extension = plist::Dictionary::new();
@@ -637,6 +647,14 @@ mod tests {
         assert_eq!(
             network["NEMachServiceName"].as_string(),
             Some("TEAM.group.acme.dev.acme.tunnel")
+        );
+        assert_eq!(
+            appex[APP_GROUP_INFO_PLIST_KEY].as_string(),
+            Some("group.acme")
+        );
+        assert_eq!(
+            sysext[APP_GROUP_INFO_PLIST_KEY].as_string(),
+            Some("TEAM.group.acme")
         );
         assert_eq!(
             network["NEProviderClasses"]
