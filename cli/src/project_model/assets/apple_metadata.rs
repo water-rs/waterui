@@ -34,7 +34,7 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::FeatureTables;
 use super::app_values::{AppValueKey, AppValuesConfig, RequiredAppValues};
@@ -52,6 +52,9 @@ const PROFILE_ENTITLEMENTS: &[&str] = &[
 /// The Apple Pay entitlement, whose merchant IDs only the app knows: a crate
 /// requests the `apple_pay_merchant_ids` app value instead of declaring it.
 const IN_APP_PAYMENTS: &str = "com.apple.developer.in-app-payments";
+
+/// The declaration source label for app-level entitlements in `Water.toml`.
+const MANIFEST_ENTITLEMENTS_ORIGIN: &str = "Water.toml [apple.entitlements]";
 
 /// How the app is signed, which decides the APNs and App Attest environment
 /// the signature claims.
@@ -101,9 +104,29 @@ impl EnvironmentEntitlement {
 
 /// A literal entitlement key: neither one the provisioning profile supplies
 /// nor one whose value is the signing environment.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
-#[serde(try_from = "String")]
-pub(super) struct EntitlementKey(String);
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct EntitlementKey(String);
+
+impl EntitlementKey {
+    /// The entitlement key string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<EntitlementKey> for String {
+    fn from(key: EntitlementKey) -> Self {
+        key.0
+    }
+}
+
+impl fmt::Display for EntitlementKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
 
 impl TryFrom<String> for EntitlementKey {
     type Error = String;
@@ -119,7 +142,7 @@ impl TryFrom<String> for EntitlementKey {
         }
         if key == IN_APP_PAYMENTS {
             return Err(format!(
-                "entitlement `{key}` carries the app's merchant IDs; request the `apple_pay_merchant_ids` app value with `[[package.metadata.waterui.app-value]]` instead"
+                "entitlement `{key}` carries the app's merchant IDs; configure `apple_pay_merchant_ids` under `[app_values]` in Water.toml (and request it from a crate via `[[package.metadata.waterui.app-value]]`) instead"
             ));
         }
         if let Some(environment) = EnvironmentEntitlement::ALL.into_iter().find(|environment| {
@@ -170,16 +193,17 @@ impl TryFrom<String> for InfoPlistKey {
 
 /// A declared plist value: the shapes entitlements and the keys crates need
 /// take.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
-pub(super) enum DeclaredValue {
+#[non_exhaustive]
+pub enum DeclaredValue {
     /// `<true/>` / `<false/>`.
     Boolean(bool),
     /// `<integer>`.
     Integer(i64),
     /// `<string>`.
     String(String),
-    /// An `<array>` of strings, merged as a union across crates.
+    /// An `<array>` of strings, merged as a union across declarations.
     Strings(Vec<String>),
 }
 
@@ -231,15 +255,15 @@ impl AppleTable {
     }
 }
 
-/// A merged value and the crates that declared it.
+/// A merged value and the sources that declared it.
 #[derive(Debug, Clone)]
 struct Declared {
-    crates: Vec<String>,
+    sources: Vec<String>,
     value: plist::Value,
 }
 
-/// The entitlements and `Info.plist` keys the whole dependency graph
-/// declares, after `feature.<cargo-feature>` gating.
+/// The entitlements and `Info.plist` keys the dependency graph and `Water.toml`
+/// declare, after `feature.<cargo-feature>` gating.
 #[derive(Debug, Default)]
 pub struct AppleDeclarations {
     entitlements: BTreeMap<String, Declared>,
@@ -262,7 +286,7 @@ impl AppleDeclarations {
             AppValueKey::ApplePayMerchantIds,
             config.apple_pay_merchant_ids.as_ref(),
         )? {
-            let crates = self
+            let sources = self
                 .app_values
                 .requesters(AppValueKey::ApplePayMerchantIds)
                 .unwrap_or_default()
@@ -270,10 +294,33 @@ impl AppleDeclarations {
             self.entitlements.insert(
                 IN_APP_PAYMENTS.to_owned(),
                 Declared {
-                    crates,
+                    sources,
                     value: ids.to_plist(),
                 },
             );
+        }
+        Ok(())
+    }
+
+    /// Merges the app-level entitlements declared under `[apple.entitlements]`
+    /// in `Water.toml`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error naming both sources when an entitlement disagrees with
+    /// another declaration in scalar value or shape.
+    pub fn merge_manifest_entitlements(
+        &mut self,
+        entitlements: &BTreeMap<EntitlementKey, DeclaredValue>,
+    ) -> eyre::Result<()> {
+        for (key, value) in entitlements {
+            merge_declared(
+                &mut self.entitlements,
+                "entitlement",
+                MANIFEST_ENTITLEMENTS_ORIGIN,
+                key.0.clone(),
+                value.to_plist(),
+            )?;
         }
         Ok(())
     }
@@ -397,11 +444,11 @@ impl AppleDeclarations {
         environment: SigningEnvironment,
     ) -> eyre::Result<()> {
         let mut declared = self.entitlements.clone();
-        for (entitlement, crates) in &self.environment {
+        for (entitlement, sources) in &self.environment {
             declared.insert(
                 entitlement.key(platform).to_owned(),
                 Declared {
-                    crates: crates.clone(),
+                    sources: sources.clone(),
                     value: plist::Value::String(environment.as_str().to_owned()),
                 },
             );
@@ -415,19 +462,19 @@ impl AppleDeclarations {
     }
 }
 
-/// Folds `value` from `crate_name` into `merged`: arrays take the union in
+/// Folds `value` from `source` into `merged`: arrays take the union in
 /// declaration order, equal scalars merge, anything else is a conflict.
 fn merge_declared(
     merged: &mut BTreeMap<String, Declared>,
     what: &str,
-    crate_name: &str,
+    source: &str,
     key: String,
     value: plist::Value,
 ) -> eyre::Result<()> {
     match merged.entry(key) {
         Entry::Vacant(entry) => {
             entry.insert(Declared {
-                crates: vec![crate_name.to_owned()],
+                sources: vec![source.to_owned()],
                 value,
             });
         }
@@ -436,19 +483,19 @@ fn merge_declared(
             let existing = entry.get_mut();
             if !union_into(&mut existing.value, &value) {
                 eyre::bail!(
-                    "crates `{}` and `{crate_name}` declare {what} `{key}` as {} and {}; the app can carry only one",
-                    existing.crates.join("`, `"),
+                    "`{}` and `{source}` declare {what} `{key}` as {} and {}; the app can carry only one",
+                    existing.sources.join("`, `"),
                     DisplayValue(&existing.value),
                     DisplayValue(&value),
                 );
             }
-            existing.crates.push(crate_name.to_owned());
+            existing.sources.push(source.to_owned());
         }
     }
     Ok(())
 }
 
-/// Merges the graph's `declared` keys into a generated dictionary.
+/// Merges the `declared` keys into a generated dictionary.
 fn merge_into(
     target: &mut plist::Dictionary,
     declared: &BTreeMap<String, Declared>,
@@ -463,8 +510,8 @@ fn merge_into(
             Some(existing) => {
                 if !union_into(existing, &declared.value) {
                     eyre::bail!(
-                        "crate `{}` declares {what} `{key}` as {}, but {origin} sets it to {}",
-                        declared.crates.join("`, `"),
+                        "`{}` declares {what} `{key}` as {}, but {origin} sets it to {}",
+                        declared.sources.join("`, `"),
                         DisplayValue(&declared.value),
                         DisplayValue(existing),
                     );
@@ -810,6 +857,155 @@ mod tests {
         assert_eq!(
             info_plist.get("WaterUIWidgetAppGroup"),
             Some(&plist::Value::String("group.dev.waterui.steps".to_owned()))
+        );
+    }
+
+    fn manifest_entitlements(toml_text: &str) -> BTreeMap<EntitlementKey, DeclaredValue> {
+        toml::from_str(toml_text).expect("manifest entitlements parse")
+    }
+
+    #[test]
+    fn manifest_entitlements_reach_ios_and_macos_signatures() {
+        let mut declarations = AppleDeclarations::default();
+        declarations
+            .merge_manifest_entitlements(&manifest_entitlements(
+                r#"
+                "com.apple.security.application-groups" = ["group.com.example.app"]
+                "com.apple.developer.icloud-container-environment" = "Production"
+                "com.apple.developer.usernotifications.time-sensitive" = true
+                "com.apple.security.custom-limit" = 4
+                "#,
+            ))
+            .expect("manifest entitlements merge");
+
+        for platform in [TargetPlatform::IOS, TargetPlatform::MacOS] {
+            let mut entitlements = plist::Dictionary::new();
+            declarations
+                .merge_into_entitlements(
+                    &mut entitlements,
+                    platform,
+                    SigningEnvironment::Development,
+                )
+                .expect("merge into entitlements");
+            assert_eq!(
+                entitlements.get("com.apple.security.application-groups"),
+                Some(&strings(&["group.com.example.app"]))
+            );
+            assert_eq!(
+                entitlements.get("com.apple.developer.icloud-container-environment"),
+                Some(&plist::Value::String("Production".to_owned()))
+            );
+            assert_eq!(
+                entitlements.get("com.apple.developer.usernotifications.time-sensitive"),
+                Some(&plist::Value::Boolean(true))
+            );
+            assert_eq!(
+                entitlements.get("com.apple.security.custom-limit"),
+                Some(&plist::Value::Integer(4.into()))
+            );
+        }
+    }
+
+    #[test]
+    fn manifest_entitlements_union_arrays_with_crates_and_widgets() {
+        let mut declarations = merged(&[(
+            "waterkit-storage",
+            "[entitlements]\n\"com.apple.security.application-groups\" = [\"group.com.example.crate\", \"group.com.example.shared\"]\n",
+        )])
+        .expect("crate merge");
+        declarations
+            .merge_manifest_entitlements(&manifest_entitlements(
+                "\"com.apple.security.application-groups\" = [\"group.com.example.shared\", \"group.com.example.app\"]\n",
+            ))
+            .expect("manifest array unions cleanly");
+        declarations
+            .add_widget_app_group("group.com.example.widget")
+            .expect("widget app group unions cleanly");
+
+        let mut entitlements = plist::Dictionary::new();
+        declarations
+            .merge_into_entitlements(
+                &mut entitlements,
+                TargetPlatform::IOS,
+                SigningEnvironment::Development,
+            )
+            .expect("merge into entitlements");
+        assert_eq!(
+            entitlements.get("com.apple.security.application-groups"),
+            Some(&strings(&[
+                "group.com.example.crate",
+                "group.com.example.shared",
+                "group.com.example.app",
+                "group.com.example.widget",
+            ]))
+        );
+    }
+
+    #[test]
+    fn manifest_entitlements_agree_on_equal_scalars() {
+        let mut declarations = merged(&[(
+            "waterkit-cloud",
+            "[entitlements]\n\"com.apple.developer.icloud-container-environment\" = \"Production\"\n",
+        )])
+        .expect("crate merge");
+        declarations
+            .merge_manifest_entitlements(&manifest_entitlements(
+                "\"com.apple.developer.icloud-container-environment\" = \"Production\"\n",
+            ))
+            .expect("equal scalar merges cleanly");
+
+        let mut entitlements = plist::Dictionary::new();
+        declarations
+            .merge_into_entitlements(
+                &mut entitlements,
+                TargetPlatform::MacOS,
+                SigningEnvironment::Production,
+            )
+            .expect("merge into entitlements");
+        assert_eq!(
+            entitlements.get("com.apple.developer.icloud-container-environment"),
+            Some(&plist::Value::String("Production".to_owned()))
+        );
+    }
+
+    #[test]
+    fn manifest_entitlements_conflict_names_crate_and_water_toml() {
+        let mut scalar_declarations = merged(&[(
+            "waterkit-cloud",
+            "[entitlements]\n\"com.apple.developer.icloud-container-environment\" = \"Development\"\n",
+        )])
+        .expect("crate merge");
+        let scalar_error = scalar_declarations
+            .merge_manifest_entitlements(&manifest_entitlements(
+                "\"com.apple.developer.icloud-container-environment\" = \"Production\"\n",
+            ))
+            .expect_err("conflicting scalar must fail")
+            .to_string();
+        assert!(scalar_error.contains("`waterkit-cloud`"), "{scalar_error}");
+        assert!(
+            scalar_error.contains("`Water.toml [apple.entitlements]`"),
+            "{scalar_error}"
+        );
+        assert!(
+            scalar_error.contains("`Development`") && scalar_error.contains("`Production`"),
+            "{scalar_error}"
+        );
+
+        let mut shape_declarations = merged(&[(
+            "waterkit-storage",
+            "[entitlements]\n\"com.apple.security.application-groups\" = [\"group.com.example.crate\"]\n",
+        )])
+        .expect("crate merge");
+        let shape_error = shape_declarations
+            .merge_manifest_entitlements(&manifest_entitlements(
+                "\"com.apple.security.application-groups\" = \"group.com.example.app\"\n",
+            ))
+            .expect_err("conflicting shape must fail")
+            .to_string();
+        assert!(shape_error.contains("`waterkit-storage`"), "{shape_error}");
+        assert!(
+            shape_error.contains("`Water.toml [apple.entitlements]`"),
+            "{shape_error}"
         );
     }
 }
