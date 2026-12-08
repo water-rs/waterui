@@ -19,9 +19,10 @@ use cocoa_ui::{ColorScheme, MainThreadMarker};
 use waterui_backend_core::Environment;
 #[cfg(feature = "inspector")]
 use waterui_backend_core::inspector::{InspectorRuntime, install as install_inspector};
-use waterui_backend_core::offscreen::{MountRequest, OffscreenMount as _};
-use waterui_core::layout::Size;
-use waterui_preview_protocol::run::{PreviewColorScheme, PreviewRunConfig, PreviewRunMode};
+use waterui_backend_core::offscreen::{
+    CapturedFrame, MountRequest, MountedSession as _, OffscreenMount as _,
+};
+use waterui_preview_protocol::run::{PreviewColorScheme, PreviewRunConfig};
 use waterui_resources::ResourceContext;
 use waterui_text::install_system_font_collection;
 
@@ -32,11 +33,8 @@ use crate::fonts::FontRegistrations;
 #[cfg(feature = "gpu_surface")]
 use crate::gpu_runtime::prepare as prepare_gpu;
 use crate::locale::install as install_locale;
-use crate::offscreen_session::{AppleOffscreenSession, OffscreenHost};
-use crate::preview::{
-    ComposeFn, PreviewError, PreviewHost, RunTask, ScenarioRun, ViewFn, raster, render_scenario,
-    write_image,
-};
+use crate::offscreen_session::AppleOffscreenSession;
+use crate::preview::{ComposeFn, PreviewError, ViewFn, raster};
 use crate::reduce_motion::install as install_reduce_motion;
 use crate::resources::install_application;
 use crate::startup::initialize_for_preview;
@@ -136,12 +134,12 @@ pub(super) fn drive_hdr(
 ) -> Result<HdrRaster, PreviewError> {
     let launched = launch(compose, resources, scheme.map(color_scheme))?;
     let mut session = launched.mount(view, request)?;
-    session.await_content(content_deadline)?;
-    let frame = session
-        .pump(Instant::now(), true)?
-        .hdr_frame
-        .expect("a capture pump of an HDR session returns its HDR frame");
-    Ok(raster(frame))
+    let at = Instant::now();
+    session.await_content(at, content_deadline)?;
+    match session.capture_at(at)?.frame {
+        CapturedFrame::Hdr(frame) => Ok(raster(frame)),
+        CapturedFrame::Sdr(_) => unreachable!("an HDR session captures HDR frames"),
+    }
 }
 
 pub(super) fn drive(
@@ -151,54 +149,21 @@ pub(super) fn drive(
     config: PreviewRunConfig,
 ) -> Result<(), PreviewError> {
     let load_started = Instant::now();
-    let content_deadline = config.content_deadline();
-    let hdr = config.hdr();
-    let scheme = config.color_scheme().map(color_scheme);
-    let request =
-        MountRequest::new(Size::new(config.width(), config.height()), config.scale()).with_hdr(hdr);
-    let task = match config.into_mode() {
-        PreviewRunMode::Image { output } => RunTask::Image { output },
-        PreviewRunMode::Scenario {
-            output_dir,
-            captures_ms,
-            events,
-            video,
-        } => RunTask::Scenario {
-            output_dir,
-            captures_ms,
-            events,
-            video,
-        },
-        PreviewRunMode::Semantic { .. } => return Err(PreviewError::UnsupportedMode("semantic")),
-    };
-    let launched = launch(compose, resources, scheme)?;
+    let launched = launch(compose, resources, config.color_scheme().map(color_scheme))?;
     tracing::info!(
         phase = "load",
         elapsed_ms = load_started.elapsed().as_millis(),
         "Apple preview phase"
     );
-    let render_started = Instant::now();
+    let request = waterui_preview_host::mount_request(&config);
+    let content_deadline = config.content_deadline();
+    let mode = config.into_mode();
     let mut session = launched.mount(view, request)?;
-    session.await_content(content_deadline)?;
-    match task {
-        RunTask::Image { output } => write_image(&mut session, hdr, &output, render_started),
-        RunTask::Scenario {
-            output_dir,
-            captures_ms,
-            events,
-            video,
-        } => render_scenario(
-            &mut session,
-            &ScenarioRun {
-                content_deadline,
-                hdr,
-                output_dir: output_dir.as_deref(),
-                captures_ms: &captures_ms,
-                events: &events,
-                video: video.as_ref(),
-            },
-        ),
-    }
+    Ok(waterui_preview_host::drive(
+        &mut session,
+        &mode,
+        content_deadline,
+    )?)
 }
 
 fn prepare(
@@ -240,10 +205,4 @@ fn prepare(
     crate::accessibility_announcer::install(&mut env);
     keepers.keep(fonts);
     Ok(env)
-}
-
-impl PreviewHost for OffscreenHost {
-    fn preview_sdr(&self) -> Result<waterui_capture::view_renderer::RenderResult, PreviewError> {
-        Ok(self.capture_display_p3()?)
-    }
 }

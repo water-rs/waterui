@@ -888,12 +888,12 @@ impl CaptureDrive {
     /// RGBA8 raster (`DynamicRange::Standard`), compositing through
     /// `MTLPixelFormat::RGBA16Float` (`ExtendedLinearDisplayP3`) so wide-gamut
     /// Display P3 colors survive without sRGB clipping before encoding to 8-bit
-    /// Display P3 for preview output.
+    /// Display P3.
     ///
     /// # Errors
     ///
     /// Same failure modes as [`Self::capture_rgba`].
-    #[cfg(all(preview_entry, target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     #[expect(
         clippy::future_not_send,
         reason = "a readback awaits main-thread signals shared through `Rc`"

@@ -201,7 +201,7 @@ mod suite {
             failure_trial(
                 "preview::rejects_a_semantic_run",
                 "semantic",
-                "apple preview does not support semantic runs",
+                "a preview binary does not run semantic runs",
             ),
             failure_trial(
                 "preview::errors_when_the_run_config_is_missing",

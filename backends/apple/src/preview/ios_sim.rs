@@ -20,7 +20,7 @@ use half::f16;
 use waterui_backend_core::Environment;
 #[cfg(feature = "inspector")]
 use waterui_backend_core::inspector::{InspectorRuntime, install as install_inspector};
-use waterui_backend_core::offscreen::HdrFrame;
+use waterui_backend_core::offscreen::{CaptureColor, HdrFrame};
 use waterui_backend_core::task::sleep;
 use waterui_capture::ContentLedger;
 use waterui_capture::view_renderer::RenderResult;
@@ -37,10 +37,7 @@ use crate::fonts::FontRegistrations;
 use crate::gpu_runtime::prepare as prepare_gpu;
 use crate::locale::install as install_locale;
 use crate::offscreen_session::{self, AppleOffscreenSession, SessionHost, run_loop};
-use crate::preview::{
-    ComposeFn, PreviewError, PreviewHost, RunTask, ScenarioRun, ViewFn, render_scenario,
-    write_image,
-};
+use crate::preview::{ComposeFn, PreviewError, ViewFn};
 use crate::reduce_motion::install as install_reduce_motion;
 use crate::resources::install_application;
 use crate::startup::initialize_for_preview;
@@ -90,8 +87,8 @@ struct LaunchPayload {
     resources: ResourceContext,
     color_scheme: Option<ColorScheme>,
     content_deadline: Duration,
-    hdr: bool,
-    task: RunTask,
+    color: CaptureColor,
+    task: PreviewRunMode,
     load_started: Instant,
     #[cfg(feature = "inspector")]
     inspector: Option<InspectorRuntime>,
@@ -111,7 +108,6 @@ pub(super) fn drive(
     let logical_height = f64::from(config.height());
     let scale = f64::from(config.scale().round().max(1.0));
     let content_deadline = config.content_deadline();
-    let hdr = config.hdr();
     let color_scheme = config.color_scheme().map(|scheme| match scheme {
         PreviewColorScheme::Light => ColorScheme::Light,
         PreviewColorScheme::Dark => ColorScheme::Dark,
@@ -122,21 +118,11 @@ pub(super) fn drive(
         Some(ColorScheme::Dark) => 2,
     };
 
-    let task = match config.into_mode() {
-        PreviewRunMode::Image { output } => RunTask::Image { output },
-        PreviewRunMode::Scenario {
-            output_dir,
-            captures_ms,
-            events,
-            video,
-        } => RunTask::Scenario {
-            output_dir,
-            captures_ms,
-            events,
-            video,
-        },
-        PreviewRunMode::Semantic { .. } => return Err(PreviewError::UnsupportedMode("semantic")),
-    };
+    let color = waterui_preview_host::mount_request(&config).color();
+    let task = config.into_mode();
+    if matches!(task, PreviewRunMode::Semantic { .. }) {
+        return Err(PreviewError::UnsupportedMode("semantic"));
+    }
 
     // Bootstrap CAWindowServer + BKS/FBS interposers BEFORE `initialize_for_preview()`
     // so `UIScreen.mainScreen` binds to our SimFramebuffer CADisplay on first access.
@@ -161,7 +147,7 @@ pub(super) fn drive(
         resources,
         color_scheme,
         content_deadline,
-        hdr,
+        color,
         task,
         load_started,
         #[cfg(feature = "inspector")]
@@ -214,7 +200,7 @@ extern "C" fn on_scene_ready(window_ptr: *mut c_void, user_data: *mut c_void) {
     let view = payload.view;
     let color_scheme = payload.color_scheme;
     let content_deadline = payload.content_deadline;
-    let hdr = payload.hdr;
+    let color = payload.color;
     let task = payload.task;
     let load_started = payload.load_started;
 
@@ -238,7 +224,7 @@ extern "C" fn on_scene_ready(window_ptr: *mut c_void, user_data: *mut c_void) {
                 SceneRun {
                     color_scheme,
                     content_deadline,
-                    hdr,
+                    color,
                     task,
                 },
             );
@@ -286,8 +272,8 @@ fn perform_on_run_loop(work: impl FnOnce() + 'static) {
 struct SceneRun {
     color_scheme: Option<ColorScheme>,
     content_deadline: Duration,
-    hdr: bool,
-    task: RunTask,
+    color: CaptureColor,
+    task: PreviewRunMode,
 }
 
 /// Mounts the preview in the scene's `window` and runs its task on the
@@ -316,7 +302,6 @@ fn execute(
         })
     });
 
-    let render_started = Instant::now();
     let mut session = SimSceneHost::mount(
         env,
         mtm,
@@ -325,29 +310,19 @@ fn execute(
         root,
         view,
         run.content_deadline,
-        run.hdr,
+        run.color,
     );
-    session.await_content(run.content_deadline)?;
-    match run.task {
-        RunTask::Image { output } => write_image(&mut session, run.hdr, &output, render_started),
-        RunTask::Scenario {
-            output_dir,
-            captures_ms,
-            events,
-            video,
-        } => render_scenario(
-            &mut session,
-            &ScenarioRun {
-                content_deadline: run.content_deadline,
-                hdr: run.hdr,
-                output_dir: output_dir.as_deref(),
-                captures_ms: &captures_ms,
-                events: &events,
-                video: video.as_ref(),
-            },
-        ),
-    }
+    Ok(waterui_preview_host::drive(
+        &mut session,
+        &run.task,
+        run.content_deadline,
+    )?)
 }
+
+/// Reading a frame the simulator composited failed or timed out.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct SimFramebufferError(String);
 
 /// The scene's key window, read back from `SimFramebuffer`: the frame the
 /// simulator itself composites, which the simulator's HID touches reach.
@@ -384,7 +359,7 @@ impl SimSceneHost {
         root: Retained<HostView>,
         view: ViewFn,
         content_deadline: Duration,
-        hdr: bool,
+        color: CaptureColor,
     ) -> AppleOffscreenSession<Self> {
         let ledger = ContentLedger::new();
         let content_env = env.extending(ledger.clone());
@@ -396,7 +371,14 @@ impl SimSceneHost {
             reason = "the scene's logical size fits f32"
         )]
         let size = Size::new(bounds.size.width as f32, bounds.size.height as f32);
-        let timeline = offscreen_session::prepare(&window, &root, &content_env, size, hdr, mtm);
+        let timeline = offscreen_session::prepare(
+            &window,
+            &root,
+            &content_env,
+            size,
+            color == CaptureColor::HdrDisplayP3,
+            mtm,
+        );
         window.layoutIfNeeded();
         let host = Self {
             _mounted: mounted,
@@ -406,11 +388,11 @@ impl SimSceneHost {
             window,
             content_deadline,
         };
-        AppleOffscreenSession::new(host, ledger, timeline, size, hdr)
+        AppleOffscreenSession::new(host, ledger, timeline, size, color)
     }
 
     /// Has the simulator composite a fresh frame of the settled tree.
-    fn present(&self) -> Result<(), PreviewError> {
+    fn present(&self) -> Result<(), SimFramebufferError> {
         // The scene's `CALayerHost` contexts attach once; every capture
         // after the first finds them attached.
         run_loop::block_on(wait_for_hosted_layers(self.content_deadline))?;
@@ -425,7 +407,7 @@ impl SimSceneHost {
 }
 
 impl SessionHost for SimSceneHost {
-    type Failure = PreviewError;
+    type Failure = SimFramebufferError;
 
     fn window(&self) -> &UIWindow {
         &self.window
@@ -435,12 +417,18 @@ impl SessionHost for SimSceneHost {
         &self.root
     }
 
-    fn capture_sdr(&self) -> Result<RenderResult, PreviewError> {
+    /// The framebuffer composites Display P3; it has no sRGB frame to read.
+    fn capture_sdr(&self, color: CaptureColor) -> Result<RenderResult, SimFramebufferError> {
+        if color != CaptureColor::SdrDisplayP3 {
+            return Err(SimFramebufferError(format!(
+                "the simulator framebuffer composites Display P3; it has no {color:?} frame"
+            )));
+        }
         self.present()?;
         read_latest_frame()?.into_sdr_render_result()
     }
 
-    fn capture_hdr(&self) -> Result<HdrFrame, PreviewError> {
+    fn capture_hdr(&self) -> Result<HdrFrame, SimFramebufferError> {
         self.present()?;
         let raster = read_latest_frame()?.into_hdr_raster()?;
         // The framebuffer holds the composited extended-range values as
@@ -451,12 +439,6 @@ impl SessionHost for SimSceneHost {
             raster.pixels,
             f32::INFINITY,
         ))
-    }
-}
-
-impl PreviewHost for SimSceneHost {
-    fn preview_sdr(&self) -> Result<RenderResult, PreviewError> {
-        self.capture_sdr()
     }
 }
 
@@ -499,12 +481,12 @@ fn has_hosted_layers() -> bool {
     unsafe { waterui_ios_sim_has_hosted_layers() }
 }
 
-async fn wait_for_hosted_layers(deadline: Duration) -> Result<(), PreviewError> {
+async fn wait_for_hosted_layers(deadline: Duration) -> Result<(), SimFramebufferError> {
     let start = Instant::now();
     let max_wait = deadline.max(Duration::from_secs(5));
     while !has_hosted_layers() {
         if start.elapsed() >= max_wait {
-            return Err(PreviewError::SimulatorFramebuffer(format!(
+            return Err(SimFramebufferError(format!(
                 "scene layers did not attach to CAWindowServer after {}ms",
                 start.elapsed().as_millis()
             )));
@@ -514,12 +496,12 @@ async fn wait_for_hosted_layers(deadline: Duration) -> Result<(), PreviewError> 
     Ok(())
 }
 
-async fn wait_for_frames(target_seq: u64, deadline: Duration) -> Result<(), PreviewError> {
+async fn wait_for_frames(target_seq: u64, deadline: Duration) -> Result<(), SimFramebufferError> {
     let start = Instant::now();
     let max_wait = deadline.max(Duration::from_secs(5));
     while frame_count() < target_seq {
         if start.elapsed() >= max_wait {
-            return Err(PreviewError::SimulatorFramebuffer(format!(
+            return Err(SimFramebufferError(format!(
                 "SimFramebuffer produced {} frame(s) after {}ms (expected >= {target_seq})",
                 frame_count(),
                 start.elapsed().as_millis()
@@ -539,7 +521,7 @@ struct CapturedSimFrame {
     colorspace: String,
 }
 
-fn read_latest_frame() -> Result<CapturedSimFrame, PreviewError> {
+fn read_latest_frame() -> Result<CapturedSimFrame, SimFramebufferError> {
     let mut width = 0u32;
     let mut height = 0u32;
     let mut pixel_format = 0u32;
@@ -560,7 +542,7 @@ fn read_latest_frame() -> Result<CapturedSimFrame, PreviewError> {
         )
     };
     if !ok || width == 0 || height == 0 || bpe == 0 {
-        return Err(PreviewError::SimulatorFramebuffer(
+        return Err(SimFramebufferError(
             "SimFramebuffer has no presented frame available".to_string(),
         ));
     }
@@ -568,9 +550,7 @@ fn read_latest_frame() -> Result<CapturedSimFrame, PreviewError> {
     let required = (width as usize)
         .checked_mul(height as usize)
         .and_then(|pixels| pixels.checked_mul(bpe as usize))
-        .ok_or_else(|| {
-            PreviewError::SimulatorFramebuffer("SimFramebuffer dimensions overflow".to_string())
-        })?;
+        .ok_or_else(|| SimFramebufferError("SimFramebuffer dimensions overflow".to_string()))?;
     let mut bytes = vec![0u8; required];
     // SAFETY: `bytes` has capacity `required` matching the queried frame size.
     let copied = unsafe {
@@ -585,7 +565,7 @@ fn read_latest_frame() -> Result<CapturedSimFrame, PreviewError> {
         )
     };
     if !copied {
-        return Err(PreviewError::SimulatorFramebuffer(
+        return Err(SimFramebufferError(
             "SimFramebuffer frame copy failed".to_string(),
         ));
     }
@@ -613,7 +593,7 @@ fn read_latest_frame() -> Result<CapturedSimFrame, PreviewError> {
 }
 
 impl CapturedSimFrame {
-    fn into_hdr_raster(self) -> Result<HdrRaster, PreviewError> {
+    fn into_hdr_raster(self) -> Result<HdrRaster, SimFramebufferError> {
         if self.pixel_format == FOURCC_RGHA && self.bytes_per_element == 8 {
             let mut pixels = Vec::with_capacity((self.width as usize) * (self.height as usize));
             for chunk in self.bytes.as_chunks::<8>().0 {
@@ -648,13 +628,13 @@ impl CapturedSimFrame {
                 ExtendedColorSpace::ExtendedDisplayP3,
             ));
         }
-        Err(PreviewError::SimulatorFramebuffer(format!(
+        Err(SimFramebufferError(format!(
             "unsupported SimFramebuffer pixel format 0x{:08x} (bpe={})",
             self.pixel_format, self.bytes_per_element
         )))
     }
 
-    fn into_sdr_render_result(self) -> Result<RenderResult, PreviewError> {
+    fn into_sdr_render_result(self) -> Result<RenderResult, SimFramebufferError> {
         if self.pixel_format == FOURCC_BGRA && self.bytes_per_element == 4 {
             let mut rgba = Vec::with_capacity(self.bytes.len());
             for chunk in self.bytes.as_chunks::<4>().0 {

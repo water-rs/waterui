@@ -12490,6 +12490,7 @@ dependencies = [
  "waterui-locale",
  "waterui-map",
  "waterui-meta",
+ "waterui-preview-host",
  "waterui-preview-protocol",
  "waterui-resources",
  "waterui-shape",
@@ -13504,6 +13505,17 @@ dependencies = [
  "waterui-core",
  "waterui-graphics",
  "waterui-signal",
+]
+
+[[package]]
+name = "waterui-preview-host"
+version = "0.5.1"
+dependencies = [
+ "thiserror 2.0.21",
+ "tracing",
+ "waterui-backend-core",
+ "waterui-capture",
+ "waterui-preview-protocol",
 ]
 
 [[package]]

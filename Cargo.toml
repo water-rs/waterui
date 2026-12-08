@@ -344,6 +344,7 @@ waterui-inspector-protocol = { version = "0.5.1", path = "components/devtools/in
 waterui-inspector-runtime = { version = "0.5.1", path = "components/devtools/inspector/runtime" }
 waterui-preview-protocol = { version = "0.5.1", path = "components/devtools/preview/protocol" }
 waterui-catalog = { version = "0.5.1", path = "components/devtools/preview/catalog" }
+waterui-preview-host = { version = "0.5.1", path = "components/devtools/preview/host" }
 waterui-mcp-protocol = { version = "0.5.1", path = "components/devtools/mcp/protocol" }
 waterui-testing = { version = "0.5.1", path = "testing" }
 waterui-internal = { version = "0.5.1", path = "src", default-features = false }
