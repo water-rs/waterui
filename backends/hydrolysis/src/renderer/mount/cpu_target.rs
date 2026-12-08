@@ -118,8 +118,15 @@ impl<E: crate::text::TextEngine> LayerTarget<E> for cherenkov_cpu::Raster {
     }
 
     fn filter(host: &RasterHost, runtime: &mut FilteredRuntime) -> Option<FilterId> {
+        let frozen_captured = runtime.take_frozen_captured();
         runtime.filter(|source| match source.into_cpu() {
-            Ok(effect) => Some(FilterHandle::new(host.engine.effect(effect))),
+            Ok(effect) => {
+                let effect = match frozen_captured {
+                    Some(captured) => effect.freeze_first_input(captured),
+                    None => effect,
+                };
+                Some(FilterHandle::new(host.engine.effect(effect)))
+            }
             Err(error) => {
                 contract_violation!(
                     "hydrolysis: a filtered view cannot run on the Cherenkov CPU backend: {error}; \
