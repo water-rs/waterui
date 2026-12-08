@@ -824,7 +824,7 @@ pub(super) fn run_frame_transaction<H: FrameHost>(
         }
         deadline
     };
-    render_and_publish_frame(
+    let flushed = render_and_publish_frame(
         host,
         #[cfg(all(target_os = "android", hydrolysis_hwui, feature = "frame-profile"))]
         now,
@@ -862,6 +862,12 @@ pub(super) fn run_frame_transaction<H: FrameHost>(
         && !host.rendering_ended()
         && !frame_in_flight;
     host.finished(wants_next_frame || frame_in_flight);
+    // A rendered frame commits fresh scene deadlines (and may retire old
+    // ones), so refresh the renderer wake deadline from post-render state
+    // before folding the engine's own `Next::At`.
+    if flushed && !hidden {
+        deadline = host.parts().0.renderer.next_wake_deadline();
+    }
     // A deadline already elapsed wakes the frame once: its tick then
     // runs at or after the deadline, which is when the recognizer that
     // armed it clears itself.
@@ -888,7 +894,7 @@ fn render_and_publish_frame<H: FrameHost>(
     host: &mut H,
     #[cfg(all(target_os = "android", hydrolysis_hwui, feature = "frame-profile"))] now: Instant,
     should_close: bool,
-) {
+) -> bool {
     let mut flushed = false;
     #[cfg(all(target_os = "android", hydrolysis_hwui, feature = "frame-profile"))]
     let mut render_started = now;
@@ -946,6 +952,7 @@ fn render_and_publish_frame<H: FrameHost>(
             "hwui stages"
         );
     }
+    flushed
 }
 
 /// Whether a frame transaction may report the pump's "first frame presented;
@@ -2072,7 +2079,8 @@ pub(super) fn pump_window_scene<P: PlatformWindow, E: crate::text::TextEngine>(
     } else if (runtime.renderer.animations_active()
         || runtime
             .renderer
-            .scene_frames_requested(crate::animation::PerpetualAnimation::Counts))
+            .scene_frames_requested(crate::animation::PerpetualAnimation::Counts)
+        || runtime.renderer.has_due_scene_frames())
         && !runtime.mode.is_pending()
     {
         schedule_animation_update(runtime, true);

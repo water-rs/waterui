@@ -46,6 +46,7 @@ use crate::renderer::ProducerWake;
 use crate::renderer::chrome::LiveSource;
 use crate::renderer::recording::{LoweredResources, Recording, SolidRect};
 use crate::text::TextEngine;
+use crate::time::Instant;
 
 /// The liveness token of one node's layers: parents list children by
 /// `(LayerId, Weak<LayerToken>)`, so a dropped child is told apart from a
@@ -658,6 +659,7 @@ pub struct Mount<T: LayerTarget<E>, E: crate::text::TextEngine> {
 pub struct SceneFrames<E: crate::text::TextEngine> {
     finite: Vec<Weak<NodeCell<E>>>,
     perpetual: Vec<Weak<NodeCell<E>>>,
+    deadlines: Vec<(Instant, Weak<NodeCell<E>>)>,
 }
 
 impl<E: crate::text::TextEngine> Default for SceneFrames<E> {
@@ -665,6 +667,7 @@ impl<E: crate::text::TextEngine> Default for SceneFrames<E> {
         Self {
             finite: Vec::new(),
             perpetual: Vec::new(),
+            deadlines: Vec::new(),
         }
     }
 }
@@ -672,11 +675,16 @@ impl<E: crate::text::TextEngine> Default for SceneFrames<E> {
 impl<E: crate::text::TextEngine> SceneFrames<E> {
     /// Files `request`, made by the content `owner` presents.
     #[cfg(hydrolysis_recorded_leaf)]
-    fn file(&mut self, owner: &Rc<NodeCell<E>>, request: NextFrame) {
+    pub(crate) fn file(&mut self, owner: &Rc<NodeCell<E>>, request: NextFrame) {
+        let owner_weak = Rc::downgrade(owner);
+        self.deadlines.retain(|(_, existing)| {
+            existing.strong_count() > 0 && !Weak::ptr_eq(existing, &owner_weak)
+        });
         match request {
             NextFrame::Idle => {}
-            NextFrame::Finite => self.finite.push(Rc::downgrade(owner)),
-            NextFrame::Perpetual => self.perpetual.push(Rc::downgrade(owner)),
+            NextFrame::At(at) => self.deadlines.push((at, owner_weak)),
+            NextFrame::Finite => self.finite.push(owner_weak),
+            NextFrame::Perpetual => self.perpetual.push(owner_weak),
         }
     }
 
@@ -690,8 +698,24 @@ impl<E: crate::text::TextEngine> SceneFrames<E> {
         self.perpetual.iter().any(|owner| owner.strong_count() > 0)
     }
 
-    /// Takes every filed request, marking each live owner `PAINT` without a
-    /// frame request of its own: the frame they asked for is continuation
+    /// The earliest live scene deadline, if any.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.deadlines
+            .iter()
+            .filter(|(_, owner)| owner.strong_count() > 0)
+            .map(|(at, _)| *at)
+            .min()
+    }
+
+    /// Whether any live scene deadline is due at or before `now`.
+    pub fn has_due(&self, now: Instant) -> bool {
+        self.deadlines
+            .iter()
+            .any(|(at, owner)| owner.strong_count() > 0 && *at <= now)
+    }
+
+    /// Takes every continuous request, marking each live owner `PAINT` without
+    /// a frame request of its own: the frame they asked for is continuation
     /// work the pump schedules. Returns whether any owner was marked.
     pub fn mark_owners(&mut self) -> bool {
         let mut marked = false;
@@ -701,6 +725,26 @@ impl<E: crate::text::TextEngine> SceneFrames<E> {
                 marked = true;
             }
         }
+        marked
+    }
+
+    /// Takes every deadline due at or before `now`, marking each live owner
+    /// `PAINT` quietly, while keeping future deadlines armed. Returns whether
+    /// any owner was marked.
+    pub fn mark_due_owners(&mut self, now: Instant) -> bool {
+        let mut marked = false;
+        self.deadlines.retain(|(at, owner)| {
+            let Some(owner) = owner.upgrade() else {
+                return false;
+            };
+            if *at <= now {
+                owner.mark_quiet(super::Dirty::PAINT);
+                marked = true;
+                false
+            } else {
+                true
+            }
+        });
         marked
     }
 }
