@@ -39,6 +39,7 @@ use crate::renderer::HydrolysisTextContextMenuMode;
 use crate::renderer::MenuShortcutRegistry;
 use crate::renderer::{FontFamilyResolution, HydrolysisRenderer, Next};
 use crate::runner::web_accessibility::WebAccessibilityBridge;
+use crate::runner::web_deadline::{WebWakePlan, plan_web_wake};
 use crate::runner::window::{
     FrameMode, RootWindow, RootWindows, self_pace_interval, split_open_and_watch_dormant,
 };
@@ -270,6 +271,9 @@ struct BrowserRunner {
     /// Earliest `Instant` for the next self-paced continuous
     /// frame when an active vote caps below 60Hz.
     next_paced_due: Option<Instant>,
+    /// Earliest non-rAF wake deadline (focused caret blink, gesture/hold
+    /// timeouts, live press releases, or `NextFrame::At` canvas deadlines).
+    next_deadline: Option<Instant>,
 }
 
 struct WebPhaseListener {
@@ -451,7 +455,7 @@ impl BrowserRunner {
         if should_close || self.runtime.window.state().snapshot() == WindowState::Closed {
             return false;
         }
-        let _ = advance_runtime(&mut self.runtime, &self.env, Instant::now());
+        let mut next_deadline = advance_runtime(&mut self.runtime, &self.env, Instant::now());
         // A hidden window produces no frame — a tick already posted when
         // the occluding listener landed must not present either — and a
         // wake that carried no armed work answers without one. Only armed
@@ -488,6 +492,7 @@ impl BrowserRunner {
                 tracing::error!("hydrolysis web runner: {error:#}; the app stops rendering");
                 crate::platform::report_fatal_error(&format!("{error:#}"));
                 self.stopped = true;
+                self.next_deadline = None;
                 return false;
             }
             let next_vote = self.runtime.effective_frame_rate_vote();
@@ -503,9 +508,17 @@ impl BrowserRunner {
                     &self.wake,
                 );
             }
+            // A rendered frame commits fresh scene/caret/gesture deadlines and
+            // may retire old ones, so refresh from post-render state.
+            next_deadline = self.runtime.renderer.next_wake_deadline();
         } else if self.runtime.is_hidden() || self_paced.is_none() {
             self.next_paced_due = None;
         }
+        self.next_deadline = if self.runtime.is_hidden() {
+            None
+        } else {
+            next_deadline
+        };
         if let Some(update) = self.runtime.renderer.take_accessibility_tree_update()
             && let Some(bridge) = self.accessibility_bridge.as_mut()
         {
@@ -525,11 +538,24 @@ impl BrowserRunner {
                 || matches!(self.runtime.engine_next, Next::At { .. })
                 || !self.runnable_queue.borrow().is_empty())
     }
+
+    const fn next_wake_deadline(&self) -> Option<Instant> {
+        if self.runtime.is_hidden() {
+            None
+        } else {
+            self.next_deadline
+        }
+    }
 }
 
 /// The `requestAnimationFrame` closure, which has to stay alive on the Rust
 /// side for as long as the browser may call back into it.
 type AnimationFrameCallback = Closure<dyn FnMut(f64)>;
+
+/// The `setTimeout` wake closure for non-rAF deadlines, kept alive once like
+/// [`AnimationFrameCallback`] so cancelling a timer never drops an active
+/// callback on the JS stack.
+type DeadlineTimerCallback = Closure<dyn FnMut()>;
 
 /// Holds the frame scheduler, which cannot be built until the runner it
 /// schedules exists, so the slot is filled once construction has finished.
@@ -544,10 +570,47 @@ struct BrowserRunnerHandle {
     frame_in_flight: Cell<bool>,
     frame_again: Cell<bool>,
     raf_callback: RefCell<Option<AnimationFrameCallback>>,
+    deadline_timer_handle: Cell<Option<i32>>,
+    deadline_callback: RefCell<Option<DeadlineTimerCallback>>,
 }
 
 impl BrowserRunnerHandle {
+    fn cancel_deadline_timer(&self) {
+        if let Some(handle) = self.deadline_timer_handle.take()
+            && let Some(browser_window) = web_sys::window()
+        {
+            browser_window.clear_timeout_with_handle(handle);
+        }
+    }
+
+    fn schedule_deadline(&self, delay_ms: i32) {
+        self.cancel_deadline_timer();
+        let Some(browser_window) = web_sys::window() else {
+            tracing::error!(
+                "hydrolysis web runner: browser window unavailable for wake deadline; no timer is scheduled"
+            );
+            return;
+        };
+        let callback = self.deadline_callback.borrow();
+        let Some(callback) = callback.as_ref() else {
+            contract_violation!(
+                "hydrolysis web runner: wake deadline callback not initialized; no timer is scheduled"
+            );
+            return;
+        };
+        match browser_window.set_timeout_with_callback_and_timeout_and_arguments_0(
+            callback.as_ref().unchecked_ref(),
+            delay_ms,
+        ) {
+            Ok(handle) => self.deadline_timer_handle.set(Some(handle)),
+            Err(error) => tracing::error!(
+                "hydrolysis web runner: failed to schedule wake deadline timer: {error:?}; no timer is scheduled"
+            ),
+        }
+    }
+
     fn schedule_frame(self: &Rc<Self>) {
+        self.cancel_deadline_timer();
         if self.raf_pending.replace(true) {
             return;
         }
@@ -592,10 +655,24 @@ impl BrowserRunnerHandle {
             let should_continue = handle.runner.borrow_mut().frame().await;
             handle.frame_in_flight.set(false);
             if !should_continue {
+                handle.cancel_deadline_timer();
                 return;
             }
-            if handle.frame_again.replace(false) || handle.runner.borrow().needs_next_frame() {
-                handle.schedule_frame();
+            let wake = if handle.frame_again.replace(false) {
+                WebWakePlan::ImmediateRaf
+            } else {
+                let runner = handle.runner.borrow();
+                plan_web_wake(
+                    runner.runtime.is_hidden(),
+                    runner.needs_next_frame(),
+                    runner.next_wake_deadline(),
+                    Instant::now(),
+                )
+            };
+            match wake {
+                WebWakePlan::ImmediateRaf => handle.schedule_frame(),
+                WebWakePlan::TimeoutMs(delay_ms) => handle.schedule_deadline(delay_ms),
+                WebWakePlan::Idle => handle.cancel_deadline_timer(),
             }
         });
     }
@@ -815,6 +892,7 @@ pub fn run<W: Windows, M: AppMenuBar>(
             _system_locale: system_locale,
             _phase_observer: phase_observer,
             next_paced_due: None,
+            next_deadline: None,
         };
 
         let handle = Rc::new(BrowserRunnerHandle {
@@ -823,11 +901,19 @@ pub fn run<W: Windows, M: AppMenuBar>(
             frame_in_flight: Cell::new(false),
             frame_again: Cell::new(false),
             raf_callback: RefCell::new(None),
+            deadline_timer_handle: Cell::new(None),
+            deadline_callback: RefCell::new(None),
         });
         let callback_handle = handle.clone();
         let callback =
             Closure::wrap(Box::new(move |_ts: f64| callback_handle.frame()) as Box<dyn FnMut(f64)>);
         *handle.raf_callback.borrow_mut() = Some(callback);
+        let deadline_handle = handle.clone();
+        let deadline_callback = Closure::wrap(Box::new(move || {
+            deadline_handle.deadline_timer_handle.set(None);
+            deadline_handle.schedule_frame();
+        }) as Box<dyn FnMut()>);
+        *handle.deadline_callback.borrow_mut() = Some(deadline_callback);
         *schedule_frame_ref.borrow_mut() = Some({
             let handle = handle.clone();
             Rc::new(move || handle.schedule_frame())
@@ -846,7 +932,9 @@ pub fn run<W: Windows, M: AppMenuBar>(
                 };
                 // A hidden pump posts nothing: the armed work survives
                 // for the restore frame the next wake schedules.
-                if !hidden {
+                if hidden {
+                    handle.cancel_deadline_timer();
+                } else {
                     handle.schedule_frame();
                 }
             })

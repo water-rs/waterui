@@ -127,6 +127,11 @@ mod tests;
     )
 ))]
 mod web_accessibility;
+#[cfg(any(
+    all(target_arch = "wasm32", feature = "web"),
+    all(test, not(target_arch = "wasm32"))
+))]
+mod web_deadline;
 #[cfg(all(target_arch = "wasm32", feature = "web"))]
 mod web_runner;
 // Bare wasm compiles the module for its profile types (the semantic runtime
