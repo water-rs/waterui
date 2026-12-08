@@ -371,22 +371,27 @@ impl Backend for Raster {
     type Config = RasterConfig;
     type Info = RasterInfo;
     type Target = RasterTarget;
+    type Prepared = render::RasterCore;
     type Renderer = render::RasterRenderer;
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn init(config: RasterConfig) -> Result<(Self::Renderer, Self::Info), EngineError> {
+    fn init(config: RasterConfig) -> Result<(Self::Prepared, Self::Info), EngineError> {
         render::init(&config)
     }
 
     #[cfg(target_arch = "wasm32")]
     fn init(
         config: RasterConfig,
-    ) -> impl core::future::Future<Output = Result<(Self::Renderer, Self::Info), EngineError>> {
+    ) -> impl core::future::Future<Output = Result<(Self::Prepared, Self::Info), EngineError>> {
         let mut config = Some(config);
         core::future::poll_fn(move |_| {
             core::task::Poll::Ready(render::init(
                 &config.take().expect("init future is only polled once"),
             ))
         })
+    }
+
+    fn adopt(prepared: Self::Prepared) -> Self::Renderer {
+        render::RasterRenderer::adopt(prepared)
     }
 }

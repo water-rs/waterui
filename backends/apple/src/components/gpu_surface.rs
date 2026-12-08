@@ -35,7 +35,7 @@ use waterui_graphics::backend::cherenkov::Next;
 use waterui_graphics::gpu::interop::GpuContentBox;
 use waterui_graphics::gpu::{
     Display, ExternalFrameRenderer, ExternalFrameStream, ExternalFrameView, FrameTime,
-    GpuContentRenderer, GpuRuntime, HostedFrame, HostedLayerError, RedrawHandle, RenderedFrame,
+    GpuContentRenderer, GpuRuntime, HostedLayerError, RedrawHandle, RenderedFrame,
     SharedGpuContext, wgpu,
 };
 use waterui_graphics::input::SurfaceInputEvent;
@@ -162,15 +162,15 @@ trait HostedRenderer {
     }
 }
 
-/// The hosted engine layers whose frames are a [`HostedFrame`] —
-/// [`GpuContentRenderer`] and [`ExternalFrameRenderer`].
+/// The hosted engine layers that produce a [`RenderedFrame`] inline on the
+/// main thread — [`GpuContentRenderer`] and [`ExternalFrameRenderer`].
 trait LayerRenderer {
-    fn submit(
+    fn render_frame(
         &mut self,
         size: OffscreenSize,
         display: Display,
         target_time: FrameTime,
-    ) -> Result<HostedFrame, HostedLayerError>;
+    ) -> Result<RenderedFrame, HostedLayerError>;
 
     fn composite(&mut self, frame: &RenderedFrame, target: &wgpu::Texture, display: Display);
 
@@ -180,13 +180,13 @@ trait LayerRenderer {
 }
 
 impl LayerRenderer for GpuContentRenderer {
-    fn submit(
+    fn render_frame(
         &mut self,
         size: OffscreenSize,
         display: Display,
         target_time: FrameTime,
-    ) -> Result<HostedFrame, HostedLayerError> {
-        Self::submit(self, size, display, target_time)
+    ) -> Result<RenderedFrame, HostedLayerError> {
+        Self::render_frame(self, size, display, target_time)
     }
 
     fn composite(&mut self, frame: &RenderedFrame, target: &wgpu::Texture, display: Display) {
@@ -203,13 +203,13 @@ impl LayerRenderer for GpuContentRenderer {
 }
 
 impl LayerRenderer for ExternalFrameRenderer {
-    fn submit(
+    fn render_frame(
         &mut self,
         size: OffscreenSize,
         display: Display,
         target_time: FrameTime,
-    ) -> Result<HostedFrame, HostedLayerError> {
-        Self::submit(self, size, display, target_time)
+    ) -> Result<RenderedFrame, HostedLayerError> {
+        Self::render_frame(self, size, display, target_time)
     }
 
     fn composite(&mut self, frame: &RenderedFrame, target: &wgpu::Texture, display: Display) {
@@ -225,11 +225,10 @@ impl LayerRenderer for ExternalFrameRenderer {
     }
 }
 
-/// A hosted engine layer and the frame it has in flight or produced. The
-/// layer — engine, surface, producer, context — outlives every frame.
+/// A hosted engine layer and the frame it produced. The layer — engine,
+/// surface, producer, context — outlives every frame.
 struct Layered<R> {
     layer: R,
-    pending: Option<HostedFrame>,
     rendered: Option<RenderedFrame>,
 }
 
@@ -237,7 +236,6 @@ impl<R> Layered<R> {
     const fn new(layer: R) -> Self {
         Self {
             layer,
-            pending: None,
             rendered: None,
         }
     }
@@ -250,24 +248,19 @@ impl<R: LayerRenderer> HostedRenderer for Layered<R> {
         display: Display,
         target_time: FrameTime,
     ) -> Result<(), HostedError> {
-        self.pending = Some(self.layer.submit(size, display, target_time)?);
+        self.rendered = Some(self.layer.render_frame(size, display, target_time)?);
         Ok(())
     }
 
     fn poll_frame(
         &mut self,
-        cx: &mut core::task::Context<'_>,
+        _cx: &mut core::task::Context<'_>,
     ) -> core::task::Poll<Result<Next, HostedError>> {
-        let pending = self
-            .pending
-            .as_mut()
+        let rendered = self
+            .rendered
+            .as_ref()
             .expect("a hosted layer polls only a submitted frame");
-        let rendered = core::task::ready!(core::pin::Pin::new(pending).poll(cx));
-        self.pending = None;
-        let rendered = rendered?;
-        let next = rendered.next().clone();
-        self.rendered = Some(rendered);
-        core::task::Poll::Ready(Ok(next))
+        core::task::Poll::Ready(Ok(rendered.next().clone()))
     }
 
     fn composite(&mut self, target: &wgpu::Texture, display: Display) {
@@ -279,7 +272,6 @@ impl<R: LayerRenderer> HostedRenderer for Layered<R> {
     }
 
     fn discard_frame(&mut self) {
-        self.pending = None;
         self.rendered = None;
     }
 

@@ -7,7 +7,7 @@ use cherenkov::{
     __engine_wait as wait,
 };
 use cherenkov::{Draw, WorkingColor};
-use cherenkov::{Engine, EngineError, Next, Offscreen, OffscreenFormat, RenderError, SurfaceError};
+use cherenkov::{Engine, EngineError, Next, Offscreen, OffscreenFormat, SurfaceError};
 use cherenkov_gpu::interop::{SharedDevice, wgpu};
 use cherenkov_gpu::{Gpu, GpuConfig};
 use cherenkov_oracle::F32Image;
@@ -93,11 +93,14 @@ fn a_cyclic_layer_tree_is_rejected() -> Result<(), Box<dyn std::error::Error>> {
         tx[&b].push(&a);
     });
     // The shared tree refuses the cycle before lowering can recurse into it.
-    let rendered = wait!(engine.render(cherenkov::FrameTime::now()));
     if cfg!(debug_assertions) {
-        assert!(matches!(rendered, Err(RenderError::Thread)));
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = wait!(engine.render(cherenkov::FrameTime::now()));
+        }))
+        .is_err();
+        assert!(panicked, "cyclic layer tree must panic in debug builds");
     } else {
-        rendered?;
+        wait!(engine.render(cherenkov::FrameTime::now()))?;
     }
     Ok(())
 }

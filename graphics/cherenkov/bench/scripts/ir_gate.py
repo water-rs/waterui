@@ -151,10 +151,13 @@ CPU_FRAME = 'frame'
 CPU_SCENES = {scene: (CPU_FRAME,) for scene in SCENES}
 # The CPU leg's mangled names (`--demangle=no`, Rust v0 mangling), as
 # (suffix, substrings) like ROOTS: the adapter's `submit` closes a bench frame
-# on the main thread, and `apply_message::<Raster>` handles one message on the
-# render thread.
+# on the main thread, and `render_frame::<Raster>` (or `apply_message::<Raster>`
+# in pre-mainthread baseline binaries) renders one frame.
 CPU_MARKER = ('6Engine6submit', ('16cherenkov_cpu_ad',))
-CPU_RENDER = ('13apply_message', ('13cherenkov_cpu6Raster',))
+CPU_RENDER_CANDIDATES = (
+    ('12render_frame', ('13cherenkov_cpu6Raster',)),
+    ('13apply_message', ('13cherenkov_cpu6Raster',)),
+)
 # The crate whose scheduler dispatches every pool job. Which of its functions
 # Callgrind reports as a job's caller depends on inlining and code layout
 # (`wait_until_cold` at opt-level "z"; at 3, the `Sleep::sleep` instantiation
@@ -783,8 +786,18 @@ def gpu_roots(symbols, tag):
 
 def cpu_roots(symbols, tag):
     """The CPU leg's symbols in a binary; none of its roots may be a subtracted function."""
+    render = None
+    last_error = None
+    for suffix, parts in CPU_RENDER_CANDIDATES:
+        try:
+            render = one_symbol(symbols, suffix, parts, tag, 'render_frame/apply_message')
+            break
+        except RuntimeError as error:
+            last_error = error
+    if render is None:
+        raise last_error
     roots = CpuRoots(marker=one_symbol(symbols, *CPU_MARKER, tag, 'submit'),
-                     render=one_symbol(symbols, *CPU_RENDER, tag, 'apply_message'),
+                     render=render,
                      jobs=tuple(s for s in symbols if fnmatch.fnmatchcase(s, CPU_JOB)))
     if not roots.jobs:
         raise RuntimeError(f'{tag}: no rayon job entry matches {CPU_JOB}')

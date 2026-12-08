@@ -2,7 +2,7 @@
 
 #![cfg(not(target_arch = "wasm32"))]
 use std::sync::{
-    Arc, Barrier,
+    Arc,
     atomic::{AtomicUsize, Ordering},
     mpsc,
 };
@@ -528,30 +528,9 @@ fn animated_parameters_rerender_and_request_frames() {
     assert!((settled[0] - 0.9).abs() < 1.0e-6);
 }
 
-/// A filter parameter whose watcher installation parks the render thread:
-/// it meets the test at `parked`, then waits at `release`, so a message
-/// queued in between is not applied until the test releases it.
-struct ParkingParam {
-    parked: Arc<Barrier>,
-    release: Arc<Barrier>,
-}
-
-impl FilterParam for ParkingParam {
-    fn snapshot(&self) -> f32 {
-        0.0
-    }
-
-    fn watch_animated(&self, _callback: AnimatedCallback) -> WatchGuard {
-        self.parked.wait();
-        self.release.wait();
-        WatchGuard::new(())
-    }
-}
-
 /// A hidden surface's filters wake no host and ask for no frame. The wakes
-/// stop the moment the host hides the surface, before the render thread
-/// has applied the change; showing the surface draws the parameter's
-/// latest value, and the filter wakes the host again (#204).
+/// stop the moment the host hides the surface; showing the surface draws the
+/// parameter's latest value, and the filter wakes the host again (#204).
 #[test]
 fn hidden_surface_filters_wake_nothing_and_ask_no_frame() {
     let wakes = Arc::new(AtomicUsize::new(0));
@@ -592,23 +571,10 @@ fn hidden_surface_filters_wake_nothing_and_ask_no_frame() {
     // Count only the filter's wakes: installing it woke the host.
     wakes.store(0, Ordering::Relaxed);
 
-    let parked = Arc::new(Barrier::new(2));
-    let release = Arc::new(Barrier::new(2));
-    let _parking = engine.filter(filters::Brightness(ParkingParam {
-        parked: Arc::clone(&parked),
-        release: Arc::clone(&release),
-    }));
-    parked.wait();
     hidden.visibility(Visibility::Hidden).expect("hide");
     fire(&installed, &mut callback, 0.2, None);
     let woke = wakes.load(Ordering::Relaxed);
-    // Released before asserting, so a failure does not leave the render
-    // thread parked under the engine's drop.
-    release.wait();
-    assert_eq!(
-        woke, 0,
-        "a hidden surface's filter woke the host before the render thread applied the hide"
-    );
+    assert_eq!(woke, 0, "a hidden surface's filter woke the host");
     fire(
         &installed,
         &mut callback,

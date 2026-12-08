@@ -297,6 +297,20 @@ pub(super) struct PersistentBuffer {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(
+    target_vendor = "apple",
+    expect(
+        clippy::non_send_fields_in_send_ty,
+        reason = "MTLBuffer is thread-safe per Apple's Metal specification; objc2 marks ProtocolObject !Send conservatively"
+    )
+)]
+// SAFETY: `PersistentBuffer` uniquely owns its persistent CPU pointer (`SendPtr`),
+// `wgpu::Buffer`, and Metal/Vulkan buffer handle (`MTLBuffer` is thread-safe per
+// Apple's Metal specification); moving it across threads during init adoption or
+// teardown transfers exclusive ownership.
+unsafe impl Send for PersistentBuffer {}
+
+#[cfg(not(target_arch = "wasm32"))]
 impl PersistentBuffer {
     /// Creates a persistently mapped buffer when the Metal or Vulkan HAL is
     /// active, falling back to `fallback_usage` with `mapped_at_creation`.

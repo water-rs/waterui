@@ -89,11 +89,10 @@ object NativeBridge {
      * 34 = [nativeSetMetrics] carries `ViewConfiguration.getLongPressTimeout()`.
      * 35 = [nativeCreateSession] carries `reduceMotion` and [nativeSetReduceMotion]
      * forwards live `Settings.Global.ANIMATOR_DURATION_SCALE` changes.
+     * 37 = removes `nativeCompleteFrame` and `onNativeFrameCompleted`: GPU frames
+     * render and present inline on the UI thread inside [nativeOnFrame].
      */
-    private const val SCHEMA: Int = 36
-
-    /** Applies the pending GPU result on the UI thread. */
-    @JvmStatic external fun nativeCompleteFrame(session: Long)
+    private const val SCHEMA: Int = 37
 
     /** [nativeBackEvent] phase: a predictive gesture began. */
     const val BACK_STARTED: Int = 0

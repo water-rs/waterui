@@ -299,8 +299,6 @@ pub(super) struct RuntimeWindow<P: PlatformWindow, E: crate::text::TextEngine> {
     pub(super) presented_frames: u64,
     pub(super) pointer_position: Option<(f32, f32)>,
     pub(super) render_diagnostics: RenderDiagnostics,
-    #[cfg(hydrolysis_android_gpu_painter)]
-    pub(super) pending_render_diagnostic: Option<(RenderPhaseSample, Instant)>,
     /// Last display refresh rate (Hz) observed from the platform, used to detect changes
     /// and re-derive the diagnostics frame budget. `None` until first observed.
     pub(super) refresh_rate_hz: Option<f64>,
@@ -377,8 +375,6 @@ impl<P: PlatformWindow, E: crate::text::TextEngine> RuntimeWindow<P, E> {
             presented_frames: 0,
             pointer_position: None,
             render_diagnostics: RenderDiagnostics::new(render_diagnostics_config),
-            #[cfg(hydrolysis_android_gpu_painter)]
-            pending_render_diagnostic: None,
             refresh_rate_hz: None,
             applied_size_limits: None,
             _declaration_watches: declaration_watches,
@@ -2167,18 +2163,7 @@ pub struct SurfaceRenderResult {
 
 #[cfg(hydrolysis_cherenkov)]
 impl SurfaceRenderResult {
-    #[cfg(hydrolysis_android_gpu_painter)]
-    pub(crate) const fn engine_submitted(render: Duration) -> Self {
-        Self {
-            presented: false,
-            acquire: Duration::ZERO,
-            render,
-            present: Duration::ZERO,
-            snapshot: None,
-        }
-    }
-
-    #[cfg(any(hydrolysis_software_surface, hydrolysis_android_cpu_painter))]
+    #[cfg(any(hydrolysis_software_surface, hydrolysis_android_cherenkov))]
     pub(crate) const fn window_presented(
         acquire: Duration,
         render: Duration,
@@ -2897,45 +2882,18 @@ crate::engine::cfg_async_fn! {
         if diagnostics_enabled {
             let window_title = runtime.window.title().snapshot();
             let sample = RenderPhaseSample {
-                    rebuild: rebuild_phases.rebuild,
-                    build_content: rebuild_phases.build_content,
-                    scene_dispatch: rebuild_phases.scene_dispatch,
-                    scene_finish: rebuild_phases.scene_finish,
-                    acquire: acquire_duration,
-                    render: render_duration,
-                    present: present_duration,
-                    total: elapsed_or_zero(frame_started_at),
-                    rebuild_iterations: u32::from(pump_outcome.built),
-                    filtered_layers: mount_stats.filtered,
-                    rebuilt: pump_outcome.built,
-                };
-            #[cfg(hydrolysis_android_gpu_painter)]
-            if rendered.presented {
-                runtime.render_diagnostics.record_frame(window_title.as_str(), sample);
-            } else {
-                let now = Instant::now();
-                let sample = if let Some((mut preparation, started)) = runtime.pending_render_diagnostic.take() {
-                    // Surface preparation and the following submission are one
-                    // presented frame. Keep the wait between their CPU phases.
-                    let elapsed = now.duration_since(started);
-                    preparation.render += elapsed.saturating_sub(sample.total) + sample.render;
-                    preparation.total += elapsed;
-                    preparation.rebuild += sample.rebuild;
-                    preparation.build_content += sample.build_content;
-                    preparation.scene_dispatch += sample.scene_dispatch;
-                    preparation.scene_finish += sample.scene_finish;
-                    preparation.acquire += sample.acquire;
-                    preparation.present += sample.present;
-                    preparation.rebuild_iterations += sample.rebuild_iterations;
-                    preparation.filtered_layers = sample.filtered_layers;
-                    preparation.rebuilt |= sample.rebuilt;
-                    preparation
-                } else {
-                    sample
-                };
-                runtime.pending_render_diagnostic = Some((sample, now));
-            }
-            #[cfg(not(hydrolysis_android_gpu_painter))]
+                rebuild: rebuild_phases.rebuild,
+                build_content: rebuild_phases.build_content,
+                scene_dispatch: rebuild_phases.scene_dispatch,
+                scene_finish: rebuild_phases.scene_finish,
+                acquire: acquire_duration,
+                render: render_duration,
+                present: present_duration,
+                total: elapsed_or_zero(frame_started_at),
+                rebuild_iterations: u32::from(pump_outcome.built),
+                filtered_layers: mount_stats.filtered,
+                rebuilt: pump_outcome.built,
+            };
             runtime.render_diagnostics.record_frame(window_title.as_str(), sample);
         }
     }

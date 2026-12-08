@@ -110,6 +110,15 @@ fn wake_signal() -> (impl Fn() + Send + Sync + 'static, WakeSignal) {
     }
 }
 
+fn register_backdrop_shader(
+    engine: &Engine<Gpu>,
+    source: BackdropShaderSource,
+) -> Result<cherenkov::BackdropShader, cherenkov::ResourceError> {
+    let shader = engine.backdrop_shader(source)?;
+    engine.wait_pending_shaders();
+    Ok(shader)
+}
+
 split_fn! {
 fn render_until_filters_ready(
     engine: &Engine<Gpu>,
@@ -120,11 +129,11 @@ fn render_until_filters_ready(
     while wake.rx.try_recv().is_ok() {}
     let mut next = wait!(engine.render(time))?;
     #[cfg(not(target_arch = "wasm32"))]
-    while engine.stats().filters_pending > 0 {
+    while engine.stats().filters_pending > 0 || engine.stats().shaders_pending > 0 {
         if matches!(next, Next::Idle) {
             wake.rx
                 .recv_timeout(Duration::from_secs(30))
-                .expect("async filter setup should wake the surface");
+                .expect("async filter or shader setup should wake the surface");
         }
         while wake.rx.try_recv().is_ok() {}
         next = engine.render(time)?;
@@ -728,7 +737,7 @@ fn refraction_displaces_edge_samples_but_not_the_centre() -> Result<(), Box<dyn 
 split_test! {
 fn shader_effect_lights_the_rim() -> Result<(), Box<dyn std::error::Error>> {
     let engine = wait!(Engine::<Gpu>::new(GpuConfig::default()))?;
-    let shader = engine.backdrop_shader(cherenkov::BackdropShaderSource::wgsl(
+    let shader = register_backdrop_shader(&engine, cherenkov::BackdropShaderSource::wgsl(
         "fn backdrop_effect(px: BackdropPixel, params: array<vec4<f32>, 16>) -> vec4<f32> {
             let rim = clamp(1.0 + px.sdf / 4.0, 0.0, 1.0);
             return vec4<f32>(backdrop_sample(px.p).rgb * (1.0 + params[0].x * rim), backdrop_sample(px.p).a);
@@ -768,7 +777,7 @@ fn a_bound_shader_effect_change_rerenders_the_member()
     use nami::{SignalExt, binding};
 
     let engine = wait!(Engine::<Gpu>::new(GpuConfig::default()))?;
-    let shader = engine.backdrop_shader(cherenkov::BackdropShaderSource::wgsl(
+    let shader = register_backdrop_shader(&engine, cherenkov::BackdropShaderSource::wgsl(
         "fn backdrop_effect(px: BackdropPixel, params: array<vec4<f32>, 16>) -> vec4<f32> {
             let rim = clamp(1.0 + px.sdf / 4.0, 0.0, 1.0);
             return vec4<f32>(backdrop_sample(px.p).rgb * (1.0 + params[0].x * rim), backdrop_sample(px.p).a);
@@ -820,7 +829,7 @@ fn a_bound_shader_effect_change_rerenders_the_member()
 split_test! {
 fn shader_effect_size_is_the_unclipped_member_size() -> Result<(), Box<dyn std::error::Error>> {
     let engine = wait!(Engine::<Gpu>::new(GpuConfig::default()))?;
-    let shader = engine.backdrop_shader(cherenkov::BackdropShaderSource::wgsl(
+    let shader = register_backdrop_shader(&engine, cherenkov::BackdropShaderSource::wgsl(
         "fn backdrop_effect(px: BackdropPixel, params: array<vec4<f32>, 16>) -> vec4<f32> {
             return vec4<f32>(px.size.x / 256.0, px.size.y / 256.0, 0.0, 1.0);
         }",
@@ -898,7 +907,7 @@ split_test! {
 /// pixel whose logical pixel it lies in.
 fn shader_effect_reads_the_recording_scale() -> Result<(), Box<dyn std::error::Error>> {
     let engine = wait!(Engine::<Gpu>::new(GpuConfig::default()))?;
-    let shader = engine.backdrop_shader(cherenkov::BackdropShaderSource::wgsl(
+    let shader = register_backdrop_shader(&engine, cherenkov::BackdropShaderSource::wgsl(
         "fn backdrop_effect(px: BackdropPixel, params: array<vec4<f32>, 16>) -> vec4<f32> {
             return vec4<f32>(select(0.0, 1.0, px.own_sdf / px.scale > -4.0), 0.0, 0.0, 1.0);
         }",
@@ -991,7 +1000,7 @@ fn dropped_backdrop_shader_fails_the_frame() -> Result<(), Box<dyn std::error::E
     let group = surface.backdrop_group_unfiltered(cherenkov::CaptureScale::FULL);
     let member = surface.layer();
     {
-        let shader = engine.backdrop_shader(cherenkov::BackdropShaderSource::wgsl(
+        let shader = register_backdrop_shader(&engine, cherenkov::BackdropShaderSource::wgsl(
             "fn backdrop_effect(px: BackdropPixel, params: array<vec4<f32>, 16>) -> vec4<f32> {
                 return backdrop_sample(px.p);
             }",
@@ -1049,7 +1058,7 @@ fn effect_members_do_not_duplicate_the_capture() -> Result<(), Box<dyn std::erro
 split_test! {
 fn a_shaders_reach_grows_the_capture_region() -> Result<(), Box<dyn std::error::Error>> {
     let engine = wait!(Engine::<Gpu>::new(GpuConfig::default()))?;
-    let shader = engine.backdrop_shader(
+    let shader = register_backdrop_shader(&engine,
         cherenkov::BackdropShaderSource::wgsl(
             "fn backdrop_effect(px: BackdropPixel, params: array<vec4<f32>, 16>) -> vec4<f32> {
                 return backdrop_sample(px.p);
@@ -1214,7 +1223,7 @@ split_test! {
 fn a_released_backdrop_shader_stays_while_a_member_samples_it()
 -> Result<(), Box<dyn std::error::Error>> {
     let engine = wait!(Engine::<Gpu>::new(GpuConfig::default()))?;
-    let shader = engine.backdrop_shader(cherenkov::BackdropShaderSource::wgsl(
+    let shader = register_backdrop_shader(&engine, cherenkov::BackdropShaderSource::wgsl(
         "fn backdrop_effect(px: BackdropPixel, params: array<vec4<f32>, 16>) -> vec4<f32> {
             let rim = clamp(1.0 + px.sdf / 4.0, 0.0, 1.0);
             return vec4<f32>(backdrop_sample(px.p).rgb * (1.0 + params[0].x * rim), backdrop_sample(px.p).a);
@@ -1697,7 +1706,7 @@ split_test! {
 /// same computation run here on the capture (#1786).
 fn sample_level_mixes_the_pyramid_trilinearly() -> Result<(), Box<dyn std::error::Error>> {
     let engine = wait!(Engine::<Gpu>::new(GpuConfig::default()))?;
-    let shader = engine.backdrop_shader(cherenkov::BackdropShaderSource::wgsl(
+    let shader = register_backdrop_shader(&engine, cherenkov::BackdropShaderSource::wgsl(
         "fn backdrop_effect(px: BackdropPixel, params: array<vec4<f32>, 16>) -> vec4<f32> {
             return backdrop_sample_level(px.p, params[0].x);
         }",
@@ -2844,7 +2853,7 @@ split_test! {
 /// `m = min(d_a, d_b) − h²·k/4`, and the normal is the folded gradient.
 fn bridge_pixel_reads_the_union_field() -> Result<(), Box<dyn std::error::Error>> {
     let engine = wait!(Engine::<Gpu>::new(GpuConfig::default()))?;
-    let shader = engine.backdrop_shader(cherenkov::BackdropShaderSource::wgsl(
+    let shader = register_backdrop_shader(&engine, cherenkov::BackdropShaderSource::wgsl(
         "fn backdrop_effect(px: BackdropPixel, params: array<vec4<f32>, 16>) -> vec4<f32> {
             return vec4<f32>(
                 (px.sdf + 10.0) / 20.0,
@@ -2904,7 +2913,7 @@ split_test! {
 /// `0.75 / (0.75 + 0.25)` from `a_i = clamp(0.5 + f_i / 2, 0, 1)`.
 fn backdrop_field_reads_the_union_at_a_displaced_point() -> Result<(), Box<dyn std::error::Error>> {
     let engine = wait!(Engine::<Gpu>::new(GpuConfig::default()))?;
-    let shader = engine.backdrop_shader(cherenkov::BackdropShaderSource::wgsl(
+    let shader = register_backdrop_shader(&engine, cherenkov::BackdropShaderSource::wgsl(
         "fn backdrop_effect(px: BackdropPixel, params: array<vec4<f32>, 16>) -> vec4<f32> {
             let f = backdrop_field(px.p + vec2<f32>(6.25, 0.0));
             return vec4<f32>(
@@ -2995,7 +3004,7 @@ split_test! {
 /// the normal `(3.5, 4.5) / √32.5`, the ownership 1.
 fn backdrop_field_reads_a_solo_corner_at_a_displaced_point() -> Result<(), Box<dyn std::error::Error>> {
     let engine = wait!(Engine::<Gpu>::new(GpuConfig::default()))?;
-    let shader = engine.backdrop_shader(cherenkov::BackdropShaderSource::wgsl(
+    let shader = register_backdrop_shader(&engine, cherenkov::BackdropShaderSource::wgsl(
         "fn backdrop_effect(px: BackdropPixel, params: array<vec4<f32>, 16>) -> vec4<f32> {
             let f = backdrop_field(px.p + vec2<f32>(3.0, 3.0));
             return vec4<f32>(
@@ -3029,7 +3038,7 @@ split_test! {
 /// and device (12.5, 8.5) is (1.25, 1.25).
 fn shader_effect_reads_the_member_local_position() -> Result<(), Box<dyn std::error::Error>> {
     let engine = wait!(Engine::<Gpu>::new(GpuConfig::default()))?;
-    let shader = engine.backdrop_shader(cherenkov::BackdropShaderSource::wgsl(
+    let shader = register_backdrop_shader(&engine, cherenkov::BackdropShaderSource::wgsl(
         "fn backdrop_effect(px: BackdropPixel, params: array<vec4<f32>, 16>) -> vec4<f32> {
             return vec4<f32>(px.local / 16.0, 0.0, 1.0);
         }",
@@ -4214,12 +4223,12 @@ split_test! {
 /// surface edge.
 fn sample_blur_matches_a_true_gaussian() -> Result<(), Box<dyn std::error::Error>> {
     let engine = wait!(Engine::<Gpu>::new(GpuConfig::default()))?;
-    let blur = engine.backdrop_shader(cherenkov::BackdropShaderSource::wgsl(
+    let blur = register_backdrop_shader(&engine, cherenkov::BackdropShaderSource::wgsl(
         "fn backdrop_effect(px: BackdropPixel, params: array<vec4<f32>, 16>) -> vec4<f32> {
             return backdrop_sample_blur(px.p + params[0].yz, params[0].x);
         }",
     ))?;
-    let plain = engine.backdrop_shader(cherenkov::BackdropShaderSource::wgsl(
+    let plain = register_backdrop_shader(&engine, cherenkov::BackdropShaderSource::wgsl(
         "fn backdrop_effect(px: BackdropPixel, params: array<vec4<f32>, 16>) -> vec4<f32> {
             return backdrop_sample(px.p + params[0].yz);
         }",
@@ -4304,7 +4313,7 @@ split_test! {
 /// the same shader renders over a Gaussian one.
 fn sample_blur_over_a_box_group_fails_the_frame() -> Result<(), Box<dyn std::error::Error>> {
     let engine = wait!(Engine::<Gpu>::new(GpuConfig::default()))?;
-    let shader = engine.backdrop_shader(cherenkov::BackdropShaderSource::wgsl(
+    let shader = register_backdrop_shader(&engine, cherenkov::BackdropShaderSource::wgsl(
         "fn blurred(q: vec2<f32>) -> vec4<f32> {
             return backdrop_sample_blur(q, 2.0);
         }
@@ -4503,7 +4512,7 @@ split_test! {
 /// and `backdrop_sibling`, skipping `self_idx` and guarding out-of-bounds.
 fn backdrop_sibling_reads_adjacent_emitting_member_sdf_normal_and_emission() -> Result<(), Box<dyn Error>> {
     let engine = wait!(Engine::<Gpu>::new(GpuConfig::default()))?;
-    let shader = engine.backdrop_shader(BackdropShaderSource::wgsl(
+    let shader = register_backdrop_shader(&engine, BackdropShaderSource::wgsl(
         "fn backdrop_effect(px: BackdropPixel, params: array<vec4<f32>, 16>) -> vec4<f32> {
             let n = backdrop_sibling_count();
             let self_idx = backdrop_sibling_index();
@@ -4594,7 +4603,7 @@ split_test! {
 /// emission set, every sibling reports zero emission.
 fn backdrop_sibling_non_union_and_non_emitting_union_return_zero() -> Result<(), Box<dyn Error>> {
     let engine = wait!(Engine::<Gpu>::new(GpuConfig::default()))?;
-    let non_union_shader = engine.backdrop_shader(BackdropShaderSource::wgsl(
+    let non_union_shader = register_backdrop_shader(&engine, BackdropShaderSource::wgsl(
         "fn backdrop_effect(px: BackdropPixel, params: array<vec4<f32>, 16>) -> vec4<f32> {
             let s = backdrop_sibling(0u, px.p);
             if backdrop_sibling_count() == 0u && backdrop_sibling_index() == 0u
@@ -4605,7 +4614,7 @@ fn backdrop_sibling_non_union_and_non_emitting_union_return_zero() -> Result<(),
             return vec4<f32>(1.0, 0.0, 0.0, 1.0);
         }",
     ))?;
-    let union_shader = engine.backdrop_shader(BackdropShaderSource::wgsl(
+    let union_shader = register_backdrop_shader(&engine, BackdropShaderSource::wgsl(
         "fn backdrop_effect(px: BackdropPixel, params: array<vec4<f32>, 16>) -> vec4<f32> {
             if backdrop_sibling_count() != 2u || backdrop_sibling_index() != 0u {
                 return vec4<f32>(1.0, 0.0, 0.0, 1.0);
@@ -4665,7 +4674,7 @@ split_test! {
 /// members re-render without any edit to their own layer.
 fn backdrop_sibling_emission_change_rerenders_sibling() -> Result<(), Box<dyn Error>> {
     let engine = wait!(Engine::<Gpu>::new(GpuConfig::default()))?;
-    let shader = engine.backdrop_shader(BackdropShaderSource::wgsl(
+    let shader = register_backdrop_shader(&engine, BackdropShaderSource::wgsl(
         "fn backdrop_effect(px: BackdropPixel, params: array<vec4<f32>, 16>) -> vec4<f32> {
             let sib = backdrop_sibling(1u, px.p);
             return vec4<f32>(sib.emission.rgb, 1.0);
