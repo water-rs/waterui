@@ -894,6 +894,11 @@ async fn package_hydrolysis_macos(
     let signing = match options.audience() {
         PackageAudience::Development => MacOsSigning::Development {
             requires_stable_identity: !usage_descriptions.is_empty(),
+            team_id: project
+                .manifest()
+                .signing()
+                .macos()
+                .map(|config| config.team_id().to_owned()),
             entitlements: None,
         },
         PackageAudience::Distribution => {

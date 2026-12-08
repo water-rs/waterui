@@ -777,22 +777,33 @@ async fn sign_widget_appex(
         .join(format!("{appex_name}.entitlements"));
 
     if platform == TargetPlatform::MacOS {
-        write_entitlements(&entitlements_path, widget_entitlements).await?;
-        let signing = match options.audience() {
-            PackageAudience::Development => MacOsSigning::Development {
-                requires_stable_identity: true,
-                entitlements: Some(entitlements_path),
-            },
+        match options.audience() {
+            PackageAudience::Development => {
+                if options.device_signing() == DeviceSigning::Unsigned {
+                    return Ok(());
+                }
+                return app_bundle::sign_macos_development_bundle(
+                    project,
+                    options,
+                    appex_layout,
+                    widget_bundle_id,
+                    &widget_entitlements,
+                    &backend_root.join("DerivedData/Provisioning"),
+                    deployment_target,
+                )
+                .await;
+            }
             PackageAudience::Distribution => {
-                MacOsSigning::Distribution(DistributionSigning::from_manifest(
+                write_entitlements(&entitlements_path, widget_entitlements).await?;
+                let signing = MacOsSigning::Distribution(DistributionSigning::from_manifest(
                     project.manifest().signing().macos(),
                     Some(entitlements_path),
-                )?)
+                )?);
+                let widget_id = AppleBundleIdentifier::try_from(widget_bundle_id.to_string())
+                    .map_err(eyre::Report::msg)?;
+                sign_macos_app(host, appex_layout.app_path(), &widget_id, &signing).await?;
             }
-        };
-        let widget_id = AppleBundleIdentifier::try_from(widget_bundle_id.to_string())
-            .map_err(eyre::Report::msg)?;
-        sign_macos_app(host, appex_layout.app_path(), &widget_id, &signing).await?;
+        }
         return Ok(());
     }
 

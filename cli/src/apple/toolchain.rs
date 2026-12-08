@@ -265,6 +265,76 @@ pub(crate) fn is_development_certificate_name(common_name: &str) -> bool {
     common_name.contains("Apple Development:")
         || common_name.contains("iPhone Developer:")
         || common_name.contains("iOS Development:")
+        || common_name.contains("Mac Developer:")
+}
+
+/// The host Mac's provisioning UDID (`system_profiler SPHardwareDataType -json`),
+/// used to match macOS `.provisionprofile` `ProvisionedDevices` entries.
+///
+/// Apple Silicon Macs expose a distinct `provisioning_UDID` (`8-16` hex ECID
+/// format) alongside `platform_UUID`; Macs without a separate provisioning UDID
+/// fall back to `platform_UUID`.
+#[cfg(target_os = "macos")]
+pub(crate) async fn macos_provisioning_udid(host: &Host) -> eyre::Result<String> {
+    let stdout = host
+        .run("system_profiler", ["SPHardwareDataType", "-json"])
+        .await
+        .wrap_err("failed to run `system_profiler SPHardwareDataType -json`")?;
+    parse_macos_provisioning_udid(&stdout)
+}
+
+#[cfg(target_os = "macos")]
+fn parse_macos_provisioning_udid(stdout: &str) -> eyre::Result<String> {
+    let payload: serde_json::Value = serde_json::from_str(stdout)
+        .wrap_err("failed to parse `system_profiler SPHardwareDataType -json` output")?;
+    let hardware = payload
+        .get("SPHardwareDataType")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|entries| entries.first())
+        .ok_or_else(|| {
+            eyre::eyre!("`system_profiler SPHardwareDataType -json` reported no hardware entry")
+        })?;
+    hardware
+        .get("provisioning_UDID")
+        .or_else(|| hardware.get("platform_UUID"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            eyre::eyre!(
+                "`system_profiler SPHardwareDataType -json` reported neither `provisioning_UDID` nor `platform_UUID`"
+            )
+        })
+}
+
+/// The SHA-1 of a usable keychain development identity belonging to `team_id`,
+/// if one is installed.
+#[cfg(target_os = "macos")]
+pub(crate) async fn development_identity_for_team(
+    host: &Host,
+    team_id: &str,
+) -> eyre::Result<Option<String>> {
+    let find_identity = host
+        .run("security", ["find-identity", "-v", "-p", "codesigning"])
+        .await
+        .wrap_err("failed to run `security find-identity`")?;
+    let usable = development_identities(&find_identity);
+    if usable.is_empty() {
+        return Ok(None);
+    }
+    let usable_hashes: std::collections::HashSet<&str> =
+        usable.iter().map(|(hash, _)| hash.as_str()).collect();
+    for der in keychain_certificates(host).await? {
+        if team_id_in_certificate(&der).as_deref() != Some(team_id) {
+            continue;
+        }
+        let hash = certificate_sha1_hex(&der);
+        if usable_hashes.contains(hash.as_str()) {
+            return Ok(Some(hash));
+        }
+    }
+    Ok(None)
 }
 
 /// SHA-1 of a DER certificate as uppercase hex — the hash `find-identity`
@@ -767,8 +837,8 @@ mod tests {
 mod signing_tests {
     use super::{
         certificate_sha1_hex, development_identities, identity_for_profile,
-        is_development_certificate_name, pem_certificate_der, profile_certificate_hashes,
-        team_id_in_certificate,
+        is_development_certificate_name, parse_macos_provisioning_udid, pem_certificate_der,
+        profile_certificate_hashes, team_id_in_certificate,
     };
 
     /// A self-signed certificate shaped like an `Apple Development` one:
@@ -889,6 +959,23 @@ mod signing_tests {
             "Apple Development: a@b.c (XYZ)"
         ));
         assert!(is_development_certificate_name("iPhone Developer: a@b.c"));
+        assert!(is_development_certificate_name("Mac Developer: a@b.c"));
         assert!(!is_development_certificate_name("Devin Signing Test"));
+    }
+
+    #[test]
+    fn parses_macos_provisioning_udid_and_falls_back_to_platform_uuid() {
+        let apple_silicon = r#"{"SPHardwareDataType":[{"platform_UUID":"C1846536-5BD4-5B7A-966C-B6A2B87316E8","provisioning_UDID":"00006021-000A315E2EEBC01E"}]}"#;
+        assert_eq!(
+            parse_macos_provisioning_udid(apple_silicon).expect("parse Apple Silicon UDID"),
+            "00006021-000A315E2EEBC01E"
+        );
+        let fallback =
+            r#"{"SPHardwareDataType":[{"platform_UUID":"C1846536-5BD4-5B7A-966C-B6A2B87316E8"}]}"#;
+        assert_eq!(
+            parse_macos_provisioning_udid(fallback).expect("fallback to platform_UUID"),
+            "C1846536-5BD4-5B7A-966C-B6A2B87316E8"
+        );
+        assert!(parse_macos_provisioning_udid(r#"{"SPHardwareDataType":[{}]}"#).is_err());
     }
 }

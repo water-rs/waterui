@@ -149,6 +149,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_ENTITLEMENTS = Provision/Provision.entitlements;
+				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
 				DEVELOPMENT_TEAM = {{ team }};
@@ -161,7 +162,7 @@
 				SDKROOT = {{ sdkroot }};
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_VERSION = 5.0;
-				TARGETED_DEVICE_FAMILY = "{{ device_family }}";
+				{% if let Some(device_family) = device_family %}TARGETED_DEVICE_FAMILY = "{{ device_family }}";{% endif %}
 			};
 			name = Debug;
 		};
@@ -169,6 +170,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_ENTITLEMENTS = Provision/Provision.entitlements;
+				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
 				DEVELOPMENT_TEAM = {{ team }};
@@ -181,7 +183,7 @@
 				SDKROOT = {{ sdkroot }};
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_VERSION = 5.0;
-				TARGETED_DEVICE_FAMILY = "{{ device_family }}";
+				{% if let Some(device_family) = device_family %}TARGETED_DEVICE_FAMILY = "{{ device_family }}";{% endif %}
 			};
 			name = Release;
 		};

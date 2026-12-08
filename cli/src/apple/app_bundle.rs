@@ -652,44 +652,16 @@ pub async fn sign_apple_app(
     if platform == TargetPlatform::MacOS {
         #[cfg(target_os = "macos")]
         {
-            use crate::macos_bundle::{DistributionSigning, MacOsSigning, sign_macos_app};
-            use crate::platform::PackageAudience;
-
-            let requires_stable_identity =
-                project.manifest().permissions().iter().any(|(key, entry)| {
-                    entry.is_enabled() && !key.macos_usage_description_keys().is_empty()
-                });
-            let signing = match options.audience() {
-                PackageAudience::Development => {
-                    let entitlements = write_signing_entitlements_file(
-                        files,
-                        declarations,
-                        platform,
-                        SigningEnvironment::Development,
-                    )
-                    .await?;
-                    MacOsSigning::Development {
-                        requires_stable_identity: requires_stable_identity
-                            || entitlements.is_some(),
-                        entitlements,
-                    }
-                }
-                PackageAudience::Distribution => {
-                    let entitlements = write_signing_entitlements_file(
-                        files,
-                        declarations,
-                        platform,
-                        SigningEnvironment::Production,
-                    )
-                    .await?;
-                    MacOsSigning::Distribution(DistributionSigning::from_manifest(
-                        project.manifest().signing().macos(),
-                        entitlements,
-                    )?)
-                }
-            };
-            sign_macos_app(project.host(), &layout.app_path, &bundle_id, &signing).await?;
-            return Ok(());
+            return sign_macos_apple_app(
+                layout,
+                options,
+                files,
+                project,
+                &bundle_id,
+                deployment_target,
+                declarations,
+            )
+            .await;
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -948,6 +920,138 @@ async fn sign_device_app(
     .await
 }
 
+/// Signs a macOS application bundle for development (provisioning when
+/// restricted entitlements are present, otherwise local/team development
+/// signing) or distribution.
+#[cfg(target_os = "macos")]
+async fn sign_macos_apple_app(
+    layout: &AppleAppLayout,
+    options: &PackageOptions,
+    files: &SigningFiles<'_>,
+    project: &Project,
+    bundle_id: &AppleBundleIdentifier,
+    deployment_target: &str,
+    declarations: &AppleDeclarations,
+) -> eyre::Result<()> {
+    use crate::macos_bundle::{DistributionSigning, MacOsSigning, sign_macos_app};
+    use crate::platform::PackageAudience;
+
+    let requires_stable_identity =
+        project.manifest().permissions().iter().any(|(key, entry)| {
+            entry.is_enabled() && !key.macos_usage_description_keys().is_empty()
+        });
+    let configured_team = project
+        .manifest()
+        .signing()
+        .macos()
+        .map(|config| config.team_id().to_owned());
+    match options.audience() {
+        PackageAudience::Development => {
+            let merged_entitlements = signing_entitlements(
+                files.project_entitlements,
+                declarations,
+                TargetPlatform::MacOS,
+                SigningEnvironment::Development,
+            )
+            .await?;
+            if provisioning::requires_macos_provisioning_profile(&merged_entitlements) {
+                if options.device_signing() == DeviceSigning::Unsigned {
+                    return Ok(());
+                }
+                return sign_macos_development_bundle(
+                    project,
+                    options,
+                    layout,
+                    bundle_id.as_str(),
+                    &merged_entitlements,
+                    &files.scratch_root.join("DerivedData/Provisioning"),
+                    deployment_target,
+                )
+                .await;
+            }
+            let entitlements = if merged_entitlements.is_empty() {
+                None
+            } else {
+                let path = files
+                    .scratch_root
+                    .join("DerivedData/Signing")
+                    .join(format!("{}.entitlements", files.name));
+                write_entitlements(&path, merged_entitlements).await?;
+                Some(path)
+            };
+            let signing = MacOsSigning::Development {
+                requires_stable_identity: requires_stable_identity || entitlements.is_some(),
+                team_id: configured_team,
+                entitlements,
+            };
+            sign_macos_app(project.host(), &layout.app_path, bundle_id, &signing).await
+        }
+        PackageAudience::Distribution => {
+            let entitlements = write_signing_entitlements_file(
+                files,
+                declarations,
+                TargetPlatform::MacOS,
+                SigningEnvironment::Production,
+            )
+            .await?;
+            let signing = MacOsSigning::Distribution(DistributionSigning::from_manifest(
+                project.manifest().signing().macos(),
+                entitlements,
+            )?);
+            sign_macos_app(project.host(), &layout.app_path, bundle_id, &signing).await
+        }
+    }
+}
+
+/// Signs a macOS bundle carrying restricted entitlements using a development
+/// provisioning profile (`Contents/embedded.provisionprofile`) matched to the
+/// configured `[signing.macos].team_id` (or Xcode's resolved development team)
+/// and the host Mac's provisioning UDID.
+///
+/// # Errors
+/// Returns an error when the team, host provisioning UDID, provisioning
+/// profile, or `codesign` step fails.
+#[cfg(target_os = "macos")]
+pub(crate) async fn sign_macos_development_bundle(
+    project: &Project,
+    options: &PackageOptions,
+    layout: &AppleAppLayout,
+    bundle_id: &str,
+    entitlements: &plist::Dictionary,
+    provisioning_staging: &Path,
+    deployment_target: &str,
+) -> eyre::Result<()> {
+    let host = project.host();
+    let team = match project
+        .manifest()
+        .signing()
+        .macos()
+        .map(|config| config.team_id().to_owned())
+    {
+        Some(team) => team,
+        None => crate::apple::toolchain::development_team_id(host).await?,
+    };
+    let device_udid = match options.device_udid() {
+        Some(udid) => udid.to_owned(),
+        None => crate::apple::toolchain::macos_provisioning_udid(host).await?,
+    };
+    let request = provisioning::SigningRequest::new(
+        &team,
+        bundle_id,
+        Some(&device_udid),
+        entitlements,
+        TargetPlatform::MacOS,
+    );
+    sign_development_bundle(
+        host,
+        layout,
+        &request,
+        provisioning_staging,
+        deployment_target,
+    )
+    .await
+}
+
 /// The shared development-signature sequence for a device build: select an
 /// installed development profile, provision one through `xcodebuild` when
 /// none matches, then embed it and `codesign`.
@@ -1006,11 +1110,12 @@ pub(crate) async fn apply_development_signature(
 ) -> eyre::Result<()> {
     // Selection already paired the profile with a usable keychain identity:
     // `selection.identity` is the SHA-1 `codesign --sign` takes.
-    copy_file(
-        selection.path(),
-        layout.app_path.join("embedded.mobileprovision"),
-    )
-    .await?;
+    let embedded_profile = if request.platform() == TargetPlatform::MacOS {
+        layout.app_path.join("Contents/embedded.provisionprofile")
+    } else {
+        layout.app_path.join("embedded.mobileprovision")
+    };
+    copy_file(selection.path(), embedded_profile).await?;
 
     let entitlements =
         provisioning::signing_entitlements(selection.data(), request, selection.app_id_prefix())?;
@@ -1021,15 +1126,26 @@ pub(crate) async fn apply_development_signature(
     let merged = layout.app_path.with_file_name(format!("{app_name}.xcent"));
     write_entitlements(&merged, entitlements).await?;
 
-    codesign_bundle(
-        host,
-        &layout.app_path,
-        &layout.frameworks_dir,
-        selection.identity(),
-        Some(&merged),
-        Some(request.bundle_id()),
-    )
-    .await?;
+    if request.platform() == TargetPlatform::MacOS {
+        crate::macos_bundle::sign_macos_bundle_with_identity(
+            host,
+            &layout.app_path,
+            selection.identity(),
+            request.bundle_id(),
+            Some(&merged),
+        )
+        .await?;
+    } else {
+        codesign_bundle(
+            host,
+            &layout.app_path,
+            &layout.frameworks_dir,
+            selection.identity(),
+            Some(&merged),
+            Some(request.bundle_id()),
+        )
+        .await?;
+    }
     info!(
         "Signed {} with {}/{}",
         layout.app_path.display(),
@@ -1053,4 +1169,93 @@ async fn sign_device_app(
     _deployment_target: &str,
 ) -> eyre::Result<()> {
     bail!("Apple device signing requires macOS (codesign and the provisioning profiles live there)")
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_development_signature_embeds_macos_provisionprofile_and_signs() {
+        let machine = crate::toolchain::testing::TestMachine::new();
+        machine.install("codesign");
+        let log_path = machine.root().join("codesign.log");
+        let host = machine.host([("WATERUI_FAKE_LOG", log_path.clone())]);
+
+        let app_path = machine.root().join("Demo.app");
+        let layout = AppleAppLayout::for_app(&app_path, "macosx");
+        std::fs::create_dir_all(layout.executable_dir()).expect("create Contents/MacOS");
+
+        let profile_path = machine.root().join("mac.provisionprofile");
+        let profile_bytes = b"mock-macos-provisionprofile-bytes";
+        std::fs::write(&profile_path, profile_bytes).expect("write profile");
+
+        let mut profile_entitlements = plist::Dictionary::new();
+        profile_entitlements.insert(
+            "com.apple.application-identifier".to_string(),
+            plist::Value::String("TEAM123456.dev.waterui.demo".to_string()),
+        );
+        profile_entitlements.insert(
+            "com.apple.developer.associated-domains".to_string(),
+            plist::Value::Array(vec![plist::Value::String("*".to_string())]),
+        );
+        let mut profile_data = plist::Dictionary::new();
+        profile_data.insert(
+            "Entitlements".to_string(),
+            plist::Value::Dictionary(profile_entitlements),
+        );
+
+        let mut requested = plist::Dictionary::new();
+        requested.insert(
+            "com.apple.developer.associated-domains".to_string(),
+            plist::Value::Array(vec![plist::Value::String(
+                "webcredentials:example.com".to_string(),
+            )]),
+        );
+        let request = provisioning::SigningRequest::new(
+            "TEAM123456",
+            "dev.waterui.demo",
+            Some("00006021-000A315E2EEBC01E"),
+            &requested,
+            TargetPlatform::MacOS,
+        );
+        let identity = "0123456789ABCDEF0123456789ABCDEF01234567";
+        let selection = provisioning::ProfileSelection::new(
+            profile_path,
+            profile_data,
+            identity.to_string(),
+            "TEAM123456".to_string(),
+        );
+
+        smol::block_on(apply_development_signature(
+            &host, &layout, &request, &selection,
+        ))
+        .expect("macOS development signing should succeed");
+
+        let embedded = app_path.join("Contents/embedded.provisionprofile");
+        assert_eq!(
+            std::fs::read(&embedded).expect("Contents/embedded.provisionprofile must exist"),
+            profile_bytes
+        );
+        assert!(
+            !app_path.join("embedded.mobileprovision").exists(),
+            "macOS bundle must not write iOS embedded.mobileprovision"
+        );
+        let xcent = machine.root().join("Demo.xcent");
+        let xcent_xml = std::fs::read_to_string(&xcent).expect("xcent written");
+        assert!(xcent_xml.contains("com.apple.application-identifier"));
+        assert!(xcent_xml.contains("TEAM123456.dev.waterui.demo"));
+        assert!(xcent_xml.contains("webcredentials:example.com"));
+        assert!(xcent_xml.contains("com.apple.security.get-task-allow"));
+
+        let log = std::fs::read_to_string(&log_path).expect("codesign log");
+        assert!(
+            log.contains(identity),
+            "codesign must use profile identity: {log}"
+        );
+        assert!(
+            log.contains("--entitlements"),
+            "codesign must pass entitlements: {log}"
+        );
+    }
 }
