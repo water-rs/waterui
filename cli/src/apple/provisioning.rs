@@ -58,15 +58,22 @@ const fn application_identifier_key(platform: TargetPlatform) -> &'static str {
     }
 }
 
-/// The entitlement key marking a development profile for `platform`: macOS
-/// uses `com.apple.security.get-task-allow`, mobile platforms use
-/// `get-task-allow`.
-const fn get_task_allow_key(platform: TargetPlatform) -> &'static str {
-    if matches!(platform, TargetPlatform::MacOS) {
-        "com.apple.security.get-task-allow"
-    } else {
-        "get-task-allow"
-    }
+/// The `Platform` entries a decoded profile names (for example `["OSX"]` on
+/// macOS or `["iOS"]` on iOS).
+fn profile_platforms(data: &plist::Dictionary) -> Vec<String> {
+    data.get("Platform")
+        .and_then(plist::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|value| value.as_string().map(str::to_string))
+        .collect()
+}
+
+/// Whether `platforms` covers `TargetPlatform::MacOS` (`OSX` or `macOS`).
+fn covers_macos_platform(platforms: &[String]) -> bool {
+    platforms
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case("OSX") || name.eq_ignore_ascii_case("macOS"))
 }
 
 /// Whether a macOS entitlement key is restricted — rejected by AMFI unless
@@ -289,6 +296,12 @@ pub enum ProfileRejection {
         /// Teams the profile names.
         profile_teams: Vec<String>,
     },
+    /// `Platform` does not cover the requested platform (for example an iOS
+    /// profile evaluated for a macOS request).
+    WrongPlatform {
+        /// Platforms the profile names.
+        profile_platforms: Vec<String>,
+    },
     /// `Entitlements.application-identifier` covers neither the bundle
     /// identifier nor a wildcard that contains it.
     AppIdMismatch {
@@ -342,6 +355,17 @@ impl fmt::Display for ProfileRejection {
                     }
                 })
             }
+            Self::WrongPlatform { profile_platforms } => {
+                write!(
+                    f,
+                    "issued for platform(s) {}, not the requested platform",
+                    if profile_platforms.is_empty() {
+                        "<none>".to_string()
+                    } else {
+                        profile_platforms.join(", ")
+                    }
+                )
+            }
             Self::AppIdMismatch {
                 application_identifier,
             } => write!(
@@ -360,7 +384,7 @@ impl fmt::Display for ProfileRejection {
                 write!(f, "is not a decodable provisioning profile: {reason}")
             }
             Self::NotDevelopment => {
-                write!(f, "not a development profile (no get-task-allow)")
+                write!(f, "not a development profile")
             }
             Self::DeviceNotProvisioned { udid } => write!(
                 f,
@@ -607,6 +631,48 @@ struct AcceptedCandidate {
     identity: String,
 }
 
+/// Validate that `data` targets `platform` as a development profile and return
+/// whether it sets `ProvisionsAllDevices`.
+fn check_development_profile_target(
+    data: &plist::Dictionary,
+    entitlements: Option<&plist::Dictionary>,
+    platform: TargetPlatform,
+) -> Result<bool, ProfileRejection> {
+    if platform == TargetPlatform::MacOS {
+        let platforms = profile_platforms(data);
+        if !platforms.is_empty() && !covers_macos_platform(&platforms) {
+            return Err(ProfileRejection::WrongPlatform {
+                profile_platforms: platforms,
+            });
+        }
+    }
+    let all_devices = data
+        .get("ProvisionsAllDevices")
+        .and_then(plist::Value::as_boolean)
+        .unwrap_or(false);
+    if platform == TargetPlatform::MacOS {
+        // Per Apple TN3125, `com.apple.security.get-task-allow` is an
+        // unrestricted entitlement on macOS and is omitted from macOS
+        // development `.provisionprofile` files; Developer ID Direct
+        // Distribution profiles instead carry `ProvisionsAllDevices = true`.
+        if all_devices
+            || entitlements
+                .and_then(|dict| dict.get("com.apple.security.get-task-allow"))
+                .and_then(plist::Value::as_boolean)
+                == Some(false)
+        {
+            return Err(ProfileRejection::NotDevelopment);
+        }
+    } else if entitlements
+        .and_then(|dict| dict.get("get-task-allow"))
+        .and_then(plist::Value::as_boolean)
+        != Some(true)
+    {
+        return Err(ProfileRejection::NotDevelopment);
+    }
+    Ok(all_devices)
+}
+
 /// Evaluate one decoded profile against the signing request, returning the
 /// first reason it fails — or the accepted candidate. `identities` is the
 /// usable development-identity inventory probed once per selection, so a
@@ -637,13 +703,7 @@ fn evaluate_candidate(
     let entitlements = data
         .get("Entitlements")
         .and_then(plist::Value::as_dictionary);
-    if entitlements
-        .and_then(|dict| dict.get(get_task_allow_key(request.platform)))
-        .and_then(plist::Value::as_boolean)
-        != Some(true)
-    {
-        return Err(ProfileRejection::NotDevelopment);
-    }
+    let all_devices = check_development_profile_target(data, entitlements, request.platform)?;
 
     // TeamIdentifier is not always the App ID prefix (TN2415): the team
     // check above reads `TeamIdentifier`, while `application-identifier`
@@ -666,10 +726,6 @@ fn evaluate_candidate(
         });
     };
 
-    let all_devices = data
-        .get("ProvisionsAllDevices")
-        .and_then(plist::Value::as_boolean)
-        .unwrap_or(false);
     if !all_devices {
         let devices = data
             .get("ProvisionedDevices")
@@ -1006,12 +1062,19 @@ pub fn signing_entitlements(
         signed.insert(key.clone(), value);
     }
     // Preserve unrestricted local macOS entitlements (such as sandbox and
-    // hardened-runtime settings) that do not appear in a `.provisionprofile`.
+    // hardened-runtime settings) that do not appear in a `.provisionprofile`,
+    // and enable debugger attachment for macOS development signatures.
     if request.platform == TargetPlatform::MacOS {
         for (key, value) in request.entitlements {
             if !is_macos_restricted_entitlement(key) && !signed.contains_key(key) {
                 signed.insert(key.clone(), value.clone());
             }
+        }
+        if !signed.contains_key("com.apple.security.get-task-allow") {
+            signed.insert(
+                "com.apple.security.get-task-allow".to_string(),
+                plist::Value::Boolean(true),
+            );
         }
     }
     Ok(signed)
@@ -2462,15 +2525,15 @@ mod tests {
             plist::Value::String(team.to_string()),
         );
         entitlements.insert(
-            "com.apple.security.get-task-allow".to_string(),
-            plist::Value::Boolean(true),
-        );
-        entitlements.insert(
             "keychain-access-groups".to_string(),
             plist::Value::Array(vec![plist::Value::String(format!("{team}.*"))]),
         );
 
         let mut dict = profile_fixture(team, app_id, devices, expired);
+        dict.insert(
+            "Platform".to_string(),
+            plist::Value::Array(vec![plist::Value::String("OSX".to_string())]),
+        );
         dict.insert(
             "Entitlements".to_string(),
             plist::Value::Dictionary(entitlements),
@@ -2571,21 +2634,56 @@ mod tests {
     }
 
     #[test]
-    fn macos_rejects_profile_without_macos_get_task_allow() {
-        let mut profile = macos_profile_fixture(
+    fn macos_rejects_direct_distribution_and_non_macos_profiles() {
+        let mut direct_dist = macos_profile_fixture(
             TEAM,
             &format!("{TEAM}.{BUNDLE}"),
             Some(vec![MAC_UDID]),
             false,
         );
-        profile
+        direct_dist.insert(
+            "ProvisionsAllDevices".to_string(),
+            plist::Value::Boolean(true),
+        );
+        assert_eq!(
+            evaluate(&direct_dist, &macos_request(&plist::Dictionary::new())),
+            Err(ProfileRejection::NotDevelopment)
+        );
+
+        let mut explicit_false = macos_profile_fixture(
+            TEAM,
+            &format!("{TEAM}.{BUNDLE}"),
+            Some(vec![MAC_UDID]),
+            false,
+        );
+        explicit_false
             .get_mut("Entitlements")
             .and_then(plist::Value::as_dictionary_mut)
             .expect("entitlements")
-            .remove("com.apple.security.get-task-allow");
+            .insert(
+                "com.apple.security.get-task-allow".to_string(),
+                plist::Value::Boolean(false),
+            );
         assert_eq!(
-            evaluate(&profile, &macos_request(&plist::Dictionary::new())),
+            evaluate(&explicit_false, &macos_request(&plist::Dictionary::new())),
             Err(ProfileRejection::NotDevelopment)
+        );
+
+        let mut ios_platform = macos_profile_fixture(
+            TEAM,
+            &format!("{TEAM}.{BUNDLE}"),
+            Some(vec![MAC_UDID]),
+            false,
+        );
+        ios_platform.insert(
+            "Platform".to_string(),
+            plist::Value::Array(vec![plist::Value::String("iOS".to_string())]),
+        );
+        assert_eq!(
+            evaluate(&ios_platform, &macos_request(&plist::Dictionary::new())),
+            Err(ProfileRejection::WrongPlatform {
+                profile_platforms: vec!["iOS".to_string()],
+            })
         );
     }
 
