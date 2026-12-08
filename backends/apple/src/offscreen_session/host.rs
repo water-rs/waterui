@@ -57,6 +57,19 @@ pub type CaptureFailure = crate::capture::CaptureError;
 #[error("this build of waterui-apple has no HDR capture for its offscreen session")]
 pub struct HdrCaptureUnavailable;
 
+/// The capture window rasterizes at a scale other than the one the mount
+/// requested.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "the offscreen session was asked to rasterize at {requested}x, but its capture window rasterizes at {realized}x"
+)]
+pub struct ScaleUnavailable {
+    /// The scale the mount requested.
+    pub requested: f32,
+    /// The scale the capture window realized.
+    pub realized: f64,
+}
+
 /// A never-ordered capture window, read back through the capture drive or
 /// the bitmap capture.
 ///

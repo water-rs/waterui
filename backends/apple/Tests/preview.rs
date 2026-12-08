@@ -40,8 +40,8 @@ mod suite {
     use waterui::{AnyView, Bundle, ImageAsset, ResourceContext};
     use waterui_apple::preview::{PreviewError, capture_hdr};
     use waterui_preview_protocol::run::{
-        DEFAULT_CONTENT_DEADLINE, PREVIEW_RUN_CONFIG_ENV, PreviewRunConfig, PreviewRunMode,
-        RawFrameStreamReader, RawPixelFormat, RunConfigError, VideoCaptureConfig,
+        DEFAULT_CONTENT_DEADLINE, DEFAULT_PREVIEW_SCALE, PREVIEW_RUN_CONFIG_ENV, PreviewRunConfig,
+        PreviewRunMode, RawFrameStreamReader, RawPixelFormat, RunConfigError, VideoCaptureConfig,
     };
 
     /// The argument that turns a spawned copy of this binary into a
@@ -774,7 +774,7 @@ mod suite {
         slug: &str,
         width: f32,
         height: f32,
-        view: impl FnOnce() -> V + 'static,
+        view: impl Fn() -> V + 'static,
     ) -> Result<(), PreviewError> {
         let output = output_dir().join(format!("{slug}.png"));
         let result = run_with_config(
@@ -799,7 +799,7 @@ mod suite {
         slug: &str,
         width: f32,
         height: f32,
-        view: impl FnOnce() -> V + 'static,
+        view: impl Fn() -> V + 'static,
     ) -> Result<(), PreviewError> {
         let dir = output_dir().join(slug);
         let result = run_with_config(
@@ -903,7 +903,7 @@ mod suite {
         slug: &str,
         width: f32,
         height: f32,
-        view: impl FnOnce() -> V + 'static,
+        view: impl Fn() -> V + 'static,
     ) -> Result<(), PreviewError> {
         let output = output_dir().join(format!("{slug}.png"));
         let result = run_with_options(
@@ -928,7 +928,7 @@ mod suite {
         slug: &str,
         width: f32,
         height: f32,
-        view: impl FnOnce() -> V + 'static,
+        view: impl Fn() -> V + 'static,
     ) -> Result<(), PreviewError> {
         let dir = output_dir().join(slug);
         let result = run_with_options(
@@ -965,7 +965,7 @@ mod suite {
         mode: PreviewRunMode,
         width: f32,
         height: f32,
-        view: impl FnOnce() -> V + 'static,
+        view: impl Fn() -> V + 'static,
     ) -> Result<(), PreviewError> {
         run_with_options(
             slug,
@@ -985,7 +985,7 @@ mod suite {
         width: f32,
         height: f32,
         content_deadline: Duration,
-        view: impl FnOnce() -> V + 'static,
+        view: impl Fn() -> V + 'static,
     ) -> Result<(), PreviewError> {
         run_with_options(slug, mode, width, height, content_deadline, false, view)
     }
@@ -997,7 +997,7 @@ mod suite {
         height: f32,
         content_deadline: Duration,
         hdr: bool,
-        view: impl FnOnce() -> V + 'static,
+        view: impl Fn() -> V + 'static,
     ) -> Result<(), PreviewError> {
         let dir = output_dir();
         fs::create_dir_all(&dir).expect("the preview capture directory is creatable");
@@ -1353,14 +1353,14 @@ mod suite {
         let url = waterui_video::Url::from_file_path(&clip_path);
         if player_controls {
             image_run(slug, 160.0, 160.0, move || {
-                waterui_video::video_player(url)
+                waterui_video::video_player(url.clone())
                     .show_controls(false)
                     .size(160.0, 160.0)
             })
             .map_err(Into::into)
         } else {
             image_run(slug, 160.0, 160.0, move || {
-                waterui_video::video(url).size(160.0, 160.0)
+                waterui_video::video(url.clone()).size(160.0, 160.0)
             })
             .map_err(Into::into)
         }
@@ -1407,12 +1407,12 @@ mod suite {
         content_run(slug, Duration::from_millis(200), move || {
             if player_controls {
                 AnyView::new(
-                    waterui_video::video_player(url)
+                    waterui_video::video_player(url.clone())
                         .show_controls(false)
                         .size(160.0, 160.0),
                 )
             } else {
-                AnyView::new(waterui_video::video(url).size(160.0, 160.0))
+                AnyView::new(waterui_video::video(url.clone()).size(160.0, 160.0))
             }
         })
         .map_err(Into::into)
@@ -1448,7 +1448,7 @@ mod suite {
         });
         let url: waterui_webview::Url = format!("http://127.0.0.1:{port}/").parse()?;
         let result = image_run("webview_load", 200.0, 200.0, move || {
-            waterui_webview::WebView::open(url).size(200.0, 200.0)
+            waterui_webview::WebView::open(url.clone()).size(200.0, 200.0)
         });
         let _ = server.join();
         result?;
@@ -1477,7 +1477,7 @@ mod suite {
         });
         let url: waterui_webview::Url = format!("http://127.0.0.1:{port}/slow").parse()?;
         let result = content_run("webview_deadline", Duration::from_millis(200), move || {
-            waterui_webview::WebView::open(url).size(200.0, 200.0)
+            waterui_webview::WebView::open(url.clone()).size(200.0, 200.0)
         });
         drop(release_tx);
         // Connect once in case `WKWebView` had not connected before the
@@ -1499,7 +1499,7 @@ mod suite {
         drop(listener);
         let url: waterui_webview::Url = format!("http://127.0.0.1:{port}/unreachable").parse()?;
         content_run("webview_failed", DEFAULT_CONTENT_DEADLINE, move || {
-            waterui_webview::WebView::open(url).size(200.0, 200.0)
+            waterui_webview::WebView::open(url.clone()).size(200.0, 200.0)
         })
         .map_err(Into::into)
     }
@@ -1821,7 +1821,7 @@ mod suite {
     fn content_run<V: View>(
         slug: &str,
         content_deadline: Duration,
-        view: impl FnOnce() -> V + 'static,
+        view: impl Fn() -> V + 'static,
     ) -> Result<(), PreviewError> {
         run_with_deadline(
             slug,
@@ -2166,8 +2166,9 @@ mod suite {
     /// offscreen session and pumps it at fixed instants: the session's virtual
     /// timeline, not the wall clock, decides where Core Animation is. Halfway
     /// the animation is still in flight and the tile stands at 45 degrees;
-    /// past the end the session settles at 90. Both frames are written for
-    /// review.
+    /// past the end the session settles at 90. The mount asks for 3x, which
+    /// no Mac screen has, and each frame comes back at that scale. Both
+    /// frames are written for review.
     #[cfg(all(
         feature = "gpu_surface",
         feature = "offscreen-session",
@@ -2181,7 +2182,7 @@ mod suite {
             AppleOffscreenRenderer, GpuRuntime,
         };
         use waterui_apple::native_test_support::{block_on_main, install_gpu, window_environment};
-        use waterui_backend_core::offscreen::{OffscreenMount, OffscreenSession};
+        use waterui_backend_core::offscreen::{MountRequest, OffscreenMount, OffscreenSession};
         use waterui_preview_protocol::run::{Alpha, write_png};
 
         let mtm = mtm();
@@ -2196,16 +2197,21 @@ mod suite {
         install_gpu(&mut env, runtime);
 
         let angle = binding(Angle::degrees(0.0));
-        let tile = text("旋转 回転 회전")
-            .padding()
-            .background(Color::srgb(37, 99, 235))
-            .foreground(Color::srgb(255, 255, 255))
-            .rotation(angle.with(Animation::linear(Duration::from_secs(1))));
+        let tile = {
+            let angle = angle.clone();
+            move || {
+                text("旋转 回転 회전")
+                    .padding()
+                    .background(Color::srgb(37, 99, 235))
+                    .foreground(Color::srgb(255, 255, 255))
+                    .rotation(angle.with(Animation::linear(Duration::from_secs(1))))
+                    .padding_with(40.0)
+            }
+        };
         let mut session = AppleOffscreenRenderer::new(mtm).mount(
-            tile.padding_with(40.0),
+            tile,
             &env,
-            waterui::layout::Size::new(320.0, 200.0),
-            false,
+            MountRequest::new(waterui::layout::Size::new(320.0, 200.0), 3.0),
         )?;
         let start = Instant::now();
         session.pump_at(start, false);
@@ -2231,6 +2237,11 @@ mod suite {
             let (rgba, width, height) = frame
                 .ok_or("a capture pump returns its frame")?
                 .into_parts();
+            assert_eq!(
+                (width, height),
+                (960, 600),
+                "the frame is the 320x200-point mount at the requested 3x, whatever the screen's scale"
+            );
             write_png(
                 &output_dir().join(format!("{name}.png")),
                 width,
@@ -2260,7 +2271,7 @@ mod suite {
             AppleOffscreenRenderer, GpuRuntime,
         };
         use waterui_apple::native_test_support::{block_on_main, install_gpu, window_environment};
-        use waterui_backend_core::offscreen::{OffscreenMount, OffscreenSession};
+        use waterui_backend_core::offscreen::{MountRequest, OffscreenMount, OffscreenSession};
         use waterui_preview_protocol::run::{Alpha, write_png};
 
         let mtm = mtm();
@@ -2274,21 +2285,23 @@ mod suite {
             .map_err(|error| format!("GPU runtime failed: {error:?}"))?;
         install_gpu(&mut env, runtime);
 
-        let morph = Circle
-            .morph_to(
-                RoundedRectangle::new(CornerRadius::fraction(0.22)),
-                Color::srgb_hex("#3B82F6"),
-            )
-            .animation(
-                Animation::linear(Duration::from_secs(1))
-                    .repeat(Repeat::Forever { autoreverse: true }),
-            )
-            .size(120.0, 120.0);
+        let morph = || {
+            Circle
+                .morph_to(
+                    RoundedRectangle::new(CornerRadius::fraction(0.22)),
+                    Color::srgb_hex("#3B82F6"),
+                )
+                .animation(
+                    Animation::linear(Duration::from_secs(1))
+                        .repeat(Repeat::Forever { autoreverse: true }),
+                )
+                .size(120.0, 120.0)
+                .padding_with(40.0)
+        };
         let mut session = AppleOffscreenRenderer::new(mtm).mount(
-            morph.padding_with(40.0),
+            morph,
             &env,
-            waterui::layout::Size::new(200.0, 200.0),
-            false,
+            MountRequest::new(waterui::layout::Size::new(200.0, 200.0), 2.0),
         )?;
         let start = Instant::now();
         session.pump_at(start, false);
@@ -2329,7 +2342,7 @@ mod suite {
             AppleOffscreenRenderer, GpuRuntime,
         };
         use waterui_apple::native_test_support::{block_on_main, install_gpu, window_environment};
-        use waterui_backend_core::offscreen::{OffscreenMount, OffscreenSession};
+        use waterui_backend_core::offscreen::{MountRequest, OffscreenMount, OffscreenSession};
         use waterui_preview_protocol::run::{Alpha, write_png};
 
         /// The toggle labelled `Wi-Fi` in `update` (a checkbox under `AppKit`'s
@@ -2354,10 +2367,9 @@ mod suite {
         install_gpu(&mut env, runtime);
 
         let mut session = AppleOffscreenRenderer::new(mtm).mount(
-            toggle("Wi-Fi", &binding(true)).padding(),
+            || toggle("Wi-Fi", &binding(true)).padding(),
             &env,
-            waterui::layout::Size::new(240.0, 80.0),
-            false,
+            MountRequest::new(waterui::layout::Size::new(240.0, 80.0), 2.0),
         )?;
         let start = Instant::now();
         let first = session.pump_at(start, false);
@@ -2545,8 +2557,8 @@ mod suite {
             |env| env,
             || AnyView::new(hdr_p3_color_matching_view()),
             ResourceContext::new(PathBuf::new(), PathBuf::new()),
-            120,
-            180,
+            waterui::layout::Size::new(120.0, 180.0),
+            DEFAULT_PREVIEW_SCALE,
             None,
             DEFAULT_CONTENT_DEADLINE,
         )?;
@@ -2601,8 +2613,8 @@ mod suite {
             |env| env,
             || AnyView::new(hdr_edr_view()),
             ResourceContext::new(PathBuf::new(), PathBuf::new()),
-            160,
-            120,
+            waterui::layout::Size::new(160.0, 120.0),
+            DEFAULT_PREVIEW_SCALE,
             None,
             DEFAULT_CONTENT_DEADLINE,
         )?;
@@ -2644,13 +2656,13 @@ mod suite {
             |env| env,
             move || {
                 AnyView::new(
-                    zstack((liquid_glass_gpu_view(), hdr_white.size(80.0, 40.0)))
+                    zstack((liquid_glass_gpu_view(), hdr_white.clone().size(80.0, 40.0)))
                         .size(280.0, 200.0),
                 )
             },
             ResourceContext::new(PathBuf::new(), PathBuf::new()),
-            280,
-            200,
+            waterui::layout::Size::new(280.0, 200.0),
+            DEFAULT_PREVIEW_SCALE,
             None,
             DEFAULT_CONTENT_DEADLINE,
         )?;

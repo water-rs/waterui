@@ -14,11 +14,58 @@ use std::time::{Duration, Instant};
 use accesskit::{ActionRequest, NodeId, TreeUpdate};
 use waterui_capture::RenderResult;
 use waterui_capture::view_renderer::RenderError;
-use waterui_core::layout::Size;
-use waterui_core::{Environment, View};
 use waterui_controls::input::ContentType;
+use waterui_core::Environment;
+use waterui_core::handler::ViewBuilder;
+use waterui_core::layout::Size;
 
 use crate::input::InputEvent;
+
+/// What an [`OffscreenMount::mount`] mounts its tree into.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MountRequest {
+    size: Size,
+    scale: f32,
+    hdr: bool,
+}
+
+impl MountRequest {
+    /// An SDR surface `size` points large, rasterized at `scale` pixels per
+    /// point.
+    #[must_use]
+    pub const fn new(size: Size, scale: f32) -> Self {
+        Self {
+            size,
+            scale,
+            hdr: false,
+        }
+    }
+
+    /// Makes the session's captures high dynamic range when `hdr` is set.
+    #[must_use]
+    pub const fn with_hdr(mut self, hdr: bool) -> Self {
+        self.hdr = hdr;
+        self
+    }
+
+    /// The surface's size, in points.
+    #[must_use]
+    pub const fn size(&self) -> Size {
+        self.size
+    }
+
+    /// Pixels per point the session's captures rasterize at.
+    #[must_use]
+    pub const fn scale(&self) -> f32 {
+        self.scale
+    }
+
+    /// Whether the session's captures are high dynamic range.
+    #[must_use]
+    pub const fn hdr(&self) -> bool {
+        self.hdr
+    }
+}
 
 /// An offscreen renderer that mounts a live view tree as an
 /// [`OffscreenSession`] — what a preview host or test drives beyond one
@@ -27,17 +74,17 @@ pub trait OffscreenMount {
     /// The session a mount returns.
     type Session: OffscreenSession;
 
-    /// Mounts `view` under `env` in an offscreen surface `size` points
-    /// large; `hdr` makes the session's captures high dynamic range.
+    /// Mounts the tree `content` builds under `env` in an offscreen surface
+    /// shaped by `request`, and returns the session driving it.
     ///
     /// # Errors
-    /// [`RenderError`] when the surface cannot be created.
-    fn mount<V: View>(
+    /// [`RenderError`] when the backend cannot create the surface `request`
+    /// describes.
+    fn mount(
         &self,
-        view: V,
+        content: impl ViewBuilder,
         env: &Environment,
-        size: Size,
-        hdr: bool,
+        request: MountRequest,
     ) -> Result<Self::Session, RenderError>;
 }
 

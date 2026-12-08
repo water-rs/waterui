@@ -35,12 +35,15 @@ use cocoa_ui::objc2_app_kit::NSWindow as Window;
 use cocoa_ui::objc2_ui_kit::UIWindow as Window;
 use objc2_quartz_core::CALayer;
 use objc2_quartz_core::CAMediaTiming as _;
+use waterui_backend_core::Environment;
 use waterui_backend_core::input::InputEvent;
-use waterui_backend_core::offscreen::{OffscreenMount, OffscreenSession, PumpOutcome};
-use waterui_backend_core::{Environment, View};
+use waterui_backend_core::offscreen::{
+    MountRequest, OffscreenMount, OffscreenSession, PumpOutcome,
+};
 use waterui_capture::ContentLedger;
 use waterui_capture::view_renderer::RenderError;
 use waterui_core::env::With;
+use waterui_core::handler::ViewBuilder;
 use waterui_core::layout::Size;
 
 #[cfg(not(any(
@@ -48,7 +51,7 @@ use waterui_core::layout::Size;
     render_server_capture
 )))]
 pub use host::HdrCaptureUnavailable;
-pub use host::{CaptureFailure, OffscreenHost, SessionHost};
+pub use host::{CaptureFailure, OffscreenHost, ScaleUnavailable, SessionHost};
 
 use crate::components::view_renderer::{
     AppleOffscreenRenderer, CaptureHost, apply_env_color_scheme, lay_out,
@@ -140,23 +143,25 @@ impl<H: SessionHost> AppleOffscreenSession<H> {
 impl OffscreenMount for AppleOffscreenRenderer {
     type Session = AppleOffscreenSession;
 
-    /// Mounts `view` under `env` in an offscreen window `size` points large
-    /// and returns the session driving it. `hdr` makes captures high dynamic
-    /// range.
+    /// Mounts the tree `content` builds under `env` in an offscreen window
+    /// shaped by `request` and returns the session driving it.
     ///
     /// # Errors
-    /// [`RenderError`] when the capture window cannot be created.
+    /// [`RenderError`] when the capture window cannot be created, when this
+    /// build has no HDR capture and `request` asks for one, or with
+    /// [`ScaleUnavailable`] when the window cannot rasterize at the requested
+    /// scale — a `UIWindow` takes its screen's.
     ///
     /// # Panics
     /// If the capture host attaches the leaf without a window, which the host
     /// never does.
-    fn mount<V: View>(
+    fn mount(
         &self,
-        view: V,
+        content: impl ViewBuilder,
         env: &Environment,
-        size: Size,
-        hdr: bool,
+        request: MountRequest,
     ) -> Result<AppleOffscreenSession, RenderError> {
+        let (size, hdr) = (request.size(), request.hdr());
         #[cfg(not(any(
             all(feature = "gpu_surface", macos_drive_capture),
             render_server_capture
@@ -166,14 +171,22 @@ impl OffscreenMount for AppleOffscreenRenderer {
         }
         let mtm = self.main_thread();
         let ledger = ContentLedger::new();
-        let leaf = crate::dispatch::render(With::new(view, ledger.clone()), env, mtm);
+        let leaf = crate::dispatch::render(With::new(content.build(), ledger.clone()), env, mtm);
         let points = cocoa_ui::Size::new(f64::from(size.width), f64::from(size.height));
         let platform_view = leaf.view();
         cocoa_ui::view::set_frame(
             platform_view,
             cocoa_ui::Rect::new(0.0, 0.0, points.width, points.height),
         );
-        let capture_host = CaptureHost::attach(platform_view, points, mtm)?;
+        let capture_host =
+            CaptureHost::attach(platform_view, points, Some(f64::from(request.scale())), mtm)?;
+        let realized = cocoa_ui::view::backing_scale_factor(platform_view);
+        if (realized - f64::from(request.scale())).abs() > f64::EPSILON {
+            return Err(RenderError::Capture(Box::new(ScaleUnavailable {
+                requested: request.scale(),
+                realized,
+            })));
+        }
         let window = cocoa_ui::view::window(platform_view)
             .expect("the capture host attaches the leaf to a window");
         #[cfg(target_os = "ios")]

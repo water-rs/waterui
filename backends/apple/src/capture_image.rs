@@ -231,6 +231,10 @@ impl WindowHost {
     /// Re-hosts `view` iff it has no window — native controls need one to
     /// render their chrome. `Ok(None)` while the view already has one.
     ///
+    /// The `AppKit` window rasterizes at `scale` (the screen's when `None`);
+    /// a `UIWindow` rasterizes at its screen's scale, so `UIKit` does not
+    /// apply it.
+    ///
     /// # Errors
     ///
     /// [`CaptureFailure::NoWindowScene`] on iOS when no connected
@@ -242,8 +246,16 @@ impl WindowHost {
             reason = "non-Catalyst UIKit can fail with NoWindowScene; AppKit and render-server Catalyst always attach"
         )
     )]
+    #[cfg_attr(
+        target_os = "ios",
+        expect(
+            unused_variables,
+            reason = "a UIWindow rasterizes at its screen's scale"
+        )
+    )]
     pub fn attach_if_windowless(
         view: &Retained<cocoa_ui::PlatformView>,
+        scale: Option<f64>,
         mtm: cocoa_ui::MainThreadMarker,
     ) -> Result<Option<Self>, CaptureFailure> {
         if cocoa_ui::view::window(view).is_some() {
@@ -275,7 +287,7 @@ impl WindowHost {
             // The windowless capture contract: the host is never ordered
             // in — a view attached to it still drives AppKit's
             // window-dependent rendering paths for `renderInContext`.
-            let window = cocoa_ui::bitmap::capture_window(mtm, size);
+            let window = cocoa_ui::bitmap::capture_window(mtm, size, scale);
             let content = window.contentView().expect("offscreen window content");
             cocoa_ui::view::add_subview(&content, view);
             // Text fields stay out of a capture unless marked dirty — the
@@ -451,7 +463,7 @@ pub async fn capture_rgba(
     mtm: cocoa_ui::MainThreadMarker,
 ) -> Result<CapturedRgba, CaptureFailure> {
     let view = cocoa_ui::view::retain_base(view);
-    let host = WindowHost::attach_if_windowless(&view, mtm)?;
+    let host = WindowHost::attach_if_windowless(&view, None, mtm)?;
     if host.is_some() {
         // A re-hosted view lays out against the offscreen window before the
         // capture reads its actual bounds.

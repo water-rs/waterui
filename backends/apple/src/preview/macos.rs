@@ -19,7 +19,7 @@ use cocoa_ui::{ColorScheme, MainThreadMarker};
 use waterui_backend_core::Environment;
 #[cfg(feature = "inspector")]
 use waterui_backend_core::inspector::{InspectorRuntime, install as install_inspector};
-use waterui_backend_core::offscreen::OffscreenMount as _;
+use waterui_backend_core::offscreen::{MountRequest, OffscreenMount as _};
 use waterui_core::layout::Size;
 use waterui_preview_protocol::run::{PreviewColorScheme, PreviewRunConfig, PreviewRunMode};
 use waterui_resources::ResourceContext;
@@ -51,14 +51,13 @@ struct Launched {
 }
 
 impl Launched {
-    /// Mounts `view` in a session sized by the run.
+    /// Mounts `view` in a session shaped by `request`.
     fn mount(
         &self,
         view: ViewFn,
-        size: Size,
-        hdr: bool,
+        request: MountRequest,
     ) -> Result<AppleOffscreenSession, PreviewError> {
-        Ok(AppleOffscreenRenderer::new(self.mtm).mount(view(), &self.env, size, hdr)?)
+        Ok(AppleOffscreenRenderer::new(self.mtm).mount(view, &self.env, request)?)
     }
 }
 
@@ -131,18 +130,12 @@ pub(super) fn drive_hdr(
     compose: ComposeFn,
     view: ViewFn,
     resources: ResourceContext,
-    width: u32,
-    height: u32,
+    request: MountRequest,
     scheme: Option<PreviewColorScheme>,
     content_deadline: Duration,
 ) -> Result<HdrRaster, PreviewError> {
     let launched = launch(compose, resources, scheme.map(color_scheme))?;
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "capture sizes are far below f32's exact-integer range"
-    )]
-    let size = Size::new(width as f32, height as f32);
-    let mut session = launched.mount(view, size, true)?;
+    let mut session = launched.mount(view, request)?;
     session.await_content(content_deadline)?;
     let frame = session
         .pump(Instant::now(), true)?
@@ -161,7 +154,8 @@ pub(super) fn drive(
     let content_deadline = config.content_deadline();
     let hdr = config.hdr();
     let scheme = config.color_scheme().map(color_scheme);
-    let size = Size::new(config.width(), config.height());
+    let request =
+        MountRequest::new(Size::new(config.width(), config.height()), config.scale()).with_hdr(hdr);
     let task = match config.into_mode() {
         PreviewRunMode::Image { output } => RunTask::Image { output },
         PreviewRunMode::Scenario {
@@ -184,7 +178,7 @@ pub(super) fn drive(
         "Apple preview phase"
     );
     let render_started = Instant::now();
-    let mut session = launched.mount(view, size, hdr)?;
+    let mut session = launched.mount(view, request)?;
     session.await_content(content_deadline)?;
     match task {
         RunTask::Image { output } => write_image(&mut session, hdr, &output, render_started),

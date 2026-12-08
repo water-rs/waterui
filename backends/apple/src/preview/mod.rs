@@ -22,10 +22,14 @@ use std::time::{Duration, Instant};
 pub use cocoa_ui::bitmap::HdrRaster;
 use waterui_backend_core::Environment;
 use waterui_backend_core::input::InputEvent;
+#[cfg(target_os = "macos")]
+use waterui_backend_core::offscreen::MountRequest;
 use waterui_backend_core::offscreen::{HdrFrame, OffscreenSession as _};
 use waterui_capture::content_ledger::ContentError;
 use waterui_capture::view_renderer::RenderResult;
 use waterui_core::AnyView;
+#[cfg(target_os = "macos")]
+use waterui_core::layout::Size;
 #[cfg(target_os = "macos")]
 use waterui_preview_protocol::run::PreviewColorScheme;
 use waterui_preview_protocol::run::{
@@ -135,7 +139,7 @@ pub(super) enum RunTask {
 }
 
 pub(super) type ComposeFn = Box<dyn FnOnce(Environment) -> Environment>;
-pub(super) type ViewFn = Box<dyn FnOnce() -> AnyView>;
+pub(super) type ViewFn = Box<dyn Fn() -> AnyView>;
 
 /// Runs one preview capture and answers its result.
 ///
@@ -151,7 +155,7 @@ pub(super) type ViewFn = Box<dyn FnOnce() -> AnyView>;
 /// fails.
 pub fn run(
     compose: impl FnOnce(Environment) -> Environment + 'static,
-    view: impl FnOnce() -> AnyView + 'static,
+    view: impl Fn() -> AnyView + 'static,
     resources: ResourceContext,
     config: PreviewRunConfig,
 ) -> Result<(), PreviewError> {
@@ -174,8 +178,9 @@ fn run_erased(
     result
 }
 
-/// Runs one headless HDR preview capture on macOS and returns its unclamped
-/// extended linear Display P3 `f32` RGBA raster (`HdrRaster`).
+/// Runs one headless HDR preview capture on macOS of `size` points at
+/// `scale` pixels per point and returns its unclamped extended linear
+/// Display P3 `f32` RGBA raster (`HdrRaster`).
 ///
 /// # Errors
 ///
@@ -183,10 +188,10 @@ fn run_erased(
 #[cfg(target_os = "macos")]
 pub fn capture_hdr(
     compose: impl FnOnce(Environment) -> Environment + 'static,
-    view: impl FnOnce() -> AnyView + 'static,
+    view: impl Fn() -> AnyView + 'static,
     resources: ResourceContext,
-    width: u32,
-    height: u32,
+    size: Size,
+    scale: f32,
     color_scheme: Option<PreviewColorScheme>,
     content_deadline: Duration,
 ) -> Result<HdrRaster, PreviewError> {
@@ -194,8 +199,7 @@ pub fn capture_hdr(
         Box::new(compose),
         Box::new(view),
         resources,
-        width,
-        height,
+        MountRequest::new(size, scale).with_hdr(true),
         color_scheme,
         content_deadline,
     )
@@ -206,8 +210,7 @@ fn capture_hdr_erased(
     compose: ComposeFn,
     view: ViewFn,
     resources: ResourceContext,
-    width: u32,
-    height: u32,
+    request: MountRequest,
     color_scheme: Option<PreviewColorScheme>,
     content_deadline: Duration,
 ) -> Result<HdrRaster, PreviewError> {
@@ -215,8 +218,7 @@ fn capture_hdr_erased(
         compose,
         view,
         resources,
-        width,
-        height,
+        request,
         color_scheme,
         content_deadline,
     );
