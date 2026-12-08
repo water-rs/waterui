@@ -674,7 +674,8 @@ async fn android_template_context(
             )
             .await?,
         )
-        .with_network(project.manifest().network().clone()))
+        .with_network(project.manifest().network().clone())
+        .with_links(project.manifest().links().clone()))
 }
 
 /// Render the generated Gradle app into `<backend>/android` for `painter`.
@@ -2149,6 +2150,151 @@ mod tests {
             assert!(
                 !xml_path.exists(),
                 "stale network_security_config.xml must be removed when policy is cleared"
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn links_config_lowers_to_android_manifest_and_asset_statements() -> std::io::Result<()> {
+        smol::block_on(async {
+            let (_machine, host) = machine_with_staged_host(Path::new("staged"), &["gpu"]);
+            let (_temporary, project) = fixture_project(
+                &host,
+                r#"
+[links]
+schemes = ["MyApp", "myapp-auth"]
+universal_links = [
+    "example.com",
+    { host = "links.example.com", path_prefixes = ["/invite", "/a&b"] },
+]
+webcredentials = ["auth.example.com", "example.com"]
+developer_mode = true
+"#,
+            )
+            .await?;
+            let host_project_dir = require_painter_module(&project, HydrolysisAndroidPainter::Gpu)
+                .await
+                .expect("host project dir");
+
+            let files = rendered_files(
+                rendered_android_outputs(
+                    &project,
+                    HydrolysisAndroidPainter::Gpu,
+                    &host_project_dir,
+                )
+                .await
+                .expect("scaffold renders"),
+            );
+            let manifest = files["app/src/main/AndroidManifest.xml"].as_str();
+            assert_eq!(
+                manifest
+                    .matches(r#"<intent-filter android:autoVerify="true">"#)
+                    .count(),
+                2,
+                "each universal_links entry renders its own autoVerify intent-filter: {manifest}"
+            );
+            assert!(
+                manifest.contains(r#"<data android:scheme="https" android:host="example.com" />"#),
+                "host-only universal link must emit scheme+host <data>: {manifest}"
+            );
+            assert!(
+                manifest.contains(
+                    r#"<data android:scheme="https" android:host="links.example.com" android:pathPrefix="/invite" />"#
+                ),
+                "path_prefixes universal link must emit pathPrefix <data>: {manifest}"
+            );
+            assert!(
+                manifest.contains(
+                    r#"<data android:scheme="https" android:host="links.example.com" android:pathPrefix="/a&#38;b" />"#
+                ),
+                "pathPrefix XML special characters must be escaped: {manifest}"
+            );
+            assert!(
+                manifest.contains(r#"<data android:scheme="myapp" />"#)
+                    && manifest.contains(r#"<data android:scheme="myapp-auth" />"#),
+                "schemes must render in an ACTION_VIEW intent-filter: {manifest}"
+            );
+            assert!(
+                manifest.contains(r#"android:name="asset_statements""#)
+                    && manifest.contains(r#"android:resource="@string/asset_statements""#),
+                "webcredentials must emit asset_statements <meta-data>: {manifest}"
+            );
+
+            let asset_statements_xml = files[crate::links::ANDROID_ASSET_STATEMENTS_PATH].as_str();
+            assert!(
+                asset_statements_xml
+                    .contains("https://auth.example.com/.well-known/assetlinks.json")
+                    && asset_statements_xml
+                        .contains("https://example.com/.well-known/assetlinks.json"),
+                "waterui_asset_statements.xml must list every webcredentials host: {asset_statements_xml}"
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn links_config_cleanup_removes_stale_android_asset_statements() -> std::io::Result<()> {
+        smol::block_on(async {
+            let (_machine, host) = machine_with_staged_host(Path::new("staged"), &["gpu"]);
+            let (_temporary, project) = fixture_project(
+                &host,
+                "\n[links]\nwebcredentials = [\"auth.example.com\"]\n",
+            )
+            .await?;
+            let host_project_dir = require_painter_module(&project, HydrolysisAndroidPainter::Gpu)
+                .await
+                .expect("host project dir");
+
+            scaffold_android_project(&project, HydrolysisAndroidPainter::Gpu, &host_project_dir)
+                .await
+                .expect("initial scaffold");
+            let target_android_dir = android_dir(&project.backend_path::<HydrolysisBackend>());
+            let statements_path =
+                target_android_dir.join(crate::links::ANDROID_ASSET_STATEMENTS_PATH);
+            assert!(
+                statements_path.is_file(),
+                "waterui_asset_statements.xml must be written"
+            );
+
+            let (_tmp_default, default_project) = fixture_project(&host, "").await?;
+            let default_files = rendered_files(
+                rendered_android_outputs(
+                    &default_project,
+                    HydrolysisAndroidPainter::Gpu,
+                    &host_project_dir,
+                )
+                .await
+                .expect("default scaffold renders"),
+            );
+            let default_manifest = default_files["app/src/main/AndroidManifest.xml"].as_str();
+            assert!(
+                !default_manifest.contains("autoVerify")
+                    && !default_manifest.contains("asset_statements"),
+                "default Android manifest emits no deep-link or asset_statements entries: {default_manifest}"
+            );
+            assert!(
+                !default_files.contains_key(crate::links::ANDROID_ASSET_STATEMENTS_PATH),
+                "default Android scaffold emits no waterui_asset_statements.xml"
+            );
+
+            let default_ctx = android_template_context(
+                &default_project,
+                HydrolysisAndroidPainter::Gpu,
+                &host_project_dir,
+                &target_android_dir,
+            )
+            .await
+            .expect("default context");
+            crate::templates::hydrolysis_android::scaffold(
+                default_project.host(),
+                &target_android_dir,
+                &default_ctx,
+            )
+            .await?;
+            assert!(
+                !statements_path.exists(),
+                "stale waterui_asset_statements.xml must be removed when webcredentials is cleared"
             );
             Ok(())
         })

@@ -53,6 +53,12 @@ const PROFILE_ENTITLEMENTS: &[&str] = &[
 /// requests the `apple_pay_merchant_ids` app value instead of declaring it.
 const IN_APP_PAYMENTS: &str = "com.apple.developer.in-app-payments";
 
+/// The Associated Domains entitlement (`webcredentials:` and `applinks:`).
+const ASSOCIATED_DOMAINS: &str = "com.apple.developer.associated-domains";
+
+/// The `Info.plist` key declaring custom URL schemes.
+const CF_BUNDLE_URL_TYPES: &str = "CFBundleURLTypes";
+
 /// How the app is signed, which decides the APNs and App Attest environment
 /// the signature claims.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -238,6 +244,14 @@ struct Declared {
     value: plist::Value,
 }
 
+/// Associated-domain entries derived from `Water.toml` `[links]`, whose
+/// `?mode=developer` suffix depends on the signing environment.
+#[derive(Debug, Default)]
+struct LinksDeclarations {
+    associated_domains: Vec<String>,
+    developer_mode: bool,
+}
+
 /// The entitlements and `Info.plist` keys the whole dependency graph
 /// declares, after `feature.<cargo-feature>` gating.
 #[derive(Debug, Default)]
@@ -245,6 +259,7 @@ pub struct AppleDeclarations {
     entitlements: BTreeMap<String, Declared>,
     environment: BTreeMap<EnvironmentEntitlement, Vec<String>>,
     info_plist: BTreeMap<String, Declared>,
+    links: LinksDeclarations,
     /// Values the graph requests from the app's `Water.toml`.
     pub(super) app_values: RequiredAppValues,
 }
@@ -367,6 +382,65 @@ impl AppleDeclarations {
         Ok(())
     }
 
+    /// Lowers `Water.toml`'s `[links]` configuration into Apple's
+    /// `com.apple.developer.associated-domains` entitlement entries and
+    /// `CFBundleURLTypes` `Info.plist` entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a crate already declared a non-array
+    /// `CFBundleURLTypes` `Info.plist` entry that cannot merge with `[links]`.
+    pub fn apply_links(
+        &mut self,
+        links: &crate::links::LinksConfig,
+        bundle_id: &str,
+    ) -> eyre::Result<()> {
+        for host in links.webcredentials() {
+            let entry = format!("webcredentials:{host}");
+            if !self.links.associated_domains.contains(&entry) {
+                self.links.associated_domains.push(entry);
+            }
+        }
+        for link in links.universal_links() {
+            let entry = format!("applinks:{}", link.host());
+            if !self.links.associated_domains.contains(&entry) {
+                self.links.associated_domains.push(entry);
+            }
+        }
+        if links.developer_mode() {
+            self.links.developer_mode = true;
+        }
+        if !links.schemes().is_empty() {
+            let mut url_type = plist::Dictionary::new();
+            url_type.insert(
+                "CFBundleTypeRole".to_owned(),
+                plist::Value::String("Editor".to_owned()),
+            );
+            url_type.insert(
+                "CFBundleURLName".to_owned(),
+                plist::Value::String(bundle_id.to_owned()),
+            );
+            url_type.insert(
+                "CFBundleURLSchemes".to_owned(),
+                plist::Value::Array(
+                    links
+                        .schemes()
+                        .iter()
+                        .map(|scheme| plist::Value::String(scheme.as_str().to_owned()))
+                        .collect(),
+                ),
+            );
+            merge_declared(
+                &mut self.info_plist,
+                "Info.plist key",
+                "Water.toml [links]",
+                CF_BUNDLE_URL_TYPES.to_owned(),
+                plist::Value::Array(vec![plist::Value::Dictionary(url_type)]),
+            )?;
+        }
+        Ok(())
+    }
+
     /// Merges the declared `Info.plist` keys into the generated `plist`.
     ///
     /// # Errors
@@ -405,6 +479,27 @@ impl AppleDeclarations {
                     value: plist::Value::String(environment.as_str().to_owned()),
                 },
             );
+        }
+        if !self.links.associated_domains.is_empty() {
+            let suffix =
+                if self.links.developer_mode && environment == SigningEnvironment::Development {
+                    "?mode=developer"
+                } else {
+                    ""
+                };
+            let values = self
+                .links
+                .associated_domains
+                .iter()
+                .map(|entry| plist::Value::String(format!("{entry}{suffix}")))
+                .collect();
+            merge_declared(
+                &mut declared,
+                "entitlement",
+                "Water.toml [links]",
+                ASSOCIATED_DOMAINS.to_owned(),
+                plist::Value::Array(values),
+            )?;
         }
         merge_into(
             entitlements,
@@ -811,5 +906,174 @@ mod tests {
             info_plist.get("WaterUIWidgetAppGroup"),
             Some(&plist::Value::String("group.dev.waterui.steps".to_owned()))
         );
+    }
+
+    #[test]
+    fn apply_links_lowers_associated_domains_for_development_and_production() {
+        let links: crate::links::LinksConfig = toml::from_str(
+            r#"
+            universal_links = [
+                "example.com",
+                { host = "links.example.com", path_prefixes = ["/invite"] },
+            ]
+            webcredentials = ["auth.example.com"]
+            developer_mode = true
+            "#,
+        )
+        .expect("[links] parses");
+
+        let mut declarations = merged(&[(
+            "waterkit-auth",
+            "[entitlements]\n\"com.apple.developer.associated-domains\" = [\"applinks:crate.example\"]\n",
+        )])
+        .expect("merge crate declarations");
+        declarations
+            .apply_links(&links, "dev.waterui.demo")
+            .expect("apply_links");
+
+        let mut dev_entitlements = plist::Dictionary::new();
+        declarations
+            .merge_into_entitlements(
+                &mut dev_entitlements,
+                TargetPlatform::IOS,
+                SigningEnvironment::Development,
+            )
+            .expect("merge development entitlements");
+        assert_eq!(
+            dev_entitlements.get(ASSOCIATED_DOMAINS),
+            Some(&strings(&[
+                "applinks:crate.example",
+                "webcredentials:auth.example.com?mode=developer",
+                "applinks:example.com?mode=developer",
+                "applinks:links.example.com?mode=developer",
+            ]))
+        );
+
+        let mut prod_entitlements = plist::Dictionary::new();
+        declarations
+            .merge_into_entitlements(
+                &mut prod_entitlements,
+                TargetPlatform::MacOS,
+                SigningEnvironment::Production,
+            )
+            .expect("merge production entitlements");
+        assert_eq!(
+            prod_entitlements.get(ASSOCIATED_DOMAINS),
+            Some(&strings(&[
+                "applinks:crate.example",
+                "webcredentials:auth.example.com",
+                "applinks:example.com",
+                "applinks:links.example.com",
+            ]))
+        );
+    }
+
+    #[test]
+    fn apply_links_without_developer_mode_omits_suffix_and_deduplicates_crate_entries() {
+        let links: crate::links::LinksConfig = toml::from_str(
+            r#"
+            universal_links = ["example.com"]
+            webcredentials = ["example.com"]
+            developer_mode = false
+            "#,
+        )
+        .expect("[links] parses");
+
+        let mut declarations = merged(&[(
+            "waterkit-links",
+            "[entitlements]\n\"com.apple.developer.associated-domains\" = [\"applinks:example.com\", \"webcredentials:other.example\"]\n",
+        )])
+        .expect("merge crate declarations");
+        declarations
+            .apply_links(&links, "dev.waterui.demo")
+            .expect("apply_links");
+
+        let mut entitlements = plist::Dictionary::new();
+        declarations
+            .merge_into_entitlements(
+                &mut entitlements,
+                TargetPlatform::IOS,
+                SigningEnvironment::Development,
+            )
+            .expect("merge entitlements");
+        assert_eq!(
+            entitlements.get(ASSOCIATED_DOMAINS),
+            Some(&strings(&[
+                "applinks:example.com",
+                "webcredentials:other.example",
+                "webcredentials:example.com",
+            ]))
+        );
+    }
+
+    #[test]
+    fn apply_links_lowers_schemes_and_merges_with_existing_cf_bundle_url_types() {
+        let links: crate::links::LinksConfig = toml::from_str(
+            r#"
+            schemes = ["MyApp", "myapp-auth"]
+            "#,
+        )
+        .expect("[links] parses");
+
+        let mut declarations = AppleDeclarations::default();
+        declarations
+            .apply_links(&links, "dev.waterui.demo")
+            .expect("apply_links");
+
+        let mut existing_url_type = plist::Dictionary::new();
+        existing_url_type.insert(
+            "CFBundleTypeRole".to_owned(),
+            plist::Value::String("Viewer".to_owned()),
+        );
+        existing_url_type.insert(
+            "CFBundleURLName".to_owned(),
+            plist::Value::String("com.existing.oauth".to_owned()),
+        );
+        existing_url_type.insert(
+            "CFBundleURLSchemes".to_owned(),
+            strings(&["existing-oauth"]),
+        );
+
+        let mut info_plist = plist::Dictionary::new();
+        info_plist.insert(
+            CF_BUNDLE_URL_TYPES.to_owned(),
+            plist::Value::Array(vec![plist::Value::Dictionary(existing_url_type.clone())]),
+        );
+        declarations
+            .merge_into_info_plist(&mut info_plist)
+            .expect("merge Info.plist");
+
+        let url_types = info_plist
+            .get(CF_BUNDLE_URL_TYPES)
+            .and_then(plist::Value::as_array)
+            .expect("CFBundleURLTypes array");
+        assert_eq!(url_types.len(), 2);
+        assert_eq!(url_types[0], plist::Value::Dictionary(existing_url_type));
+        let emitted = url_types[1]
+            .as_dictionary()
+            .expect("emitted URL type dictionary");
+        assert_eq!(
+            emitted.get("CFBundleTypeRole"),
+            Some(&plist::Value::String("Editor".to_owned()))
+        );
+        assert_eq!(
+            emitted.get("CFBundleURLName"),
+            Some(&plist::Value::String("dev.waterui.demo".to_owned()))
+        );
+        assert_eq!(
+            emitted.get("CFBundleURLSchemes"),
+            Some(&strings(&["myapp", "myapp-auth"]))
+        );
+
+        // No associated domains were configured, so entitlements remain empty.
+        let mut entitlements = plist::Dictionary::new();
+        declarations
+            .merge_into_entitlements(
+                &mut entitlements,
+                TargetPlatform::IOS,
+                SigningEnvironment::Development,
+            )
+            .expect("merge entitlements");
+        assert!(entitlements.is_empty(), "{entitlements:?}");
     }
 }

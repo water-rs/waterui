@@ -688,6 +688,10 @@ pub struct TemplateContext {
     /// (`[network]` in `Water.toml`), lowered into Android's manifest and
     /// `waterui_network_security_config.xml`.
     pub network: crate::network::NetworkConfig,
+    /// Cross-platform deep links, Universal Links / App Links, and Passkey /
+    /// Web Credentials configuration (`[links]` in `Water.toml`), lowered into
+    /// Android's manifest and `waterui_asset_statements.xml`.
+    pub links: crate::links::LinksConfig,
     /// `package.embedded` in `Water.toml` — the host links the backend's
     /// published artifact rather than the companion's sources, so the
     /// Apple companion's Cargo manifest enables `swiftui` only then.
@@ -769,6 +773,7 @@ impl TemplateContext {
             hydrolysis_android_embedded: None,
             hydrolysis_theme: crate::backend::HydrolysisTheme::Material3,
             network: crate::network::NetworkConfig::default(),
+            links: crate::links::LinksConfig::default(),
             embedded: false,
         }
     }
@@ -822,6 +827,7 @@ impl TemplateContext {
                 .and_then(crate::backend::HydrolysisConfig::theme)
                 .unwrap_or_default(),
             network: manifest.network().clone(),
+            links: manifest.links().clone(),
         }
     }
 
@@ -877,6 +883,7 @@ impl TemplateContext {
             hydrolysis_android_embedded: None,
             hydrolysis_theme: crate::backend::HydrolysisTheme::Material3,
             network: crate::network::NetworkConfig::default(),
+            links: crate::links::LinksConfig::default(),
             embedded: false,
         }
     }
@@ -1037,6 +1044,20 @@ impl TemplateContext {
     #[must_use]
     pub const fn android_has_network_security_config(&self) -> bool {
         self.network.has_android_cleartext_policy()
+    }
+
+    /// Set deep link / associated domain settings for template rendering.
+    #[must_use]
+    pub fn with_links(mut self, links: crate::links::LinksConfig) -> Self {
+        self.links = links;
+        self
+    }
+
+    /// Whether Android's `<application>` should declare `<meta-data
+    /// android:name="asset_statements" android:resource="@string/asset_statements" />`.
+    #[must_use]
+    pub const fn android_has_asset_statements(&self) -> bool {
+        self.links.has_android_asset_statements()
     }
 
     /// Set iOS permissions for template rendering.
@@ -1806,6 +1827,7 @@ mod tests {
             hydrolysis_android_embedded: None,
             hydrolysis_theme: crate::backend::HydrolysisTheme::Material3,
             network: crate::network::NetworkConfig::default(),
+            links: crate::links::LinksConfig::default(),
             embedded: false,
             launch: LaunchTemplateEntry::default(),
         }
@@ -8103,6 +8125,14 @@ fn hydrolysis_android_rendered_outputs(
             xml.into_bytes(),
         ));
     }
+    if matches!(namespace, TemplateNamespace::HydrolysisAndroid)
+        && let Some(xml) = ctx.links.render_android_asset_statements()?
+    {
+        outputs.push((
+            PathBuf::from(crate::links::ANDROID_ASSET_STATEMENTS_PATH),
+            xml.into_bytes(),
+        ));
+    }
     Ok(outputs)
 }
 
@@ -8128,6 +8158,16 @@ async fn scaffold_hydrolysis_android_project(
         && !ctx.android_has_network_security_config()
     {
         let stale = base_dir.join(crate::network::ANDROID_NETWORK_SECURITY_CONFIG_PATH);
+        match fs::remove_file(&stale).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    if matches!(namespace, TemplateNamespace::HydrolysisAndroid)
+        && !ctx.android_has_asset_statements()
+    {
+        let stale = base_dir.join(crate::links::ANDROID_ASSET_STATEMENTS_PATH);
         match fs::remove_file(&stale).await {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}

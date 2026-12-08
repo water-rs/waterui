@@ -204,6 +204,8 @@ pub(super) struct IntentFilter {
     #[serde(default)]
     data: Vec<IntentData>,
     #[serde(default)]
+    auto_verify: Option<bool>,
+    #[serde(default)]
     priority: Option<i32>,
 }
 
@@ -1084,5 +1086,28 @@ resource = "@integer/google_play_services_version"
                 "{error}"
             );
         }
+    }
+
+    #[test]
+    fn intent_filter_renders_auto_verify_attribute() {
+        let tables = r#"
+[[activity]]
+name = "waterkit.links.DeepLinkActivity"
+exported = true
+intent-filter = [
+    { actions = ["android.intent.action.VIEW"], categories = ["android.intent.category.DEFAULT", "android.intent.category.BROWSABLE"], data = [{ scheme = "https", host = "example.com" }], auto-verify = true },
+    { actions = ["android.intent.action.VIEW"], categories = ["android.intent.category.DEFAULT"], data = [{ scheme = "myapp" }], auto-verify = false, priority = 10 },
+]
+"#;
+        let components = merged(&[("waterkit-links", tables)]).expect("merge");
+        let block = components.render_block().expect("render");
+        assert!(
+            block.contains("<intent-filter android:autoVerify=\"true\">"),
+            "{block}"
+        );
+        assert!(
+            block.contains("<intent-filter android:autoVerify=\"false\" android:priority=\"10\">"),
+            "{block}"
+        );
     }
 }

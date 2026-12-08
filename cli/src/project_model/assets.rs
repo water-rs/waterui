@@ -950,7 +950,16 @@ pub async fn scan_apple_declarations(
                 build_manifest.display()
             )
         })?;
-    collect_apple_declarations(&metadata)
+    let mut declarations = collect_apple_declarations(&metadata)?;
+    let links = project.manifest().links();
+    if !links.is_empty() {
+        let bundle_id = project
+            .bundle_identifier()
+            .apple_bundle_identifier()
+            .map_err(|error| eyre::eyre!("{error}"))?;
+        declarations.apply_links(links, bundle_id.as_str())?;
+    }
+    Ok(declarations)
 }
 
 /// The graph walk of [`scan_apple_declarations`], split from the
