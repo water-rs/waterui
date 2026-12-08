@@ -60,13 +60,13 @@ pub fn widget_app_group_entitlements(app_group: &str) -> plist::Dictionary {
 use crate::apple::app_bundle;
 use crate::apple::app_bundle::AppleAppLayout;
 #[cfg(target_os = "macos")]
-use crate::apple::toolchain::development_team_id;
+use crate::apple::toolchain::resolve_development_team_id;
 use crate::artifact_symbols::ArtifactSymbols;
 use crate::build::BuiltTarget;
 #[cfg(target_os = "macos")]
 use crate::build::{BuildOptions, BuildProfile, NativeLink};
 #[cfg(target_os = "macos")]
-use crate::platform::{DeviceSigning, PackageAudience};
+use crate::platform::DeviceSigning;
 use crate::platform::{PackageOptions, TargetPlatform};
 use crate::project::Project;
 use crate::project_model::project_types::AppleBundleIdentifier;
@@ -747,10 +747,9 @@ async fn write_extension_info_plist(
 }
 
 /// Signs the `.appex` with its shared App Group entitlement — ad-hoc with
-/// entitlements for simulator packages, the development provisioning profile
-/// matching `<app>.widgets` and `com.apple.security.application-groups` for
-/// device packages, and `sign_macos_app` with the App Group entitlement on
-/// macOS.
+/// entitlements for simulator packages, and through the provisioning/signing
+/// pipeline matching `<app>.widgets` and `com.apple.security.application-groups`
+/// for device and macOS packages.
 #[cfg(target_os = "macos")]
 #[expect(
     clippy::too_many_arguments,
@@ -767,36 +766,32 @@ async fn sign_widget_appex(
     backend_root: &Path,
     deployment_target: &str,
 ) -> eyre::Result<()> {
-    use crate::apple::app_bundle::{codesign_path, write_entitlements};
+    use crate::apple::app_bundle::{codesign_path, sign_macos_bundle, write_entitlements};
     use crate::apple::provisioning::SigningRequest;
-    use crate::macos_bundle::{DistributionSigning, MacOsSigning, sign_macos_app};
     let host = project.host();
     let widget_entitlements = widget_app_group_entitlements(app_group);
-    let entitlements_path = backend_root
-        .join("DerivedData/Signing")
-        .join(format!("{appex_name}.entitlements"));
 
     if platform == TargetPlatform::MacOS {
-        write_entitlements(&entitlements_path, widget_entitlements).await?;
-        let signing = match options.audience() {
-            PackageAudience::Development => MacOsSigning::Development {
-                requires_stable_identity: true,
-                entitlements: Some(entitlements_path),
-            },
-            PackageAudience::Distribution => {
-                MacOsSigning::Distribution(DistributionSigning::from_manifest(
-                    project.manifest().signing().macos(),
-                    Some(entitlements_path),
-                )?)
-            }
-        };
         let widget_id = AppleBundleIdentifier::try_from(widget_bundle_id.to_string())
             .map_err(eyre::Report::msg)?;
-        sign_macos_app(host, appex_layout.app_path(), &widget_id, &signing).await?;
-        return Ok(());
+        return sign_macos_bundle(
+            project,
+            appex_layout,
+            &widget_id,
+            options,
+            widget_entitlements,
+            true,
+            backend_root,
+            appex_name,
+            deployment_target,
+        )
+        .await;
     }
 
     if platform.is_simulator() {
+        let entitlements_path = backend_root
+            .join("DerivedData/Signing")
+            .join(format!("{appex_name}.entitlements"));
         write_entitlements(&entitlements_path, widget_entitlements).await?;
         codesign_path(
             host,
@@ -817,7 +812,8 @@ async fn sign_widget_appex(
     // the same development team, the extension's `<app>.widgets` bundle
     // identifier, and the shared App Group entitlement shared with the host
     // app.
-    let team = development_team_id(host).await?;
+    let team =
+        resolve_development_team_id(host, project.manifest().signing().apple_team_id()).await?;
     let request = SigningRequest::new(
         &team,
         widget_bundle_id,

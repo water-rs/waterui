@@ -220,9 +220,14 @@ pub async fn package_binary_as_app(
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum MacOsSigning {
-    /// A development signature: ad hoc, or the first installed development
-    /// identity when the app needs a stable one.
+    /// A development signature: a team-matched `Apple Development` identity when
+    /// `team_id` is configured, an installed development identity when the app
+    /// needs a stable one, or ad hoc otherwise.
     Development {
+        /// Explicit Apple Developer team from `[signing.apple].team_id`, when
+        /// configured. When `Some`, selects a usable development certificate
+        /// for this team and fails fast if none is installed.
+        team_id: Option<String>,
         /// Whether the app declares protected resources and therefore needs a
         /// stable identity so macOS can persist privacy grants across rebuilds.
         requires_stable_identity: bool,
@@ -292,34 +297,46 @@ impl DistributionSigning {
 #[cfg(target_os = "macos")]
 impl DistributionSigning {
     /// The distribution signing configuration the project's `Water.toml`
-    /// declares in `[signing.macos]`.
+    /// declares in `[signing.macos]`, inheriting `team_id` from
+    /// `[signing.apple]` when omitted on `[signing.macos]`.
     ///
     /// `notary_profile` names the `notarytool` keychain profile the
     /// submission authenticates with and `team_id` the team whose Developer
     /// ID Application certificate signs.
     ///
     /// # Errors
-    /// Returns an error naming the `[signing.macos]` section to add — and the
-    /// `xcrun notarytool store-credentials` command that creates the keychain
-    /// profile it references — when the manifest carries no such table.
+    /// Returns an error naming the `[signing.macos]` (and `[signing.apple]`)
+    /// section to add — and the `xcrun notarytool store-credentials` command
+    /// that creates the keychain profile it references — when `[signing.macos]`
+    /// is missing or neither `[signing.macos]` nor `[signing.apple]` supplies a
+    /// `team_id`.
     pub fn from_manifest(
-        config: Option<&crate::project::MacosSigningConfig>,
+        signing: &crate::project::SigningConfig,
         entitlements: Option<PathBuf>,
     ) -> eyre::Result<Self> {
-        let config = config.ok_or_else(|| {
+        let config = signing.macos().ok_or_else(|| {
             eyre::eyre!(
                 "macOS distribution packaging is configured per project in Water.toml:\n  \
+                 [signing.apple]\n  \
+                 team_id = \"<your-team-id>\"\n\n  \
                  [signing.macos]\n  \
-                 team_id = \"<your-team-id>\"\n  \
                  notary_profile = \"<profile-name>\"\n\
+                 (or set `team_id` directly under `[signing.macos]` to override `[signing.apple]`).\n\
                  `notary_profile` names the keychain profile holding the App \
                  Store Connect credentials `notarytool` authenticates with; \
                  create it with\n  \
                  xcrun notarytool store-credentials \"<profile-name>\" \\\n                     --apple-id <apple-id> --team-id <team-id> --password <app-specific-password>"
             )
         })?;
+        let team_id = signing.macos_distribution_team_id().ok_or_else(|| {
+            eyre::eyre!(
+                "macOS distribution packaging requires an Apple Developer team ID: \
+                 set `team_id` in `[signing.apple]` (shared across Apple builds) or \
+                 in `[signing.macos]` in Water.toml"
+            )
+        })?;
         Ok(Self {
-            team_id: config.team_id().to_owned(),
+            team_id: team_id.to_owned(),
             notary_profile: config.notary_profile().to_owned(),
             entitlements,
         })
@@ -354,36 +371,21 @@ pub async fn sign_macos_app(
 ) -> eyre::Result<()> {
     match signing {
         MacOsSigning::Development {
+            team_id,
             requires_stable_identity,
             entitlements,
         } => {
-            let identities = host
-                .run("security", ["find-identity", "-v", "-p", "codesigning"])
-                .await?;
-            let identity = if *requires_stable_identity {
-                first_codesigning_identity(&identities).map_or_else(
-                    || {
-                        tracing::warn!(
-                            "no code-signing identity installed; signing ad hoc — \
-                             privacy grants will be requested again after every rebuild"
-                        );
-                        "-"
-                    },
-                    |identity| identity,
-                )
-            } else {
-                "-"
-            };
-            let plan = codesign_plan(
+            let identity =
+                resolve_development_identity(host, team_id.as_deref(), *requires_stable_identity)
+                    .await?;
+            codesign_macos_bundle_with_identity(
                 host,
                 app_path,
-                identity,
                 bundle_id.as_str(),
-                Seal::Development,
+                &identity,
                 entitlements.as_deref(),
             )
-            .await?;
-            run_sign_plan(host, plan).await
+            .await
         }
         MacOsSigning::Distribution(distribution) => {
             let identity = developer_id_identity(host, &distribution.team_id).await?;
@@ -401,6 +403,28 @@ pub async fn sign_macos_app(
             staple_app(host, app_path).await
         }
     }
+}
+
+/// Sign a macOS bundle inside out with an already-resolved development signing
+/// identity (such as the SHA-1 paired with a selected `.provisionprofile`).
+#[cfg(target_os = "macos")]
+pub(crate) async fn codesign_macos_bundle_with_identity(
+    host: &Host,
+    app_path: &Path,
+    bundle_id: &str,
+    identity: &str,
+    entitlements: Option<&Path>,
+) -> eyre::Result<()> {
+    let plan = codesign_plan(
+        host,
+        app_path,
+        identity,
+        bundle_id,
+        Seal::Development,
+        entitlements,
+    )
+    .await?;
+    run_sign_plan(host, plan).await
 }
 
 /// Signs the libraries staged into a device bundle's `Frameworks/` directory.
@@ -787,6 +811,11 @@ fn collect_dir_code(
         }
         if metadata.is_dir() {
             match path.extension().and_then(OsStr::to_str) {
+                Some("appex") if path.join("Contents/embedded.provisionprofile").is_file() => {
+                    // Already provisioned and signed inside out with its own
+                    // concretized profile entitlements; re-signing it from the
+                    // enclosing app would strip those entitlements.
+                }
                 Some("app" | "xpc" | "appex" | "plugin" | "bundle") => {
                     collect_bundle_nested_code(&path, paths)?;
                     paths.push(path);
@@ -919,17 +948,144 @@ async fn run_sign_plan(host: &Host, plan: CodesignPlan) -> eyre::Result<()> {
     Ok(())
 }
 
-/// Why no Developer ID identity can sign for a team.
+/// Why no signing identity of the requested kind can sign for a team.
 #[cfg(target_os = "macos")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DeveloperIdIdentityMissing {
-    /// No `Developer ID Application` certificate for the team is installed
-    /// at all.
+enum SigningIdentityMissing {
+    /// No matching certificate for the team is installed at all.
     NoCertificate,
     /// A matching certificate is installed but `security find-identity -v -p
     /// codesigning` does not offer it — no usable private key pairs with it
     /// (a `.cer` import drops the key; an expired certificate loses it too).
     NoUsableIdentity,
+}
+
+/// Resolve the signing identity for a macOS development build.
+///
+/// - When `team_id` is configured (`[signing.apple].team_id`), selects a usable
+///   development identity (`Apple Development`, `iPhone Developer`, or
+///   `iOS Development`) whose subject organizational unit equals `team_id` and
+///   fails fast if none is installed or usable — never falling back to another
+///   team or ad-hoc.
+/// - When `team_id` is not configured and `requires_stable_identity` is `true`,
+///   prefers a usable development identity for the host's resolved development
+///   team when available, else any usable development identity, or warns and
+///   falls back to ad-hoc (`-`) when none is installed.
+/// - When `team_id` is not configured and `requires_stable_identity` is `false`,
+///   returns ad-hoc (`-`).
+#[cfg(target_os = "macos")]
+async fn resolve_development_identity(
+    host: &Host,
+    team_id: Option<&str>,
+    requires_stable_identity: bool,
+) -> eyre::Result<String> {
+    if let Some(team_id) = team_id {
+        return development_identity(host, team_id).await;
+    }
+    if !requires_stable_identity {
+        return Ok("-".to_owned());
+    }
+    let identities_output = host
+        .run("security", ["find-identity", "-v", "-p", "codesigning"])
+        .await?;
+    let dev_identities = crate::apple::toolchain::development_identities(&identities_output);
+    let Some((first_hash, _)) = dev_identities.first() else {
+        tracing::warn!(
+            "no Apple Development code-signing identity installed; signing ad hoc — \
+             privacy grants will be requested again after every rebuild"
+        );
+        return Ok("-".to_owned());
+    };
+    if let Ok(resolved_team) = crate::apple::toolchain::development_team_id(host).await {
+        let usable: BTreeSet<String> = dev_identities
+            .iter()
+            .map(|(hash, _)| hash.clone())
+            .collect();
+        if let Ok(certificates) = crate::apple::toolchain::keychain_certificates(host).await
+            && let Ok(sha1) = development_identity_in(&certificates, &usable, &resolved_team)
+        {
+            return Ok(sha1);
+        }
+    }
+    Ok(first_hash.clone())
+}
+
+/// The SHA-1 fingerprint `codesign` knows the `Apple Development` identity
+/// issued to `team_id` by.
+///
+/// Fails fast when no matching development certificate is installed for
+/// `team_id` or none pairs with a usable private key — never falls back to
+/// another team or ad-hoc.
+#[cfg(target_os = "macos")]
+async fn development_identity(host: &Host, team_id: &str) -> eyre::Result<String> {
+    let identities_output = host
+        .run("security", ["find-identity", "-v", "-p", "codesigning"])
+        .await?;
+    let usable: BTreeSet<String> = valid_codesigning_identities(&identities_output)
+        .map(str::to_owned)
+        .collect();
+    let certificates = crate::apple::toolchain::keychain_certificates(host).await?;
+    development_identity_in(&certificates, &usable, team_id).map_err(|missing| match missing {
+        SigningIdentityMissing::NoCertificate => eyre::eyre!(
+            "macOS development signing configured for team {team_id} (`[signing.apple]`) \
+             needs an \"Apple Development\" certificate for that team, and none is \
+             installed in the keychain. Create one in Xcode → Settings → Accounts → \
+             Manage Certificates → \"+\" → \"Apple Development\", then re-run."
+        ),
+        SigningIdentityMissing::NoUsableIdentity => eyre::eyre!(
+            "macOS development signing configured for team {team_id} (`[signing.apple]`) \
+             needs a usable \"Apple Development\" certificate; one is installed in the \
+             keychain, but `security find-identity -v -p codesigning` does not offer it — \
+             no usable private key pairs with it (or the certificate expired). Import the \
+             certificate's `.p12` or create a new identity in Xcode → Settings → Accounts → \
+             Manage Certificates, then re-run."
+        ),
+    })
+}
+
+/// The SHA-1 of `der` when its subject carries an Apple development common name
+/// (`Apple Development:`, `iPhone Developer:`, `iOS Development:`) and
+/// organizational unit equal to `team_id`.
+#[cfg(target_os = "macos")]
+fn development_certificate_sha1(der: &[u8], team_id: &str) -> Option<String> {
+    use x509_parser::prelude::FromDer as _;
+
+    let (_, certificate) = x509_parser::certificate::X509Certificate::from_der(der).ok()?;
+    let subject = certificate.subject();
+    let development = subject.iter_common_name().any(|name| {
+        name.as_str()
+            .is_ok_and(crate::apple::toolchain::is_development_certificate_name)
+    });
+    let team = subject
+        .iter_organizational_unit()
+        .any(|unit| unit.as_str().is_ok_and(|unit| unit == team_id));
+    (development && team).then(|| crate::apple::toolchain::certificate_sha1_hex(der))
+}
+
+/// The Apple Development identity to sign with for `team_id`: the matching
+/// certificate in `certificates` whose SHA-1 is reported usable by
+/// `security find-identity -v -p codesigning`.
+#[cfg(target_os = "macos")]
+fn development_identity_in(
+    certificates: &[Vec<u8>],
+    usable_identities: &BTreeSet<String>,
+    team_id: &str,
+) -> Result<String, SigningIdentityMissing> {
+    let mut keyless = false;
+    for der in certificates {
+        let Some(sha1) = development_certificate_sha1(der, team_id) else {
+            continue;
+        };
+        if usable_identities.contains(&sha1) {
+            return Ok(sha1);
+        }
+        keyless = true;
+    }
+    Err(if keyless {
+        SigningIdentityMissing::NoUsableIdentity
+    } else {
+        SigningIdentityMissing::NoCertificate
+    })
 }
 
 /// The SHA-1 fingerprint `codesign` knows the Developer ID Application
@@ -959,14 +1115,14 @@ async fn developer_id_identity(host: &Host, team_id: &str) -> eyre::Result<Strin
         .collect();
     let certificates = crate::apple::toolchain::keychain_certificates(host).await?;
     developer_id_identity_in(&certificates, &usable, team_id).map_err(|missing| match missing {
-        DeveloperIdIdentityMissing::NoCertificate => eyre::eyre!(
+        SigningIdentityMissing::NoCertificate => eyre::eyre!(
             "macOS distribution packaging needs a \"Developer ID Application\" \
                  certificate for team {team_id}, and none is installed in the \
                  keychain. Create one in Xcode → Settings → Accounts → Manage \
                  Certificates → \"+\" → \"Developer ID Application\", then re-run \
                  `water package`."
         ),
-        DeveloperIdIdentityMissing::NoUsableIdentity => eyre::eyre!(
+        SigningIdentityMissing::NoUsableIdentity => eyre::eyre!(
             "macOS distribution packaging needs a \"Developer ID Application\" \
                  certificate for team {team_id}; one is installed in the keychain, \
                  but `security find-identity -v -p codesigning` does not offer it — \
@@ -1007,7 +1163,7 @@ fn developer_id_identity_in(
     certificates: &[Vec<u8>],
     usable_identities: &BTreeSet<String>,
     team_id: &str,
-) -> Result<String, DeveloperIdIdentityMissing> {
+) -> Result<String, SigningIdentityMissing> {
     let mut keyless = false;
     for der in certificates {
         let Some(sha1) = developer_id_certificate_sha1(der, team_id) else {
@@ -1019,9 +1175,9 @@ fn developer_id_identity_in(
         keyless = true;
     }
     Err(if keyless {
-        DeveloperIdIdentityMissing::NoUsableIdentity
+        SigningIdentityMissing::NoUsableIdentity
     } else {
-        DeveloperIdIdentityMissing::NoCertificate
+        SigningIdentityMissing::NoCertificate
     })
 }
 
@@ -1215,11 +1371,6 @@ fn valid_codesigning_identities(output: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-#[cfg(target_os = "macos")]
-fn first_codesigning_identity(output: &str) -> Option<&str> {
-    valid_codesigning_identities(output).next()
-}
-
 /// Packages the current application executable as the invisible helper variants
 /// required by CEF on macOS.
 ///
@@ -1343,7 +1494,7 @@ mod tests {
     use std::collections::BTreeSet;
     use std::os::unix::fs::PermissionsExt as _;
 
-    use super::{first_codesigning_identity, package_cef_helper_app, remove_cef_helper_apps};
+    use super::{package_cef_helper_app, remove_cef_helper_apps};
 
     /// A Mach-O 64-bit magic number, enough of a header for `is_mach_o`.
     const MACH_O_64: [u8; 4] = [0xcf, 0xfa, 0xed, 0xfe];
@@ -1367,18 +1518,25 @@ mod tests {
             .to_vec()
     }
 
+    fn certificate_pem(common_name: &str, organizational_unit: &str) -> (String, String) {
+        let mut params = rcgen::CertificateParams::default();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, common_name);
+        params
+            .distinguished_name
+            .push(rcgen::DnType::OrganizationalUnitName, organizational_unit);
+        let key = rcgen::KeyPair::generate().expect("a key pair must generate");
+        let cert = params
+            .self_signed(&key)
+            .expect("a self-signed certificate must generate");
+        let hash = sha1(cert.der());
+        (cert.pem(), hash)
+    }
+
     /// The SHA-1 `codesign` names a certificate by.
     fn sha1(der: &[u8]) -> String {
         crate::apple::toolchain::certificate_sha1_hex(der)
-    }
-
-    #[test]
-    fn parses_first_valid_codesigning_identity() {
-        let output = "  1) 645DCB18E20044A687FFE48B0E62D31BF9F6A443 \"Apple Development\"\n     1 valid identities found\n";
-        assert_eq!(
-            first_codesigning_identity(output),
-            Some("645DCB18E20044A687FFE48B0E62D31BF9F6A443")
-        );
     }
 
     #[test]
@@ -1396,7 +1554,7 @@ mod tests {
     #[test]
     fn reports_no_codesigning_identity() {
         assert_eq!(
-            first_codesigning_identity("     0 valid identities found\n"),
+            super::valid_codesigning_identities("     0 valid identities found\n").next(),
             None
         );
     }
@@ -1588,7 +1746,7 @@ mod tests {
 
         assert_eq!(
             super::developer_id_identity_in(&[keyless], &BTreeSet::new(), "TEAMID1234"),
-            Err(super::DeveloperIdIdentityMissing::NoUsableIdentity)
+            Err(super::SigningIdentityMissing::NoUsableIdentity)
         );
     }
 
@@ -1601,7 +1759,160 @@ mod tests {
 
         assert_eq!(
             super::developer_id_identity_in(&certificates, &BTreeSet::new(), "TEAMID1234"),
-            Err(super::DeveloperIdIdentityMissing::NoCertificate)
+            Err(super::SigningIdentityMissing::NoCertificate)
+        );
+    }
+
+    #[test]
+    fn selects_the_usable_development_identity_by_subject_ou() {
+        let developer_id = certificate_der("Developer ID Application: Devin Test", "TEAMID1234");
+        let other_team = certificate_der("Apple Development: Devin Other", "OTHERTEAM9");
+        let keyless = certificate_der("Apple Development: Devin Keyless", "TEAMID1234");
+        let matching = certificate_der("Apple Development: Devin Test", "TEAMID1234");
+        let matching_sha1 = sha1(&matching);
+        let usable = BTreeSet::from([
+            sha1(&developer_id),
+            sha1(&other_team),
+            matching_sha1.clone(),
+        ]);
+        let certificates = vec![developer_id, other_team, keyless, matching];
+
+        assert_eq!(
+            super::development_identity_in(&certificates, &usable, "TEAMID1234"),
+            Ok(matching_sha1)
+        );
+    }
+
+    #[test]
+    fn a_keyless_development_certificate_is_not_an_identity() {
+        let keyless = certificate_der("Apple Development: Devin Test", "TEAMID1234");
+
+        assert_eq!(
+            super::development_identity_in(&[keyless], &BTreeSet::new(), "TEAMID1234"),
+            Err(super::SigningIdentityMissing::NoUsableIdentity)
+        );
+    }
+
+    #[test]
+    fn finds_no_development_identity_for_a_team_without_a_development_certificate() {
+        let certificates = vec![
+            certificate_der("Developer ID Application: Devin Test", "TEAMID1234"),
+            certificate_der("Apple Development: Devin Other", "OTHERTEAM9"),
+        ];
+
+        assert_eq!(
+            super::development_identity_in(&certificates, &BTreeSet::new(), "TEAMID1234"),
+            Err(super::SigningIdentityMissing::NoCertificate)
+        );
+    }
+
+    #[test]
+    fn resolve_development_identity_fails_fast_when_configured_team_has_no_certificate() {
+        let (other_pem, other_sha1) = certificate_pem("Apple Development: Other", "OTHERTEAM9");
+        let machine = crate::toolchain::testing::TestMachine::new();
+        machine.install("security");
+        machine.respond(
+            "SECURITY_FIND_IDENTITY",
+            &format!(
+                "  1) {other_sha1} \"Apple Development: Other\"\n     1 valid identities found\n"
+            ),
+        );
+        machine.respond("SECURITY_FIND_CERTIFICATE", &other_pem);
+        let host = machine.host(Vec::<(String, String)>::new());
+
+        let error = smol::block_on(super::resolve_development_identity(
+            &host,
+            Some("TEAMID1234"),
+            false,
+        ))
+        .expect_err("configured team with no matching certificate must fail fast")
+        .to_string();
+        assert!(error.contains("TEAMID1234"), "{error}");
+        assert!(error.contains("Apple Development"), "{error}");
+    }
+
+    #[test]
+    fn resolve_development_identity_picks_configured_team_over_other_teams() {
+        let (other_pem, other_sha1) = certificate_pem("Apple Development: Other", "OTHERTEAM9");
+        let (target_pem, target_sha1) = certificate_pem("Apple Development: Target", "TEAMID1234");
+        let machine = crate::toolchain::testing::TestMachine::new();
+        machine.install("security");
+        machine.respond(
+            "SECURITY_FIND_IDENTITY",
+            &format!(
+                "  1) {other_sha1} \"Apple Development: Other\"\n  2) {target_sha1} \"Apple Development: Target\"\n     2 valid identities found\n"
+            ),
+        );
+        machine.respond(
+            "SECURITY_FIND_CERTIFICATE",
+            &format!("{other_pem}\n{target_pem}"),
+        );
+        let host = machine.host(Vec::<(String, String)>::new());
+
+        let selected = smol::block_on(super::resolve_development_identity(
+            &host,
+            Some("TEAMID1234"),
+            false,
+        ))
+        .expect("configured team must pick its matching usable certificate");
+        assert_eq!(selected, target_sha1);
+    }
+
+    #[test]
+    fn resolve_development_identity_unconfigured_prefers_xcode_team_or_falls_back_to_adhoc() {
+        let (other_pem, other_sha1) = certificate_pem("Apple Development: Other", "OTHERTEAM9");
+        let (xcode_pem, xcode_sha1) = certificate_pem("Apple Development: Xcode", "XCODETEAM1");
+        let machine = crate::toolchain::testing::TestMachine::new();
+        machine.install("security");
+        machine.respond(
+            "SECURITY_FIND_IDENTITY",
+            &format!(
+                "  1) {other_sha1} \"Apple Development: Other\"\n  2) {xcode_sha1} \"Apple Development: Xcode\"\n     2 valid identities found\n"
+            ),
+        );
+        machine.respond(
+            "SECURITY_FIND_CERTIFICATE",
+            &format!("{other_pem}\n{xcode_pem}"),
+        );
+        let prefs_dir = machine.home().join("Library/Preferences");
+        std::fs::create_dir_all(&prefs_dir).expect("create preferences dir");
+        let mut plist_bytes = Vec::new();
+        plist::to_writer_xml(
+            &mut plist_bytes,
+            &serde_json::json!({
+                "IDEProvisioningTeamManagerLastSelectedTeamID": "XCODETEAM1",
+                "IDEProvisioningTeamByIdentifier": {
+                    "ACCT-UUID": [{"teamID": "XCODETEAM1"}]
+                }
+            }),
+        )
+        .expect("serialize Xcode plist");
+        std::fs::write(prefs_dir.join("com.apple.dt.Xcode.plist"), plist_bytes)
+            .expect("write Xcode plist");
+
+        let host = machine.host(Vec::<(String, String)>::new());
+        // Without team_id and without stable identity requirement -> ad-hoc.
+        assert_eq!(
+            smol::block_on(super::resolve_development_identity(&host, None, false)).unwrap(),
+            "-"
+        );
+        // Without team_id and with stable identity requirement -> prefers Xcode team.
+        assert_eq!(
+            smol::block_on(super::resolve_development_identity(&host, None, true)).unwrap(),
+            xcode_sha1
+        );
+
+        // When no development identity exists, stable identity requirement warns and falls back to ad-hoc.
+        let empty_machine = crate::toolchain::testing::TestMachine::new();
+        empty_machine.install("security");
+        empty_machine.respond(
+            "SECURITY_FIND_IDENTITY",
+            "  1) 251D99B01777B98B2CAE0F4EACF99BCB65CDD14E \"Developer ID Application: Only Dist\"\n     1 valid identities found\n",
+        );
+        let empty_host = empty_machine.host(Vec::<(String, String)>::new());
+        assert_eq!(
+            smol::block_on(super::resolve_development_identity(&empty_host, None, true)).unwrap(),
+            "-"
         );
     }
 
@@ -1915,13 +2226,104 @@ mod tests {
     }
 
     #[test]
+    fn codesign_plan_skips_already_provisioned_appex_bundles() {
+        smol::block_on(async {
+            let temporary = tempfile::tempdir().expect("temporary directory must be available");
+            let app = temporary.path().join("Demo.app");
+            let provisioned_appex = app.join("Contents/PlugIns/DemoWidgets.appex");
+            std::fs::create_dir_all(provisioned_appex.join("Contents/MacOS"))
+                .expect("provisioned appex contents");
+            std::fs::write(
+                provisioned_appex.join("Contents/embedded.provisionprofile"),
+                b"profile",
+            )
+            .expect("write embedded.provisionprofile");
+            std::fs::write(
+                provisioned_appex.join("Contents/MacOS/DemoWidgets"),
+                MACH_O_64,
+            )
+            .expect("write appex binary");
+            let unprovisioned_appex = app.join("Contents/PlugIns/Plain.appex");
+            std::fs::create_dir_all(unprovisioned_appex.join("Contents"))
+                .expect("unprovisioned appex contents");
+
+            let host = host_with_temp_dir(temporary.path());
+            let plan = super::codesign_plan(
+                &host,
+                &app,
+                "HASH",
+                "dev.waterui.demo",
+                super::Seal::Development,
+                None,
+            )
+            .await
+            .expect("the sign plan must build");
+
+            assert!(
+                !plan.invocations.iter().any(|args| args
+                    .iter()
+                    .any(|arg| arg.to_string_lossy().contains("DemoWidgets.appex"))),
+                "already-provisioned appex must not be re-signed by the enclosing app: {:?}",
+                plan.invocations
+            );
+            assert!(
+                plan.invocations.iter().any(|args| args
+                    .iter()
+                    .any(|arg| arg.to_string_lossy().contains("Plain.appex"))),
+                "unprovisioned appex must still be signed: {:?}",
+                plan.invocations
+            );
+        });
+    }
+
+    #[test]
     fn distribution_signing_needs_the_manifest_section() {
-        let error = super::DistributionSigning::from_manifest(None, None)
+        let empty = crate::project::SigningConfig::default();
+        let error = super::DistributionSigning::from_manifest(&empty, None)
             .expect_err("a missing [signing.macos] section must fail")
             .to_string();
 
         assert!(error.contains("[signing.macos]"));
         assert!(error.contains("xcrun notarytool store-credentials"));
+    }
+
+    #[test]
+    fn distribution_signing_inherits_and_overrides_apple_team() {
+        let missing_team = crate::project::SigningConfig::new(
+            None,
+            Some(crate::project::MacosSigningConfig::new(None, "notary".to_owned()).unwrap()),
+            None,
+        );
+        let error = super::DistributionSigning::from_manifest(&missing_team, None)
+            .expect_err("missing team in both [signing.macos] and [signing.apple] must fail")
+            .to_string();
+        assert!(error.contains("[signing.apple]"), "{error}");
+        assert!(error.contains("[signing.macos]"), "{error}");
+
+        let inherited = crate::project::SigningConfig::new(
+            Some(crate::project::AppleSigningConfig::new("APPLE99999").unwrap()),
+            Some(crate::project::MacosSigningConfig::new(None, "notary".to_owned()).unwrap()),
+            None,
+        );
+        let dist = super::DistributionSigning::from_manifest(&inherited, None)
+            .expect("distribution signing inherits [signing.apple].team_id");
+        assert_eq!(dist.team_id(), "APPLE99999");
+        assert_eq!(dist.notary_profile(), "notary");
+
+        let overridden = crate::project::SigningConfig::new(
+            Some(crate::project::AppleSigningConfig::new("APPLE99999").unwrap()),
+            Some(
+                crate::project::MacosSigningConfig::new(
+                    Some("MACOS11111".to_owned()),
+                    "notary".to_owned(),
+                )
+                .unwrap(),
+            ),
+            None,
+        );
+        let dist = super::DistributionSigning::from_manifest(&overridden, None)
+            .expect("distribution signing honors [signing.macos].team_id override");
+        assert_eq!(dist.team_id(), "MACOS11111");
     }
 
     #[test]

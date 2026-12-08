@@ -1520,9 +1520,13 @@ async fn select_physical_ios(
         );
     }
 
-    // A device build must be signed; check the keychain has a development
-    // identity now rather than after a multi-minute build.
-    waterui_cli::apple::toolchain::development_team_id(project.host()).await?;
+    // A device build must be signed; check the team resolves now rather than
+    // after a multi-minute build.
+    waterui_cli::apple::toolchain::resolve_development_team_id(
+        project.host(),
+        project.manifest().signing().apple_team_id(),
+    )
+    .await?;
 
     Ok(Some(device.clone()))
 }

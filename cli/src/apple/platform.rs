@@ -913,14 +913,12 @@ pub async fn package_apple(
                     let team = project
                         .manifest()
                         .signing()
-                        .macos()
+                        .macos_distribution_team_id()
                         .ok_or_else(|| {
                             eyre::eyre!(
-                                "the app declares a packet tunnel provider, which ships as a system extension in a Developer ID package, but `Water.toml` has no `[signing.macos]` team"
+                                "the app declares a packet tunnel provider, which ships as a system extension in a Developer ID package, but `Water.toml` sets `team_id` in neither `[signing.apple]` nor `[signing.macos]`"
                             )
-                        })?
-                        .team_id()
-                        .to_owned();
+                        })?;
                     format!("{team}.{group}")
                 }
                 _ => group,

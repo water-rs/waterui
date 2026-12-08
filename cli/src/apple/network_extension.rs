@@ -509,43 +509,44 @@ async fn sign(
     bundle: ProviderBundle,
     app_group: &str,
 ) -> eyre::Result<()> {
-    use crate::apple::app_bundle::{codesign_path, write_entitlements};
-    use crate::macos_bundle::{DistributionSigning, MacOsSigning, sign_macos_app};
-    use crate::platform::{DeviceSigning, PackageAudience, TargetPlatform};
+    use crate::apple::app_bundle::{codesign_path, sign_macos_bundle, write_entitlements};
+    use crate::platform::{DeviceSigning, TargetPlatform};
     let host = app.project.host();
     let entitlements = provider_entitlements(bundle, app_group);
-    let entitlements_path = app
-        .backend_root
-        .join("DerivedData/Signing")
-        .join(format!("{name}.entitlements"));
     if app.platform == TargetPlatform::MacOS {
-        write_entitlements(&entitlements_path, entitlements).await?;
-        let signing = match app.options.audience() {
-            PackageAudience::Development => MacOsSigning::Development {
-                requires_stable_identity: true,
-                entitlements: Some(entitlements_path),
-            },
-            PackageAudience::Distribution => {
-                MacOsSigning::Distribution(DistributionSigning::from_manifest(
-                    app.project.manifest().signing().macos(),
-                    Some(entitlements_path),
-                )?)
-            }
-        };
         let id = crate::project_model::project_types::AppleBundleIdentifier::try_from(
             provider_id.to_owned(),
         )
         .map_err(eyre::Report::msg)?;
-        return sign_macos_app(host, layout.app_path(), &id, &signing).await;
+        return sign_macos_bundle(
+            app.project,
+            layout,
+            &id,
+            app.options,
+            entitlements,
+            true,
+            app.backend_root,
+            name,
+            app.deployment_target,
+        )
+        .await;
     }
     if app.platform.is_simulator() {
+        let entitlements_path = app
+            .backend_root
+            .join("DerivedData/Signing")
+            .join(format!("{name}.entitlements"));
         write_entitlements(&entitlements_path, entitlements).await?;
         return codesign_path(host, layout.app_path(), "-", Some(&entitlements_path), None).await;
     }
     if app.options.device_signing() == DeviceSigning::Unsigned {
         return Ok(());
     }
-    let team = crate::apple::toolchain::development_team_id(host).await?;
+    let team = crate::apple::toolchain::resolve_development_team_id(
+        host,
+        app.project.manifest().signing().apple_team_id(),
+    )
+    .await?;
     let request = crate::apple::provisioning::SigningRequest::new(
         &team,
         provider_id,
