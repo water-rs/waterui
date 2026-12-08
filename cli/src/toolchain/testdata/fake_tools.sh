@@ -732,9 +732,17 @@ git)
         *"rev-parse --is-shallow-repository"*) respond GIT_SHALLOW ;;
         *"rev-parse --verify refs/remotes/origin/main"*) respond GIT_HEAD ;;
         *"rev-parse --verify"*) respond GIT_REVISION ;;
-        *"--unshallow"*) : > .fake-git-unshallowed ;;
+        *"ls-remote"*)
+            if [ -f "$WATERUI_FAKE_RESPONSES/GIT_LS_REMOTE" ]; then
+                respond GIT_LS_REMOTE
+            elif [ -f "$WATERUI_FAKE_RESPONSES/GIT_HEAD" ]; then
+                IFS= read -r _git_head < "$WATERUI_FAKE_RESPONSES/GIT_HEAD" || true
+                printf '%s\trefs/heads/main\n' "$_git_head"
+            fi
+            ;;
+        *"--filter=tree:0"*) : > .fake-git-ancestry-graph ;;
         *"merge-base --is-ancestor"*)
-            if [ -f .fake-git-unshallowed ]; then
+            if [ -f .fake-git-ancestry-graph ]; then
                 exit "${WATERUI_FAKE_GIT_ANCESTOR_COMPLETE:-0}"
             fi
             exit "${WATERUI_FAKE_GIT_ANCESTOR:-0}"
