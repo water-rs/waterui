@@ -1080,11 +1080,11 @@ pub async fn package_with_abis(
     prepared: &crate::android::signing::PreparedSigning,
 ) -> eyre::Result<Artifact> {
     let host = project.host();
-    // Prove the release-signing plan belongs to this project and these
-    // options before any work — the same bound the Android platform backend
-    // enforces; `[signing.android]` is an Android platform contract, not a
+    // Prove the Android signing plan belongs to this project and these
+    // options before any work — `[signing.android.debug]` /
+    // `[signing.android.release]` is an Android platform contract, not a
     // per-backend feature.
-    let release_signing = prepared.release_signing_for(project.root(), options)?;
+    let signing = prepared.signing_for(project.root(), options)?;
 
     // The identifier becomes the app's Java package name in the Gradle
     // build below — reject an Android-invalid one before the SDK runs.
@@ -1139,10 +1139,11 @@ pub async fn package_with_abis(
 
     // The Rust cdylib is already staged under jniLibs; Gradle must not
     // rebuild it, and its ABI filters narrow to the requested set.
-    // Release variants sign with the manifest's `[signing.android]` unless
-    // the decision was `--unsigned`, which suppresses the generated
-    // signingConfig through the environment; debug variants keep the Gradle
-    // debug keystore.
+    // Release variants sign with `[signing.android.release]` unless the
+    // decision was `--unsigned`, which suppresses the generated signingConfig
+    // through the environment; debug variants sign with
+    // `[signing.android.debug]` when configured or Gradle's default debug
+    // keystore otherwise.
     let mut envs = vec![
         ("WATERUI_SKIP_RUST_BUILD", "1".to_owned()),
         ("WATERUI_ANDROID_ABIS", abis_str),
@@ -1161,7 +1162,11 @@ pub async fn package_with_abis(
         };
         envs.push(("WATERUI_HWUI_KOTLIN_DIR", directory.clone()));
     }
-    if release_signing == Some(crate::android::signing::ReleaseSigning::Suppressed) {
+    if signing
+        == crate::android::signing::AndroidSigning::Release(
+            crate::android::signing::ReleaseSigning::Suppressed,
+        )
+    {
         envs.push((crate::android::signing::UNSIGNED_ENV, "1".to_owned()));
     }
     {
