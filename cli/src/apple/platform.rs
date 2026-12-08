@@ -872,9 +872,9 @@ pub async fn package_apple(
     let browser_runtime_plan = project
         .browser_runtime_plan(platform, TargetBackend::Apple, &triple)
         .await?;
-    // Crate-declared entitlements and `Info.plist` keys, collected from the
-    // graph the companion compiles with — a conflict fails before any
-    // bundle work.
+    // Crate-declared entitlements and `Info.plist` keys (collected from the
+    // graph the companion compiles with) merged with `Water.toml
+    // [apple.entitlements]` — a conflict fails before any bundle work.
     let mut apple_declarations = crate::assets::scan_apple_declarations(
         project,
         &project.apple_crate_path().join("Cargo.toml"),

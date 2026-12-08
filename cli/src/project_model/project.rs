@@ -4323,7 +4323,7 @@ pub struct Manifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     web: Option<web::WebConfig>,
     /// Apple platform declarations (`[apple]`): the deployment targets the
-    /// project runs on.
+    /// project runs on and any app-level entitlements it claims.
     #[serde(default, skip_serializing_if = "AppleConfig::is_empty")]
     apple: AppleConfig,
     /// Cross-platform transport-security and cleartext HTTP declarations (`[network]`).
