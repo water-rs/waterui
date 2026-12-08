@@ -55,15 +55,16 @@ VsOut tile_input(TileInput v, metal::float4 position, constant Globals& globals)
     metal::texture2d<float> atlas [[texture(0)]], \
     metal::texture2d<float> source [[texture(1)]], \
     metal::texture2d<float> image_tex [[texture(3)]], \
-    metal::texture2d<float> mask_tex [[texture(4)]] \
+    metal::texture2d<float> mask_tex [[texture(4)]], \
+    metal::sampler backdrop_sampler [[sampler(0)]] \
     TILE_IMAGE_DECODE_PARAM
 
 #if defined(TILE_LONG_GRADIENT)
 #define TILE_SHADE \
-    return { fs_full(tile_input(v, position, globals), globals, instances, stops, atlas, mask_tex) };
+    return { fs_full(tile_input(v, position, globals), globals, instances, stops, atlas, mask_tex, backdrop_sampler) };
 #elif defined(TILE_GLYPH)
 #define TILE_SHADE \
-    return { fs_full(tile_input(v, position, globals), globals, instances, stops, atlas, mask_tex) };
+    return { fs_full(tile_input(v, position, globals), globals, instances, stops, atlas, mask_tex, backdrop_sampler) };
 #elif defined(TILE_COMPOSITE_SOURCE_OVER)
 #define TILE_SHADE \
     metal::float4 source_pixel = metal::float4(src); \
@@ -79,7 +80,7 @@ VsOut tile_input(TileInput v, metal::float4 position, constant Globals& globals)
     metal::float4 source_pixel = metal::float4(src); \
     metal::float4 destination_pixel = metal::float4(dst); \
     return { fs_full(tile_input(v, position, globals), globals, instances, stops, \
-        atlas, mask_tex, source, image_tex, TILE_IMAGE_DECODE_ARG backdrop_origin, backdrop_size, \
+        atlas, mask_tex, source, image_tex, backdrop_sampler, TILE_IMAGE_DECODE_ARG backdrop_origin, backdrop_size, \
         backdrop_scale, backdrop_levels, backdrop_space, backdrop_member, source_pixel, \
         destination_pixel) };
 
@@ -91,8 +92,9 @@ VsOut tile_input(TileInput v, metal::float4 position, constant Globals& globals)
     }; \
     fragment TileOutput##D tile_##D##_simple( \
         TileInput v [[stage_in]], metal::float4 position [[position]], \
-        constant Globals& globals [[buffer(0)]], metal::texture2d<float> atlas [[texture(0)]]) { \
-        return { fs_simple(tile_input(v, position, globals), false, atlas) }; \
+        constant Globals& globals [[buffer(0)]], metal::texture2d<float> atlas [[texture(0)]], \
+        metal::sampler backdrop_sampler [[sampler(0)]]) { \
+        return { fs_simple(tile_input(v, position, globals), false, atlas, backdrop_sampler) }; \
     } \
     fragment TileOutput##D tile_##D##_shadow( \
         TileInput v [[stage_in]], metal::float4 position [[position]], \

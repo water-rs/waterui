@@ -2081,7 +2081,7 @@ checksum = "af491d569909a7e4dee0ad7db7f5341fef5c614d5b8ec8cf765732aba3cff681"
 dependencies = [
  "serde",
  "termcolor",
- "unicode-width 0.2.2",
+ "unicode-width 0.1.14",
 ]
 
 [[package]]
@@ -2816,7 +2816,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3236,7 +3236,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -6882,7 +6882,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -7882,7 +7882,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d8fae84b431384b68627d0f9b3b1245fcf9f46f6c0e3dc902e9dce64edd1967"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.45.0",
 ]
 
 [[package]]
@@ -8617,7 +8617,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -9352,7 +9352,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -9411,7 +9411,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -9584,7 +9584,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5b55fb86dfd3a2f5f76ea78310a88f96c4ea21a3031f8d212443d56123fd0521"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -9657,9 +9657,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "foldhash 0.2.0",
  "indexmap 2.14.2",
@@ -10711,7 +10711,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -10720,7 +10720,7 @@ version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d8c27177b12a6399ffc08b98f76f7c9a1f4fe9fc967c784c5a071fa8d93cf7e1"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -10739,7 +10739,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "230a1b821ccbd75b185820a1f1ff7b14d21da1e442e22c0863ea5f08771a8874"
 dependencies = [
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -11921,7 +11921,7 @@ dependencies = [
 [[package]]
 name = "waterkit-audio"
 version = "0.3.0"
-source = "git+https://github.com/water-rs/waterkit?branch=main#e1e10b66dcc7db1690f77dc52997aa87f6b954b6"
+source = "git+https://github.com/water-rs/waterkit?branch=main#952440b1968ae76b28f6336dfec48cfa91c3207e"
 dependencies = [
  "async-channel",
  "block2 0.6.2",
@@ -11967,7 +11967,7 @@ dependencies = [
 [[package]]
 name = "waterkit-build"
 version = "0.3.0"
-source = "git+https://github.com/water-rs/waterkit?branch=main#e1e10b66dcc7db1690f77dc52997aa87f6b954b6"
+source = "git+https://github.com/water-rs/waterkit?branch=main#952440b1968ae76b28f6336dfec48cfa91c3207e"
 dependencies = [
  "futures-channel",
  "jni 0.22.4",
@@ -11978,7 +11978,7 @@ dependencies = [
 [[package]]
 name = "waterkit-camera"
 version = "0.3.0"
-source = "git+https://github.com/water-rs/waterkit?branch=main#e1e10b66dcc7db1690f77dc52997aa87f6b954b6"
+source = "git+https://github.com/water-rs/waterkit?branch=main#952440b1968ae76b28f6336dfec48cfa91c3207e"
 dependencies = [
  "async-channel",
  "core-graphics-types",
@@ -12027,7 +12027,7 @@ dependencies = [
 [[package]]
 name = "waterkit-clipboard"
 version = "0.3.0"
-source = "git+https://github.com/water-rs/waterkit?branch=main#e1e10b66dcc7db1690f77dc52997aa87f6b954b6"
+source = "git+https://github.com/water-rs/waterkit?branch=main#952440b1968ae76b28f6336dfec48cfa91c3207e"
 dependencies = [
  "async-channel",
  "block2 0.6.2",
@@ -12060,7 +12060,7 @@ dependencies = [
 [[package]]
 name = "waterkit-codec"
 version = "0.3.0"
-source = "git+https://github.com/water-rs/waterkit?branch=main#e1e10b66dcc7db1690f77dc52997aa87f6b954b6"
+source = "git+https://github.com/water-rs/waterkit?branch=main#952440b1968ae76b28f6336dfec48cfa91c3207e"
 dependencies = [
  "avif-parse",
  "cfg_aliases",
@@ -12100,7 +12100,7 @@ dependencies = [
 [[package]]
 name = "waterkit-core"
 version = "0.3.0"
-source = "git+https://github.com/water-rs/waterkit?branch=main#e1e10b66dcc7db1690f77dc52997aa87f6b954b6"
+source = "git+https://github.com/water-rs/waterkit?branch=main#952440b1968ae76b28f6336dfec48cfa91c3207e"
 dependencies = [
  "dispatch2",
  "executor-core",
@@ -12116,7 +12116,7 @@ dependencies = [
 [[package]]
 name = "waterkit-deeplink"
 version = "0.3.0"
-source = "git+https://github.com/water-rs/waterkit?branch=main#e1e10b66dcc7db1690f77dc52997aa87f6b954b6"
+source = "git+https://github.com/water-rs/waterkit?branch=main#952440b1968ae76b28f6336dfec48cfa91c3207e"
 dependencies = [
  "async-channel",
  "block2 0.6.2",
@@ -12140,7 +12140,7 @@ dependencies = [
 [[package]]
 name = "waterkit-dialog"
 version = "0.3.0"
-source = "git+https://github.com/water-rs/waterkit?branch=main#e1e10b66dcc7db1690f77dc52997aa87f6b954b6"
+source = "git+https://github.com/water-rs/waterkit?branch=main#952440b1968ae76b28f6336dfec48cfa91c3207e"
 dependencies = [
  "block2 0.6.2",
  "dispatch2",
@@ -12163,7 +12163,7 @@ dependencies = [
 [[package]]
 name = "waterkit-fs"
 version = "0.3.0"
-source = "git+https://github.com/water-rs/waterkit?branch=main#e1e10b66dcc7db1690f77dc52997aa87f6b954b6"
+source = "git+https://github.com/water-rs/waterkit?branch=main#952440b1968ae76b28f6336dfec48cfa91c3207e"
 dependencies = [
  "async-fs",
  "dirs 7.0.0",
@@ -12181,7 +12181,7 @@ dependencies = [
 [[package]]
 name = "waterkit-haptic"
 version = "0.3.0"
-source = "git+https://github.com/water-rs/waterkit?branch=main#e1e10b66dcc7db1690f77dc52997aa87f6b954b6"
+source = "git+https://github.com/water-rs/waterkit?branch=main#952440b1968ae76b28f6336dfec48cfa91c3207e"
 dependencies = [
  "block2 0.6.2",
  "futures",
@@ -12202,7 +12202,7 @@ dependencies = [
 [[package]]
 name = "waterkit-hotkey"
 version = "0.3.0"
-source = "git+https://github.com/water-rs/waterkit?branch=main#e1e10b66dcc7db1690f77dc52997aa87f6b954b6"
+source = "git+https://github.com/water-rs/waterkit?branch=main#952440b1968ae76b28f6336dfec48cfa91c3207e"
 dependencies = [
  "async-channel",
  "dispatch2",
@@ -12220,7 +12220,7 @@ dependencies = [
 [[package]]
 name = "waterkit-location"
 version = "0.3.0"
-source = "git+https://github.com/water-rs/waterkit?branch=main#e1e10b66dcc7db1690f77dc52997aa87f6b954b6"
+source = "git+https://github.com/water-rs/waterkit?branch=main#952440b1968ae76b28f6336dfec48cfa91c3207e"
 dependencies = [
  "async-channel",
  "dispatch2",
@@ -12245,7 +12245,7 @@ dependencies = [
 [[package]]
 name = "waterkit-menu"
 version = "0.3.0"
-source = "git+https://github.com/water-rs/waterkit?branch=main#e1e10b66dcc7db1690f77dc52997aa87f6b954b6"
+source = "git+https://github.com/water-rs/waterkit?branch=main#952440b1968ae76b28f6336dfec48cfa91c3207e"
 dependencies = [
  "async-channel",
  "futures",
@@ -12260,7 +12260,7 @@ dependencies = [
 [[package]]
 name = "waterkit-permission"
 version = "0.3.0"
-source = "git+https://github.com/water-rs/waterkit?branch=main#e1e10b66dcc7db1690f77dc52997aa87f6b954b6"
+source = "git+https://github.com/water-rs/waterkit?branch=main#952440b1968ae76b28f6336dfec48cfa91c3207e"
 dependencies = [
  "async-channel",
  "async-io",
@@ -12298,7 +12298,7 @@ dependencies = [
 [[package]]
 name = "waterkit-video"
 version = "0.3.0"
-source = "git+https://github.com/water-rs/waterkit?branch=main#e1e10b66dcc7db1690f77dc52997aa87f6b954b6"
+source = "git+https://github.com/water-rs/waterkit?branch=main#952440b1968ae76b28f6336dfec48cfa91c3207e"
 dependencies = [
  "waterkit-video-container",
  "waterkit-video-core",
@@ -12309,7 +12309,7 @@ dependencies = [
 [[package]]
 name = "waterkit-video-container"
 version = "0.3.0"
-source = "git+https://github.com/water-rs/waterkit?branch=main#e1e10b66dcc7db1690f77dc52997aa87f6b954b6"
+source = "git+https://github.com/water-rs/waterkit?branch=main#952440b1968ae76b28f6336dfec48cfa91c3207e"
 dependencies = [
  "broadcast-common",
  "byteorder",
@@ -12324,7 +12324,7 @@ dependencies = [
 [[package]]
 name = "waterkit-video-core"
 version = "0.3.0"
-source = "git+https://github.com/water-rs/waterkit?branch=main#e1e10b66dcc7db1690f77dc52997aa87f6b954b6"
+source = "git+https://github.com/water-rs/waterkit?branch=main#952440b1968ae76b28f6336dfec48cfa91c3207e"
 dependencies = [
  "thiserror 2.0.21",
 ]
@@ -12332,7 +12332,7 @@ dependencies = [
 [[package]]
 name = "waterkit-video-player"
 version = "0.3.0"
-source = "git+https://github.com/water-rs/waterkit?branch=main#e1e10b66dcc7db1690f77dc52997aa87f6b954b6"
+source = "git+https://github.com/water-rs/waterkit?branch=main#952440b1968ae76b28f6336dfec48cfa91c3207e"
 dependencies = [
  "aes",
  "async-channel",
@@ -12367,7 +12367,7 @@ dependencies = [
 [[package]]
 name = "waterkit-video-processing"
 version = "0.2.0"
-source = "git+https://github.com/water-rs/waterkit?branch=main#e1e10b66dcc7db1690f77dc52997aa87f6b954b6"
+source = "git+https://github.com/water-rs/waterkit?branch=main#952440b1968ae76b28f6336dfec48cfa91c3207e"
 dependencies = [
  "waterkit-video-core",
  "wgpu",
@@ -12376,7 +12376,7 @@ dependencies = [
 [[package]]
 name = "waterkit-video-streaming"
 version = "0.3.0"
-source = "git+https://github.com/water-rs/waterkit?branch=main#e1e10b66dcc7db1690f77dc52997aa87f6b954b6"
+source = "git+https://github.com/water-rs/waterkit?branch=main#952440b1968ae76b28f6336dfec48cfa91c3207e"
 dependencies = [
  "async-fs",
  "base64 0.23.1",
@@ -13984,9 +13984,9 @@ dependencies = [
 
 [[package]]
 name = "webpki-roots"
-version = "1.0.10"
+version = "1.0.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1c1c8e20c8a38fc7d65abfe74eb7280e4aa667e8eec8bc84996d2874810748d9"
+checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
 dependencies = [
  "rustls-pki-types",
 ]
@@ -14335,7 +14335,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

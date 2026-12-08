@@ -25,6 +25,7 @@ fn frame(items: &[(usize, f32)]) -> Frame {
             instances_end: start + 1,
             revision: 1,
             bounds: UNSET_BOUNDS,
+            first_sig: None,
         });
     }
     frame.passes.push(Pass {
@@ -353,6 +354,7 @@ fn non_overlapping_scattered_changes_stay_within_scissor_budget() {
                 instances_end: start + 1,
                 revision: 1,
                 bounds: UNSET_BOUNDS,
+                first_sig: None,
             });
         }
     }
@@ -386,11 +388,13 @@ fn precomputed_command_bounds_match_instance_bounds_across_merge_join() {
         instances_end: 1,
         revision: 1,
         bounds: inst0.bounds,
+        first_sig: None,
     });
     scene.commands.push(Command {
         instances_end: 2,
         revision: 1,
         bounds: inst1.bounds,
+        first_sig: None,
     });
     scene.command_sources.push(CommandSource {
         commands: 0..1,

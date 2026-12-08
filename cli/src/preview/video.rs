@@ -18,7 +18,9 @@ use eyre::{Context as _, Result, bail, eyre};
 use half::f16;
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "android"))]
 use waterkit_codec::annex_b_to_length_prefixed;
-use waterkit_codec::{CodecType, Encoder, EncoderProfile};
+use waterkit_codec::{
+    CodecType, EncodeFrameOptions, Encoder, EncoderConfig, InputPixelFormat, LatencyMode,
+};
 use waterkit_video_container::{MuxerCodecType, VideoWriter};
 use waterkit_video_core::{
     ColorPrimaries, ColorRange, MatrixCoefficients, TransferFunction, VideoColorInfo,
@@ -121,7 +123,8 @@ impl HardwareVideoEncoder {
     pub fn new(output_path: &Path, width: u32, height: u32, fps: u32) -> Result<Self> {
         let (encoded_width, encoded_height) = validate_dimensions_and_fps(width, height, fps)?;
         let color = sdr_video_color();
-        let (encoder, codec) = open_sdr_hardware_encoder(encoded_width, encoded_height, color)?;
+        let (encoder, codec) =
+            open_sdr_hardware_encoder(encoded_width, encoded_height, fps, color)?;
         let writer = create_mp4_writer(
             output_path,
             encoded_width,
@@ -172,12 +175,12 @@ impl HardwareVideoEncoder {
     pub fn new_hdr(output_path: &Path, width: u32, height: u32, fps: u32) -> Result<Self> {
         let (encoded_width, encoded_height) = validate_dimensions_and_fps(width, height, fps)?;
         let color = hdr_bt2020_pq_color();
-        let encoder = Encoder::new_p010(
-            CodecType::H265,
-            encoded_width,
-            encoded_height,
-            EncoderProfile::Realtime,
-            color,
+        let encoder = Encoder::open(
+            EncoderConfig::new(CodecType::H265, encoded_width, encoded_height)
+                .pixel_format(InputPixelFormat::P010)
+                .color(color)
+                .latency_mode(LatencyMode::Realtime)
+                .frame_rate(fps),
         )
         .map_err(|error| {
             eyre!(
@@ -285,10 +288,13 @@ impl HardwareVideoEncoder {
         self.yuv_buffer
             .extend_from_slice(nv12_image.uv_plane.borrow());
 
+        let packets = self
+            .encoder
+            .encode_nv12(&self.yuv_buffer, EncodeFrameOptions::default())
+            .map_err(|error| eyre!("Hardware video encoding failed: {error}"))?;
         let mut packet = Vec::new();
-        for item in self.encoder.encode_nv12(&self.yuv_buffer) {
-            let bytes = item.map_err(|error| eyre!("Hardware video encoding failed: {error}"))?;
-            packet.extend_from_slice(&bytes);
+        for item in packets {
+            packet.extend_from_slice(&item.data);
         }
         if !packet.is_empty() {
             self.emit_packet(packet)?;
@@ -382,11 +388,13 @@ impl HardwareVideoEncoder {
             self.yuv_buffer.extend_from_slice(&sample.to_le_bytes());
         }
 
+        let packets = self
+            .encoder
+            .encode_p010(&self.yuv_buffer, EncodeFrameOptions::default())
+            .map_err(|error| eyre!("10-bit HEVC hardware video encoding failed: {error}"))?;
         let mut packet = Vec::new();
-        for item in self.encoder.encode_p010(&self.yuv_buffer) {
-            let bytes =
-                item.map_err(|error| eyre!("10-bit HEVC hardware video encoding failed: {error}"))?;
-            packet.extend_from_slice(&bytes);
+        for item in packets {
+            packet.extend_from_slice(&item.data);
         }
         if !packet.is_empty() {
             self.emit_packet(packet)?;
@@ -408,8 +416,8 @@ impl HardwareVideoEncoder {
             .flush()
             .map_err(|error| eyre!("Hardware video encoder flush failed: {error}"))?;
         for packet in trailing {
-            if !packet.is_empty() {
-                self.emit_packet(packet)?;
+            if !packet.data.is_empty() {
+                self.emit_packet(packet.data)?;
             }
         }
         if !self.has_codec_config
@@ -538,6 +546,7 @@ fn create_mp4_writer(
 fn open_sdr_hardware_encoder(
     width: u32,
     height: u32,
+    fps: u32,
     color: VideoColorInfo,
 ) -> Result<(Encoder, HardwareCodec)> {
     let mut attempts = Vec::new();
@@ -545,7 +554,11 @@ fn open_sdr_hardware_encoder(
         (CodecType::H264, HardwareCodec::H264, "H.264"),
         (CodecType::H265, HardwareCodec::H265, "H.265"),
     ] {
-        match Encoder::new(codec_type, width, height, EncoderProfile::Realtime, color) {
+        let config = EncoderConfig::new(codec_type, width, height)
+            .color(color)
+            .latency_mode(LatencyMode::Realtime)
+            .frame_rate(fps);
+        match Encoder::open(config) {
             Ok(encoder) => return Ok((encoder, choice)),
             Err(error) => attempts.push(format!("{label}: {error}")),
         }

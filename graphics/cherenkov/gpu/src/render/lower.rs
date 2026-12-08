@@ -249,6 +249,9 @@ pub const PASS_OPAQUE_POLYGON: u8 = 2;
 const OPEN_HAS_OPAQUE_SPAN: u8 = 4;
 /// Internal `OpenPass::vertex_flags` bit: pass contains a GPU-routed path draw.
 const OPEN_HAS_GPU_PATH: u8 = 8;
+/// Pass contains a `KIND_FILL` with rounded corners or a non-axis-aligned
+/// transform, requiring full `shape_coverage` / `corner_coverage`.
+pub const PASS_GENERAL_SHAPE: u8 = 16;
 
 /// A backdrop capture's copy source, on a [`Target::Backdrop`] pass.
 #[derive(Clone, Copy, Debug)]
@@ -289,6 +292,451 @@ pub struct Resolve {
     pub extent: [u32; 2],
 }
 
+/// Frame instance storage that can write directly into a persistently mapped
+/// UMA GPU upload slot (`DirectUploads`) on single-surface frames, eliminating
+/// the per-frame `Vec<Instance>` -> GPU buffer copy. Falls back seamlessly to
+/// an owned `Vec<Instance>` whenever unattached or when capacity is exceeded.
+#[derive(Debug)]
+pub struct InstanceBuf {
+    /// Active writable buffer pointer: points to `vec`'s allocation when
+    /// `!direct`, or to the attached UMA GPU upload slot when `direct`.
+    ptr: std::ptr::NonNull<Instance>,
+    len: usize,
+    /// Effective fast-path capacity: equals `real_cap` normally, or `0` while
+    /// `capture_first` is armed so the first `push` traps into `push_slow`.
+    cap: usize,
+    real_cap: usize,
+    vec: Vec<Instance>,
+    direct: bool,
+    direct_read: std::cell::Cell<bool>,
+    capture_first: bool,
+    captured_first: Option<Instance>,
+}
+
+// SAFETY: `ptr` points either to `vec`'s owned allocation or to an exclusively
+// acquired, GPU-idle persistent UMA slot for the duration of a single-surface
+// frame lowering and is detached before submission.
+unsafe impl Send for InstanceBuf {}
+
+impl Default for InstanceBuf {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            ptr: std::ptr::NonNull::dangling(),
+            len: 0,
+            cap: 0,
+            real_cap: 0,
+            vec: Vec::new(),
+            direct: false,
+            direct_read: std::cell::Cell::new(false),
+            capture_first: false,
+            captured_first: None,
+        }
+    }
+}
+
+impl InstanceBuf {
+    #[inline]
+    pub fn with_capacity(capacity: usize) -> Self {
+        let mut vec = Vec::with_capacity(capacity);
+        let real_cap = vec.capacity();
+        // SAFETY: `Vec::as_mut_ptr` is always non-null and properly aligned.
+        let ptr = unsafe { std::ptr::NonNull::new_unchecked(vec.as_mut_ptr()) };
+        Self {
+            ptr,
+            len: 0,
+            cap: real_cap,
+            real_cap,
+            vec,
+            direct: false,
+            direct_read: std::cell::Cell::new(false),
+            capture_first: false,
+            captured_first: None,
+        }
+    }
+
+    #[inline]
+    const fn sync_vec_ptr(&mut self) {
+        // SAFETY: `Vec::as_mut_ptr` is always non-null and properly aligned.
+        self.ptr = unsafe { std::ptr::NonNull::new_unchecked(self.vec.as_mut_ptr()) };
+        self.real_cap = self.vec.capacity();
+        self.cap = if self.capture_first { 0 } else { self.real_cap };
+    }
+
+    /// Attaches a persistently mapped GPU instance buffer for zero-copy
+    /// emission.
+    ///
+    /// # Safety
+    /// `ptr` must remain valid, properly aligned for [`Instance`], and
+    /// exclusively writable for `cap` [`Instance`] slots until
+    /// [`Self::detach_direct`] is called.
+    pub unsafe fn attach_direct(&mut self, ptr: std::ptr::NonNull<Instance>, cap: usize) {
+        if !self.direct {
+            self.vec.clear();
+        }
+        self.ptr = ptr;
+        self.len = 0;
+        self.cap = cap;
+        self.real_cap = cap;
+        self.direct = true;
+        self.direct_read.set(false);
+        self.capture_first = false;
+        self.captured_first = None;
+    }
+
+    /// Detaches any active direct GPU slot pointer.
+    pub fn detach_direct(&mut self) {
+        self.direct = false;
+        self.len = 0;
+        self.capture_first = false;
+        self.captured_first = None;
+        self.vec.clear();
+        self.sync_vec_ptr();
+    }
+
+    /// Arms capture of the next command's first emitted [`Instance`] when
+    /// writing directly into GPU memory, so command damage diffing never reads
+    /// back from write-combined storage.
+    #[inline]
+    pub const fn arm_command_first(&mut self) {
+        if self.direct {
+            self.capture_first = true;
+            self.captured_first = None;
+            self.cap = 0;
+        }
+    }
+
+    /// Whether direct-write first-instance capture is currently armed.
+    #[inline]
+    pub const fn is_capturing_first(&self) -> bool {
+        self.capture_first
+    }
+
+    /// Records the first emitted [`Instance`] from a direct batch write if
+    /// capture is armed.
+    #[inline]
+    pub const fn record_first_if_armed(&mut self, value: &Instance) {
+        if self.capture_first {
+            self.captured_first = Some(*value);
+            self.capture_first = false;
+            self.cap = self.real_cap;
+        }
+    }
+
+    /// Returns the captured first [`Instance`] of the command that just lowered
+    /// (only populated when writing directly into a GPU slot).
+    #[inline]
+    pub const fn take_captured_first(&mut self) -> Option<&Instance> {
+        if self.direct {
+            self.capture_first = false;
+            self.cap = self.real_cap;
+            self.captured_first.as_ref()
+        } else {
+            None
+        }
+    }
+
+    /// Whether emitted instances currently live directly in the attached GPU
+    /// upload slot (no overflow materialization occurred).
+    #[inline]
+    pub const fn is_direct(&self) -> bool {
+        self.direct
+    }
+
+    /// Whether any code read back from the attached direct GPU buffer during
+    /// this frame.
+    #[inline]
+    pub const fn was_direct_read(&self) -> bool {
+        self.direct_read.get()
+    }
+
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub const fn capacity(&self) -> usize {
+        self.vec.capacity()
+    }
+
+    /// Clears the logical length while keeping any attached direct slot ready
+    /// for this frame's emission.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.len = 0;
+        self.direct_read.set(false);
+    }
+
+    #[inline]
+    pub const fn truncate(&mut self, len: usize) {
+        if len < self.len {
+            self.len = len;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self, additional: usize) {
+        const {
+            assert!(!std::mem::needs_drop::<Instance>());
+        }
+        if self.direct {
+            let len = self.len;
+            self.vec.clear();
+            self.vec.reserve(len.saturating_add(additional));
+            if len > 0 {
+                // SAFETY: `ptr[..len]` was initialized before materializing.
+                let slice = unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), len) };
+                self.vec.extend_from_slice(slice);
+            }
+            self.direct = false;
+        } else {
+            // SAFETY: `ptr[..len]` is `self.vec`'s own buffer and initialized.
+            unsafe {
+                self.vec.set_len(self.len);
+            }
+            self.vec.reserve(additional);
+        }
+        self.sync_vec_ptr();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_slow(&mut self, value: Instance) {
+        if self.capture_first {
+            self.captured_first = Some(value);
+            self.capture_first = false;
+            self.cap = self.real_cap;
+            if self.len < self.cap {
+                // SAFETY: `len < cap <= real_cap`.
+                unsafe {
+                    self.ptr.as_ptr().add(self.len).write(value);
+                }
+                self.len += 1;
+                return;
+            }
+        }
+        self.grow(1);
+        // SAFETY: `grow(1)` ensured `len < real_cap`.
+        unsafe {
+            self.ptr.as_ptr().add(self.len).write(value);
+        }
+        self.len += 1;
+    }
+
+    #[inline]
+    pub fn reserve(&mut self, additional: usize) {
+        if self.real_cap - self.len < additional {
+            self.grow(additional);
+        }
+    }
+
+    #[inline]
+    pub fn push(&mut self, value: Instance) {
+        if self.len < self.cap {
+            // SAFETY: `len < cap <= real_cap` within the active buffer.
+            unsafe {
+                self.ptr.as_ptr().add(self.len).write(value);
+            }
+            self.len += 1;
+            return;
+        }
+        self.push_slow(value);
+    }
+
+    #[inline]
+    pub fn push_ref(&mut self, value: &Instance) {
+        if self.len < self.cap {
+            // SAFETY: `len < cap <= real_cap` within the active buffer.
+            unsafe {
+                std::ptr::copy_nonoverlapping(value, self.ptr.as_ptr().add(self.len), 1);
+            }
+            self.len += 1;
+            return;
+        }
+        self.push_slow(*value);
+    }
+
+    /// Raw pointer to the first uninitialized spare slot at `self.len()`.
+    #[inline]
+    pub const fn spare_ptr(&mut self) -> *mut Instance {
+        // SAFETY: `len <= real_cap` so `ptr.add(len)` is within or one past the allocation.
+        unsafe { self.ptr.as_ptr().add(self.len) }
+    }
+
+    #[inline]
+    pub const fn spare_capacity_mut(&mut self) -> &mut [std::mem::MaybeUninit<Instance>] {
+        let rem = self.real_cap - self.len;
+        // SAFETY: `ptr[len..real_cap]` is writable uninit space.
+        unsafe {
+            std::slice::from_raw_parts_mut(
+                self.ptr
+                    .as_ptr()
+                    .add(self.len)
+                    .cast::<std::mem::MaybeUninit<Instance>>(),
+                rem,
+            )
+        }
+    }
+
+    /// Sets the logical length after writing into [`Self::spare_capacity_mut`]
+    /// or [`Self::spare_ptr`].
+    ///
+    /// # Safety
+    /// Same safety contract as [`Vec::set_len`]: `new_len` must not exceed the
+    /// active buffer capacity and elements `..new_len` must be initialized.
+    #[inline]
+    pub const unsafe fn set_len(&mut self, new_len: usize) {
+        debug_assert!(new_len <= self.real_cap);
+        self.len = new_len;
+    }
+
+    #[inline]
+    pub fn extend<I: IntoIterator<Item = Instance>>(&mut self, iter: I) {
+        let iter = iter.into_iter();
+        let (lower, _) = iter.size_hint();
+        self.reserve(lower);
+        for item in iter {
+            self.push(item);
+        }
+    }
+
+    #[inline]
+    pub fn extend_from_slice(&mut self, other: &[Instance]) {
+        if self.capture_first
+            && let Some(&first) = other.first()
+        {
+            self.captured_first = Some(first);
+            self.capture_first = false;
+            self.cap = self.real_cap;
+        }
+        self.reserve(other.len());
+        // SAFETY: `reserve` guaranteed `len + other.len() <= real_cap`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                other.as_ptr(),
+                self.ptr.as_ptr().add(self.len),
+                other.len(),
+            );
+        }
+        self.len += other.len();
+    }
+
+    #[inline]
+    pub fn resize(&mut self, new_len: usize, value: Instance) {
+        if new_len <= self.len {
+            self.len = new_len;
+            return;
+        }
+        let add = new_len - self.len;
+        if self.capture_first {
+            self.captured_first = Some(value);
+            self.capture_first = false;
+            self.cap = self.real_cap;
+        }
+        self.reserve(add);
+        for i in 0..add {
+            // SAFETY: `reserve` guaranteed `len + add <= real_cap`.
+            unsafe {
+                self.ptr.as_ptr().add(self.len + i).write(value);
+            }
+        }
+        self.len = new_len;
+    }
+
+    pub fn shrink_to_fit(&mut self) {
+        if self.direct {
+            self.vec.shrink_to_fit();
+        } else {
+            // SAFETY: `ptr[..len]` is `self.vec`'s own buffer and initialized.
+            unsafe {
+                self.vec.set_len(self.len);
+            }
+            self.vec.shrink_to_fit();
+            self.sync_vec_ptr();
+        }
+    }
+}
+
+impl std::ops::Deref for InstanceBuf {
+    type Target = [Instance];
+
+    #[inline]
+    fn deref(&self) -> &[Instance] {
+        if self.direct && self.len > 0 {
+            self.direct_read.set(true);
+        }
+        // SAFETY: `ptr` is non-null, properly aligned, and initialized for `..len`.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    }
+}
+
+impl std::ops::DerefMut for InstanceBuf {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [Instance] {
+        if self.direct && self.len > 0 {
+            self.direct_read.set(true);
+        }
+        // SAFETY: `ptr` is non-null, properly aligned, initialized for `..len`,
+        // and exclusively borrowed.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+    }
+}
+
+impl<'a> IntoIterator for &'a InstanceBuf {
+    type Item = &'a Instance;
+    type IntoIter = std::slice::Iter<'a, Instance>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut InstanceBuf {
+    type Item = &'a mut Instance;
+    type IntoIter = std::slice::IterMut<'a, Instance>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter_mut()
+    }
+}
+
+impl From<Vec<Instance>> for InstanceBuf {
+    #[inline]
+    fn from(mut vec: Vec<Instance>) -> Self {
+        let len = vec.len();
+        let real_cap = vec.capacity();
+        // SAFETY: `Vec::as_mut_ptr` is always non-null and properly aligned.
+        let ptr = unsafe { std::ptr::NonNull::new_unchecked(vec.as_mut_ptr()) };
+        Self {
+            ptr,
+            len,
+            cap: real_cap,
+            real_cap,
+            vec,
+            direct: false,
+            direct_read: std::cell::Cell::new(false),
+            capture_first: false,
+            captured_first: None,
+        }
+    }
+}
+
+impl FromIterator<Instance> for InstanceBuf {
+    #[inline]
+    fn from_iter<I: IntoIterator<Item = Instance>>(iter: I) -> Self {
+        Self::from(Vec::from_iter(iter))
+    }
+}
+
 /// A lowered frame.
 #[derive(Default)]
 pub struct Frame {
@@ -297,7 +745,7 @@ pub struct Frame {
     pub command_sources: Vec<super::damage::CommandSource>,
     revision: u64,
     /// Instance data.
-    pub instances: Vec<Instance>,
+    pub instances: InstanceBuf,
     /// Gradient stops.
     pub stops: Vec<Stop>,
     /// Passes in submission order.
@@ -338,6 +786,9 @@ pub struct Frame {
     /// Reusable scratch buffer for `compute_hoisted_shadow_count` so shadow
     /// hoisting never allocates per frame.
     hoist_simple_bboxes: Vec<[f32; 4]>,
+    /// Recycled `Pass::ranges` buffers so steady-state frames avoid per-pass
+    /// `Vec<DrawRange>` allocation and free churn.
+    ranges_pool: Vec<Vec<DrawRange>>,
     open: Option<OpenPass>,
 }
 
@@ -492,7 +943,12 @@ impl Frame {
         self.command_sources.clear();
         self.instances.clear();
         self.stops.clear();
-        self.passes.clear();
+        for mut pass in self.passes.drain(..) {
+            pass.ranges.clear();
+            if pass.ranges.capacity() > 0 && self.ranges_pool.len() < 16 {
+                self.ranges_pool.push(pass.ranges);
+            }
+        }
         self.content.clear();
         self.external.clear();
         self.filters.clear();
@@ -1044,6 +1500,8 @@ pub struct ContentData {
     /// `retained`'s `Vec<Op>` and `Vec<Realization<Emission>>` rebuild.
     stream: Option<cherenkov::Picture>,
     stream_rejected: bool,
+    /// `fonts_gen` at which `stream` last passed `can_stream_directly`.
+    stream_verified: Option<u64>,
     pub(crate) storage: EmissionStorage,
     pub(crate) range: Option<super::present::ColorRange>,
     replace_streak: u8,
@@ -1058,6 +1516,7 @@ impl ContentData {
             retained: cherenkov::lowering::Content::new(list),
             stream: None,
             stream_rejected: false,
+            stream_verified: None,
             storage: EmissionStorage::default(),
             range: None,
             replace_streak: 0,
@@ -1076,6 +1535,7 @@ impl ContentData {
     }
 
     pub(crate) fn flush_stream(&mut self) {
+        self.stream_verified = None;
         if let Some(pic) = self.stream.take() {
             let _ = self.retained.replace(pic);
         }
@@ -1086,6 +1546,7 @@ impl ContentData {
             let changed = *prev != list;
             let previous = self.stream.replace(list).expect("checked above");
             if changed {
+                self.stream_verified = None;
                 self.replaced_this_frame = true;
                 self.reset_storage();
             }
@@ -1097,6 +1558,7 @@ impl ContentData {
             self.retained.invalidate();
             let changed = previous != list;
             self.stream = Some(list);
+            self.stream_verified = None;
             if changed {
                 self.replaced_this_frame = true;
                 self.reset_storage();
@@ -1141,6 +1603,13 @@ impl ContentData {
             + self.storage.full_instances.capacity() * size_of::<RetainedConvex>()
             + self.storage.stops.capacity() * size_of::<Stop>()
             + self.storage.refs.capacity() * size_of::<(u32, u64)>()
+            + self.storage.stream_polylines.capacity() * size_of::<CachedStreamPolyline>()
+            + self
+                .storage
+                .stream_polylines
+                .iter()
+                .map(CachedStreamPolyline::heap_bytes)
+                .sum::<usize>()
             + self.storage.gpu_paths.capacity() * std::mem::size_of::<(usize, PreparedGpu)>()
             + self.storage.picture_domains.capacity()
                 * std::mem::size_of::<(usize, picture::PreparedDomain)>()
@@ -1170,6 +1639,7 @@ impl ContentData {
             retained: cherenkov::lowering::Content::picture(list),
             stream: None,
             stream_rejected: false,
+            stream_verified: None,
             storage: EmissionStorage::default(),
             range: None,
             replace_streak: 0,
@@ -1262,6 +1732,127 @@ pub struct EmissionStorage {
     /// `(shelf slot, band epoch)` atlas references every retained
     /// emission samples, addressed by `Emission::refs` ranges.
     pub(crate) refs: Vec<(u32, u64)>,
+    /// Similarity-invariant local-space `KIND_CONVEX` decompositions for
+    /// streaming stroked polylines (`>= 32` elements), retained across
+    /// per-frame `ContentData::replace` calls while the polyline stays live.
+    stream_polylines: Vec<CachedStreamPolyline>,
+}
+
+const STREAM_POLYLINE_CACHE_MIN_ELEMENTS: usize = 32;
+const MAX_CACHED_STREAM_POLYLINES: usize = 4;
+
+const CACHED_ORIENTED_QUAD: u8 = 0;
+const CACHED_BBOX_QUAD: u8 = 1;
+const CACHED_BBOX_TRI: u8 = 2;
+const CACHED_BBOX_PENT: u8 = 3;
+const CACHED_ROUND_CAP: u8 = 4;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct StreamPolylineKey {
+    len: usize,
+    width_bits: u64,
+    miter_limit_bits: u64,
+    start_cap: u8,
+    end_cap: u8,
+    quick_hash: u64,
+}
+
+#[derive(Clone, Copy)]
+struct CachedPolylinePiece {
+    /// Pre-scaled vertices `[v0x, v0y, v1x, v1y, v2x, v2y, v3x, v3y]` at
+    /// `(built_sx, built_sy)` (for `CACHED_ROUND_CAP`: `[cx, cy, p0x, p0y, p1x, p1y, 0, 0]`).
+    v: [f32; 8],
+    /// Pre-scaled padded oriented bounds `[u_lo*sf - 1.5, v_lo*sf - 1.5, u_hi*sf + 1.5, v_hi*sf + 1.5]`
+    /// for `CACHED_ORIENTED_QUAD`, or pre-scaled padded bbox `[x0 - 1.5, y0 - 1.5, x1 + 1.5, y1 + 1.5]`
+    /// for `CACHED_BBOX_QUAD` / `CACHED_BBOX_TRI`.
+    ob: [f32; 4],
+    flags: u16,
+    kind: u8,
+    has_extra: u8,
+    extra: u32,
+}
+
+struct CachedStreamPolyline {
+    key: StreamPolylineKey,
+    source: std::sync::Weak<[PathEl]>,
+    points: Vec<[f64; 2]>,
+    local_bounds: [f32; 4],
+    hw_local: f32,
+    built_sx: f32,
+    built_sy: f32,
+    built_sf: f32,
+    pieces: Vec<CachedPolylinePiece>,
+    extras: Vec<[f32; 4]>,
+    used: bool,
+}
+
+impl CachedStreamPolyline {
+    const fn heap_bytes(&self) -> usize {
+        self.points.capacity() * size_of::<[f64; 2]>()
+            + self.pieces.capacity() * size_of::<CachedPolylinePiece>()
+            + self.extras.capacity() * size_of::<[f32; 4]>()
+    }
+}
+
+/// L0 cache for glyph runs in `stream_commands` sharing a font, size, empty
+/// variation coordinates, and transform. Holds up to 8 active `(font, size)`
+/// entries on the stack so multi-script documents (Latin/CJK/Arabic/Indic/Thai)
+/// avoid per-run `fonts.get`, `canonical_glyph_scale`, and `atlas.strike`
+/// lookups when runs alternate between scripts.
+#[derive(Clone, Copy)]
+struct StreamGlyphCache<'a> {
+    font_raw: u64,
+    size_bits: u32,
+    font: &'a FontData,
+    base_key: glyph::GlyphKey,
+    strike: Option<&'a glyph::StrikeCache>,
+    bilinear: bool,
+}
+
+struct StreamGlyphCacheTable<'a> {
+    entries: [Option<StreamGlyphCache<'a>>; 8],
+    len: usize,
+    next_evict: usize,
+}
+
+impl<'a> StreamGlyphCacheTable<'a> {
+    const fn new() -> Self {
+        Self {
+            entries: [None; 8],
+            len: 0,
+            next_evict: 0,
+        }
+    }
+
+    #[inline]
+    const fn clear(&mut self) {
+        self.len = 0;
+        self.next_evict = 0;
+    }
+
+    #[inline]
+    fn get(&self, font_raw: u64, size_bits: u32) -> Option<StreamGlyphCache<'a>> {
+        for slot in &self.entries[..self.len] {
+            if let Some(c) = slot
+                && c.font_raw == font_raw
+                && c.size_bits == size_bits
+            {
+                return Some(*c);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    const fn insert(&mut self, entry: StreamGlyphCache<'a>) {
+        if self.len < self.entries.len() {
+            self.entries[self.len] = Some(entry);
+            self.len += 1;
+        } else {
+            self.entries[self.next_evict] = Some(entry);
+            self.next_evict = (self.next_evict + 1) & 7;
+        }
+    }
 }
 
 struct PreparedGpu {
@@ -1761,6 +2352,7 @@ impl EmissionStorage {
             full_instances: Vec::with_capacity(full_instances),
             stops: Vec::with_capacity(stops),
             refs: Vec::with_capacity(refs),
+            stream_polylines: std::mem::take(&mut self.stream_polylines),
         };
         for e in emissions.iter_mut().filter_map(|e| e.data.as_mut()) {
             if e.template != NO_TEMPLATE {
@@ -1819,12 +2411,16 @@ struct InstanceTemplate {
 
 impl InstanceTemplate {
     fn new(inst: &Instance, stop_base: u32) -> Self {
+        let mut shape = inst.shape;
+        if inst.meta[0] == KIND_GLYPH {
+            shape.half = [0.0, 0.0];
+        }
         Self {
             kind: inst.meta[0],
             affine: inst.affine[..6]
                 .try_into()
                 .expect("six affine coefficients"),
-            shape: inst.shape,
+            shape,
             inner: inst.inner,
             color: inst.color,
             grad_stop: if has_grad_stop(inst.meta[1]) {
@@ -1845,11 +2441,32 @@ impl InstanceTemplate {
 pub struct RetainedInstance {
     bounds: [f32; 4],
     pub(crate) uv: [f32; 2],
-    pub(crate) kind: u32,
+    kind_byte: u8,
+    glyph_sub: [u8; 2],
     first_stop: u32,
 }
 
 impl RetainedInstance {
+    #[inline]
+    pub(crate) const fn kind(self) -> u32 {
+        self.kind_byte as u32
+    }
+
+    #[cfg(test)]
+    #[inline]
+    #[expect(clippy::cast_possible_truncation, reason = "instance kinds fit u8")]
+    pub(crate) const fn set_kind(&mut self, kind: u32) {
+        self.kind_byte = kind as u8;
+    }
+
+    #[inline]
+    const fn sub_offset(self) -> [f32; 2] {
+        [
+            self.glyph_sub[0] as f32 * (1.0 / 256.0),
+            self.glyph_sub[1] as f32 * (1.0 / 256.0),
+        ]
+    }
+
     /// The instance `template` and this quad's fields describe; every
     /// field the template does not keep takes `Instance::new`'s value.
     /// Built as one literal from whole arrays: this runs once per retained
@@ -1861,26 +2478,26 @@ impl RetainedInstance {
         let [a0, a1, a2, a3, a4, a5] = template.affine;
         let [u0, u1] = self.uv;
         let [p0, p1] = template.params;
-        let first_stop = self.first_stop
-            + if self.kind == KIND_REGION {
-                0
-            } else {
-                stop_base
-            };
+        let kind = self.kind();
+        let first_stop = self.first_stop + if kind == KIND_REGION { 0 } else { stop_base };
         let grad_stop = if has_grad_stop(template.paint) {
             f32::from_bits(template.grad_stop + stop_base)
         } else {
             BLANK.affine[7]
         };
+        let mut shape = template.shape;
+        if (self.glyph_sub[0] | self.glyph_sub[1]) != 0 {
+            shape.half = self.sub_offset();
+        }
         Instance {
             affine: [a0, a1, a2, a3, a4, a5, BLANK.affine[6], grad_stop],
             bounds: self.bounds,
-            shape: template.shape,
+            shape,
             inner: template.inner,
             color: template.color,
             uv: [u0, u1, BLANK.uv[2], BLANK.uv[3]],
             params: [p0, p1, BLANK.params[2], BLANK.params[3]],
-            meta: [self.kind, template.paint, first_stop, template.packed],
+            meta: [kind, template.paint, first_stop, template.packed],
         }
     }
 }
@@ -2162,6 +2779,55 @@ pub struct GlyphContext<'a> {
     /// Producer bindings by layer (`cherenkov::GpuContent`): the quad
     /// each emits samples the producer's current frame.
     pub content: &'a Bindings,
+}
+
+enum GlyphVisibility {
+    /// Entire run is outside the visible rect.
+    Culled,
+    /// Entire run is inside (or culling does not apply).
+    AllVisible,
+    /// Run straddles the visible rect under an axis-aligned transform;
+    /// quantized device origins outside `[min_x, max_x, min_y, max_y]` are culled.
+    OriginBounds([f64; 4]),
+}
+
+/// Minimum effective device-pixel glyph size that uses a single `(0, 0)` atlas
+/// cell with continuous hardware bilinear subpixel shifting instead of 4×4
+/// discrete subpixel-binned rasterizations.
+const BILINEAR_GLYPH_MIN_PX: f64 = 48.0;
+
+#[inline]
+fn use_bilinear_glyph(size: f32, transform: Affine) -> bool {
+    let [sx, ky, kx, sy, _, _] = transform.as_coeffs();
+    let max_scale = if ky == 0.0 && kx == 0.0 {
+        sx.abs().max(sy.abs())
+    } else {
+        sx.hypot(ky).max(kx.hypot(sy))
+    };
+    f64::from(size) * max_scale >= BILINEAR_GLYPH_MIN_PX
+}
+
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    clippy::suboptimal_flops,
+    reason = "pixel coordinates fit exact i64/f64 range and (& 255) is 0..=255; avoiding libm fma"
+)]
+fn split_bilinear_origin(v: f64) -> (f64, f32) {
+    let q = (v * 256.0 + 0.5).floor();
+    if q.is_finite() && q.abs() < 4.5e15 {
+        let qi = q as i64;
+        (
+            (qi >> 8) as f64,
+            f32::from((qi & 255) as u8) * (1.0 / 256.0),
+        )
+    } else {
+        let i = (q * (1.0 / 256.0)).floor();
+        let f = ((q - i * 256.0) as i64 & 255) as u8;
+        (i, f32::from(f) * (1.0 / 256.0))
+    }
 }
 
 /// Producer bindings by layer.
@@ -3252,13 +3918,18 @@ impl<'a> Lowering<'a> {
         caches: &mut FxHashMap<LayerId, ContentData>,
         glyphs: &GlyphContext<'_>,
         text: &cherenkov::TextLayouts,
+        fonts_gen: u64,
     ) -> Result<bool, RenderError> {
         let mut pictures = false;
         let auto_route = self.coverage_route == path::CoverageRoute::Automatic;
         for content in caches.values_mut() {
             if let Some(pic) = content.stream.as_ref() {
                 let list = pic.display_list();
-                if auto_route && can_stream_directly(list.commands(), glyphs.fonts) {
+                if auto_route
+                    && (content.stream_verified == Some(fonts_gen)
+                        || can_stream_directly(list.commands(), glyphs.fonts))
+                {
+                    content.stream_verified = Some(fonts_gen);
                     self.commands_lowered +=
                         u32::try_from(list.len()).expect("command count fits u32");
                     continue;
@@ -3639,7 +4310,7 @@ impl<'a> Lowering<'a> {
             variant: ShaderVariant::Simple,
             backdrop_copy: None,
             capture: None,
-            ranges: Vec::new(),
+            ranges: self.frame.ranges_pool.pop().unwrap_or_default(),
             seg_start: instance_index(self.frame.instances.len()),
             maybe_coverage: matches!(target, Target::Part(_)),
             has_opaque_interior: false,
@@ -3882,10 +4553,6 @@ impl<'a> Lowering<'a> {
         if inst.meta[1] == PAINT_SOLID && inst.color[3] * inst.params[1] == 1.0 {
             let need_area = (open.vertex_flags & (OPEN_HAS_GPU_PATH | OPEN_HAS_OPAQUE_SPAN)) == 0;
             match kind {
-                KIND_SPAN => {
-                    open.has_opaque_interior = true;
-                    open.vertex_flags |= OPEN_HAS_OPAQUE_SPAN;
-                }
                 KIND_FILL => {
                     open.has_opaque_interior = true;
                     if need_area {
@@ -3897,7 +4564,7 @@ impl<'a> Lowering<'a> {
                         open.opaque_area += bw * bh * det;
                     }
                 }
-                KIND_REGION => {
+                KIND_SPAN | KIND_REGION => {
                     open.has_opaque_interior = true;
                     if need_area {
                         let bw = (inst.bounds[2] - inst.bounds[0]).max(0.0);
@@ -3944,11 +4611,22 @@ impl<'a> Lowering<'a> {
                         open.vertex_flags |= PASS_OPAQUE_POLYGON;
                     }
                 }
-            } else if kind == KIND_FILL
-                && inst.shape.exponent == 2.0
-                && inst.shape.radii == [inst.shape.half[0]; 4]
-            {
-                open.vertex_flags |= PASS_OUTSET_HULL | PASS_OPAQUE_POLYGON;
+            } else if kind == KIND_FILL {
+                if (open.vertex_flags & PASS_GENERAL_SHAPE) == 0
+                    && ((inst.shape.radii[0].to_bits()
+                        | inst.shape.radii[1].to_bits()
+                        | inst.shape.radii[2].to_bits()
+                        | inst.shape.radii[3].to_bits()
+                        | inst.affine[1].to_bits()
+                        | inst.affine[2].to_bits())
+                        & 0x7fff_ffff)
+                        != 0
+                {
+                    open.vertex_flags |= PASS_GENERAL_SHAPE;
+                }
+                if inst.shape.exponent == 2.0 && inst.shape.radii == [inst.shape.half[0]; 4] {
+                    open.vertex_flags |= PASS_OUTSET_HULL | PASS_OPAQUE_POLYGON;
+                }
             }
             Self::accumulate_opaque(open, inst, kind);
         }
@@ -3980,6 +4658,18 @@ impl<'a> Lowering<'a> {
                         open.vertex_flags |= PASS_OPAQUE_POLYGON;
                     }
                 }
+            } else if kind == KIND_FILL
+                && (open.vertex_flags & PASS_GENERAL_SHAPE) == 0
+                && ((inst.shape.radii[0].to_bits()
+                    | inst.shape.radii[1].to_bits()
+                    | inst.shape.radii[2].to_bits()
+                    | inst.shape.radii[3].to_bits()
+                    | inst.affine[1].to_bits()
+                    | inst.affine[2].to_bits())
+                    & 0x7fff_ffff)
+                    != 0
+            {
+                open.vertex_flags |= PASS_GENERAL_SHAPE;
             }
             if open.maybe_coverage {
                 Self::accumulate_opaque(open, inst, kind);
@@ -3996,7 +4686,7 @@ impl<'a> Lowering<'a> {
                 }
             }
         }
-        self.frame.instances.push(*inst);
+        self.frame.instances.push_ref(inst);
         if let Some(pending) = self.mask_pending {
             self.mask_patches
                 .push((instance_index(self.frame.instances.len() - 1), pending));
@@ -6300,6 +6990,7 @@ impl<'a> Lowering<'a> {
             return Ok(());
         }
         let mut jobs = FxHashMap::default();
+        let mut total_complexity = 0_usize;
         for (op, emission) in ops.iter().zip(emissions) {
             if matches!(
                 op,
@@ -6367,12 +7058,14 @@ impl<'a> Lowering<'a> {
                 continue;
             }
             let next_index = jobs.len();
-            jobs.entry(key)
-                .or_insert((next_index, digest, outline, placement, tolerance));
+            jobs.entry(key).or_insert_with(|| {
+                total_complexity += complexity.weight();
+                (next_index, digest, outline, placement, tolerance)
+            });
         }
-        // One path has no independent peer: its existing lazy builder avoids
-        // dispatch and temporary result storage.
-        if jobs.len() < 2 {
+        // Small path batches finish faster inline than waking sleeping rayon
+        // worker threads (especially on idle mobile E-cores).
+        if jobs.len() < 8 && total_complexity < 512 {
             return Ok(());
         }
         let surface = (f64::from(self.width), f64::from(self.height));
@@ -6525,9 +7218,14 @@ impl<'a> Lowering<'a> {
                 continue;
             };
             let base_key = glyph_key(run, 0, (0.0, 0.0), run_transform);
+            let bilinear = use_bilinear_glyph(run.size, run_transform);
             for g in run.glyphs.iter() {
-                let o = run_transform * Point::new(f64::from(g.x), f64::from(g.y));
-                let (_, subpixel) = glyph::quantize_position(o.x, o.y);
+                let subpixel = if bilinear {
+                    (0.0, 0.0)
+                } else {
+                    let o = run_transform * Point::new(f64::from(g.x), f64::from(g.y));
+                    glyph::quantize_position(o.x, o.y).1
+                };
                 let key = base_key.at(g.id, subpixel);
                 if glyphs.atlas.get(&key).is_some()
                     || self.anchor_scratch.pending_glyphs.contains_key(&key)
@@ -6581,6 +7279,7 @@ impl<'a> Lowering<'a> {
         font: &FontData,
         base_key: glyph::GlyphKey,
         start: usize,
+        origin_cull: Option<[f64; 4]>,
         glyphs: &GlyphContext<'_>,
     ) -> Result<(), RenderError> {
         let mut outline_index: FxHashMap<glyph::GlyphOutlineKey, usize> = FxHashMap::default();
@@ -6588,9 +7287,22 @@ impl<'a> Lowering<'a> {
         let mut seen_cells: rustc_hash::FxHashSet<glyph::GlyphKey> =
             rustc_hash::FxHashSet::default();
         let mut cells: Vec<glyph::GlyphCellJob> = Vec::new();
+        let bilinear = use_bilinear_glyph(run.size, self.transform);
         for g in &run.glyphs[start..] {
             let o = self.transform * Point::new(f64::from(g.x), f64::from(g.y));
-            let (_, subpixel) = glyph::quantize_position(o.x, o.y);
+            let ((ix, iy), subpixel) = if bilinear {
+                (
+                    (split_bilinear_origin(o.x).0, split_bilinear_origin(o.y).0),
+                    (0.0, 0.0),
+                )
+            } else {
+                glyph::quantize_position(o.x, o.y)
+            };
+            if let Some([min_x, max_x, min_y, max_y]) = origin_cull
+                && (ix < min_x || ix > max_x || iy < min_y || iy > max_y)
+            {
+                continue;
+            }
             let key = base_key.at(g.id, subpixel);
             if glyphs.atlas.get(&key).is_some()
                 || self.anchor_scratch.pending_glyphs.contains_key(&key)
@@ -6639,6 +7351,14 @@ impl<'a> Lowering<'a> {
     /// call so streaming never allocates a separate batch per glyph run.
     #[cold]
     #[inline(never)]
+    #[expect(
+        clippy::too_many_lines,
+        clippy::suboptimal_flops,
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        clippy::cast_sign_loss,
+        reason = "match glyph_run_inner axis-aligned quantization without libm fma and use L1 strike lookup before HashMap"
+    )]
     fn prepare_stream_glyphs_from(
         &mut self,
         tail: &[cherenkov::Command],
@@ -6646,6 +7366,7 @@ impl<'a> Lowering<'a> {
         transform_stack: &[Affine],
         glyphs: &GlyphContext<'_>,
     ) -> Result<(), RenderError> {
+        const FRAC_BINS: [f32; 4] = [0.0, 0.25, 0.5, 0.75];
         let mut outline_index: FxHashMap<glyph::GlyphOutlineKey, usize> = FxHashMap::default();
         let mut outlines: Vec<glyph::GlyphOutlineJob<'_>> = Vec::new();
         let mut seen_cells: rustc_hash::FxHashSet<glyph::GlyphKey> =
@@ -6655,6 +7376,7 @@ impl<'a> Lowering<'a> {
         let mut depth = transform_stack.len();
         stack[..depth].copy_from_slice(transform_stack);
         let mut cur_transform = self.transform;
+        let visible = self.is_surface_pass().then(|| self.visible_rect());
         for (idx, cmd) in tail.iter().enumerate() {
             match cmd {
                 cherenkov::Command::BeginTransform { transform, .. } => {
@@ -6670,15 +7392,84 @@ impl<'a> Lowering<'a> {
                     let Some(font) = glyphs.fonts.get(&run.font.raw()) else {
                         continue;
                     };
+                    let origin_cull =
+                        match Self::glyph_run_visibility(font, run, cur_transform, visible) {
+                            GlyphVisibility::Culled => continue,
+                            GlyphVisibility::AllVisible => None,
+                            GlyphVisibility::OriginBounds(bounds) => Some(bounds),
+                        };
                     let base_key = glyph_key(run, 0, (0.0, 0.0), cur_transform);
+                    let strike = glyphs.atlas.strike(&base_key);
+                    let bilinear = use_bilinear_glyph(run.size, cur_transform);
+                    let [sx, ky, kx, sy, tx, ty] = cur_transform.as_coeffs();
+                    let axis_aligned = ky == 0.0 && kx == 0.0;
+                    let sx4 = sx * 4.0;
+                    let tx4 = tx * 4.0 + 0.5;
+                    let sy4 = sy * 4.0;
+                    let ty4 = ty * 4.0 + 0.5;
+                    let mut last_gy = f32::NAN;
+                    let mut cached_int_y = 0.0_f64;
+                    let mut cached_fy_bin = 0_u8;
                     let slice = if idx == 0 {
                         &run.glyphs[start_glyph..]
                     } else {
                         &run.glyphs[..]
                     };
                     for g in slice {
-                        let o = cur_transform * Point::new(f64::from(g.x), f64::from(g.y));
-                        let (_, subpixel) = glyph::quantize_position(o.x, o.y);
+                        let ((ix, iy), subpixel, bin) = if axis_aligned && !bilinear {
+                            let qx = (sx4 * f64::from(g.x) + tx4).floor();
+                            let (ix, fx_bin) = if qx.abs() < 4.5e15 {
+                                let qxi = qx as i64;
+                                ((qxi >> 2) as f64, (qxi & 3) as u8)
+                            } else {
+                                let ix = (qx * 0.25).floor();
+                                (ix, ((qx - ix * 4.0) as i64 & 3) as u8)
+                            };
+                            if g.y.to_bits() != last_gy.to_bits() {
+                                let qy = (sy4 * f64::from(g.y) + ty4).floor();
+                                if qy.abs() < 4.5e15 {
+                                    let qyi = qy as i64;
+                                    cached_int_y = (qyi >> 2) as f64;
+                                    cached_fy_bin = (qyi & 3) as u8;
+                                } else {
+                                    cached_int_y = (qy * 0.25).floor();
+                                    cached_fy_bin = ((qy - cached_int_y * 4.0) as i64 & 3) as u8;
+                                }
+                                last_gy = g.y;
+                            }
+                            let bin = (fx_bin << 2) | cached_fy_bin;
+                            (
+                                (ix, cached_int_y),
+                                (
+                                    FRAC_BINS[usize::from(fx_bin)],
+                                    FRAC_BINS[usize::from(cached_fy_bin)],
+                                ),
+                                bin,
+                            )
+                        } else {
+                            let o = cur_transform * Point::new(f64::from(g.x), f64::from(g.y));
+                            if bilinear {
+                                (
+                                    (split_bilinear_origin(o.x).0, split_bilinear_origin(o.y).0),
+                                    (0.0, 0.0),
+                                    0,
+                                )
+                            } else {
+                                let (int_pos, sub) = glyph::quantize_position(o.x, o.y);
+                                let bin = (((sub.0 * 4.0) as u8) << 2) | ((sub.1 * 4.0) as u8);
+                                (int_pos, sub, bin)
+                            }
+                        };
+                        if let Some([min_x, max_x, min_y, max_y]) = origin_cull
+                            && (ix < min_x || ix > max_x || iy < min_y || iy > max_y)
+                        {
+                            continue;
+                        }
+                        if let Some(s) = strike
+                            && s.get(g.id, bin).is_some()
+                        {
+                            continue;
+                        }
                         let key = base_key.at(g.id, subpixel);
                         if glyphs.atlas.get(&key).is_some()
                             || self.anchor_scratch.pending_glyphs.contains_key(&key)
@@ -7094,6 +7885,7 @@ impl<'a> Lowering<'a> {
                         instances_end: self.frame.instances.len(),
                         revision: self.frame.revision,
                         bounds: super::damage::UNSET_BOUNDS,
+                        first_sig: None,
                     });
                     return Ok(false);
                 }
@@ -7126,6 +7918,7 @@ impl<'a> Lowering<'a> {
                         instances_end: self.frame.instances.len(),
                         revision: self.frame.revision,
                         bounds: super::damage::UNSET_BOUNDS,
+                        first_sig: None,
                     });
                     return Ok(false);
                 }
@@ -7161,6 +7954,7 @@ impl<'a> Lowering<'a> {
                         instances_end: self.frame.instances.len(),
                         revision: self.frame.revision,
                         bounds: super::damage::UNSET_BOUNDS,
+                        first_sig: None,
                     });
                     return Ok(false);
                 }
@@ -7186,6 +7980,7 @@ impl<'a> Lowering<'a> {
                         instances_end: self.frame.instances.len(),
                         revision: self.frame.revision,
                         bounds: super::damage::UNSET_BOUNDS,
+                        first_sig: None,
                     });
                     return Ok(false);
                 }
@@ -7225,6 +8020,7 @@ impl<'a> Lowering<'a> {
                         instances_end: self.frame.instances.len(),
                         revision: self.frame.revision,
                         bounds: super::damage::UNSET_BOUNDS,
+                        first_sig: None,
                     });
                     return Ok(false);
                 }
@@ -7245,6 +8041,7 @@ impl<'a> Lowering<'a> {
                     instances_end: self.frame.instances.len(),
                     revision: self.frame.revision,
                     bounds: super::damage::UNSET_BOUNDS,
+                    first_sig: None,
                 });
                 return Ok(false);
             }
@@ -7256,6 +8053,7 @@ impl<'a> Lowering<'a> {
             // anchor instance and its coverage draw record live on the
             // emission; the coverage entry itself survives by placement key.
             self.command_bounds = super::damage::UNSET_BOUNDS;
+            self.frame.instances.arm_command_first();
             if needs_clip {
                 self.realize_clipped_leaf(indexed, cover, cache, storage, glyphs, source)?;
             } else {
@@ -7276,10 +8074,17 @@ impl<'a> Lowering<'a> {
         } else {
             self.command_bounds
         };
+        let first_sig = self
+            .frame
+            .instances
+            .take_captured_first()
+            .filter(|inst| inst.meta[3] & (FLAG_HAS_CLIP << 24) == 0)
+            .map(|inst| super::damage::instance_signature(inst, &self.frame.stops));
         self.frame.commands.push(super::damage::Command {
             instances_end: self.frame.instances.len(),
             revision,
             bounds,
+            first_sig,
         });
         Ok(changed)
     }
@@ -7648,10 +8453,23 @@ impl<'a> Lowering<'a> {
             }));
         } else {
             storage.instances.extend(emitted.iter().map(|inst| {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "instance kinds fit u8 and bilinear subpixel offsets are quantized to k/256 in [0, 255/256]"
+                )]
                 let retained = RetainedInstance {
                     bounds: inst.bounds,
                     uv: [inst.uv[0], inst.uv[1]],
-                    kind: inst.meta[0],
+                    kind_byte: inst.meta[0] as u8,
+                    glyph_sub: if inst.meta[0] == KIND_GLYPH {
+                        [
+                            (inst.shape.half[0] * 256.0) as u8,
+                            (inst.shape.half[1] * 256.0) as u8,
+                        ]
+                    } else {
+                        [0, 0]
+                    },
                     first_stop: if inst.meta[0] == KIND_REGION {
                         inst.meta[2]
                     } else {
@@ -7755,6 +8573,7 @@ impl<'a> Lowering<'a> {
         check_instance_bound(first + full.len());
         let mut has_outset = false;
         let mut has_poly = false;
+        let mut has_general_shape = false;
         self.frame.instances.extend(full.iter().map(|piece| {
             let mut inst = template;
             inst.bounds = piece.bounds;
@@ -7763,6 +8582,13 @@ impl<'a> Lowering<'a> {
             inst.uv[0] = piece.uv[0];
             inst.uv[1] = piece.uv[1];
             inst.meta[2] = piece.first_stop + offset;
+            if inst.meta[0] == KIND_FILL
+                && (inst.shape.radii.iter().any(|&r| r != 0.0)
+                    || inst.affine[1] != 0.0
+                    || inst.affine[2] != 0.0)
+            {
+                has_general_shape = true;
+            }
             if piece.uv[0] > 4.0 {
                 #[expect(
                     clippy::cast_possible_truncation,
@@ -7785,6 +8611,9 @@ impl<'a> Lowering<'a> {
             }
             if has_poly {
                 open.vertex_flags |= PASS_OPAQUE_POLYGON;
+            }
+            if has_general_shape {
+                open.vertex_flags |= PASS_GENERAL_SHAPE;
             }
         }
         if let Some(pending) = self.mask_pending {
@@ -7845,21 +8674,19 @@ impl<'a> Lowering<'a> {
                     .resize(first + retained.len(), template);
                 let mut has_interior = false;
                 for (inst, source) in self.frame.instances[first..].iter_mut().zip(retained) {
+                    let kind = source.kind();
                     inst.bounds = source.bounds;
                     inst.uv[..2].copy_from_slice(&source.uv);
-                    inst.meta[0] = source.kind;
-                    if matches!(source.kind, KIND_SPAN | KIND_REGION) {
+                    inst.meta[0] = kind;
+                    if source.glyph_sub != [0, 0] {
+                        inst.shape.half = source.sub_offset();
+                    }
+                    if matches!(kind, KIND_SPAN | KIND_REGION) {
                         has_interior = true;
                     }
-                    inst.meta[2] = source.first_stop
-                        + if source.kind == KIND_REGION {
-                            0
-                        } else {
-                            offset
-                        };
+                    inst.meta[2] = source.first_stop + if kind == KIND_REGION { 0 } else { offset };
                     debug_assert!(
-                        source.kind == stored_template.kind
-                            || matches!(source.kind, KIND_SPAN | KIND_REGION),
+                        kind == stored_template.kind || matches!(kind, KIND_SPAN | KIND_REGION),
                         "a retained leaf has one boundary geometry and optional interior spans or regions"
                     );
                 }
@@ -8420,6 +9247,10 @@ impl<'a> Lowering<'a> {
             .open
             .as_ref()
             .is_some_and(|o| o.pipeline == PipelineKind::SrcOver);
+        for entry in &mut storage.stream_polylines {
+            entry.used = false;
+        }
+        let mut glyph_cache = StreamGlyphCacheTable::new();
         let mut err = None;
         for (i, cmd) in commands.iter().enumerate() {
             match cmd {
@@ -8428,17 +9259,20 @@ impl<'a> Lowering<'a> {
                     transform_depth += 1;
                     self.transform *= *transform;
                     st = self.stream_transform();
+                    glyph_cache.clear();
                     continue;
                 }
                 cherenkov::Command::End => {
                     transform_depth -= 1;
                     self.transform = transform_stack[transform_depth];
                     st = self.stream_transform();
+                    glyph_cache.clear();
                     continue;
                 }
                 _ => {}
             }
             self.command_bounds = super::damage::UNSET_BOUNDS;
+            self.frame.instances.arm_command_first();
             let res: Result<(), RenderError> = match cmd {
                 cherenkov::Command::Fill {
                     shape,
@@ -8774,7 +9608,12 @@ impl<'a> Lowering<'a> {
                             ShapeData::Path { elements, .. } => {
                                 if is_src_over
                                     && self.try_emit_streaming_opaque_polyline(
-                                        elements, stroke, c, &st, vis,
+                                        elements,
+                                        stroke,
+                                        c,
+                                        &st,
+                                        vis,
+                                        &mut storage.stream_polylines,
                                     )
                                 {
                                     Ok(())
@@ -9035,6 +9874,7 @@ impl<'a> Lowering<'a> {
                             &resolved,
                             glyphs,
                             Some((&commands[i..], &transform_stack[..transform_depth])),
+                            Some(&mut glyph_cache),
                         );
                         if self.frame.instances.len() > before {
                             self.has_volatile_glyphs = true;
@@ -9048,10 +9888,17 @@ impl<'a> Lowering<'a> {
                 err = Some(e);
                 break;
             }
+            let first_sig = self
+                .frame
+                .instances
+                .take_captured_first()
+                .filter(|inst| inst.meta[3] & (FLAG_HAS_CLIP << 24) == 0)
+                .map(|inst| super::damage::instance_signature(inst, &self.frame.stops));
             self.frame.commands.push(super::damage::Command {
                 instances_end: self.frame.instances.len(),
                 revision: self.frame.revision,
                 bounds: self.command_bounds,
+                first_sig,
             });
         }
         if saved_clip.is_some() {
@@ -9063,6 +9910,7 @@ impl<'a> Lowering<'a> {
         if let Some(e) = err {
             return Err(e);
         }
+        storage.stream_polylines.retain(|e| e.used);
         self.frame
             .command_sources
             .push(super::damage::CommandSource {
@@ -9267,6 +10115,11 @@ impl<'a> Lowering<'a> {
     /// Single-pass `f32` streaming decomposition of an open opaque solid
     /// `SrcOver` undashed miter-joined straight polyline (`2..=N` vertices)
     /// directly from `&[PathEl]` into `KIND_CONVEX` instances.
+    ///
+    /// For polylines with at least `STREAM_POLYLINE_CACHE_MIN_ELEMENTS`
+    /// elements under an orientation-preserving similarity transform, caches
+    /// the transform-invariant local decomposition in `cache` and re-projects
+    /// it in `f32` without re-running `sqrt`/join classification per frame.
     #[inline]
     #[expect(
         clippy::float_cmp,
@@ -9274,11 +10127,12 @@ impl<'a> Lowering<'a> {
     )]
     fn try_emit_streaming_opaque_polyline(
         &mut self,
-        elements: &[PathEl],
+        elements: &Arc<[PathEl]>,
         stroke: &kurbo::Stroke,
         color: [f32; 4],
         st: &StreamTransform,
         visible_rect: Option<Rect>,
+        cache: &mut Vec<CachedStreamPolyline>,
     ) -> bool {
         if color[3] != 1.0 {
             return false;
@@ -9290,16 +10144,50 @@ impl<'a> Lowering<'a> {
         work_inst.color = color;
         work_inst.meta[1] = PAINT_SOLID;
         let first_inst = self.frame.instances.len();
-        let Some(bounds) = emit_streaming_opaque_polyline_into(
-            elements,
-            stroke,
-            st.coeffs,
-            st.axis_aligned,
-            scale,
-            visible_rect,
-            &work_inst,
-            &mut self.frame.instances,
-        ) else {
+        let hw = stroke.width * 0.5;
+        #[expect(
+            clippy::suboptimal_flops,
+            reason = "avoid libm fma call on baseline x86-64 in streaming polyline fast path"
+        )]
+        let can_cache = elements.len() >= STREAM_POLYLINE_CACHE_MIN_ELEMENTS
+            && (st.coeffs[0] * st.coeffs[3] - st.coeffs[1] * st.coeffs[2]) > 0.0
+            && (0.01..=100.0).contains(&scale)
+            && hw.is_finite()
+            && hw > 0.0
+            && hw < 16.0
+            && (hw * scale) < 16.0
+            && stroke.dash_pattern.is_empty()
+            && matches!(stroke.join, kurbo::Join::Miter)
+            && stroke.miter_limit.is_finite()
+            && stroke.miter_limit >= 0.0
+            && !matches!(elements.last(), Some(PathEl::ClosePath));
+        let cached = if can_cache {
+            emit_cached_stream_polyline(
+                elements,
+                stroke,
+                st.coeffs,
+                st.axis_aligned,
+                scale,
+                visible_rect,
+                &work_inst,
+                &mut self.frame.instances,
+                cache,
+            )
+        } else {
+            None
+        };
+        let Some(bounds) = cached.or_else(|| {
+            emit_streaming_opaque_polyline_into(
+                elements,
+                stroke,
+                st.coeffs,
+                st.axis_aligned,
+                scale,
+                visible_rect,
+                &work_inst,
+                &mut self.frame.instances,
+            )
+        }) else {
             return false;
         };
         if self.frame.instances.len() > first_inst {
@@ -9602,13 +10490,13 @@ impl<'a> Lowering<'a> {
             use rayon::prelude::*;
             const CHUNK_SEGS: usize = 2048;
             let num_chunks = num_segs.div_ceil(CHUNK_SEGS);
-            let chunks: Vec<(Vec<Instance>, bool)> = pool.install(|| {
+            let chunks: Vec<(InstanceBuf, bool)> = pool.install(|| {
                 (0..num_chunks)
                     .into_par_iter()
                     .map(|ci| {
                         let start = ci * CHUNK_SEGS;
                         let end = (start + CHUNK_SEGS).min(num_segs);
-                        let mut out = Vec::with_capacity((end - start) * 2 + 4);
+                        let mut out = InstanceBuf::with_capacity((end - start) * 2 + 4);
                         let poly = emit_opaque_convex_polyline_slice(
                             segs,
                             start..end,
@@ -9702,7 +10590,7 @@ fn emit_opaque_convex_polyline_slice(
     join: kurbo::Join,
     template: &Instance,
     cull_rect: Option<Rect>,
-    instances: &mut Vec<Instance>,
+    instances: &mut InstanceBuf,
 ) -> bool {
     let num_segs = segs.len();
     let start_round = !closed && matches!(start_cap, kurbo::Cap::Round);
@@ -9720,7 +10608,7 @@ fn emit_opaque_convex_polyline_slice(
     };
 
     let emit_oriented_quad =
-        |instances: &mut Vec<Instance>, inst: &mut Instance, verts: [Point; 4], mask: u8| {
+        |instances: &mut InstanceBuf, inst: &mut Instance, verts: [Point; 4], mask: u8| {
             let edge = verts[1] - verts[0];
             let len = edge.hypot();
             if len <= 1e-6 {
@@ -9756,7 +10644,7 @@ fn emit_opaque_convex_polyline_slice(
         };
 
     let mut has_opaque_polygon = false;
-    let emit_join = |instances: &mut Vec<Instance>,
+    let emit_join = |instances: &mut InstanceBuf,
                      inst: &mut Instance,
                      has_opaque_poly: &mut bool,
                      prev: PolylineSeg,
@@ -11741,11 +12629,19 @@ impl Lowering<'_> {
         font: &FontData,
     ) -> Result<(), RenderError> {
         let base_key = glyph_key(run, 0, (0.0, 0.0), self.transform);
+        let bilinear = use_bilinear_glyph(run.size, self.transform);
         let mut entries = Vec::new();
         let mut bounds = None::<Rect>;
         for (idx, glyph) in run.glyphs.iter().enumerate() {
             let origin = self.transform * Point::new(f64::from(glyph.x), f64::from(glyph.y));
-            let ((x, y), fraction) = glyph::quantize_position(origin.x, origin.y);
+            let ((x, y), fraction, sub) = if bilinear {
+                let (ix, fx) = split_bilinear_origin(origin.x);
+                let (iy, fy) = split_bilinear_origin(origin.y);
+                ((ix, iy), (0.0, 0.0), [fx, fy])
+            } else {
+                let (pos, frac) = glyph::quantize_position(origin.x, origin.y);
+                (pos, frac, [0.0, 0.0])
+            };
             let key = base_key.at(glyph.id, fraction);
             let (entry, pending) = if let Some(entry) = glyphs.atlas.get(&key) {
                 (entry, None)
@@ -11753,7 +12649,7 @@ impl Lowering<'_> {
                 (self.pending_glyph_entry(pending), Some(pending))
             } else {
                 self.run_misses |= 2;
-                self.prepare_run_glyphs(run, font, base_key, idx, glyphs)?;
+                self.prepare_run_glyphs(run, font, base_key, idx, None, glyphs)?;
                 let pending = self.anchor_scratch.pending_glyphs[&key];
                 (self.pending_glyph_entry(pending), Some(pending))
             };
@@ -11762,10 +12658,13 @@ impl Lowering<'_> {
             }
             let rect = Rect::from_origin_size(
                 (x + f64::from(entry.left), y + f64::from(entry.top)),
-                (f64::from(entry.w), f64::from(entry.h)),
+                (
+                    f64::from(entry.w) + f64::from(u8::from(sub[0] > 0.0)),
+                    f64::from(entry.h) + f64::from(u8::from(sub[1] > 0.0)),
+                ),
             );
             bounds = Some(bounds.map_or(rect, |bounds| bounds.union(rect)));
-            entries.push((entry, pending, rect));
+            entries.push((entry, pending, rect, sub));
         }
         let Some(bounds) = bounds else {
             return Ok(());
@@ -11777,13 +12676,14 @@ impl Lowering<'_> {
         )?;
         let mut inst = self.base(KIND_GLYPH, affine(self.transform), self.clip);
         self.apply_paint(&mut inst, &data);
-        for (entry, pending, rect) in entries {
+        for (entry, pending, rect, sub) in entries {
             inst.bounds = [
                 f32_f64(rect.x0),
                 f32_f64(rect.y0),
                 f32_f64(rect.x1),
                 f32_f64(rect.y1),
             ];
+            inst.shape.half = sub;
             inst.uv = [f32::from(entry.x), f32::from(entry.y), 0.0, 0.0];
             self.push_instance(&inst);
             if let Some(pending) = pending {
@@ -11803,7 +12703,160 @@ impl Lowering<'_> {
         paint: &ResolvedPaint,
         glyphs: &GlyphContext<'_>,
     ) -> Result<(), RenderError> {
-        self.glyph_run_inner(run, paint, glyphs, None)
+        self.glyph_run_inner(run, paint, glyphs, None, None)
+    }
+
+    /// Conservative surface-viewport visibility classification for a default-
+    /// variation glyph run using the font's `head` bounding box.
+    #[inline]
+    #[expect(
+        clippy::suboptimal_flops,
+        reason = "avoid libm fma on baseline x86-64 in per-run glyph visibility fast path"
+    )]
+    fn glyph_run_visibility(
+        font: &FontData,
+        run: &GlyphRun,
+        transform: Affine,
+        visible: Option<Rect>,
+    ) -> GlyphVisibility {
+        let Some(visible) = visible else {
+            return GlyphVisibility::AllVisible;
+        };
+        if run.glyphs.is_empty() {
+            return GlyphVisibility::AllVisible;
+        }
+        let [sx, ky, kx, sy, tx, ty] = transform.as_coeffs();
+        if ky == 0.0 && kx == 0.0 {
+            let first = run.glyphs[0];
+            let fx = sx * f64::from(first.x) + tx;
+            let fy = sy * f64::from(first.y) + ty;
+            if fx >= visible.x0 && fx <= visible.x1 && fy >= visible.y0 && fy <= visible.y1 {
+                if run.glyphs.len() < 32 {
+                    return GlyphVisibility::AllVisible;
+                }
+                let last = run.glyphs[run.glyphs.len() - 1];
+                let lx = sx * f64::from(last.x) + tx;
+                let ly = sy * f64::from(last.y) + ty;
+                if lx >= visible.x0 && lx <= visible.x1 && ly >= visible.y0 && ly <= visible.y1 {
+                    return GlyphVisibility::AllVisible;
+                }
+            }
+        }
+        Self::glyph_run_visibility_slow(font, run, transform, visible)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[expect(
+        clippy::suboptimal_flops,
+        reason = "avoid libm fma on baseline x86-64 when transforming axis-aligned glyph run bounds"
+    )]
+    fn glyph_run_visibility_slow(
+        font: &FontData,
+        run: &GlyphRun,
+        transform: Affine,
+        visible: Rect,
+    ) -> GlyphVisibility {
+        // 2.5 px margin covers subpixel quantization rounding (<= 0.5 px),
+        // integer snapping (<= 1.0 px), and the 1 px atlas apron.
+        const PAD: f64 = 2.5;
+        if !run.coords.iter().all(|c| *c == 0)
+            || font.units_per_em == 0
+            || !run.size.is_finite()
+            || run.size <= 0.0
+        {
+            return GlyphVisibility::AllVisible;
+        }
+        let fb = font.default_bounds;
+        if !fb.x0.is_finite()
+            || !fb.y0.is_finite()
+            || !fb.x1.is_finite()
+            || !fb.y1.is_finite()
+            || fb.x1 <= fb.x0
+            || fb.y1 <= fb.y0
+        {
+            return GlyphVisibility::AllVisible;
+        }
+        let first = run.glyphs[0];
+        if !first.x.is_finite() || !first.y.is_finite() {
+            return GlyphVisibility::AllVisible;
+        }
+        let scale = f64::from(run.size) / f64::from(font.units_per_em);
+        let (bx0, bx1, by0, by1) = (fb.x0 * scale, fb.x1 * scale, -fb.y1 * scale, -fb.y0 * scale);
+        let [sx, ky, kx, sy, tx, ty] = transform.as_coeffs();
+        let axis_aligned = ky == 0.0 && kx == 0.0;
+        let rect_dev = |local: Rect| {
+            if axis_aligned {
+                let x0 = sx * local.x0 + tx;
+                let x1 = sx * local.x1 + tx;
+                let y0 = sy * local.y0 + ty;
+                let y1 = sy * local.y1 + ty;
+                Rect::new(
+                    x0.min(x1) - PAD,
+                    y0.min(y1) - PAD,
+                    x0.max(x1) + PAD,
+                    y0.max(y1) + PAD,
+                )
+            } else {
+                Self::device_bbox_fast(transform, local).inflate(PAD, PAD)
+            }
+        };
+        let rect_inside = |r: Rect| {
+            r.x0 >= visible.x0 && r.y0 >= visible.y0 && r.x1 <= visible.x1 && r.y1 <= visible.y1
+        };
+        let (mut ox0, mut oy0, mut ox1, mut oy1) = (first.x, first.y, first.x, first.y);
+        for g in &run.glyphs[1..] {
+            ox0 = ox0.min(g.x);
+            oy0 = oy0.min(g.y);
+            ox1 = ox1.max(g.x);
+            oy1 = oy1.max(g.y);
+        }
+        if !ox0.is_finite() || !oy0.is_finite() || !ox1.is_finite() || !oy1.is_finite() {
+            return GlyphVisibility::AllVisible;
+        }
+        let local = Rect::new(
+            f64::from(ox0) + bx0,
+            f64::from(oy0) + by0,
+            f64::from(ox1) + bx1,
+            f64::from(oy1) + by1,
+        );
+        let dev = rect_dev(local);
+        if dev.intersect(visible).is_zero_area() {
+            return GlyphVisibility::Culled;
+        }
+        if rect_inside(dev) {
+            return GlyphVisibility::AllVisible;
+        }
+        if axis_aligned {
+            let (dx0, dx1) = ((sx * bx0).min(sx * bx1), (sx * bx0).max(sx * bx1));
+            let (dy0, dy1) = ((sy * by0).min(sy * by1), (sy * by0).max(sy * by1));
+            GlyphVisibility::OriginBounds([
+                visible.x0 - dx1 - PAD,
+                visible.x1 - dx0 + PAD,
+                visible.y0 - dy1 - PAD,
+                visible.y1 - dy0 + PAD,
+            ])
+        } else {
+            GlyphVisibility::AllVisible
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn strike_atlas_fallback(
+        atlas: &glyph::Atlas,
+        base_key: &glyph::GlyphKey,
+        glyph_id: u32,
+        bin: u8,
+    ) -> Option<glyph::Entry> {
+        const FRAC_BINS: [f32; 4] = [0.0, 0.25, 0.5, 0.75];
+        atlas.get(&base_key.at(
+            glyph_id,
+            (
+                FRAC_BINS[usize::from(bin >> 2)],
+                FRAC_BINS[usize::from(bin & 3)],
+            ),
+        ))
     }
 
     #[expect(
@@ -11811,23 +12864,59 @@ impl Lowering<'_> {
         clippy::suboptimal_flops,
         reason = "inlined axis-aligned subpixel quantization and strike L1 lookup; avoiding libm fma on baseline x86-64"
     )]
-    fn glyph_run_inner(
+    fn glyph_run_inner<'a>(
         &mut self,
         run: &GlyphRun,
         paint: &ResolvedPaint,
-        glyphs: &GlyphContext<'_>,
+        glyphs: &GlyphContext<'a>,
         stream_tail: Option<(&[cherenkov::Command], &[Affine])>,
+        run_cache: Option<&mut StreamGlyphCacheTable<'a>>,
     ) -> Result<(), RenderError> {
         const FRAC_BINS: [f32; 4] = [0.0, 0.25, 0.5, 0.75];
-        let font = glyphs
-            .fonts
-            .get(&run.font.raw())
-            .ok_or_else(|| RenderError::Font(format!("unregistered font {:?}", run.font)))?;
+        let font_raw = run.font.raw();
+        let size_bits = run.size.to_bits();
+        let cacheable = run.coords.is_empty();
+        let (font, base_key, strike, bilinear) = if let Some(table) = run_cache {
+            if cacheable && let Some(c) = table.get(font_raw, size_bits) {
+                (c.font, c.base_key, c.strike, c.bilinear)
+            } else {
+                let font = glyphs.fonts.get(&font_raw).ok_or_else(|| {
+                    RenderError::Font(format!("unregistered font {:?}", run.font))
+                })?;
+                let base_key = glyph_key(run, 0, (0.0, 0.0), self.transform);
+                let strike = glyphs.atlas.strike(&base_key);
+                let bilinear = use_bilinear_glyph(run.size, self.transform);
+                if cacheable {
+                    table.insert(StreamGlyphCache {
+                        font_raw,
+                        size_bits,
+                        font,
+                        base_key,
+                        strike,
+                        bilinear,
+                    });
+                }
+                (font, base_key, strike, bilinear)
+            }
+        } else {
+            let font = glyphs
+                .fonts
+                .get(&font_raw)
+                .ok_or_else(|| RenderError::Font(format!("unregistered font {:?}", run.font)))?;
+            let base_key = glyph_key(run, 0, (0.0, 0.0), self.transform);
+            let strike = glyphs.atlas.strike(&base_key);
+            let bilinear = use_bilinear_glyph(run.size, self.transform);
+            (font, base_key, strike, bilinear)
+        };
+        let visible = self.is_surface_pass().then(|| self.visible_rect());
+        let origin_cull = match Self::glyph_run_visibility(font, run, self.transform, visible) {
+            GlyphVisibility::Culled => return Ok(()),
+            GlyphVisibility::AllVisible => None,
+            GlyphVisibility::OriginBounds(bounds) => Some(bounds),
+        };
         if let ResolvedPaint::Shader(shader) = paint {
             return self.shader_glyph_run(run, shader, glyphs, font);
         }
-        let base_key = glyph_key(run, 0, (0.0, 0.0), self.transform);
-        let strike = glyphs.atlas.strike(&base_key);
         let glyph_affine = if matches!(paint, ResolvedPaint::Solid(_)) {
             [0.0; 8]
         } else {
@@ -11851,8 +12940,497 @@ impl Lowering<'_> {
         let mut last_gy = f32::NAN;
         let mut cached_int_y = 0.0_f64;
         let mut cached_fy_bin = 0_u8;
-        for (idx, glyph) in run.glyphs.iter().enumerate() {
-            let ((ix, iy), bin) = if axis_aligned {
+        let mut cached_fy_sub = 0.0_f32;
+        let mut start_idx = 0_usize;
+        if axis_aligned
+            && self.clip.is_none()
+            && self.mask_pending.is_none()
+            && let (ResolvedPaint::Solid(color), Some(strike)) = (paint, strike)
+        {
+            self.set_image(None);
+            inst.color = *color;
+            inst.meta[1] = PAINT_SOLID;
+            inst.meta[2] = u32::try_from(self.frame.stops.len()).expect("stop count fits u32");
+            let want_first = self.frame.instances.is_capturing_first();
+            let dst_ptr = self.frame.instances.spare_ptr();
+            let mut out_n = 0_usize;
+            let mut first_written = std::mem::MaybeUninit::<Instance>::uninit();
+            if bilinear {
+                let mut cached_dev_y = 0.0_f64;
+                for (idx, glyph) in run.glyphs.iter().enumerate() {
+                    let ox = sx * f64::from(glyph.x) + tx;
+                    if glyph.y.to_bits() != last_gy.to_bits() {
+                        cached_dev_y = sy * f64::from(glyph.y) + ty;
+                        let (iy, fy) = split_bilinear_origin(cached_dev_y);
+                        cached_int_y = iy;
+                        cached_fy_sub = fy;
+                        last_gy = glyph.y;
+                    }
+                    if let Some([cx0, cx1, cy0, cy1]) = origin_cull
+                        && (ox < cx0 || ox > cx1 || cached_dev_y < cy0 || cached_dev_y > cy1)
+                    {
+                        start_idx = idx + 1;
+                        continue;
+                    }
+                    let (ix, fx) = split_bilinear_origin(ox);
+                    let Some(entry) = strike.get(glyph.id, 0).or_else(|| {
+                        Self::strike_atlas_fallback(glyphs.atlas, &base_key, glyph.id, 0)
+                    }) else {
+                        start_idx = idx;
+                        break;
+                    };
+                    start_idx = idx + 1;
+                    if entry.w == 0 || entry.h == 0 {
+                        continue;
+                    }
+                    let x0 = f32_f64(ix + f64::from(entry.left));
+                    let y0 = f32_f64(cached_int_y + f64::from(entry.top));
+                    let x1 = x0 + f32::from(entry.w) + f32::from(u8::from(fx > 0.0));
+                    let y1 = y0 + f32::from(entry.h) + f32::from(u8::from(cached_fy_sub > 0.0));
+                    min_x = min_x.min(x0);
+                    min_y = min_y.min(y0);
+                    max_x = max_x.max(x1);
+                    max_y = max_y.max(y1);
+                    inst.bounds = [x0, y0, x1, y1];
+                    inst.shape.half = [fx, cached_fy_sub];
+                    inst.uv[0] = f32::from(entry.x);
+                    inst.uv[1] = f32::from(entry.y);
+                    if want_first && out_n == 0 {
+                        first_written.write(inst);
+                    }
+                    // SAFETY: `reserve(run.glyphs.len())` guaranteed `out_n < spare capacity`.
+                    unsafe {
+                        dst_ptr.add(out_n).write(inst);
+                    }
+                    out_n += 1;
+                }
+            } else {
+                inst.shape.half = [0.0, 0.0];
+                #[cfg(target_arch = "aarch64")]
+                let mut cached_iy_i64 = 0_i64;
+                #[cfg(target_arch = "aarch64")]
+                let mut cached_iy_fast = false;
+                let mut cached_qy_raw = 0.0_f64;
+                if let Some([cx0, cx1, cy0, cy1]) = origin_cull.map(|[cx0, cx1, cy0, cy1]| {
+                    [
+                        cx0 * 4.0 + 0.5,
+                        cx1 * 4.0 + 0.5,
+                        cy0 * 4.0 + 0.5,
+                        cy1 * 4.0 + 0.5,
+                    ]
+                }) {
+                    #[cfg(target_arch = "aarch64")]
+                    let tmpl_f32 = std::ptr::from_ref(&inst).cast::<f32>();
+                    #[cfg(target_arch = "aarch64")]
+                    // SAFETY: `aarch64` NEON is always available and `Instance` layout is 11 × 16 bytes.
+                    let (v_zero, v_shp0, v_shp1, v_color, v_params, v_meta) = unsafe {
+                        use std::arch::aarch64::{vdupq_n_f32, vld1q_f32};
+                        const {
+                            assert!(std::mem::size_of::<Instance>() == 176);
+                            assert!(std::mem::offset_of!(Instance, affine) == 0);
+                            assert!(std::mem::offset_of!(Instance, bounds) == 32);
+                            assert!(std::mem::offset_of!(Instance, shape) == 48);
+                            assert!(std::mem::offset_of!(Instance, inner) == 80);
+                            assert!(std::mem::offset_of!(Instance, color) == 112);
+                            assert!(std::mem::offset_of!(Instance, uv) == 128);
+                            assert!(std::mem::offset_of!(Instance, params) == 144);
+                            assert!(std::mem::offset_of!(Instance, meta) == 160);
+                        }
+                        (
+                            vdupq_n_f32(0.0),
+                            vld1q_f32(tmpl_f32.add(12)),
+                            vld1q_f32(tmpl_f32.add(16)),
+                            vld1q_f32(tmpl_f32.add(28)),
+                            vld1q_f32(tmpl_f32.add(36)),
+                            vld1q_f32(tmpl_f32.add(40)),
+                        )
+                    };
+                    for (idx, glyph) in run.glyphs.iter().enumerate() {
+                        let qx_raw = sx4 * f64::from(glyph.x) + tx4;
+                        if glyph.y.to_bits() != last_gy.to_bits() {
+                            cached_qy_raw = sy4 * f64::from(glyph.y) + ty4;
+                            let qy = cached_qy_raw.floor();
+                            #[expect(
+                                clippy::cast_possible_truncation,
+                                clippy::cast_precision_loss,
+                                clippy::cast_sign_loss,
+                                reason = "pixel glyph coordinates fit i64/f64 exact integer range and (& 3) is 0..=3"
+                            )]
+                            if qy.abs() < 4.5e15 {
+                                let qyi = qy as i64;
+                                cached_int_y = (qyi >> 2) as f64;
+                                cached_fy_bin = (qyi & 3) as u8;
+                            } else {
+                                cached_int_y = (qy * 0.25).floor();
+                                cached_fy_bin = ((qy - cached_int_y * 4.0) as i64 & 3) as u8;
+                            }
+                            last_gy = glyph.y;
+                        }
+                        if qx_raw < cx0
+                            || qx_raw > cx1
+                            || cached_qy_raw < cy0
+                            || cached_qy_raw > cy1
+                        {
+                            start_idx = idx + 1;
+                            continue;
+                        }
+                        let qx = qx_raw.floor();
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            clippy::cast_precision_loss,
+                            clippy::cast_sign_loss,
+                            reason = "pixel glyph coordinates fit i64/f64 exact integer range and (& 3) is 0..=3"
+                        )]
+                        let (ix, fx_bin) = if qx.abs() < 4.5e15 {
+                            let qxi = qx as i64;
+                            ((qxi >> 2) as f64, (qxi & 3) as u8)
+                        } else {
+                            let ix = (qx * 0.25).floor();
+                            (ix, ((qx - ix * 4.0) as i64 & 3) as u8)
+                        };
+                        let bin = (fx_bin << 2) | cached_fy_bin;
+                        let Some(entry) = strike.get(glyph.id, bin).or_else(|| {
+                            Self::strike_atlas_fallback(glyphs.atlas, &base_key, glyph.id, bin)
+                        }) else {
+                            start_idx = idx;
+                            break;
+                        };
+                        start_idx = idx + 1;
+                        if entry.w == 0 || entry.h == 0 {
+                            continue;
+                        }
+                        let x0 = f32_f64(ix + f64::from(entry.left));
+                        let y0 = f32_f64(cached_int_y + f64::from(entry.top));
+                        let x1 = x0 + f32::from(entry.w);
+                        let y1 = y0 + f32::from(entry.h);
+                        min_x = min_x.min(x0);
+                        min_y = min_y.min(y0);
+                        max_x = max_x.max(x1);
+                        max_y = max_y.max(y1);
+                        let b = [x0, y0, x1, y1];
+                        let uv_xy = [f32::from(entry.x), f32::from(entry.y), 0.0, 0.0];
+                        if want_first && out_n == 0 {
+                            inst.bounds = b;
+                            inst.uv[0] = uv_xy[0];
+                            inst.uv[1] = uv_xy[1];
+                            first_written.write(inst);
+                        }
+                        #[cfg(target_arch = "aarch64")]
+                        // SAFETY: `out_n < run.glyphs.len() <= spare capacity` and `Instance` layout is 11 × 16 bytes.
+                        unsafe {
+                            use std::arch::aarch64::{vld1q_f32, vst1q_f32};
+                            let dst = dst_ptr.add(out_n).cast::<f32>();
+                            vst1q_f32(dst, v_zero);
+                            vst1q_f32(dst.add(4), v_zero);
+                            vst1q_f32(dst.add(8), vld1q_f32(b.as_ptr()));
+                            vst1q_f32(dst.add(12), v_shp0);
+                            vst1q_f32(dst.add(16), v_shp1);
+                            vst1q_f32(dst.add(20), v_shp0);
+                            vst1q_f32(dst.add(24), v_shp1);
+                            vst1q_f32(dst.add(28), v_color);
+                            vst1q_f32(dst.add(32), vld1q_f32(uv_xy.as_ptr()));
+                            vst1q_f32(dst.add(36), v_params);
+                            vst1q_f32(dst.add(40), v_meta);
+                        }
+                        #[cfg(not(target_arch = "aarch64"))]
+                        {
+                            inst.bounds = b;
+                            inst.uv[0] = uv_xy[0];
+                            inst.uv[1] = uv_xy[1];
+                            // SAFETY: `reserve(run.glyphs.len())` guaranteed `out_n < spare capacity`.
+                            unsafe {
+                                dst_ptr.add(out_n).write(inst);
+                            }
+                        }
+                        out_n += 1;
+                    }
+                } else {
+                    #[cfg(target_arch = "aarch64")]
+                    let mut idx = 0_usize;
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        use std::arch::aarch64::{
+                            vaddq_f64, vcvtq_s64_f64, vdupq_n_f32, vdupq_n_f64, vgetq_lane_f32,
+                            vgetq_lane_f64, vgetq_lane_s64, vld1q_f32, vld1q_f64, vmaxq_f32,
+                            vminq_f32, vmulq_f64, vrndmq_f64, vst1q_f32,
+                        };
+                        if let Some(first_g) = run.glyphs.first() {
+                            let qy = (sy4 * f64::from(first_g.y) + ty4).floor();
+                            #[expect(
+                                clippy::cast_possible_truncation,
+                                clippy::cast_precision_loss,
+                                clippy::cast_sign_loss,
+                                reason = "pixel glyph coordinates fit i64/f64 exact integer range and (& 3) is 0..=3"
+                            )]
+                            if qy.abs() < 4.5e15 {
+                                let qyi = qy as i64;
+                                cached_iy_i64 = qyi >> 2;
+                                cached_int_y = cached_iy_i64 as f64;
+                                cached_fy_bin = (qyi & 3) as u8;
+                                cached_iy_fast = true;
+                            } else {
+                                cached_int_y = (qy * 0.25).floor();
+                                cached_fy_bin = ((qy - cached_int_y * 4.0) as i64 & 3) as u8;
+                                cached_iy_fast = false;
+                            }
+                            last_gy = first_g.y;
+                        }
+                        let last_gy_bits = last_gy.to_bits();
+                        if cached_iy_fast && run.glyphs.len() >= 2 {
+                            const {
+                                assert!(std::mem::size_of::<Instance>() == 176);
+                                assert!(std::mem::offset_of!(Instance, affine) == 0);
+                                assert!(std::mem::offset_of!(Instance, bounds) == 32);
+                                assert!(std::mem::offset_of!(Instance, shape) == 48);
+                                assert!(std::mem::offset_of!(Instance, inner) == 80);
+                                assert!(std::mem::offset_of!(Instance, color) == 112);
+                                assert!(std::mem::offset_of!(Instance, uv) == 128);
+                                assert!(std::mem::offset_of!(Instance, params) == 144);
+                                assert!(std::mem::offset_of!(Instance, meta) == 160);
+                            }
+                            // SAFETY: `aarch64` NEON is always available, `gx` has 2 `f64`s,
+                            // and `Instance` layout is 11 × 16 bytes verified above.
+                            unsafe {
+                                let tmpl_f32 = std::ptr::from_ref(&inst).cast::<f32>();
+                                let v_zero = vdupq_n_f32(0.0);
+                                let v_shp0 = vld1q_f32(tmpl_f32.add(12));
+                                let v_shp1 = vld1q_f32(tmpl_f32.add(16));
+                                let v_color = vld1q_f32(tmpl_f32.add(28));
+                                let v_params = vld1q_f32(tmpl_f32.add(36));
+                                let v_meta = vld1q_f32(tmpl_f32.add(40));
+                                let mut v_min = vdupq_n_f32(f32::INFINITY);
+                                let mut v_max = vdupq_n_f32(f32::NEG_INFINITY);
+                                let sx4_v = vdupq_n_f64(sx4);
+                                let tx4_v = vdupq_n_f64(tx4);
+                                while idx + 1 < run.glyphs.len() {
+                                    let g0 = run.glyphs[idx];
+                                    let g1 = run.glyphs[idx + 1];
+                                    if g0.y.to_bits() != last_gy_bits
+                                        || g1.y.to_bits() != last_gy_bits
+                                    {
+                                        break;
+                                    }
+                                    let gx = [f64::from(g0.x), f64::from(g1.x)];
+                                    let qx_v = vrndmq_f64(vaddq_f64(
+                                        vmulq_f64(sx4_v, vld1q_f64(gx.as_ptr())),
+                                        tx4_v,
+                                    ));
+                                    let qx0 = vgetq_lane_f64::<0>(qx_v);
+                                    let qx1 = vgetq_lane_f64::<1>(qx_v);
+                                    if !(qx0.abs() < 4.5e15 && qx1.abs() < 4.5e15) {
+                                        break;
+                                    }
+                                    let int_v = vcvtq_s64_f64(qx_v);
+                                    let ix_q0 = vgetq_lane_s64::<0>(int_v);
+                                    let ix_q1 = vgetq_lane_s64::<1>(int_v);
+                                    #[expect(clippy::cast_sign_loss, reason = "(& 3) is 0..=3")]
+                                    let bin0 = (((ix_q0 & 3) as u8) << 2) | cached_fy_bin;
+                                    #[expect(clippy::cast_sign_loss, reason = "(& 3) is 0..=3")]
+                                    let bin1 = (((ix_q1 & 3) as u8) << 2) | cached_fy_bin;
+                                    let e0 = strike.get(g0.id, bin0).or_else(|| {
+                                        Self::strike_atlas_fallback(
+                                            glyphs.atlas,
+                                            &base_key,
+                                            g0.id,
+                                            bin0,
+                                        )
+                                    });
+                                    let e1 = strike.get(g1.id, bin1).or_else(|| {
+                                        Self::strike_atlas_fallback(
+                                            glyphs.atlas,
+                                            &base_key,
+                                            g1.id,
+                                            bin1,
+                                        )
+                                    });
+                                    let (Some(e0), Some(e1)) = (e0, e1) else {
+                                        break;
+                                    };
+                                    #[expect(
+                                        clippy::cast_precision_loss,
+                                        reason = "pixel glyph coordinates fit exact f32 integer range"
+                                    )]
+                                    if e0.w != 0 && e0.h != 0 {
+                                        let x0 = ((ix_q0 >> 2) + i64::from(e0.left)) as f32;
+                                        let y0 = (cached_iy_i64 + i64::from(e0.top)) as f32;
+                                        let x1 = x0 + f32::from(e0.w);
+                                        let y1 = y0 + f32::from(e0.h);
+                                        let b = [x0, y0, x1, y1];
+                                        let vb = vld1q_f32(b.as_ptr());
+                                        v_min = vminq_f32(v_min, vb);
+                                        v_max = vmaxq_f32(v_max, vb);
+                                        let uv_xy = [f32::from(e0.x), f32::from(e0.y), 0.0, 0.0];
+                                        if want_first && out_n == 0 {
+                                            inst.bounds = b;
+                                            inst.uv[0] = uv_xy[0];
+                                            inst.uv[1] = uv_xy[1];
+                                            first_written.write(inst);
+                                        }
+                                        let dst = dst_ptr.add(out_n).cast::<f32>();
+                                        vst1q_f32(dst, v_zero);
+                                        vst1q_f32(dst.add(4), v_zero);
+                                        vst1q_f32(dst.add(8), vb);
+                                        vst1q_f32(dst.add(12), v_shp0);
+                                        vst1q_f32(dst.add(16), v_shp1);
+                                        vst1q_f32(dst.add(20), v_shp0);
+                                        vst1q_f32(dst.add(24), v_shp1);
+                                        vst1q_f32(dst.add(28), v_color);
+                                        vst1q_f32(dst.add(32), vld1q_f32(uv_xy.as_ptr()));
+                                        vst1q_f32(dst.add(36), v_params);
+                                        vst1q_f32(dst.add(40), v_meta);
+                                        out_n += 1;
+                                    }
+                                    #[expect(
+                                        clippy::cast_precision_loss,
+                                        reason = "pixel glyph coordinates fit exact f32 integer range"
+                                    )]
+                                    if e1.w != 0 && e1.h != 0 {
+                                        let x0 = ((ix_q1 >> 2) + i64::from(e1.left)) as f32;
+                                        let y0 = (cached_iy_i64 + i64::from(e1.top)) as f32;
+                                        let x1 = x0 + f32::from(e1.w);
+                                        let y1 = y0 + f32::from(e1.h);
+                                        let b = [x0, y0, x1, y1];
+                                        let vb = vld1q_f32(b.as_ptr());
+                                        v_min = vminq_f32(v_min, vb);
+                                        v_max = vmaxq_f32(v_max, vb);
+                                        let uv_xy = [f32::from(e1.x), f32::from(e1.y), 0.0, 0.0];
+                                        if want_first && out_n == 0 {
+                                            inst.bounds = b;
+                                            inst.uv[0] = uv_xy[0];
+                                            inst.uv[1] = uv_xy[1];
+                                            first_written.write(inst);
+                                        }
+                                        let dst = dst_ptr.add(out_n).cast::<f32>();
+                                        vst1q_f32(dst, v_zero);
+                                        vst1q_f32(dst.add(4), v_zero);
+                                        vst1q_f32(dst.add(8), vb);
+                                        vst1q_f32(dst.add(12), v_shp0);
+                                        vst1q_f32(dst.add(16), v_shp1);
+                                        vst1q_f32(dst.add(20), v_shp0);
+                                        vst1q_f32(dst.add(24), v_shp1);
+                                        vst1q_f32(dst.add(28), v_color);
+                                        vst1q_f32(dst.add(32), vld1q_f32(uv_xy.as_ptr()));
+                                        vst1q_f32(dst.add(36), v_params);
+                                        vst1q_f32(dst.add(40), v_meta);
+                                        out_n += 1;
+                                    }
+                                    idx += 2;
+                                    start_idx = idx;
+                                }
+                                min_x = min_x.min(vgetq_lane_f32::<0>(v_min));
+                                min_y = min_y.min(vgetq_lane_f32::<1>(v_min));
+                                max_x = max_x.max(vgetq_lane_f32::<2>(v_max));
+                                max_y = max_y.max(vgetq_lane_f32::<3>(v_max));
+                            }
+                        }
+                    }
+                    #[cfg(not(target_arch = "aarch64"))]
+                    let idx = 0_usize;
+                    for (idx, glyph) in run.glyphs.iter().enumerate().skip(idx) {
+                        let qx = (sx4 * f64::from(glyph.x) + tx4).floor();
+                        if glyph.y.to_bits() != last_gy.to_bits() {
+                            let qy = (sy4 * f64::from(glyph.y) + ty4).floor();
+                            #[expect(
+                                clippy::cast_possible_truncation,
+                                clippy::cast_precision_loss,
+                                clippy::cast_sign_loss,
+                                reason = "pixel glyph coordinates fit i64/f64 exact integer range and (& 3) is 0..=3"
+                            )]
+                            if qy.abs() < 4.5e15 {
+                                let qyi = qy as i64;
+                                cached_int_y = (qyi >> 2) as f64;
+                                cached_fy_bin = (qyi & 3) as u8;
+                            } else {
+                                cached_int_y = (qy * 0.25).floor();
+                                cached_fy_bin = ((qy - cached_int_y * 4.0) as i64 & 3) as u8;
+                            }
+                            last_gy = glyph.y;
+                        }
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            clippy::cast_precision_loss,
+                            clippy::cast_sign_loss,
+                            reason = "pixel glyph coordinates fit i64/f64 exact integer range and (& 3) is 0..=3"
+                        )]
+                        let (ix, fx_bin) = if qx.abs() < 4.5e15 {
+                            let qxi = qx as i64;
+                            ((qxi >> 2) as f64, (qxi & 3) as u8)
+                        } else {
+                            let ix = (qx * 0.25).floor();
+                            (ix, ((qx - ix * 4.0) as i64 & 3) as u8)
+                        };
+                        let bin = (fx_bin << 2) | cached_fy_bin;
+                        let Some(entry) = strike.get(glyph.id, bin).or_else(|| {
+                            Self::strike_atlas_fallback(glyphs.atlas, &base_key, glyph.id, bin)
+                        }) else {
+                            start_idx = idx;
+                            break;
+                        };
+                        start_idx = idx + 1;
+                        if entry.w == 0 || entry.h == 0 {
+                            continue;
+                        }
+                        let x0 = f32_f64(ix + f64::from(entry.left));
+                        let y0 = f32_f64(cached_int_y + f64::from(entry.top));
+                        let x1 = x0 + f32::from(entry.w);
+                        let y1 = y0 + f32::from(entry.h);
+                        min_x = min_x.min(x0);
+                        min_y = min_y.min(y0);
+                        max_x = max_x.max(x1);
+                        max_y = max_y.max(y1);
+                        inst.bounds = [x0, y0, x1, y1];
+                        inst.uv[0] = f32::from(entry.x);
+                        inst.uv[1] = f32::from(entry.y);
+                        if want_first && out_n == 0 {
+                            first_written.write(inst);
+                        }
+                        // SAFETY: `reserve(run.glyphs.len())` guaranteed `out_n < spare capacity`.
+                        unsafe {
+                            dst_ptr.add(out_n).write(inst);
+                        }
+                        out_n += 1;
+                    }
+                }
+            }
+            if out_n > 0 {
+                // SAFETY: `dst_ptr[..out_n]` was initialized in-bounds after `reserve(run.glyphs.len())`.
+                unsafe {
+                    self.frame.instances.set_len(first + out_n);
+                }
+                if want_first {
+                    // SAFETY: `out_n > 0` and `want_first` initialized `first_written` at `out_n == 0`.
+                    let first_inst = unsafe { first_written.assume_init_ref() };
+                    self.frame.instances.record_first_if_armed(first_inst);
+                }
+                self.set_variant(&inst);
+                self.record_instance_kind(&inst);
+                inst_ready = true;
+            }
+            if start_idx == run.glyphs.len() {
+                if inst_ready {
+                    self.command_bounds = [min_x, min_y, max_x, max_y];
+                }
+                return Ok(());
+            }
+        }
+        for (idx, glyph) in run.glyphs.iter().enumerate().skip(start_idx) {
+            let ((ix, iy), bin, sub) = if bilinear {
+                if axis_aligned {
+                    let (ix, fx) = split_bilinear_origin(sx * f64::from(glyph.x) + tx);
+                    if glyph.y.to_bits() != last_gy.to_bits() {
+                        let (iy, fy) = split_bilinear_origin(sy * f64::from(glyph.y) + ty);
+                        cached_int_y = iy;
+                        cached_fy_sub = fy;
+                        last_gy = glyph.y;
+                    }
+                    ((ix, cached_int_y), 0_u8, [fx, cached_fy_sub])
+                } else {
+                    let o = self.transform * Point::new(f64::from(glyph.x), f64::from(glyph.y));
+                    let (ix, fx) = split_bilinear_origin(o.x);
+                    let (iy, fy) = split_bilinear_origin(o.y);
+                    ((ix, iy), 0_u8, [fx, fy])
+                }
+            } else if axis_aligned {
                 let qx = (sx4 * f64::from(glyph.x) + tx4).floor();
                 #[expect(
                     clippy::cast_possible_truncation,
@@ -11886,7 +13464,11 @@ impl Lowering<'_> {
                     }
                     last_gy = glyph.y;
                 }
-                ((ix, cached_int_y), (fx_bin << 2) | cached_fy_bin)
+                (
+                    (ix, cached_int_y),
+                    (fx_bin << 2) | cached_fy_bin,
+                    [0.0, 0.0],
+                )
             } else {
                 let o = self.transform * Point::new(f64::from(glyph.x), f64::from(glyph.y));
                 let (int_pos, (fx, fy)) = glyph::quantize_position(o.x, o.y);
@@ -11896,8 +13478,13 @@ impl Lowering<'_> {
                     reason = "quantized subpixel fractions are in {0.0, 0.25, 0.5, 0.75}"
                 )]
                 let bin = (((fx * 4.0) as u8) << 2) | ((fy * 4.0) as u8);
-                (int_pos, bin)
+                (int_pos, bin, [0.0, 0.0])
             };
+            if let Some([cmin_x, cmax_x, cmin_y, cmax_y]) = origin_cull
+                && (ix < cmin_x || ix > cmax_x || iy < cmin_y || iy > cmax_y)
+            {
+                continue;
+            }
             let (entry, pending) = if let Some(entry) = strike.and_then(|s| s.get(glyph.id, bin)) {
                 (entry, None)
             } else {
@@ -11915,7 +13502,7 @@ impl Lowering<'_> {
                     if let Some((tail, tstack)) = stream_tail {
                         self.prepare_stream_glyphs_from(tail, idx, tstack, glyphs)?;
                     } else {
-                        self.prepare_run_glyphs(run, font, base_key, idx, glyphs)?;
+                        self.prepare_run_glyphs(run, font, base_key, idx, origin_cull, glyphs)?;
                     }
                     let pending = self.anchor_scratch.pending_glyphs[&key];
                     (self.pending_glyph_entry(pending), Some(pending))
@@ -11933,13 +13520,14 @@ impl Lowering<'_> {
             }
             let x0 = f32_f64(ix + f64::from(entry.left));
             let y0 = f32_f64(iy + f64::from(entry.top));
-            let x1 = x0 + f32::from(entry.w);
-            let y1 = y0 + f32::from(entry.h);
+            let x1 = x0 + f32::from(entry.w) + f32::from(u8::from(sub[0] > 0.0));
+            let y1 = y0 + f32::from(entry.h) + f32::from(u8::from(sub[1] > 0.0));
             min_x = min_x.min(x0);
             min_y = min_y.min(y0);
             max_x = max_x.max(x1);
             max_y = max_y.max(y1);
             inst.bounds = [x0, y0, x1, y1];
+            inst.shape.half = sub;
             inst.uv[0] = f32::from(entry.x);
             inst.uv[1] = f32::from(entry.y);
             let inst_idx = instance_index(self.frame.instances.len());
@@ -12865,7 +14453,7 @@ fn seg32_outside(s: Seg32, cull_rect: Option<[f32; 4]>) -> bool {
 #[cold]
 #[inline(never)]
 fn emit_oriented_quad32(
-    instances: &mut Vec<Instance>,
+    instances: &mut InstanceBuf,
     inst: &mut Instance,
     st: StreamStroke32,
     v: [[f32; 2]; 4],
@@ -12937,7 +14525,7 @@ fn emit_oriented_quad32(
     reason = "handles exact Retract and Bisect miter/bevel join geometry in f32"
 )]
 fn emit_stream_join32(
-    instances: &mut Vec<Instance>,
+    instances: &mut InstanceBuf,
     work_inst: &mut Instance,
     st: StreamStroke32,
     prev: Seg32,
@@ -13024,7 +14612,7 @@ fn emit_stream_join32(
                 work_inst.uv[0] = 4.0;
                 work_inst.uv[1] = 18.0;
             }
-            instances.push(*work_inst);
+            instances.push_ref(work_inst);
         }
         StreamJoin32::Bisect {
             left_turn,
@@ -13125,7 +14713,7 @@ fn emit_stream_join32(
                 ];
                 work_inst.uv[0] = 5.0;
                 work_inst.uv[1] = 34.0;
-                instances.push(*work_inst);
+                instances.push_ref(work_inst);
                 work_inst.inner = st.base_inner;
             } else {
                 let inv = hw32 / (1.0 + cos_a);
@@ -13163,7 +14751,7 @@ fn emit_stream_join32(
                 ];
                 work_inst.uv[0] = 4.0;
                 work_inst.uv[1] = 18.0;
-                instances.push(*work_inst);
+                instances.push_ref(work_inst);
             }
         }
         StreamJoin32::Collinear | StreamJoin32::FusedMiter { .. } => {}
@@ -13177,7 +14765,7 @@ fn emit_stream_join32(
     reason = "handles open caps, collinear, retract, and bisect endpoints for one segment in f32"
 )]
 fn emit_stream_general_seg32(
-    instances: &mut Vec<Instance>,
+    instances: &mut InstanceBuf,
     work_inst: &mut Instance,
     st: StreamStroke32,
     ctx: StreamSegCtx32,
@@ -13381,10 +14969,10 @@ fn emit_stream_general_seg32(
                     0.0,
                 ],
             };
-            instances.push(*work_inst);
+            instances.push_ref(work_inst);
             work_inst.inner = st.base_inner;
         } else {
-            instances.push(*work_inst);
+            instances.push_ref(work_inst);
         }
         return (fuse_start, fuse_end);
     }
@@ -13397,7 +14985,7 @@ fn emit_stream_general_seg32(
     reason = "mul_add calls libm fmaf on baseline x86-64 without +fma"
 )]
 fn emit_stream_one_seg32(
-    instances: &mut Vec<Instance>,
+    instances: &mut InstanceBuf,
     work_inst: &mut Instance,
     st: StreamStroke32,
     ctx: StreamSegCtx32,
@@ -13446,7 +15034,7 @@ fn emit_stream_one_seg32(
             work_inst.uv[0] = 4.0;
             work_inst.uv[1] = 532.0;
             pack_quad32(work_inst, [v0, v1, v2, v3]);
-            instances.push(*work_inst);
+            instances.push_ref(work_inst);
         }
         return (false, false);
     }
@@ -13456,7 +15044,7 @@ fn emit_stream_one_seg32(
 #[cold]
 #[inline(never)]
 fn emit_stream_round_cap32(
-    instances: &mut Vec<Instance>,
+    instances: &mut InstanceBuf,
     work_inst: &mut Instance,
     hw32: f32,
     seg: Seg32,
@@ -13486,9 +15074,10 @@ fn emit_stream_round_cap32(
     ];
     work_inst.uv[0] = 1.0;
     work_inst.uv[1] = 0.0;
-    instances.push(*work_inst);
+    instances.push_ref(work_inst);
 }
 
+#[inline]
 #[expect(
     clippy::too_many_lines,
     clippy::too_many_arguments,
@@ -13503,7 +15092,7 @@ fn emit_streaming_opaque_polyline_into(
     scale: f64,
     visible_rect: Option<Rect>,
     template: &Instance,
-    instances: &mut Vec<Instance>,
+    instances: &mut InstanceBuf,
 ) -> Option<[f32; 4]> {
     if !stroke.dash_pattern.is_empty()
         || !matches!(stroke.join, kurbo::Join::Miter)
@@ -13680,6 +15269,1229 @@ fn emit_streaming_opaque_polyline_into(
         (max_x + pad32).ceil(),
         (max_y + pad32).ceil(),
     ])
+}
+
+#[inline]
+const fn stream_cap_tag(cap: kurbo::Cap) -> u8 {
+    match cap {
+        kurbo::Cap::Butt => 0,
+        kurbo::Cap::Round => 1,
+        kurbo::Cap::Square => 2,
+    }
+}
+
+#[inline]
+fn stream_polyline_key(elements: &[PathEl], stroke: &kurbo::Stroke) -> Option<StreamPolylineKey> {
+    let mut h = FxHasher::default();
+    let len = elements.len();
+    for idx in [0, len >> 2, len >> 1, (len * 3) >> 2, len - 1] {
+        let p = match elements[idx] {
+            PathEl::MoveTo(p) if idx == 0 => p,
+            PathEl::LineTo(p) if idx > 0 => p,
+            _ => return None,
+        };
+        p.x.to_bits().hash(&mut h);
+        p.y.to_bits().hash(&mut h);
+    }
+    Some(StreamPolylineKey {
+        len,
+        width_bits: stroke.width.to_bits(),
+        miter_limit_bits: stroke.miter_limit.to_bits(),
+        start_cap: stream_cap_tag(stroke.start_cap),
+        end_cap: stream_cap_tag(stroke.end_cap),
+        quick_hash: h.finish(),
+    })
+}
+
+#[inline]
+fn elements_match_polyline(elements: &[PathEl], points: &[[f64; 2]]) -> bool {
+    if elements.len() != points.len() || elements.is_empty() {
+        return false;
+    }
+    match elements[0] {
+        PathEl::MoveTo(p)
+            if p.x.to_bits() == points[0][0].to_bits()
+                && p.y.to_bits() == points[0][1].to_bits() => {}
+        _ => return false,
+    }
+    for (el, pt) in elements[1..].iter().zip(&points[1..]) {
+        match *el {
+            PathEl::LineTo(p)
+                if p.x.to_bits() == pt[0].to_bits() && p.y.to_bits() == pt[1].to_bits() => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+#[cold]
+#[inline(never)]
+#[expect(
+    clippy::too_many_lines,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::suboptimal_flops,
+    reason = "uv[0] is in {1,3,4,5}, uv[1] holds u16 bit flags, extra index fits u32, and avoid libm fmaf"
+)]
+fn build_cached_stream_polyline(
+    elements: &Arc<[PathEl]>,
+    stroke: &kurbo::Stroke,
+    key: StreamPolylineKey,
+    template: &Instance,
+    built_scale: [f32; 3],
+) -> Option<CachedStreamPolyline> {
+    let [sx, sy, sf] = built_scale;
+    let mut points = Vec::with_capacity(elements.len());
+    let &PathEl::MoveTo(first) = elements.first()? else {
+        return None;
+    };
+    if !first.x.is_finite() || !first.y.is_finite() {
+        return None;
+    }
+    let mut min_x = f32_f64(first.x);
+    let mut min_y = f32_f64(first.y);
+    let mut max_x = min_x;
+    let mut max_y = min_y;
+    points.push([first.x, first.y]);
+    for &el in &elements[1..] {
+        let PathEl::LineTo(p) = el else {
+            return None;
+        };
+        if !p.x.is_finite() || !p.y.is_finite() {
+            return None;
+        }
+        let px = f32_f64(p.x);
+        let py = f32_f64(p.y);
+        min_x = min_x.min(px);
+        min_y = min_y.min(py);
+        max_x = max_x.max(px);
+        max_y = max_y.max(py);
+        points.push([p.x, p.y]);
+    }
+    let mut local_insts = InstanceBuf::with_capacity(elements.len() + (elements.len() >> 2) + 4);
+    emit_streaming_opaque_polyline_into(
+        elements,
+        stroke,
+        [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        true,
+        1.0,
+        None,
+        template,
+        &mut local_insts,
+    )?;
+    let mut pieces = Vec::with_capacity(local_insts.len());
+    let mut extras = Vec::new();
+    for inst in &local_insts {
+        let n = inst.uv[0] as u8;
+        let flags = inst.uv[1] as u16;
+        match n {
+            4 if (flags & 512) != 0 => {
+                let (has_extra, extra) = if (flags & (2048 | 4096)) != 0 {
+                    let idx = u32::try_from(extras.len()).ok()?;
+                    extras.push([
+                        inst.inner.half[0],
+                        inst.inner.half[1],
+                        inst.inner.radii[0],
+                        inst.inner.radii[1],
+                    ]);
+                    (1, idx)
+                } else {
+                    (0, 0)
+                };
+                pieces.push(CachedPolylinePiece {
+                    v: [
+                        inst.shape.half[0] * sx,
+                        inst.shape.half[1] * sy,
+                        inst.shape.aspect * sx,
+                        inst.shape.exponent * sy,
+                        inst.shape.radii[0] * sx,
+                        inst.shape.radii[1] * sy,
+                        inst.shape.radii[2] * sx,
+                        inst.shape.radii[3] * sy,
+                    ],
+                    ob: [
+                        (inst.bounds[0] + 1.5) * sf - 1.5,
+                        (inst.bounds[1] + 1.5) * sf - 1.5,
+                        (inst.bounds[2] - 1.5) * sf + 1.5,
+                        (inst.bounds[3] - 1.5) * sf + 1.5,
+                    ],
+                    flags,
+                    kind: CACHED_ORIENTED_QUAD,
+                    has_extra,
+                    extra,
+                });
+            }
+            4 => {
+                let v = [
+                    inst.shape.half[0] * sx,
+                    inst.shape.half[1] * sy,
+                    inst.shape.aspect * sx,
+                    inst.shape.exponent * sy,
+                    inst.shape.radii[0] * sx,
+                    inst.shape.radii[1] * sy,
+                    inst.shape.radii[2] * sx,
+                    inst.shape.radii[3] * sy,
+                ];
+                let bx0 = v[0].min(v[2]).min(v[4]).min(v[6]);
+                let by0 = v[1].min(v[3]).min(v[5]).min(v[7]);
+                let bx1 = v[0].max(v[2]).max(v[4]).max(v[6]);
+                let by1 = v[1].max(v[3]).max(v[5]).max(v[7]);
+                pieces.push(CachedPolylinePiece {
+                    v,
+                    ob: [bx0 - 1.5, by0 - 1.5, bx1 + 1.5, by1 + 1.5],
+                    flags,
+                    kind: CACHED_BBOX_QUAD,
+                    has_extra: 0,
+                    extra: 0,
+                });
+            }
+            3 => {
+                let v = [
+                    inst.shape.half[0] * sx,
+                    inst.shape.half[1] * sy,
+                    inst.shape.aspect * sx,
+                    inst.shape.exponent * sy,
+                    inst.shape.radii[0] * sx,
+                    inst.shape.radii[1] * sy,
+                    0.0,
+                    0.0,
+                ];
+                let bx0 = v[0].min(v[2]).min(v[4]);
+                let by0 = v[1].min(v[3]).min(v[5]);
+                let bx1 = v[0].max(v[2]).max(v[4]);
+                let by1 = v[1].max(v[3]).max(v[5]);
+                pieces.push(CachedPolylinePiece {
+                    v,
+                    ob: [bx0 - 1.5, by0 - 1.5, bx1 + 1.5, by1 + 1.5],
+                    flags,
+                    kind: CACHED_BBOX_TRI,
+                    has_extra: 0,
+                    extra: 0,
+                });
+            }
+            5 => {
+                let idx = u32::try_from(extras.len()).ok()?;
+                extras.push([inst.inner.half[0], inst.inner.half[1], 0.0, 0.0]);
+                pieces.push(CachedPolylinePiece {
+                    v: [
+                        inst.shape.half[0] * sx,
+                        inst.shape.half[1] * sy,
+                        inst.shape.aspect * sx,
+                        inst.shape.exponent * sy,
+                        inst.shape.radii[0] * sx,
+                        inst.shape.radii[1] * sy,
+                        inst.shape.radii[2] * sx,
+                        inst.shape.radii[3] * sy,
+                    ],
+                    ob: [0.0; 4],
+                    flags,
+                    kind: CACHED_BBOX_PENT,
+                    has_extra: 1,
+                    extra: idx,
+                });
+            }
+            1 => pieces.push(CachedPolylinePiece {
+                v: [
+                    inst.shape.half[0] * sx,
+                    inst.shape.half[1] * sy,
+                    inst.shape.radii[0] * sx,
+                    inst.shape.radii[1] * sy,
+                    inst.shape.radii[2] * sx,
+                    inst.shape.radii[3] * sy,
+                    0.0,
+                    0.0,
+                ],
+                ob: [0.0; 4],
+                flags,
+                kind: CACHED_ROUND_CAP,
+                has_extra: 0,
+                extra: 0,
+            }),
+            _ => return None,
+        }
+    }
+    Some(CachedStreamPolyline {
+        key,
+        source: Arc::downgrade(elements),
+        points,
+        local_bounds: [min_x, min_y, max_x, max_y],
+        hw_local: f32_f64(stroke.width * 0.5),
+        built_sx: sx,
+        built_sy: sy,
+        built_sf: sf,
+        pieces,
+        extras,
+        used: true,
+    })
+}
+
+/// Similarity-invariant cached emission for streaming opaque miter polylines.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::suboptimal_flops,
+    reason = "similarity-transform projection of cached local KIND_CONVEX pieces without libm fmaf"
+)]
+fn emit_cached_stream_polyline(
+    elements: &Arc<[PathEl]>,
+    stroke: &kurbo::Stroke,
+    coeffs: [f64; 6],
+    axis_aligned: bool,
+    scale: f64,
+    visible_rect: Option<Rect>,
+    template: &Instance,
+    instances: &mut InstanceBuf,
+    cache: &mut Vec<CachedStreamPolyline>,
+) -> Option<[f32; 4]> {
+    let key = stream_polyline_key(elements, stroke)?;
+    let [m0, m1, m2, m3, m4, m5] = coeffs;
+    let m0f = f32_f64(m0);
+    let m1f = f32_f64(m1);
+    let m2f = f32_f64(m2);
+    let m3f = f32_f64(m3);
+    let m4f = f32_f64(m4);
+    let m5f = f32_f64(m5);
+    let sf = f32_f64(scale);
+    let src_ptr = Arc::as_ptr(elements);
+    let entry_idx = if let Some(idx) = cache.iter().position(|e| {
+        e.key == key
+            && ((e.source.strong_count() > 0 && std::ptr::eq(e.source.as_ptr(), src_ptr))
+                || elements_match_polyline(elements, &e.points))
+    }) {
+        cache[idx].used = true;
+        idx
+    } else {
+        let init_scale = if axis_aligned && m0f != 0.0 && m3f != 0.0 {
+            [m0f, m3f, sf]
+        } else {
+            [1.0, 1.0, 1.0]
+        };
+        let built = build_cached_stream_polyline(elements, stroke, key, template, init_scale)?;
+        if cache.len() >= MAX_CACHED_STREAM_POLYLINES {
+            if let Some(evict) = cache.iter().position(|e| !e.used) {
+                cache[evict] = built;
+                evict
+            } else {
+                cache.remove(0);
+                cache.push(built);
+                cache.len() - 1
+            }
+        } else {
+            cache.push(built);
+            cache.len() - 1
+        }
+    };
+    let entry = &cache[entry_idx];
+    if instances.len() + entry.pieces.len() > MAX_PASS_INSTANCES {
+        return None;
+    }
+    let hw_dev = entry.hw_local * sf;
+    let pad32 = f32_f64(f64::from(hw_dev) * stroke.miter_limit.max(std::f64::consts::SQRT_2) + 1.5);
+    let [lx0, ly0, lx1, ly1] = entry.local_bounds;
+    let (dx0, dy0, dx1, dy1) = if axis_aligned {
+        let ax0 = lx0 * m0f + m4f;
+        let ax1 = lx1 * m0f + m4f;
+        let ay0 = ly0 * m3f + m5f;
+        let ay1 = ly1 * m3f + m5f;
+        (ax0.min(ax1), ay0.min(ay1), ax0.max(ax1), ay0.max(ay1))
+    } else {
+        let corners = [
+            [lx0 * m0f + ly0 * m2f + m4f, lx0 * m1f + ly0 * m3f + m5f],
+            [lx1 * m0f + ly0 * m2f + m4f, lx1 * m1f + ly0 * m3f + m5f],
+            [lx0 * m0f + ly1 * m2f + m4f, lx0 * m1f + ly1 * m3f + m5f],
+            [lx1 * m0f + ly1 * m2f + m4f, lx1 * m1f + ly1 * m3f + m5f],
+        ];
+        (
+            corners[0][0]
+                .min(corners[1][0])
+                .min(corners[2][0])
+                .min(corners[3][0]),
+            corners[0][1]
+                .min(corners[1][1])
+                .min(corners[2][1])
+                .min(corners[3][1]),
+            corners[0][0]
+                .max(corners[1][0])
+                .max(corners[2][0])
+                .max(corners[3][0]),
+            corners[0][1]
+                .max(corners[1][1])
+                .max(corners[2][1])
+                .max(corners[3][1]),
+        )
+    };
+    let bounds = [
+        (dx0 - pad32).floor(),
+        (dy0 - pad32).floor(),
+        (dx1 + pad32).ceil(),
+        (dy1 + pad32).ceil(),
+    ];
+    let cull_rect = if let Some(vis) = visible_rect {
+        let vx0 = f32_f64(vis.x0);
+        let vy0 = f32_f64(vis.y0);
+        let vx1 = f32_f64(vis.x1);
+        let vy1 = f32_f64(vis.y1);
+        if bounds[2] <= vx0 || bounds[0] >= vx1 || bounds[3] <= vy0 || bounds[1] >= vy1 {
+            return Some(bounds);
+        }
+        if bounds[0] >= vx0 && bounds[1] >= vy0 && bounds[2] <= vx1 && bounds[3] <= vy1 {
+            None
+        } else {
+            Some([vx0 - 2.0, vy0 - 2.0, vx1 + 2.0, vy1 + 2.0])
+        }
+    } else {
+        None
+    };
+
+    let n_pieces = entry.pieces.len();
+    let first = instances.len();
+    let want_first = instances.is_capturing_first();
+    instances.reserve(n_pieces);
+    let spare = &mut instances.spare_capacity_mut()[..n_pieces];
+    let mut work = *template;
+    let base_inner = template.inner;
+    let mut out_n = 0_usize;
+    let mut first_written: Option<Instance> = None;
+
+    let recip_x = 1.0 / entry.built_sx;
+    let recip_y = 1.0 / entry.built_sy;
+    let rsf = sf / entry.built_sf;
+    let map_local = |x: f32, y: f32| -> [f32; 2] {
+        if axis_aligned {
+            [x * m0f + m4f, y * m3f + m5f]
+        } else {
+            [x * m0f + y * m2f + m4f, x * m1f + y * m3f + m5f]
+        }
+    };
+    let map_scaled = |sx: f32, sy: f32| -> [f32; 2] { map_local(sx * recip_x, sy * recip_y) };
+
+    if axis_aligned
+        && m0f.to_bits() == entry.built_sx.to_bits()
+        && m3f.to_bits() == entry.built_sy.to_bits()
+        && sf.to_bits() == entry.built_sf.to_bits()
+    {
+        // Zero-multiply translation fast path: vertices and bounds are already
+        // pre-scaled at `(built_sx, built_sy, built_sf)`.
+        let shifted_cull =
+            cull_rect.map(|[cx0, cy0, cx1, cy1]| [cx0 - m4f, cy0 - m5f, cx1 - m4f, cy1 - m5f]);
+        #[cfg(target_arch = "aarch64")]
+        let simd_done = if shifted_cull.is_none() {
+            use std::arch::aarch64::{
+                float32x4_t, vaddq_f32, vcombine_f32, vdup_n_f32, vget_high_f32, vget_low_f32,
+                vld1q_f32, vrndmq_f32, vrndpq_f32, vsetq_lane_f32, vst1q_f32,
+            };
+            const {
+                assert!(std::mem::size_of::<Instance>() == 176);
+                assert!(std::mem::offset_of!(Instance, affine) == 0);
+                assert!(std::mem::offset_of!(Instance, bounds) == 32);
+                assert!(std::mem::offset_of!(Instance, shape) == 48);
+                assert!(std::mem::offset_of!(Instance, inner) == 80);
+                assert!(std::mem::offset_of!(Instance, color) == 112);
+                assert!(std::mem::offset_of!(Instance, uv) == 128);
+                assert!(std::mem::offset_of!(Instance, params) == 144);
+                assert!(std::mem::offset_of!(Instance, meta) == 160);
+            }
+            let o_xy = [m4f, m5f, m4f, m5f];
+            // SAFETY: `aarch64` NEON is always available, every array has 4 `f32`s,
+            // and `Instance` layout is 11 × 16 bytes verified above.
+            unsafe {
+                let tmpl_f32 = std::ptr::from_ref(&work).cast::<f32>();
+                let v_aff0 = vld1q_f32(tmpl_f32);
+                let v_aff1 = vld1q_f32(tmpl_f32.add(4));
+                let v_inn0 = vld1q_f32(tmpl_f32.add(20));
+                let v_inn1 = vld1q_f32(tmpl_f32.add(24));
+                let v_color = vld1q_f32(tmpl_f32.add(28));
+                let v_uv_base = vld1q_f32(tmpl_f32.add(32));
+                let v_uv3 = vsetq_lane_f32::<0>(3.0, v_uv_base);
+                let v_uv4 = vsetq_lane_f32::<0>(4.0, v_uv_base);
+                let v_params = vld1q_f32(tmpl_f32.add(36));
+                let v_meta = vld1q_f32(tmpl_f32.add(40));
+                let offset_xy = vld1q_f32(o_xy.as_ptr());
+                let zero2 = vdup_n_f32(0.0);
+                let write_inst = |dst: *mut f32,
+                                  vb: float32x4_t,
+                                  vs0: float32x4_t,
+                                  vs1: float32x4_t,
+                                  vuv: float32x4_t| {
+                    vst1q_f32(dst, v_aff0);
+                    vst1q_f32(dst.add(4), v_aff1);
+                    vst1q_f32(dst.add(8), vb);
+                    vst1q_f32(dst.add(12), vs0);
+                    vst1q_f32(dst.add(16), vs1);
+                    vst1q_f32(dst.add(20), v_inn0);
+                    vst1q_f32(dst.add(24), v_inn1);
+                    vst1q_f32(dst.add(28), v_color);
+                    vst1q_f32(dst.add(32), vuv);
+                    vst1q_f32(dst.add(36), v_params);
+                    vst1q_f32(dst.add(40), v_meta);
+                };
+                for p in &entry.pieces {
+                    match p.kind {
+                        CACHED_ORIENTED_QUAD if p.has_extra == 0 => {
+                            let q0 = vaddq_f32(vld1q_f32(p.v.as_ptr()), offset_xy);
+                            let q1 = vaddq_f32(vld1q_f32(p.v.as_ptr().add(4)), offset_xy);
+                            let qb = vld1q_f32(p.ob.as_ptr());
+                            let vuv = vsetq_lane_f32::<1>(f32::from(p.flags), v_uv4);
+                            let dst = spare.as_mut_ptr().add(out_n).cast::<f32>();
+                            write_inst(dst, qb, q0, q1, vuv);
+                            if want_first && out_n == 0 {
+                                let mut first_inst = work;
+                                write_inst(
+                                    std::ptr::from_mut(&mut first_inst).cast::<f32>(),
+                                    qb,
+                                    q0,
+                                    q1,
+                                    vuv,
+                                );
+                                first_written = Some(first_inst);
+                            }
+                            out_n += 1;
+                        }
+                        CACHED_BBOX_TRI => {
+                            let q0 = vaddq_f32(vld1q_f32(p.v.as_ptr()), offset_xy);
+                            let q1 = vcombine_f32(
+                                vget_low_f32(vaddq_f32(vld1q_f32(p.v.as_ptr().add(4)), offset_xy)),
+                                zero2,
+                            );
+                            let b = vaddq_f32(vld1q_f32(p.ob.as_ptr()), offset_xy);
+                            let qb = vcombine_f32(
+                                vget_low_f32(vrndmq_f32(b)),
+                                vget_high_f32(vrndpq_f32(b)),
+                            );
+                            let vuv = vsetq_lane_f32::<1>(f32::from(p.flags), v_uv3);
+                            let dst = spare.as_mut_ptr().add(out_n).cast::<f32>();
+                            write_inst(dst, qb, q0, q1, vuv);
+                            if want_first && out_n == 0 {
+                                let mut first_inst = work;
+                                write_inst(
+                                    std::ptr::from_mut(&mut first_inst).cast::<f32>(),
+                                    qb,
+                                    q0,
+                                    q1,
+                                    vuv,
+                                );
+                                first_written = Some(first_inst);
+                            }
+                            out_n += 1;
+                        }
+                        CACHED_BBOX_QUAD => {
+                            let q0 = vaddq_f32(vld1q_f32(p.v.as_ptr()), offset_xy);
+                            let q1 = vaddq_f32(vld1q_f32(p.v.as_ptr().add(4)), offset_xy);
+                            let b = vaddq_f32(vld1q_f32(p.ob.as_ptr()), offset_xy);
+                            let qb = vcombine_f32(
+                                vget_low_f32(vrndmq_f32(b)),
+                                vget_high_f32(vrndpq_f32(b)),
+                            );
+                            let vuv = vsetq_lane_f32::<1>(f32::from(p.flags), v_uv4);
+                            let dst = spare.as_mut_ptr().add(out_n).cast::<f32>();
+                            write_inst(dst, qb, q0, q1, vuv);
+                            if want_first && out_n == 0 {
+                                let mut first_inst = work;
+                                write_inst(
+                                    std::ptr::from_mut(&mut first_inst).cast::<f32>(),
+                                    qb,
+                                    q0,
+                                    q1,
+                                    vuv,
+                                );
+                                first_written = Some(first_inst);
+                            }
+                            out_n += 1;
+                        }
+                        _ => {
+                            let prev_n = out_n;
+                            emit_cached_piece_general(
+                                p,
+                                &entry.extras,
+                                &mut work,
+                                base_inner,
+                                rsf,
+                                hw_dev,
+                                cull_rect,
+                                map_scaled,
+                                map_local,
+                                spare,
+                                &mut out_n,
+                            );
+                            if want_first && prev_n == 0 && out_n > 0 {
+                                first_written = Some(work);
+                            }
+                        }
+                    }
+                }
+            }
+            true
+        } else {
+            false
+        };
+        #[cfg(not(target_arch = "aarch64"))]
+        let simd_done = false;
+        if !simd_done {
+            for p in &entry.pieces {
+                match p.kind {
+                    CACHED_ORIENTED_QUAD if p.has_extra == 0 => {
+                        if let Some([scx0, scy0, scx1, scy1]) = shifted_cull
+                            && ((p.v[0] < scx0 && p.v[2] < scx0 && p.v[4] < scx0 && p.v[6] < scx0)
+                                || (p.v[0] > scx1
+                                    && p.v[2] > scx1
+                                    && p.v[4] > scx1
+                                    && p.v[6] > scx1)
+                                || (p.v[1] < scy0
+                                    && p.v[3] < scy0
+                                    && p.v[5] < scy0
+                                    && p.v[7] < scy0)
+                                || (p.v[1] > scy1
+                                    && p.v[3] > scy1
+                                    && p.v[5] > scy1
+                                    && p.v[7] > scy1))
+                        {
+                            continue;
+                        }
+                        work.shape = Shape {
+                            half: [p.v[0] + m4f, p.v[1] + m5f],
+                            aspect: p.v[2] + m4f,
+                            exponent: p.v[3] + m5f,
+                            radii: [p.v[4] + m4f, p.v[5] + m5f, p.v[6] + m4f, p.v[7] + m5f],
+                        };
+                        work.bounds = p.ob;
+                        work.uv[0] = 4.0;
+                        work.uv[1] = f32::from(p.flags);
+                        if want_first && out_n == 0 {
+                            first_written = Some(work);
+                        }
+                        spare[out_n].write(work);
+                        out_n += 1;
+                    }
+                    CACHED_BBOX_TRI => {
+                        if let Some([scx0, scy0, scx1, scy1]) = shifted_cull
+                            && (p.ob[2] < scx0
+                                || p.ob[0] > scx1
+                                || p.ob[3] < scy0
+                                || p.ob[1] > scy1)
+                        {
+                            continue;
+                        }
+                        work.shape = Shape {
+                            half: [p.v[0] + m4f, p.v[1] + m5f],
+                            aspect: p.v[2] + m4f,
+                            exponent: p.v[3] + m5f,
+                            radii: [p.v[4] + m4f, p.v[5] + m5f, 0.0, 0.0],
+                        };
+                        work.bounds = [
+                            (p.ob[0] + m4f).floor(),
+                            (p.ob[1] + m5f).floor(),
+                            (p.ob[2] + m4f).ceil(),
+                            (p.ob[3] + m5f).ceil(),
+                        ];
+                        work.uv[0] = 3.0;
+                        work.uv[1] = f32::from(p.flags);
+                        if want_first && out_n == 0 {
+                            first_written = Some(work);
+                        }
+                        spare[out_n].write(work);
+                        out_n += 1;
+                    }
+                    CACHED_BBOX_QUAD => {
+                        if let Some([scx0, scy0, scx1, scy1]) = shifted_cull
+                            && (p.ob[2] < scx0
+                                || p.ob[0] > scx1
+                                || p.ob[3] < scy0
+                                || p.ob[1] > scy1)
+                        {
+                            continue;
+                        }
+                        work.shape = Shape {
+                            half: [p.v[0] + m4f, p.v[1] + m5f],
+                            aspect: p.v[2] + m4f,
+                            exponent: p.v[3] + m5f,
+                            radii: [p.v[4] + m4f, p.v[5] + m5f, p.v[6] + m4f, p.v[7] + m5f],
+                        };
+                        work.bounds = [
+                            (p.ob[0] + m4f).floor(),
+                            (p.ob[1] + m5f).floor(),
+                            (p.ob[2] + m4f).ceil(),
+                            (p.ob[3] + m5f).ceil(),
+                        ];
+                        work.uv[0] = 4.0;
+                        work.uv[1] = f32::from(p.flags);
+                        if want_first && out_n == 0 {
+                            first_written = Some(work);
+                        }
+                        spare[out_n].write(work);
+                        out_n += 1;
+                    }
+                    _ => {
+                        let prev_n = out_n;
+                        emit_cached_piece_general(
+                            p,
+                            &entry.extras,
+                            &mut work,
+                            base_inner,
+                            rsf,
+                            hw_dev,
+                            cull_rect,
+                            map_scaled,
+                            map_local,
+                            spare,
+                            &mut out_n,
+                        );
+                        if want_first && prev_n == 0 && out_n > 0 {
+                            first_written = Some(work);
+                        }
+                    }
+                }
+            }
+        }
+    } else if axis_aligned && (cull_rect.is_none() || (m0f != 0.0 && m3f != 0.0)) {
+        let rx = m0f * recip_x;
+        let ry = m3f * recip_y;
+        let rsf_lo = 1.5 * rsf - 1.5;
+        let rsf_hi = -1.5 * rsf + 1.5;
+        let bias_x_lo = 1.5 * rx - 1.5 + m4f;
+        let bias_x_hi = -1.5 * rx + 1.5 + m4f;
+        let offset_y_lo = 1.5 * ry - 1.5 + m5f;
+        let offset_y_hi = -1.5 * ry + 1.5 + m5f;
+        let positive_scale = rx > 0.0 && ry > 0.0;
+        let scaled_cull = cull_rect.map(|[cx0, cy0, cx1, cy1]| {
+            let irx = 1.0 / rx;
+            let iry = 1.0 / ry;
+            let lx0 = (cx0 - m4f) * irx;
+            let lx1 = (cx1 - m4f) * irx;
+            let ly0 = (cy0 - m5f) * iry;
+            let ly1 = (cy1 - m5f) * iry;
+            [lx0.min(lx1), ly0.min(ly1), lx0.max(lx1), ly0.max(ly1)]
+        });
+        #[cfg(target_arch = "aarch64")]
+        let simd_done = if scaled_cull.is_none() && positive_scale {
+            use std::arch::aarch64::{
+                float32x4_t, vcombine_f32, vdup_n_f32, vdupq_n_f32, vfmaq_f32, vget_high_f32,
+                vget_low_f32, vld1q_f32, vrndmq_f32, vrndpq_f32, vsetq_lane_f32, vst1q_f32,
+            };
+            const {
+                assert!(std::mem::size_of::<Instance>() == 176);
+                assert!(std::mem::offset_of!(Instance, affine) == 0);
+                assert!(std::mem::offset_of!(Instance, bounds) == 32);
+                assert!(std::mem::offset_of!(Instance, shape) == 48);
+                assert!(std::mem::offset_of!(Instance, inner) == 80);
+                assert!(std::mem::offset_of!(Instance, color) == 112);
+                assert!(std::mem::offset_of!(Instance, uv) == 128);
+                assert!(std::mem::offset_of!(Instance, params) == 144);
+                assert!(std::mem::offset_of!(Instance, meta) == 160);
+            }
+            let s_xy = [rx, ry, rx, ry];
+            let o_xy = [m4f, m5f, m4f, m5f];
+            let r_lh = [rsf_lo, rsf_lo, rsf_hi, rsf_hi];
+            let b_lh = [bias_x_lo, offset_y_lo, bias_x_hi, offset_y_hi];
+            // SAFETY: `aarch64` NEON is always available, every array has 4 `f32`s,
+            // and `Instance` layout is verified at compile time above.
+            unsafe {
+                let tmpl_f32 = std::ptr::from_ref(&work).cast::<f32>();
+                let v_aff0 = vld1q_f32(tmpl_f32);
+                let v_aff1 = vld1q_f32(tmpl_f32.add(4));
+                let v_inn0 = vld1q_f32(tmpl_f32.add(20));
+                let v_inn1 = vld1q_f32(tmpl_f32.add(24));
+                let v_col = vld1q_f32(tmpl_f32.add(28));
+                let v_uv_base = vld1q_f32(tmpl_f32.add(32));
+                let v_prm = vld1q_f32(tmpl_f32.add(36));
+                let v_meta = vld1q_f32(tmpl_f32.add(40));
+                let scale_xy = vld1q_f32(s_xy.as_ptr());
+                let offset_xy = vld1q_f32(o_xy.as_ptr());
+                let rsf_v = vdupq_n_f32(rsf);
+                let vec_rsf_bias = vld1q_f32(r_lh.as_ptr());
+                let ob_bias = vld1q_f32(b_lh.as_ptr());
+                let zero2 = vdup_n_f32(0.0);
+                let write_slot = |dst: *mut f32,
+                                  qb: float32x4_t,
+                                  q0: float32x4_t,
+                                  q1: float32x4_t,
+                                  uv0: f32,
+                                  uv1: f32| {
+                    let v_uv = vsetq_lane_f32::<1>(uv1, vsetq_lane_f32::<0>(uv0, v_uv_base));
+                    vst1q_f32(dst, v_aff0);
+                    vst1q_f32(dst.add(4), v_aff1);
+                    vst1q_f32(dst.add(8), qb);
+                    vst1q_f32(dst.add(12), q0);
+                    vst1q_f32(dst.add(16), q1);
+                    vst1q_f32(dst.add(20), v_inn0);
+                    vst1q_f32(dst.add(24), v_inn1);
+                    vst1q_f32(dst.add(28), v_col);
+                    vst1q_f32(dst.add(32), v_uv);
+                    vst1q_f32(dst.add(36), v_prm);
+                    vst1q_f32(dst.add(40), v_meta);
+                };
+                for p in &entry.pieces {
+                    match p.kind {
+                        CACHED_ORIENTED_QUAD if p.has_extra == 0 => {
+                            let q0 = vfmaq_f32(offset_xy, vld1q_f32(p.v.as_ptr()), scale_xy);
+                            let q1 = vfmaq_f32(offset_xy, vld1q_f32(p.v.as_ptr().add(4)), scale_xy);
+                            let qb = vfmaq_f32(vec_rsf_bias, vld1q_f32(p.ob.as_ptr()), rsf_v);
+                            let uv1 = f32::from(p.flags);
+                            if want_first && out_n == 0 {
+                                let mut first_inst = work;
+                                write_slot(
+                                    std::ptr::from_mut(&mut first_inst).cast::<f32>(),
+                                    qb,
+                                    q0,
+                                    q1,
+                                    4.0,
+                                    uv1,
+                                );
+                                first_written = Some(first_inst);
+                            }
+                            write_slot(
+                                spare[out_n].as_mut_ptr().cast::<f32>(),
+                                qb,
+                                q0,
+                                q1,
+                                4.0,
+                                uv1,
+                            );
+                            out_n += 1;
+                        }
+                        CACHED_BBOX_TRI => {
+                            let q0 = vfmaq_f32(offset_xy, vld1q_f32(p.v.as_ptr()), scale_xy);
+                            let q1 = vcombine_f32(
+                                vget_low_f32(vfmaq_f32(
+                                    offset_xy,
+                                    vld1q_f32(p.v.as_ptr().add(4)),
+                                    scale_xy,
+                                )),
+                                zero2,
+                            );
+                            let b = vfmaq_f32(ob_bias, vld1q_f32(p.ob.as_ptr()), scale_xy);
+                            let qb = vcombine_f32(
+                                vget_low_f32(vrndmq_f32(b)),
+                                vget_high_f32(vrndpq_f32(b)),
+                            );
+                            let uv1 = f32::from(p.flags);
+                            if want_first && out_n == 0 {
+                                let mut first_inst = work;
+                                write_slot(
+                                    std::ptr::from_mut(&mut first_inst).cast::<f32>(),
+                                    qb,
+                                    q0,
+                                    q1,
+                                    3.0,
+                                    uv1,
+                                );
+                                first_written = Some(first_inst);
+                            }
+                            write_slot(
+                                spare[out_n].as_mut_ptr().cast::<f32>(),
+                                qb,
+                                q0,
+                                q1,
+                                3.0,
+                                uv1,
+                            );
+                            out_n += 1;
+                        }
+                        CACHED_BBOX_QUAD => {
+                            let q0 = vfmaq_f32(offset_xy, vld1q_f32(p.v.as_ptr()), scale_xy);
+                            let q1 = vfmaq_f32(offset_xy, vld1q_f32(p.v.as_ptr().add(4)), scale_xy);
+                            let b = vfmaq_f32(ob_bias, vld1q_f32(p.ob.as_ptr()), scale_xy);
+                            let qb = vcombine_f32(
+                                vget_low_f32(vrndmq_f32(b)),
+                                vget_high_f32(vrndpq_f32(b)),
+                            );
+                            let uv1 = f32::from(p.flags);
+                            if want_first && out_n == 0 {
+                                let mut first_inst = work;
+                                write_slot(
+                                    std::ptr::from_mut(&mut first_inst).cast::<f32>(),
+                                    qb,
+                                    q0,
+                                    q1,
+                                    4.0,
+                                    uv1,
+                                );
+                                first_written = Some(first_inst);
+                            }
+                            write_slot(
+                                spare[out_n].as_mut_ptr().cast::<f32>(),
+                                qb,
+                                q0,
+                                q1,
+                                4.0,
+                                uv1,
+                            );
+                            out_n += 1;
+                        }
+                        _ => {
+                            let prev_n = out_n;
+                            emit_cached_piece_general(
+                                p,
+                                &entry.extras,
+                                &mut work,
+                                base_inner,
+                                rsf,
+                                hw_dev,
+                                cull_rect,
+                                map_scaled,
+                                map_local,
+                                spare,
+                                &mut out_n,
+                            );
+                            if want_first && prev_n == 0 && out_n > 0 {
+                                first_written = Some(work);
+                            }
+                        }
+                    }
+                }
+            }
+            true
+        } else {
+            false
+        };
+        #[cfg(not(target_arch = "aarch64"))]
+        let simd_done = false;
+        if !simd_done {
+            for p in &entry.pieces {
+                match p.kind {
+                    CACHED_ORIENTED_QUAD if p.has_extra == 0 => {
+                        if let Some([lcx0, lcy0, lcx1, lcy1]) = scaled_cull
+                            && ((p.v[0] < lcx0 && p.v[2] < lcx0 && p.v[4] < lcx0 && p.v[6] < lcx0)
+                                || (p.v[0] > lcx1
+                                    && p.v[2] > lcx1
+                                    && p.v[4] > lcx1
+                                    && p.v[6] > lcx1)
+                                || (p.v[1] < lcy0
+                                    && p.v[3] < lcy0
+                                    && p.v[5] < lcy0
+                                    && p.v[7] < lcy0)
+                                || (p.v[1] > lcy1
+                                    && p.v[3] > lcy1
+                                    && p.v[5] > lcy1
+                                    && p.v[7] > lcy1))
+                        {
+                            continue;
+                        }
+                        work.shape = Shape {
+                            half: [p.v[0] * rx + m4f, p.v[1] * ry + m5f],
+                            aspect: p.v[2] * rx + m4f,
+                            exponent: p.v[3] * ry + m5f,
+                            radii: [
+                                p.v[4] * rx + m4f,
+                                p.v[5] * ry + m5f,
+                                p.v[6] * rx + m4f,
+                                p.v[7] * ry + m5f,
+                            ],
+                        };
+                        work.bounds = [
+                            p.ob[0] * rsf + rsf_lo,
+                            p.ob[1] * rsf + rsf_lo,
+                            p.ob[2] * rsf + rsf_hi,
+                            p.ob[3] * rsf + rsf_hi,
+                        ];
+                        work.uv[0] = 4.0;
+                        work.uv[1] = f32::from(p.flags);
+                        if want_first && out_n == 0 {
+                            first_written = Some(work);
+                        }
+                        spare[out_n].write(work);
+                        out_n += 1;
+                    }
+                    CACHED_BBOX_TRI if positive_scale => {
+                        if let Some([lcx0, lcy0, lcx1, lcy1]) = scaled_cull
+                            && (p.ob[2] < lcx0
+                                || p.ob[0] > lcx1
+                                || p.ob[3] < lcy0
+                                || p.ob[1] > lcy1)
+                        {
+                            continue;
+                        }
+                        work.shape = Shape {
+                            half: [p.v[0] * rx + m4f, p.v[1] * ry + m5f],
+                            aspect: p.v[2] * rx + m4f,
+                            exponent: p.v[3] * ry + m5f,
+                            radii: [p.v[4] * rx + m4f, p.v[5] * ry + m5f, 0.0, 0.0],
+                        };
+                        work.bounds = [
+                            (p.ob[0] * rx + bias_x_lo).floor(),
+                            (p.ob[1] * ry + offset_y_lo).floor(),
+                            (p.ob[2] * rx + bias_x_hi).ceil(),
+                            (p.ob[3] * ry + offset_y_hi).ceil(),
+                        ];
+                        work.uv[0] = 3.0;
+                        work.uv[1] = f32::from(p.flags);
+                        if want_first && out_n == 0 {
+                            first_written = Some(work);
+                        }
+                        spare[out_n].write(work);
+                        out_n += 1;
+                    }
+                    CACHED_BBOX_QUAD if positive_scale => {
+                        if let Some([lcx0, lcy0, lcx1, lcy1]) = scaled_cull
+                            && (p.ob[2] < lcx0
+                                || p.ob[0] > lcx1
+                                || p.ob[3] < lcy0
+                                || p.ob[1] > lcy1)
+                        {
+                            continue;
+                        }
+                        work.shape = Shape {
+                            half: [p.v[0] * rx + m4f, p.v[1] * ry + m5f],
+                            aspect: p.v[2] * rx + m4f,
+                            exponent: p.v[3] * ry + m5f,
+                            radii: [
+                                p.v[4] * rx + m4f,
+                                p.v[5] * ry + m5f,
+                                p.v[6] * rx + m4f,
+                                p.v[7] * ry + m5f,
+                            ],
+                        };
+                        work.bounds = [
+                            (p.ob[0] * rx + bias_x_lo).floor(),
+                            (p.ob[1] * ry + offset_y_lo).floor(),
+                            (p.ob[2] * rx + bias_x_hi).ceil(),
+                            (p.ob[3] * ry + offset_y_hi).ceil(),
+                        ];
+                        work.uv[0] = 4.0;
+                        work.uv[1] = f32::from(p.flags);
+                        if want_first && out_n == 0 {
+                            first_written = Some(work);
+                        }
+                        spare[out_n].write(work);
+                        out_n += 1;
+                    }
+                    _ => {
+                        let prev_n = out_n;
+                        emit_cached_piece_general(
+                            p,
+                            &entry.extras,
+                            &mut work,
+                            base_inner,
+                            rsf,
+                            hw_dev,
+                            cull_rect,
+                            map_scaled,
+                            map_local,
+                            spare,
+                            &mut out_n,
+                        );
+                        if want_first && prev_n == 0 && out_n > 0 {
+                            first_written = Some(work);
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        for p in &entry.pieces {
+            let prev_n = out_n;
+            emit_cached_piece_general(
+                p,
+                &entry.extras,
+                &mut work,
+                base_inner,
+                rsf,
+                hw_dev,
+                cull_rect,
+                map_scaled,
+                map_local,
+                spare,
+                &mut out_n,
+            );
+            if want_first && prev_n == 0 && out_n > 0 {
+                first_written = Some(work);
+            }
+        }
+    }
+    // SAFETY: `spare[..out_n]` was initialized in-bounds after `reserve(n_pieces)`.
+    unsafe {
+        instances.set_len(first + out_n);
+    }
+    if want_first && let Some(ref first_inst) = first_written {
+        instances.record_first_if_armed(first_inst);
+    }
+    Some(bounds)
+}
+
+#[inline]
+#[expect(
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    clippy::suboptimal_flops,
+    reason = "general cached piece projection covering joins, caps, and viewport culling"
+)]
+fn emit_cached_piece_general(
+    p: &CachedPolylinePiece,
+    extras: &[[f32; 4]],
+    work: &mut Instance,
+    base_inner: Shape,
+    rsf: f32,
+    hw_dev: f32,
+    cull_rect: Option<[f32; 4]>,
+    map_pt: impl Fn(f32, f32) -> [f32; 2],
+    map_local: impl Fn(f32, f32) -> [f32; 2],
+    spare: &mut [std::mem::MaybeUninit<Instance>],
+    out_n: &mut usize,
+) {
+    match p.kind {
+        CACHED_ORIENTED_QUAD => {
+            let v0 = map_pt(p.v[0], p.v[1]);
+            let v1 = map_pt(p.v[2], p.v[3]);
+            let v2 = map_pt(p.v[4], p.v[5]);
+            let v3 = map_pt(p.v[6], p.v[7]);
+            if let Some([cx0, cy0, cx1, cy1]) = cull_rect {
+                let x0 = v0[0].min(v1[0]).min(v2[0]).min(v3[0]);
+                let y0 = v0[1].min(v1[1]).min(v2[1]).min(v3[1]);
+                let x1 = v0[0].max(v1[0]).max(v2[0]).max(v3[0]);
+                let y1 = v0[1].max(v1[1]).max(v2[1]).max(v3[1]);
+                if x1 < cx0 || x0 > cx1 || y1 < cy0 || y0 > cy1 {
+                    return;
+                }
+            }
+            pack_quad32(work, [v0, v1, v2, v3]);
+            work.bounds = [
+                (p.ob[0] + 1.5) * rsf - 1.5,
+                (p.ob[1] + 1.5) * rsf - 1.5,
+                (p.ob[2] - 1.5) * rsf + 1.5,
+                (p.ob[3] - 1.5) * rsf + 1.5,
+            ];
+            work.uv[0] = 4.0;
+            work.uv[1] = f32::from(p.flags);
+            if p.has_extra != 0 {
+                let ex = extras[p.extra as usize];
+                let cs = if (p.flags & 2048) != 0 {
+                    map_local(ex[0], ex[1])
+                } else {
+                    [0.0, 0.0]
+                };
+                let ce = if (p.flags & 4096) != 0 {
+                    map_local(ex[2], ex[3])
+                } else {
+                    [0.0, 0.0]
+                };
+                work.inner = Shape {
+                    half: cs,
+                    aspect: hw_dev,
+                    exponent: 0.0,
+                    radii: [ce[0], ce[1], 0.0, 0.0],
+                };
+                spare[*out_n].write(*work);
+                *out_n += 1;
+                work.inner = base_inner;
+            } else {
+                spare[*out_n].write(*work);
+                *out_n += 1;
+            }
+        }
+        CACHED_BBOX_QUAD => {
+            let v0 = map_pt(p.v[0], p.v[1]);
+            let v1 = map_pt(p.v[2], p.v[3]);
+            let v2 = map_pt(p.v[4], p.v[5]);
+            let v3 = map_pt(p.v[6], p.v[7]);
+            let x0 = v0[0].min(v1[0]).min(v2[0]).min(v3[0]);
+            let y0 = v0[1].min(v1[1]).min(v2[1]).min(v3[1]);
+            let x1 = v0[0].max(v1[0]).max(v2[0]).max(v3[0]);
+            let y1 = v0[1].max(v1[1]).max(v2[1]).max(v3[1]);
+            if let Some([cx0, cy0, cx1, cy1]) = cull_rect
+                && (x1 < cx0 || x0 > cx1 || y1 < cy0 || y0 > cy1)
+            {
+                return;
+            }
+            pack_quad32(work, [v0, v1, v2, v3]);
+            work.bounds = [
+                (x0 - 1.5).floor(),
+                (y0 - 1.5).floor(),
+                (x1 + 1.5).ceil(),
+                (y1 + 1.5).ceil(),
+            ];
+            work.uv[0] = 4.0;
+            work.uv[1] = f32::from(p.flags);
+            spare[*out_n].write(*work);
+            *out_n += 1;
+        }
+        CACHED_BBOX_TRI => {
+            let v0 = map_pt(p.v[0], p.v[1]);
+            let v1 = map_pt(p.v[2], p.v[3]);
+            let v2 = map_pt(p.v[4], p.v[5]);
+            let x0 = v0[0].min(v1[0]).min(v2[0]);
+            let y0 = v0[1].min(v1[1]).min(v2[1]);
+            let x1 = v0[0].max(v1[0]).max(v2[0]);
+            let y1 = v0[1].max(v1[1]).max(v2[1]);
+            if let Some([cx0, cy0, cx1, cy1]) = cull_rect
+                && (x1 < cx0 || x0 > cx1 || y1 < cy0 || y0 > cy1)
+            {
+                return;
+            }
+            work.shape = Shape {
+                half: v0,
+                aspect: v1[0],
+                exponent: v1[1],
+                radii: [v2[0], v2[1], 0.0, 0.0],
+            };
+            work.bounds = [
+                (x0 - 1.5).floor(),
+                (y0 - 1.5).floor(),
+                (x1 + 1.5).ceil(),
+                (y1 + 1.5).ceil(),
+            ];
+            work.uv[0] = 3.0;
+            work.uv[1] = f32::from(p.flags);
+            spare[*out_n].write(*work);
+            *out_n += 1;
+        }
+        CACHED_BBOX_PENT => {
+            let v0 = map_pt(p.v[0], p.v[1]);
+            let v1 = map_pt(p.v[2], p.v[3]);
+            let v2 = map_pt(p.v[4], p.v[5]);
+            let v3 = map_pt(p.v[6], p.v[7]);
+            let ex = extras[p.extra as usize];
+            let v4 = map_local(ex[0], ex[1]);
+            let x0 = v0[0].min(v1[0]).min(v2[0]).min(v3[0]).min(v4[0]);
+            let y0 = v0[1].min(v1[1]).min(v2[1]).min(v3[1]).min(v4[1]);
+            let x1 = v0[0].max(v1[0]).max(v2[0]).max(v3[0]).max(v4[0]);
+            let y1 = v0[1].max(v1[1]).max(v2[1]).max(v3[1]).max(v4[1]);
+            if let Some([cx0, cy0, cx1, cy1]) = cull_rect
+                && (x1 < cx0 || x0 > cx1 || y1 < cy0 || y0 > cy1)
+            {
+                return;
+            }
+            pack_quad32(work, [v0, v1, v2, v3]);
+            work.inner.half = v4;
+            work.bounds = [
+                (x0 - 1.5).floor(),
+                (y0 - 1.5).floor(),
+                (x1 + 1.5).ceil(),
+                (y1 + 1.5).ceil(),
+            ];
+            work.uv[0] = 5.0;
+            work.uv[1] = f32::from(p.flags);
+            spare[*out_n].write(*work);
+            *out_n += 1;
+            work.inner = base_inner;
+        }
+        CACHED_ROUND_CAP => {
+            let c = map_pt(p.v[0], p.v[1]);
+            let pad = hw_dev + 1.5;
+            if let Some([cx0, cy0, cx1, cy1]) = cull_rect
+                && (c[0] + pad < cx0 || c[0] - pad > cx1 || c[1] + pad < cy0 || c[1] - pad > cy1)
+            {
+                return;
+            }
+            let p0 = map_pt(p.v[2], p.v[3]);
+            let p1 = map_pt(p.v[4], p.v[5]);
+            work.shape = Shape {
+                half: c,
+                aspect: hw_dev,
+                exponent: 0.0,
+                radii: [p0[0], p0[1], p1[0], p1[1]],
+            };
+            work.bounds = [
+                (c[0] - pad).floor(),
+                (c[1] - pad).floor(),
+                (c[0] + pad).ceil(),
+                (c[1] + pad).ceil(),
+            ];
+            work.uv[0] = 1.0;
+            work.uv[1] = 0.0;
+            spare[*out_n].write(*work);
+            *out_n += 1;
+        }
+        _ => {}
+    }
 }
 
 /// Conservative upper bound on the number of standard deviations needed for a
@@ -14401,7 +17213,7 @@ mod tests {
                 Some(test_limit()),
             );
             lowering
-                .prepare(caches, &glyphs, &cherenkov::TextLayouts::default())
+                .prepare(caches, &glyphs, &cherenkov::TextLayouts::default(), 0)
                 .expect("prepare content");
             lowering
                 .run(
@@ -15694,7 +18506,7 @@ mod tests {
                 Some(test_limit()),
             );
             lowering
-                .prepare(&mut caches, &glyphs, &cherenkov::TextLayouts::default())
+                .prepare(&mut caches, &glyphs, &cherenkov::TextLayouts::default(), 0)
                 .expect("prepared");
             lowering
                 .run(
@@ -15831,7 +18643,7 @@ mod tests {
                 Some(test_limit()),
             );
             lowering
-                .prepare(&mut caches, &glyphs, &cherenkov::TextLayouts::default())
+                .prepare(&mut caches, &glyphs, &cherenkov::TextLayouts::default(), 0)
                 .expect("prepared");
             lowering
                 .run(
@@ -15893,7 +18705,7 @@ mod tests {
             Some(test_limit()),
         );
         lowering
-            .prepare(&mut caches, &glyphs, &cherenkov::TextLayouts::default())
+            .prepare(&mut caches, &glyphs, &cherenkov::TextLayouts::default(), 0)
             .expect("prepared");
         lowering
             .run(
@@ -16162,7 +18974,7 @@ mod tests {
             Some(test_limit()),
         );
         lowering
-            .prepare(&mut caches, &glyphs, &cherenkov::TextLayouts::default())
+            .prepare(&mut caches, &glyphs, &cherenkov::TextLayouts::default(), 0)
             .expect("prepared");
         lowering
             .run(
@@ -16426,7 +19238,8 @@ mod tests {
                 span(20.0, 10.0, 24.0, 18.0),
                 span(2.0, 30.0, 6.0, 34.0),
                 span(50.0, 50.0, 54.0, 54.0),
-            ],
+            ]
+            .into(),
             passes: vec![
                 // A sibling scope's stale capture at the same depth; the
                 // shadow's own open clears it away below.
@@ -16518,7 +19331,7 @@ mod tests {
         let grad_stop = push_grad_stop(&mut stops, [0.0; 4], [0.0; 4]);
         composite_inst.set_grad_stop(grad_stop);
         let mut frame = Frame {
-            instances: vec![draw_inst, composite_inst],
+            instances: vec![draw_inst, composite_inst].into(),
             stops,
             passes: vec![
                 Pass {
@@ -16626,7 +19439,7 @@ mod tests {
             Some(test_limit()),
         );
         lowering
-            .prepare(&mut caches, &glyphs, &cherenkov::TextLayouts::default())
+            .prepare(&mut caches, &glyphs, &cherenkov::TextLayouts::default(), 0)
             .expect("prepared");
         lowering
             .run(
@@ -16854,7 +19667,9 @@ mod tests {
                 &mut raster_scratch,
                 Some(test_limit()),
             );
-            lowering.prepare(caches, &glyphs, &text).expect("prepared");
+            lowering
+                .prepare(caches, &glyphs, &text, 0)
+                .expect("prepared");
             lowering
                 .run(
                     &tree,

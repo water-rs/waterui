@@ -89,6 +89,14 @@ impl Run {
         self.len == 0
     }
 
+    pub(super) const fn first(&self) -> usize {
+        self.first
+    }
+
+    pub(super) const fn len(&self) -> usize {
+        self.len
+    }
+
     /// Whether band row `y` with `samples` continues this run: it is the
     /// next row and has exactly the run's intervals, bit for bit.
     pub(super) fn continues(&self, y: usize, samples: &[Sample]) -> bool {

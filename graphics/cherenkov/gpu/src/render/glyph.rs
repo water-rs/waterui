@@ -231,6 +231,7 @@ pub struct StrikeKey {
 
 const STRIKE_L1_LEN: usize = 512;
 const STRIKE_L1_MASK: usize = STRIKE_L1_LEN - 1;
+const STRIKE_L1_BYTES: u64 = (STRIKE_L1_LEN * size_of::<(u64, Entry)>()) as u64;
 const MAX_STRIKE_CACHES: usize = 64;
 const STRIKE_PROMOTE_THRESHOLD: u8 = 8;
 
@@ -979,10 +980,10 @@ pub struct Atlas {
     /// Retained so a native executor can transition the resource its
     /// descriptor names, whether or not storage exists.
     #[cfg_attr(
-        not(all(unix, not(target_vendor = "apple"))),
+        not(unix),
         expect(
             dead_code,
-            reason = "only the native Vulkan executor transitions these resources; Metal binds the views"
+            reason = "native Metal and Vulkan executors read the atlas texture directly"
         )
     )]
     placeholder: wgpu::Texture,
@@ -1225,7 +1226,7 @@ impl Atlas {
 
     /// The texture `view` names: the atlas storage once a cell has
     /// committed, the placeholder before that.
-    #[cfg(all(unix, not(target_vendor = "apple")))]
+    #[cfg(unix)]
     pub fn texture(&self) -> &wgpu::Texture {
         self.texture.as_ref().unwrap_or(&self.placeholder)
     }
@@ -1307,7 +1308,7 @@ impl Atlas {
             }
             cache.insert(key.glyph, bin, entry);
             self.strikes.insert(sk, StrikeSlot::Cached(cache));
-            self.strike_bytes += (STRIKE_L1_LEN * size_of::<(u64, Entry)>()) as u64;
+            self.strike_bytes += STRIKE_L1_BYTES;
         }
     }
 
@@ -1400,9 +1401,7 @@ impl Atlas {
         self.strikes.retain(|key, slot| {
             if key.font == font {
                 if matches!(slot, StrikeSlot::Cached(_)) {
-                    self.strike_bytes = self
-                        .strike_bytes
-                        .saturating_sub((STRIKE_L1_LEN * size_of::<(u64, Entry)>()) as u64);
+                    self.strike_bytes = self.strike_bytes.saturating_sub(STRIKE_L1_BYTES);
                 }
                 false
             } else {
@@ -5243,7 +5242,7 @@ mod tests {
             Some(crate::render::gpu_cov::CoverageLimit::new(&device.limits())),
         );
         lowering
-            .prepare(&mut caches, &glyphs, &cherenkov::TextLayouts::default())
+            .prepare(&mut caches, &glyphs, &cherenkov::TextLayouts::default(), 0)
             .expect("prepared");
         let plan = crate::render::planes::Plan {
             planes: Vec::new(),
@@ -5273,7 +5272,7 @@ mod tests {
                 .find_map(|entry| entry.data.as_mut())
                 .expect("the fill realized an emission");
             let inst = &mut content.storage.instances[emission.instances.start];
-            inst.kind = crate::render::instance::KIND_REGION;
+            inst.set_kind(crate::render::instance::KIND_REGION);
             inst.uv = [origin_a.0 as f32 + 0.5, origin_a.1 as f32 + 0.5];
             let first = content.storage.refs.len();
             content
@@ -5301,7 +5300,7 @@ mod tests {
             false,
         );
         surf.layers = caches;
-        let mut pending = vec![surf];
+        let mut pending = vec![Box::new(surf)];
         let results = vec![Ok(crate::render::lower::Lowered::default())];
         let mut touches = Vec::new();
         renderer.replay_pins(&mut pending, &results, &mut touches);

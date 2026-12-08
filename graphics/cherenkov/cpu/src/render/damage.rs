@@ -69,9 +69,10 @@ pub struct BandDirtyX {
     /// Linear `f16` bit pattern of the clear colour stored in clean margins,
     /// or `None` when the retained `f16` surface must be cleared full-width.
     pub bg: Option<[u16; 4]>,
-    /// Conservative `[x0, x1)` active horizontal pixel extent written per band
-    /// on the last committed frame (`x0 >= x1` means the band is clean).
-    pub ranges: Vec<(u16, u16)>,
+    /// Conservative `(x0, x1, row_mask)` active horizontal pixel extent and
+    /// 16-bit band-local dirty row bitmask written per band on the last
+    /// committed frame (`x0 >= x1` or `row_mask == 0` means the band is clean).
+    pub ranges: Vec<(u16, u16, u16)>,
 }
 
 impl BandDirtyX {
@@ -80,7 +81,7 @@ impl BandDirtyX {
     }
 
     pub const fn heap_bytes(&self) -> u64 {
-        (self.ranges.capacity() * size_of::<(u16, u16)>()) as u64
+        (self.ranges.capacity() * size_of::<(u16, u16, u16)>()) as u64
     }
 }
 

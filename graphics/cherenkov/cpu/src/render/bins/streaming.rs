@@ -30,6 +30,7 @@ impl SelectionBuffer {
     }
 }
 
+#[derive(Clone)]
 pub struct Selection<'a> {
     items: &'a [Item],
     range: Range<usize>,
@@ -81,12 +82,22 @@ impl FrameIndex {
     }
 
     #[expect(clippy::unused_self, reason = "same interface as the indexed strategy")]
+    pub const fn band_row_mask(&self, _band: usize) -> u16 {
+        u16::MAX
+    }
+
+    #[expect(clippy::unused_self, reason = "same interface as the indexed strategy")]
     pub const fn band_is_direct_f16(&self, _band: usize) -> bool {
         false
     }
 
     #[expect(clippy::unused_self, reason = "same interface as the indexed strategy")]
     pub const fn band_is_glyph_only(&self, _band: usize) -> bool {
+        false
+    }
+
+    #[expect(clippy::unused_self, reason = "same interface as the indexed strategy")]
+    pub const fn band_has_occluder(&self, _band: usize) -> bool {
         false
     }
 
