@@ -4149,6 +4149,30 @@ mod tests {
             super::feature_forwards("video", &older_tables),
             Vec::<String>::new()
         );
+
+        // `webview-cef` must not forward `waterui-apple/webview-cef` unless the
+        // manifest also links `waterui-browser-cef`, otherwise Cargo's lockfile
+        // resolver pulls the optional CEF dependency tree into non-CEF Apple apps.
+        let mut non_cef_tables = super::FeatureTables::new();
+        non_cef_tables.insert(
+            "waterui-apple".to_string(),
+            std::collections::BTreeSet::from(["webview-cef".to_string()]),
+        );
+        assert_eq!(
+            super::feature_forwards("webview-cef", &non_cef_tables),
+            Vec::<String>::new()
+        );
+        non_cef_tables.insert(
+            "waterui-browser-cef".to_string(),
+            std::collections::BTreeSet::from(["webview".to_string()]),
+        );
+        assert_eq!(
+            super::feature_forwards("webview-cef", &non_cef_tables),
+            vec![
+                "waterui-browser-cef/webview".to_string(),
+                "waterui-apple/webview-cef".to_string(),
+            ]
+        );
     }
 
     /// The Hydrolysis launcher's painter features follow the packages the
@@ -9531,6 +9555,14 @@ fn declares(tables: &FeatureTables, dep: &str, feature: &str) -> bool {
 /// the facade side never declared the feature: `map` still reaches
 /// `waterui-apple/map` when an older facade drops out of the forward.
 fn feature_forwards(name: &str, tables: &FeatureTables) -> Vec<String> {
+    // `webview-cef` activates `waterui-apple/webview-cef`, which pulls the
+    // optional `waterui-browser-cef` crate into Cargo's lockfile resolution
+    // whenever the generated manifest declares the feature at all. Forward it
+    // only when the manifest itself declares `waterui-browser-cef` (i.e. CEF
+    // runtime is enabled for the project).
+    if name == "webview-cef" && !declares(tables, "waterui-browser-cef", "webview") {
+        return Vec::new();
+    }
     let mut forwards = Vec::new();
     // The `waterui` facade forwards ride with the native runtime the
     // generated crate links — Apple's, or the Hydrolysis launcher's `gpu`

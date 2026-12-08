@@ -2789,16 +2789,81 @@ pub(crate) fn seed_packages(
         .into_iter()
         .flat_map(|lock| lock.packages.iter().cloned())
         .collect();
-    for package in project
-        .packages
-        .iter()
-        .chain(previous.into_iter().flat_map(|lock| lock.packages.iter()))
-    {
-        if !packages.iter().any(|taken| same_seed_slot(taken, package)) {
-            packages.push(package.clone());
-        }
+    merge_seed_layer(&mut packages, project);
+    if let Some(previous) = previous {
+        merge_seed_layer(&mut packages, previous);
     }
     packages
+}
+
+/// Folds `layer` into `packages` without displacing any resolution slot
+/// already claimed by an earlier layer.
+///
+/// When an earlier layer claims a slot at a lower semver-compatible version
+/// than `layer` resolved (for example `Water.lock` pins a transitive crate at
+/// `1.0.10` while the project resolved `1.0.12` to satisfy a `^1.0.11`
+/// requirement), every package in `layer` that transitively depended on that
+/// downgraded entry is dropped from the seed. Keeping it locked beside the
+/// downgraded pin produces an inconsistent lockfile where Cargo refuses to
+/// upgrade the shared dependency; dropping it lets Cargo re-resolve cleanly —
+/// preserving the lower canonical pin when compatible and selecting the newer
+/// semver-compatible patch when required.
+fn merge_seed_layer(packages: &mut Vec<cargo_lock::Package>, layer: &Lockfile) {
+    let mut invalidated: BTreeSet<LockedDependency> = layer
+        .packages
+        .iter()
+        .filter(|candidate| {
+            packages
+                .iter()
+                .any(|taken| same_seed_slot(taken, candidate) && taken.version < candidate.version)
+        })
+        .map(LockedDependency::from)
+        .collect();
+    if !invalidated.is_empty() {
+        loop {
+            let before = invalidated.len();
+            for candidate in &layer.packages {
+                let id = LockedDependency::from(candidate);
+                if invalidated.contains(&id) {
+                    continue;
+                }
+                if candidate
+                    .dependencies
+                    .iter()
+                    .chain(candidate.replace.iter())
+                    .any(|dependency| invalidated.contains(dependency))
+                {
+                    invalidated.insert(id);
+                }
+            }
+            if invalidated.len() == before {
+                break;
+            }
+        }
+    }
+
+    for package in &layer.packages {
+        if invalidated.contains(&LockedDependency::from(package)) {
+            continue;
+        }
+        if !packages.iter().any(|taken| same_seed_slot(taken, package)) {
+            let mut package = package.clone();
+            for dependency in package
+                .dependencies
+                .iter_mut()
+                .chain(package.replace.iter_mut())
+            {
+                if let Some(taken) = packages.iter().find(|taken| {
+                    taken.name == dependency.name
+                        && same_source(taken.source.as_ref(), dependency.source.as_ref())
+                        && same_caret_family(&taken.version, &dependency.version)
+                }) {
+                    *dependency = LockedDependency::from(taken);
+                }
+            }
+            packages.push(package);
+        }
+    }
 }
 
 /// Whether `taken` fills `candidate`'s resolution slot — the `(name,
@@ -5547,6 +5612,249 @@ mod tests {
             package.name.as_str() == "wasm-bindgen" && package.version.to_string() == "0.2.105"
         }));
         assert_eq!(seed.iter().filter(|p| p.name.as_str() == "app").count(), 1);
+    }
+
+    fn publish_local_registry_crate(
+        registry_dir: &Path,
+        name: &str,
+        version: &str,
+        deps: &[(&str, &str, bool)],
+        features: &[(&str, &[&str])],
+    ) -> String {
+        use std::fmt::Write as _;
+        use std::io::Write as _;
+
+        let mut manifest =
+            format!("[package]\nname = \"{name}\"\nversion = \"{version}\"\nedition = \"2021\"\n");
+        if !features.is_empty() {
+            manifest.push_str("[features]\n");
+            for (feature, targets) in features {
+                let _ = writeln!(manifest, "{feature} = {targets:?}");
+            }
+        }
+        manifest.push_str("[dependencies]\n");
+        for (dep_name, req, optional) in deps {
+            if *optional {
+                let _ = writeln!(
+                    manifest,
+                    "{dep_name} = {{ version = \"{req}\", optional = true }}"
+                );
+            } else {
+                let _ = writeln!(manifest, "{dep_name} = \"{req}\"");
+            }
+        }
+
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        {
+            let mut archive = tar::Builder::new(&mut gz);
+            let mut append = |rel: &str, bytes: &[u8]| {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(bytes.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                archive
+                    .append_data(&mut header, format!("{name}-{version}/{rel}"), bytes)
+                    .expect("append tarball entry");
+            };
+            append("Cargo.toml", manifest.as_bytes());
+            append("src/lib.rs", b"");
+            archive.finish().expect("finish tarball");
+        }
+        let crate_bytes = gz.finish().expect("finish gzip");
+        let checksum = hex::encode(Sha256::digest(&crate_bytes));
+        std::fs::write(
+            registry_dir.join(format!("{name}-{version}.crate")),
+            &crate_bytes,
+        )
+        .expect("write .crate");
+
+        let index_dir = registry_dir
+            .join("index")
+            .join(&name[..2])
+            .join(&name[2..4]);
+        std::fs::create_dir_all(&index_dir).expect("create crate index dir");
+        let index_deps: Vec<serde_json::Value> = deps
+            .iter()
+            .map(|(dep_name, req, optional)| {
+                serde_json::json!({
+                    "name": dep_name,
+                    "req": req,
+                    "features": [],
+                    "optional": optional,
+                    "default_features": true,
+                    "target": null,
+                    "kind": "normal",
+                })
+            })
+            .collect();
+        let index_features: serde_json::Map<String, serde_json::Value> = features
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), serde_json::json!(v)))
+            .collect();
+        let entry = serde_json::json!({
+            "name": name,
+            "vers": version,
+            "deps": index_deps,
+            "cksum": checksum,
+            "features": index_features,
+            "yanked": false,
+        });
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(index_dir.join(name))
+            .expect("open index file");
+        writeln!(file, "{entry}").expect("append index entry");
+        checksum
+    }
+
+    #[test]
+    fn seed_drops_project_dependents_of_downgraded_canonical_slots() {
+        let registry = Some("registry+https://github.com/rust-lang/crates.io-index");
+        let lock = |packages| Lockfile {
+            packages,
+            version: cargo_lock::ResolveVersion::V4,
+            root: None,
+            metadata: BTreeMap::default(),
+            patch: cargo_lock::Patch::default(),
+        };
+        let dep = |pkg: &cargo_lock::Package| LockedDependency::from(pkg);
+
+        let webpki_10 = package("webpki-roots", "1.0.10", registry);
+        let webpki_12 = package("webpki-roots", "1.0.12", registry);
+        let serde_228 = package("serde", "1.0.228", registry);
+        let mut zenwave = package("zenwave", "0.12.0", registry);
+        zenwave.dependencies.push(dep(&webpki_12));
+        let mut app = package("app", "0.1.0", None);
+        app.dependencies.push(dep(&zenwave));
+        app.dependencies.push(dep(&serde_228));
+
+        let canonical = lock(vec![webpki_10]);
+        let project = lock(vec![app, zenwave, webpki_12, serde_228]);
+
+        let seeded = seed_packages(Some(&canonical), &project, None);
+        let names: Vec<&str> = seeded.iter().map(|pkg| pkg.name.as_str()).collect();
+        assert!(
+            names.contains(&"webpki-roots"),
+            "canonical pin stays: {names:?}"
+        );
+        assert!(
+            names.contains(&"serde"),
+            "unrelated project pin stays: {names:?}"
+        );
+        assert!(
+            !names.contains(&"zenwave"),
+            "dependent of downgraded slot must be unlocked for Cargo to resolve: {names:?}"
+        );
+        assert!(
+            !names.contains(&"app"),
+            "transitive dependent of downgraded slot must be unlocked: {names:?}"
+        );
+    }
+
+    #[test]
+    fn seeded_companion_lock_allows_semver_compatible_transitive_update() {
+        let tempdir = tempfile::tempdir().expect("tempdir for local registry");
+        let registry_dir = tempdir.path().join("registry");
+        std::fs::create_dir_all(registry_dir.join("index")).expect("create index dir");
+
+        let c10 = publish_local_registry_crate(&registry_dir, "shared-roots", "1.0.10", &[], &[]);
+        let c12 = publish_local_registry_crate(&registry_dir, "shared-roots", "1.0.12", &[], &[]);
+        let cu = publish_local_registry_crate(
+            &registry_dir,
+            "fake-ureq",
+            "3.5.0",
+            &[("shared-roots", "^1.0.10", false)],
+            &[],
+        );
+        let cc = publish_local_registry_crate(
+            &registry_dir,
+            "fake-cef",
+            "0.1.0",
+            &[("fake-ureq", "^3", false)],
+            &[],
+        );
+        let ca = publish_local_registry_crate(
+            &registry_dir,
+            "apple-backend",
+            "0.1.0",
+            &[("fake-cef", "0.1.0", true)],
+            &[("webview-cef", &["dep:fake-cef"])],
+        );
+        let cz = publish_local_registry_crate(
+            &registry_dir,
+            "fake-zenwave",
+            "0.12.0",
+            &[("shared-roots", "^1.0.11", false)],
+            &[],
+        );
+
+        let user_app = tempdir.path().join("user-app");
+        std::fs::create_dir_all(user_app.join("src")).expect("create user-app");
+        std::fs::write(
+            user_app.join("Cargo.toml"),
+            "[package]\nname = \"user-app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [dependencies]\nfake-zenwave = \"0.12.0\"\n",
+        )
+        .expect("write user-app manifest");
+        std::fs::write(user_app.join("src/lib.rs"), "").expect("write user-app lib");
+
+        let companion = tempdir.path().join("companion");
+        std::fs::create_dir_all(companion.join("src")).expect("create companion");
+        std::fs::create_dir_all(companion.join(".cargo")).expect("create .cargo");
+        std::fs::write(
+            companion.join(".cargo/config.toml"),
+            format!(
+                "[source.crates-io]\nreplace-with = \"local\"\n[source.local]\nlocal-registry = {:?}\n",
+                registry_dir.to_string_lossy()
+            ),
+        )
+        .expect("write cargo config");
+        std::fs::write(
+            companion.join("Cargo.toml"),
+            "[package]\nname = \"companion\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [features]\nwebview-cef = [\"apple-backend/webview-cef\"]\n\
+             [dependencies]\nuser-app = { path = \"../user-app\" }\napple-backend = \"0.1.0\"\n",
+        )
+        .expect("write companion manifest");
+        std::fs::write(companion.join("src/lib.rs"), "").expect("write companion lib");
+
+        let reg = "registry+https://github.com/rust-lang/crates.io-index";
+        let canonical_lock: Lockfile = format!(
+            "version = 4\n\
+             [[package]]\nname = \"apple-backend\"\nversion = \"0.1.0\"\nsource = \"{reg}\"\nchecksum = \"{ca}\"\ndependencies = [\"fake-cef\"]\n\
+             [[package]]\nname = \"fake-cef\"\nversion = \"0.1.0\"\nsource = \"{reg}\"\nchecksum = \"{cc}\"\ndependencies = [\"fake-ureq\"]\n\
+             [[package]]\nname = \"fake-ureq\"\nversion = \"3.5.0\"\nsource = \"{reg}\"\nchecksum = \"{cu}\"\ndependencies = [\"shared-roots\"]\n\
+             [[package]]\nname = \"shared-roots\"\nversion = \"1.0.10\"\nsource = \"{reg}\"\nchecksum = \"{c10}\"\n"
+        )
+        .parse()
+        .expect("parse canonical lock");
+        let project_lock: Lockfile = format!(
+            "version = 4\n\
+             [[package]]\nname = \"fake-zenwave\"\nversion = \"0.12.0\"\nsource = \"{reg}\"\nchecksum = \"{cz}\"\ndependencies = [\"shared-roots\"]\n\
+             [[package]]\nname = \"shared-roots\"\nversion = \"1.0.12\"\nsource = \"{reg}\"\nchecksum = \"{c12}\"\n\
+             [[package]]\nname = \"user-app\"\nversion = \"0.1.0\"\ndependencies = [\"fake-zenwave\"]\n"
+        )
+        .parse()
+        .expect("parse project lock");
+
+        let mut merged = project_lock.clone();
+        merged.packages = seed_packages(Some(&canonical_lock), &project_lock, None);
+        std::fs::write(companion.join("Cargo.lock"), merged.to_string())
+            .expect("write seeded lock");
+
+        let mut command = cargo_metadata::MetadataCommand::new();
+        command.manifest_path(companion.join("Cargo.toml"));
+        command.current_dir(&companion);
+        command.features(cargo_metadata::CargoOpt::AllFeatures);
+        let metadata = smol::block_on(Host::current().cargo_metadata(&command))
+            .expect("cargo metadata --all-features must resolve semver-compatible update");
+        let resolved_roots = metadata
+            .packages
+            .iter()
+            .find(|pkg| pkg.name == "shared-roots")
+            .expect("shared-roots resolved");
+        assert_eq!(resolved_roots.version, semver::Version::new(1, 0, 12));
     }
 
     /// A `cargo update -p serde` in the project re-pins the name: the seed
