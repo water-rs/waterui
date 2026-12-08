@@ -21,7 +21,7 @@ Sections marked **Proposal** are not yet agreed; everything else records a decis
 
 | Crate | Directory | Contents |
 |---|---|---|
-| `cherenkov` | `src/` | Front end: engine, surfaces, resource handles, scrolling, the render-thread loop and the `Backend` contract, CPU geometry. No GPU dependency. |
+| `cherenkov` | `src/` | Front end: engine, surfaces, resource handles, scrolling, the main-thread render state machine and the `Backend` contract, CPU geometry. No GPU dependency. |
 | `cherenkov-record` | `record/` | The recording layer and the retained layer tree: the `Draw` verbs, `Recorder`/`StaticRecorder`, `DisplayList`/`Picture`, live operands and operand animation, the paint, shape, style and glyph vocabulary, `Layer`/`Transaction`/`ChangeSet`, `SurfaceTree` and its property sampler, and the `Target`/`Queue` contract a render target implements — no engine, GPU or text layout. `cherenkov` depends on it and re-exports it; another render target takes it alone. |
 | `cherenkov-gpu` | `gpu/` | GPU backend `Gpu` and the wgpu, Apple, Android, Windows and Wayland interop. |
 | `cherenkov-cpu` | `cpu/` | CPU backends `Raster` (desktop/server: full framebuffer, multi-threaded, SIMD) and `Banded<P>` (microcontroller: banded output, panel pixel formats, flash-resident assets). |
@@ -50,17 +50,17 @@ On the native Android backend, the host picks `Gpu` or `Raster` once at process 
 
 ## Threading
 
-- **UI thread: the single state machine.** Layers, backdrop groups, transactions, live recording and nami subscriptions live here, and all of them are `!Send`.
-- **Render thread: sole owner of GPU state.** A commit sends an owned change set over a channel. The native UI-to-render channel is bounded at 64 messages; the UI thread waits when it is full.
+- **UI/main thread: the single state machine.** `Engine<B>`, `B::Renderer`, surfaces, layers, backdrop groups, transactions, live recording, and nami subscriptions all live on the UI/main thread (`!Send`, `Rc` / `RefCell` / `&mut`), unified across native and `wasm32`. There is no dedicated `"cherenkov-render"` OS thread.
+- **Blocking and heavy work stays off the main thread.** Backend initialization (`Engine::new_async`), production renderer teardown (`Engine::Drop`), custom shader pipeline compilation (`add_shader`, `add_backdrop_shader`, `add_content_shader`), filter pipeline compilation, and GPU readback/timing waits (`readback_async`, `finish_timings_async`) run on a background thread pool (`blocking::unblock`), while `cherenkov-cpu` parallelizes tile/band rasterization on its `rayon` thread pool sized to `std::thread::available_parallelism`.
+- **Off-thread external events.** External frame delivery (`FrameSink::submit`) and off-thread `GpuProducer` retirement drops arrive over lock-free channels, wake affected surfaces via `SurfaceWaker`, and hook into the host's main-thread local executor (`Engine::attach_local_executor`) alongside `Renderer::idle_release_deadline`.
 - **Parallelism over immutable data only.** Recorded `Picture`s are `Send`. Flattening, strip generation and glyph rasterization are data-parallel over owned data.
-- **No locks anywhere in the engine.**
 
 ## Backend contract
 
-The `cherenkov` crate owns the whole front end and the render thread's loop. A backend crate supplies the render side only: a config type, a `Backend` implementation, its capability implementations, and an `interop` module. Nothing in a backend crate is a public front-end type, and nothing is re-exported.
+The `cherenkov` crate owns the whole front end and the main-thread engine state machine. A backend crate supplies the render side only: a config type, a `Backend` implementation, its capability implementations, and an `interop` module. Nothing in a backend crate is a public front-end type, and nothing is re-exported.
 
 ```rust
-/// The render-thread contract. Implemented by a zero-sized marker type (`Gpu`, `Raster`).
+/// The backend contract. Implemented by a zero-sized marker type (`Gpu`, `Raster`).
 /// `Target` is `cherenkov-record`'s layer-tree target: an engine backend's queue
 /// is the engine's `EngineQueue` and its install payload the render-side `InstallOp`.
 pub trait Backend:
@@ -69,16 +69,27 @@ pub trait Backend:
     type Config: RenderTransfer + 'static;               // GpuConfig, RasterConfig
     type Info: Clone + Send + 'static;                   // GpuInfo, RasterInfo: provenance for reports
     type Target: From<Offscreen> + RenderTransfer + 'static; // Offscreen or an interop window target
-    type Renderer: Renderer;                             // the render-thread state; never leaves that thread
+    /// Transferable initialization output produced by `init` on a background thread
+    /// (`Engine::new_async`) and adopted onto the main thread by `adopt`.
+    type Prepared: RenderTransfer + 'static;
+    type Renderer: Renderer;                             // the main-thread renderer state
 
-    /// Runs on the render thread, once. Creates the device or worker pool.
-    fn init(config: Self::Config) -> Result<(Self::Renderer, Self::Info), EngineError>;
+    /// Initializes the backend (device/pool, closed pipelines, cache I/O).
+    /// Runs on `blocking::unblock` under `Engine::new_async`.
+    fn init(config: Self::Config) -> Result<(Self::Prepared, Self::Info), EngineError>;
+    /// Adopts `prepared` onto the UI/main thread as `Self::Renderer`.
+    fn adopt(prepared: Self::Prepared) -> Self::Renderer;
 }
 
-/// Everything the render loop asks of a backend. Every method runs on the render thread.
+/// Everything the engine state machine asks of a backend. Every method runs on the UI/main thread.
 pub trait Renderer: 'static {
     type Target;
     type Font: RenderTransfer + 'static;                 // a font validated by `prepare_font`
+    /// Transferable teardown payload moved onto `blocking::unblock` on production `Engine::Drop`
+    /// so driver waits and pool joins never block the UI thread (#3753).
+    type Teardown: RenderTransfer + 'static;
+    /// Transferable pending readback wait handle completed on `blocking::unblock` under `readback_async`.
+    type PendingReadback: RenderTransfer + 'static;
     /// `waker` is the surface's host wake: it wakes the host for the surface's render-side completions and for the
     /// redraw requests of the backend's own sources drawn on the surface (`SurfaceWakes`); it is silent while the
     /// surface is hidden.
@@ -112,17 +123,30 @@ pub trait Renderer: 'static {
     /// Renders every surface in `frame` whose tree or content changed; returns whether a
     /// backend-side source (custom GPU content, an animated shader) wants another frame.
     fn render(&mut self, frame: &Frame<'_>, stats: &mut FrameStats) -> Result<Redraw, RenderError>;
-    /// Returns accumulated GPU timings, oldest first, waiting for frames still in flight.
-    fn finish_timings(&mut self) -> Result<Vec<FrameTiming>, RenderError> { Ok(Vec::new()) }
+    /// Non-blocking submission of a readback copy; `finish_readback` waits and maps on a background thread.
+    fn start_readback(&mut self, surface: SurfaceId) -> Result<Self::PendingReadback, RenderError>;
+    fn finish_readback(pending: Self::PendingReadback) -> Result<Readback, RenderError>;
+    /// Synchronous readback wrapper (`start_readback` + `finish_readback`) for offscreen/test/bench hosts.
     fn readback(&mut self, surface: SurfaceId) -> Result<Readback, RenderError>;
+    /// Three-phase timing collection so `finish_timings_async` waits for GPU work off the main thread.
+    fn begin_finish_timings_draws(&mut self) -> Result<Option<BlockingWait>, RenderError> { Ok(None) }
+    fn finish_timings_draws_done(&mut self) -> Result<Option<BlockingWait>, RenderError> { Ok(None) }
+    fn collect_timings(&mut self) -> Result<Vec<FrameTiming>, RenderError> { Ok(Vec::new()) }
+
+    /// Polls/waits for background resource compilations (custom shaders) and wakes affected surfaces.
+    fn poll_pending_resources(&mut self) -> Vec<(ResourceId, Result<(), ResourceError>)> { Vec::new() }
+    fn wait_pending_resources(&mut self) -> Vec<(ResourceId, Result<(), ResourceError>)> { Vec::new() }
+    fn pending_resources(&self) -> Vec<ResourceId> { Vec::new() }
+    fn watch_pending_resource(&mut self, _id: ResourceId, _waker: &CompletionWaker) {}
 
     fn memory(&self) -> MemoryUsage;
     fn trim(&mut self, pressure: Pressure);
     /// Called after every retirement drain — a producer's retirement wakes
-    /// the render loop by itself, so an idle engine still submits the queued
+    /// the local executor by itself, so an idle engine still submits the queued
     /// native releases at once (#1691). A renderer with no native releases
     /// queues nothing to submit.
     fn submit_native_releases(&mut self);
+    fn into_teardown(self) -> Self::Teardown;
 }
 ```
 
@@ -150,7 +174,7 @@ pub trait Renderer: 'static {
   ```
 
   The clip applies in the layer's own space (`transform`); content and children are drawn in `content_transform()`, so scrolling moves them inside the clip and never re-records anything. `changed` is true when a property op, a content op or an animation step touched the surface since the last render; the backend renders exactly those surfaces.
-- **One wake-up per frame.** `Surface::update`, layer drops and bound-signal changes only queue owned ops on the UI thread. `Engine::submit(time)` drains every surface's queue into one `Message::Render { time, commits, reply }` and returns at once with a `PendingFrame`, so the render thread wakes once per frame and applies the commits, samples the animations at `time`, renders, and answers with `Next` and the `FrameStats`; the reply's own wake resolves the frame on the thread that polls it, which applies the frame's presentation commit there. Dropping the `PendingFrame` discards its presentation without waiting for the render thread. One render is in flight at a time: a frame submitted behind a live one posts its render once that one resolves or is dropped. On native targets `Engine::render(time)` is `submit(time)` waited on the calling thread, for hosts whose frame loop is synchronous; on the web `render` is the awaitable form. Surface creation, readback, `memory()` and `finish_timings()` are request/reply messages; everything else, resource registration and image replacement included, is fire-and-forget and ordered with the renders (see Resources).
+- **Inline main-thread frame execution.** `Surface::update`, layer drops and bound-signal changes only queue owned ops on the UI thread. `Engine::render(time)` drains off-thread external events (`FrameSink::submit`, off-thread producer retirements), checks `idle_release_deadline`, drains every visible surface's queued changes, samples animations at `time`, and executes lowering, encoding, and non-blocking GPU submission / presentation (or `cherenkov-cpu`'s `rayon` pool) directly on the main thread, returning `Next` and updating `FrameStats`. On Apple platforms `planes::apple` commits its `CATransaction` directly on the main thread inside `render` with no cross-thread commit bounce. On `wasm32`, `Engine::render(time)` is the awaitable form on the browser event loop. Surface creation, `memory()`, and `trim()` run inline on the main thread; readback and timing completion offer non-blocking async forms (`Surface::readback_async`, `Engine::finish_timings_async`) that run their blocking GPU waits on `blocking::unblock`, alongside synchronous wrappers (`Surface::readback`, `Engine::finish_timings`) for offscreen, test, and benchmark hosts.
 - **Capabilities carry their render-side hooks.** A capability trait is not a marker: it declares the function the render loop calls, so a backend without the capability has no code path to reach, and no default or stub exists.
 
   ```rust
@@ -197,21 +221,24 @@ pub trait Renderer: 'static {
 ## Engine
 
 ```rust
-let engine: Engine<Gpu> = Engine::new(GpuConfig {
+// Windowed UI hosts initialize off the main thread:
+let engine: Engine<Gpu> = Engine::new_async(GpuConfig {
     budget: Budget { gpu: Bytes::mib(512), cpu: Bytes::mib(96) },
     pipeline_cache: Some(cache_dir),
     ..GpuConfig::default()
-}).await?; // creates the device and asynchronously precompiles the closed pipeline set
+}).await?; // runs device init, closed pipeline precompilation, and cache I/O on blocking::unblock
+engine.attach_local_executor(local_executor); // hooks idle release + off-thread producer retirements
 
+// Synchronous CLI/test/offscreen hosts may use Engine::new(config)?.
 engine.trim(Pressure::Critical);       // system memory warning
-let usage: MemoryUsage = engine.memory()?; // RenderError::Thread when the render thread cannot answer
+let usage: MemoryUsage = engine.memory()?; // RenderError::Thread after shutdown
 ```
 
-- The engine owns its render state and may create its device or accept a `cherenkov_gpu::interop::SharedDevice` from the host. `GpuContent` implementations reach wgpu through their backend's `interop::wgpu`. See [retained host integrations](retained-integrations.md) for presentation, producer, shader and filter contracts.
-- The pipeline set is closed and fully precompiled at creation, and the driver cache is persisted. Custom shaders compile when they are registered. Nothing compiles at draw time.
-- `Engine` is `!Send` and lives on the UI thread. It spawns and owns the render thread; dropping it sends `Shutdown` and joins the thread.
+- The engine owns its render state on the UI/main thread and may create its device or accept a `cherenkov_gpu::interop::SharedDevice` from the host. `GpuContent` implementations reach wgpu through their backend's `interop::wgpu`. See [retained host integrations](retained-integrations.md) for presentation, producer, shader and filter contracts.
+- The pipeline set is closed and fully precompiled at creation, and the driver cache is persisted. Custom shaders (`shader`, `backdrop_shader`, `content_shader`) validate WGSL synchronously on the main thread (`ResourceError`) and compile their GPU `ShaderModule` + `RenderPipeline` on `blocking::unblock`; surfaces referencing an in-flight shader defer rendering without dropping draws, report `FrameStats::shaders_pending`, and wake via `SurfaceWaker` once compilation finishes. Synchronous offscreen, test, and benchmark hosts call `engine.wait_pending_shaders()` when they want frame 1 to render with newly registered custom shaders immediately.
+- `Engine` is `!Send` and lives on the UI/main thread. In production, dropping `Engine` moves the renderer's `Teardown` payload onto `blocking::unblock(move || drop(teardown)).detach()` so driver waits and pool joins never block UI teardown (#3753). Offscreen, test, and benchmark hosts call `engine.shutdown_and_join()` to drop synchronously before `atexit`.
 - `engine.info()` is the backend's provenance (`B::Info`); `engine.stats()` the last frame's `FrameStats`.
-- **Frame timing.** The render loop numbers every render with a `FrameId` (`Frame::id`), and a backend that draws reports it in `FrameStats::frame`. Every GPU timing is a `FrameTiming` tagged with the frame it measures; the render thread retains them and returns them only from `engine.finish_timings()`, oldest first. They accumulate until that call, which waits for frames still on the GPU; use it at the end of a measured window, never on the frame path. Timestamps (off by default in `GpuConfig`) are for tooling that calls `finish_timings()` at the end of its window.
+- **Frame timing.** The engine numbers every render with a `FrameId` (`Frame::id`), and a backend that draws reports it in `FrameStats::frame`. Every GPU timing is a `FrameTiming` tagged with the frame it measures; the renderer retains them and returns them only from `engine.finish_timings_async().await` (or synchronous `engine.finish_timings()`), oldest first. They accumulate until that call, which waits for frames still on the GPU (on `blocking::unblock` in the async form); use it at the end of a measured window, never on the frame path. Timestamps (off by default in `GpuConfig`) are for tooling that collects timings at the end of its window.
 - **Waking the host.** Changes made outside a frame (a `surface.update`, a layer drop, a bound signal firing) are queued, not sent. When the display link is paused after `Next::Idle`, the host must learn that a frame is needed, so every surface is created with its wake: `engine.surface(target, move || link.request_now())`. The wake is fixed for the surface's life. The engine calls it at most once between two `render`s the surface participates in, the first time something is queued on it, and once when it becomes visible (see Visibility). This is the engine's one wake mechanism: every wake goes through the wake of a surface the event concerns, so a hidden surface wakes nothing, and there is no engine-wide wake. A backend completion for the surface wakes it from wherever it lands. An image replacement or a frame producer's submitted frame wakes, from the render loop once it has landed, each surface that draws the image or has a binding of the producer — every frame, whether or not a render was in flight when it was submitted. A redraw request of a source the backend drives on its own (a rendered GPU producer, a filter's parameter change) wakes each surface whose frames draw the source, from whichever thread makes it, through the `SurfaceWakes` the render loop keeps for the source. A host that keeps one presentation loop behind several surfaces passes each of them the same request-redraw callback; its wakes are coalesced per surface. A host that drives its own frames and edits a surface inside its frame callback opens `let frame = surface.begin_frame();` when the frame begins and holds the returned `FrameScope` across the `render` that ends it. Until that render, nothing on the surface wakes the host, because the render draws it; the render re-arms the wake for whatever lands after it. Dropping the scope without a render (the frame failed or returned early) wakes the host once if anything landed during the scope. A host with no presentation loop at all, such as a one-shot offscreen render, passes a wake that does nothing.
 
 ## Resources
@@ -299,7 +326,7 @@ match engine.render(FrameTime::at(target_presentation_time))? {
 }
 ```
 
-- A native host whose UI thread must not wait on the render thread calls `engine.submit(time)?` instead, keeps the `PendingFrame` beside its surface, and presents once the frame resolves to the same `Next`; engine and surface creation have the matching awaitable forms `Engine::new_async` and `Engine::surface_async`.
+- Windowed hosts initialize the engine off the main thread with `Engine::new_async(config).await`, attach their main-thread local executor via `engine.attach_local_executor(...)`, create surfaces synchronously with `engine.surface(target, wake)?`, and drive frames inline via `engine.render(time)?`.
 - `Next::At` is returned while any animation track of a visible surface is unsettled, or a backend source (custom GPU content, an animated shader paint) on a visible surface asked for a redraw. `time` is the frame time plus one interval at the top of `rate`; `rate` is `60..=120` while a spring, curve or fast decay runs and `30..=60` while only a decay slower than one device pixel per frame at 60 Hz remains. A curve that ends before the next frame is sampled at its endpoint on that frame and then settles.
 - Animation tracks start on the first frame that samples them, so a transaction committed between frames starts at the next presentation time, never at wall-clock commit time.
 
@@ -769,8 +796,11 @@ isolate CPU lowering work.
 
 ### Browser executor (#80)
 
-On native targets the existing synchronous API and dedicated render thread
-remain unchanged. Configurations, targets and custom producers must be `Send`.
+Native and `wasm32` share the same main-thread engine architecture (`!Send`,
+no dedicated render thread). On native targets, configurations, prepared
+initialization state, teardown payloads, readback waits, and custom producers
+are `Send` so initialization, teardown, custom shader compilation, and blocking
+readback/timing waits can run off the main thread on `blocking::unblock`.
 On wasm32 an engine owns one serial executor on the JS thread that created it.
 WebGPU handles, custom producers and filter setup futures remain on that thread.
 `RenderTransfer` expresses this target-dependent requirement; it is `Send` on

@@ -1825,20 +1825,9 @@ pub trait EnginePresented: PresentationSurface {
     );
 }
 
-#[cfg(hydrolysis_android_gpu_painter)]
-pub struct PendingAndroidWindow {
-    pub task: executor_core::async_task::AsyncTask<
-        Result<crate::engine::AndroidCherenkovSurface, crate::renderer::FrameError>,
-    >,
-    pub display_scale: f64,
-    pub base_color: cherenkov_record::WorkingColor,
-}
-
 /// Android's engine-presented window, owned by its `SurfaceView` attachment.
 #[cfg(hydrolysis_android_gpu_painter)]
 pub struct EngineAndroidTarget<'a> {
-    pub(crate) pending: &'a mut Option<PendingAndroidWindow>,
-    pub(crate) executor: &'a crate::runner::host_executor::AndroidExecutor,
     pub window: &'a ndk::native_window::NativeWindow,
     pub window_slot: &'a mut Option<
         crate::renderer::CherenkovWindow<

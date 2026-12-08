@@ -140,6 +140,9 @@ impl HydrolysisRenderer<crate::text::ParleyEngine> {
                     ) {
                         Ok(()) if self.frame_pending_filter_count == 0 => break Ok(()),
                         Ok(()) => {
+                            if self.wait_pending_shaders() {
+                                continue;
+                            }
                             let remaining =
                                 deadline.saturating_duration_since(crate::time::Instant::now());
                             if remaining.is_zero() {
@@ -348,6 +351,20 @@ impl HydrolysisRenderer<crate::text::ParleyEngine> {
     }
     }
 
+    /// Blocks until any in-flight background custom-shader compilations on the
+    /// active GPU engine surface finish. Returns `true` if shaders were pending.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn wait_pending_shaders(&self) -> bool {
+        let Some(window) = self.cherenkov_window.as_ref() else {
+            return false;
+        };
+        if window.surface.core().shaders_pending() == 0 {
+            return false;
+        }
+        window.surface.core().wait_pending_shaders();
+        true
+    }
+
     /// Commits the window's pending node programs through the engine
     /// window's mount and renders the engine frame (§A), which the engine
     /// presents through the window's `WindowTarget`. The engine window
@@ -425,101 +442,49 @@ impl HydrolysisRenderer<crate::text::ParleyEngine> {
         &mut self,
         target: &FrameRenderTarget<'_>,
         engine_target: crate::platform::EngineAndroidTarget<'_>,
-    ) -> Result<Option<cherenkov::PendingFrame<cherenkov_gpu::Gpu>>, FrameError> {
-        use executor_core::LocalExecutor;
+    ) -> Result<(), FrameError> {
         let crate::platform::EngineAndroidTarget {
-            pending,
-            executor,
             window: native_window,
             window_slot,
             transparent,
             band_commits,
         } = engine_target;
-        if !window_slot
-            .as_ref()
-            .is_some_and(|window| window.renders_on(target))
-        {
-            // The attachment may already have dropped the old window when
-            // SurfaceHolder destroyed it. Remount its surviving node tree.
-            self.unmount_for_window_replacement();
-            *window_slot = None;
-            let engine = Rc::clone(&target.engine.engine);
-            let native_window = native_window.clone();
-            let size = (target.width, target.height);
-            let wake = self.host_wake();
-            let band_commits = band_commits.clone();
-            *pending = Some(crate::platform::PendingAndroidWindow {
-                task: executor.spawn_local(async move {
-                    crate::engine::AndroidCherenkovSurface::new(
-                        engine,
-                        &native_window,
-                        size,
-                        wake,
-                        transparent,
-                        band_commits,
-                    )
-                    .await
-                }),
-                display_scale: target.display_scale,
-                base_color: target.base_color,
-            });
-            return Ok(None);
-        }
-        let window = window_slot
-            .as_mut()
-            .expect("Android engine window was just ensured");
+        let mut window = match window_slot.take() {
+            Some(window) if window.renders_on(target) => window,
+            _ => {
+                // The attachment may already have dropped the old window when
+                // SurfaceHolder destroyed it. Remount its surviving node tree.
+                self.unmount_for_window_replacement();
+                let surface = crate::engine::AndroidCherenkovSurface::new(
+                    Rc::clone(&target.engine.engine),
+                    native_window,
+                    (target.width, target.height),
+                    self.host_wake(),
+                    transparent,
+                    band_commits.clone(),
+                )?;
+                CherenkovWindow::new(
+                    surface,
+                    target,
+                    Arc::clone(&self.applied_filter_metrics),
+                    Rc::clone(&self.material_registry),
+                    self.theme.blend_space(),
+                )
+            }
+        };
         // The Vulkan host has no display luminance query. Preserve its
         // existing display range; native buffers retain source HDR metadata.
         let _frame =
-            self.commit_window_frame(window, target, cherenkov::Display::default().headroom);
+            self.commit_window_frame(&mut window, target, cherenkov::Display::default().headroom);
         let time = self.frame_time();
-        self.applied_filter_metrics.reset();
-        Ok(Some(window.surface.submit(time)?))
-    }
-
-    #[cfg(hydrolysis_android_gpu_painter)]
-    pub(crate) fn install_android_surface(
-        &self,
-        surface: crate::engine::AndroidCherenkovSurface,
-        target: &FrameRenderTarget<'_>,
-    ) -> CherenkovWindow<crate::engine::AndroidCherenkovSurface, crate::text::ParleyEngine> {
-        CherenkovWindow::new(
-            surface,
-            target,
-            Arc::clone(&self.applied_filter_metrics),
-            Rc::clone(&self.material_registry),
-            self.theme.blend_space(),
-        )
-    }
-
-    /// Publishes only a completed Android frame's metrics and scheduling answer.
-    #[cfg(hydrolysis_android_gpu_painter)]
-    pub(crate) fn complete_android_frame(
-        &mut self,
-        context: &crate::platform::GpuContextHandle,
-        window: &CherenkovWindow<crate::engine::AndroidCherenkovSurface, crate::text::ParleyEngine>,
-        result: Result<cherenkov::Next, cherenkov::RenderError>,
-    ) -> Result<(), FrameError> {
-        let next = window.surface.completed(result)?;
-        self.take_applied_filter_metrics();
-        self.frame_pending_filter_count = window.surface.core().filters_pending();
-        #[cfg(feature = "frame-profile")]
-        {
-            let device = &context.shared_device.device;
-            let queue = &context.shared_device.queue;
-            self.gpu_profile_mark(window.gpu_profiler.as_ref(), device, queue, 2);
-            self.finish_gpu_frame_profile_with(window.gpu_profiler.as_ref(), device, queue);
-        }
-        #[cfg(not(feature = "frame-profile"))]
-        let _ = context;
-        self.engine_tracks = crate::engine::EngineSurface::running_tracks(&window.surface);
-        self.engine_rate_vote = EngineSurface::rate_vote(&window.surface);
-        self.engine_next = Some(next.into());
-        Ok(())
+        let rendered =
+            self.render_presented_window(&mut window, target, |surface| surface.render(time));
+        *window_slot = Some(window);
+        Ok(rendered?)
     }
 
     /// The common completion path for engine-presented native windows.
-    #[cfg(hydrolysis_apple_engine_window)]
+    #[cfg(any(hydrolysis_apple_engine_window, hydrolysis_android_gpu_painter))]
     fn render_presented_window<S: crate::engine::EngineSurface>(
         &mut self,
         window: &mut CherenkovWindow<S, crate::text::ParleyEngine>,

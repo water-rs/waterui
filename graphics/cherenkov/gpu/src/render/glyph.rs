@@ -5359,10 +5359,11 @@ mod tests {
         use cherenkov::Draw as _;
         use cherenkov::testing::LayerOp;
 
-        let (mut renderer, _info) = match crate::render::init(crate::GpuConfig::default()) {
+        let (prepared, _info) = match crate::render::init(crate::GpuConfig::default()) {
             Ok(pair) => pair,
             Err(e) => panic!("the replay-pin commit needs a GPU adapter: {e}"),
         };
+        let mut renderer = crate::render::GpuRenderer::adopt(prepared);
         let device = renderer.device.clone();
         let queue = renderer.queue.clone();
         renderer.atlas.size = 64;

@@ -154,6 +154,10 @@ impl<T> MainOwned<T> {
     }
 
     fn run(&self, f: impl FnOnce(&mut T, MainThreadMarker) + Send + 'static) {
+        if let Some(mtm) = MainThreadMarker::new() {
+            self.with(mtm, f);
+            return;
+        }
         let owned = self.clone();
         DispatchQueue::main().exec_async(move || {
             let mtm = MainThreadMarker::new().expect("the main dispatch queue");
@@ -173,15 +177,17 @@ impl<T> MainOwned<T> {
     /// the frame's commit applies through it inside its reply window,
     /// instead of queueing a block the next acquire could outrun.
     fn with<R>(&self, mtm: MainThreadMarker, f: impl FnOnce(&mut T, MainThreadMarker) -> R) -> R {
-        f(
-            &mut self
-                .0
-                .as_ref()
-                .expect("live main owner")
-                .get(mtm)
-                .borrow_mut(),
-            mtm,
-        )
+        objc2::rc::autoreleasepool(|_| {
+            f(
+                &mut self
+                    .0
+                    .as_ref()
+                    .expect("live main owner")
+                    .get(mtm)
+                    .borrow_mut(),
+                mtm,
+            )
+        })
     }
 
     /// A weak handle to the same storage, for a callback the scene itself
@@ -3025,88 +3031,7 @@ impl Compositor for LayerPlanes {
     }
 }
 
-/// What an Apple window surface's frame commits on the platform main
-/// thread: its `CATransaction` of layer geometry and every part's
-/// drawable present. [`SystemPlanes::compose`] builds one on the render
-/// thread; the engine replies it to the frame's awaiting caller, which
-/// applies it before `render` returns — so a part's drawable always
-/// presents before the next frame's acquire, and no present waits on a
-/// queued main-queue block (#2261). The trait keeps the payload opaque:
-/// the concrete commit names main-thread-only types that must never
-/// become part of the public interface.
-pub trait CommitApply: Send + 'static {
-    /// Runs the commit's `CATransaction` — geometry and every part's
-    /// drawable present — on main.
-    fn apply(self: Box<Self>, mtm: MainThreadMarker);
-}
-
-/// A rendered frame's [`CommitApply`]: the whole `CATransaction` of
-/// raster `contents`, hosted views, layer `placements` and every part's
-/// acquired drawable. Nothing on the render thread may consume one:
-/// dropping it would release the drawables unpresented.
-#[must_use]
-struct MainCommit {
-    /// The layer scene the commit rewrites.
-    scene: MainOwned<LayerScene>,
-    /// Active recorded-plane layers as of this commit.
-    rasters: FxHashSet<LayerId>,
-    /// New raster `IOSurface` contents, keyed by their promoted layer.
-    contents: Vec<(LayerId, raster::Contents)>,
-    /// The frame's hosted objects.
-    hosted: Vec<(LayerId, super::Hosted, Size)>,
-    /// The frame's plane placements.
-    placements: Vec<Placement>,
-    /// The surface size in device pixels.
-    size: (u32, u32),
-    /// The display scale.
-    scale: f64,
-    /// Every part's acquired drawable, presented in part order.
-    frames: Vec<wgpu::SurfaceTexture>,
-    /// The queue the drawables present through.
-    queue: wgpu::Queue,
-}
-
-impl CommitApply for MainCommit {
-    fn apply(self: Box<Self>, mtm: MainThreadMarker) {
-        let Self {
-            scene,
-            rasters,
-            contents,
-            hosted,
-            placements,
-            size,
-            scale,
-            frames,
-            queue,
-        } = *self;
-        scene.with(mtm, |scene, mtm| {
-            let _tx = Transaction::begin();
-            scene.sync_rasters(&rasters);
-            #[cfg(target_os = "macos")]
-            let responder = scene.hosted_responder();
-            for (layer, contents) in contents {
-                contents.set(scene.display(layer));
-            }
-            scene.host(hosted, mtm);
-            #[cfg(target_os = "macos")]
-            {
-                scene.place(&placements, size, scale, frames.len(), mtm);
-                scene.restore_responder(responder);
-            }
-            #[cfg(not(target_os = "macos"))]
-            scene.place(&placements, size, scale, frames.len());
-            for frame in frames {
-                queue.present(frame);
-            }
-        });
-    }
-}
-
 impl SystemPlanes for LayerPlanes {
-    /// `None` for a frame that produced no main-thread work; `Some` of the
-    /// frame's [`CommitApply`] otherwise.
-    type Commit = Option<Box<dyn CommitApply>>;
-
     fn native_bytes(&self) -> u64 {
         self.buffers.values().map(raster::Buffer::bytes).sum()
     }
@@ -3217,17 +3142,14 @@ impl SystemPlanes for LayerPlanes {
         self.owned_animations.clear();
     }
 
-    fn compose(
-        &mut self,
-        mut c: Composition<'_>,
-    ) -> Result<(super::Presentation, Self::Commit), RenderError> {
+    fn compose(&mut self, mut c: Composition<'_>) -> Result<super::Presentation, RenderError> {
         let Some(contents) = self.raster_contents(&mut c)? else {
-            return Ok((super::Presentation::Pending, None));
+            return Ok(super::Presentation::Pending);
         };
         self.collect_parts()?;
         self.request_parts(c.parts.len(), None);
         if self.parts.len() < c.parts.len() {
-            return Ok((super::Presentation::Pending, None));
+            return Ok(super::Presentation::Pending);
         }
         let mut frames = Vec::with_capacity(c.parts.len());
         for (part, target) in c.parts.iter().zip(&mut self.parts) {
@@ -3242,7 +3164,7 @@ impl SystemPlanes for LayerPlanes {
                 c.display.headroom,
             )?
             else {
-                return Ok((super::Presentation::Retry, None));
+                return Ok(super::Presentation::Retry);
             };
             frames.push(frame);
         }
@@ -3270,23 +3192,41 @@ impl SystemPlanes for LayerPlanes {
         self.placements.clone_from(&placements);
         self.hosted = next_hosted;
         self.motion.placed(tree_changed);
-        let commit = MainCommit {
-            scene: self.scene.clone(),
-            rasters: self.static_candidates.clone(),
-            contents,
-            hosted,
-            placements,
-            size,
-            scale,
-            frames,
-            queue: c.queue.clone(),
-        };
+        // Commit layer geometry and drawable presents directly on the main
+        // thread inside one `CATransaction` before handing off external video
+        // frames to their display layers (#2261).
+        if let Some(mtm) = MainThreadMarker::new() {
+            self.scene.with(mtm, |scene, mtm| {
+                let _tx = Transaction::begin();
+                scene.sync_rasters(&self.static_candidates);
+                #[cfg(target_os = "macos")]
+                let responder = scene.hosted_responder();
+                for (layer, contents) in contents {
+                    contents.set(scene.display(layer));
+                }
+                scene.host(hosted, mtm);
+                #[cfg(target_os = "macos")]
+                {
+                    scene.place(&placements, size, scale, frames.len(), mtm);
+                    scene.restore_responder(responder);
+                }
+                #[cfg(not(target_os = "macos"))]
+                scene.place(&placements, size, scale, frames.len());
+                for frame in frames {
+                    c.queue.present(frame);
+                }
+            });
+        } else {
+            waterui_contract::contract_violation!(
+                "an Apple window surface's frame must be rendered on the main thread; the commit is dropped and its drawables are released unpresented"
+            );
+        }
         for plane in c.planes {
             if let Some(update) = Update::from_plane(plane) {
                 self.enqueue(update);
             }
         }
-        Ok((super::Presentation::Presented, Some(Box::new(commit) as _)))
+        Ok(super::Presentation::Presented)
     }
 
     fn groom_with_frames(

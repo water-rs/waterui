@@ -170,9 +170,10 @@ impl SurfaceState {
     }
 }
 
-/// All render-thread state: the [`Raster`](crate::Raster) backend's
-/// [`Renderer`] implementation.
-pub struct RasterRenderer {
+/// Transferable raster backend state constructed by [`init`] and dropped on
+/// teardown (potentially on the background blocking pool so joining rayon
+/// workers never stalls the UI/main thread).
+pub struct RasterCore {
     pool: rayon::ThreadPool,
     /// Reusable non-blocking band-pass dispatcher sharing `pool`.
     band_dispatch: Arc<raster::BandDispatch>,
@@ -180,7 +181,6 @@ pub struct RasterRenderer {
     /// level every hot pass is dispatched under.
     level: fearless_simd::Level,
     surfaces: FxHashMap<SurfaceId, SurfaceState>,
-    pub(super) filters: filter::Registry,
     /// The registered shader paints and their rendered uses.
     #[cfg(feature = "shaders")]
     pub(super) shader_paints: shader::ShaderPaints,
@@ -220,13 +220,62 @@ pub struct RasterRenderer {
     render_items: Vec<lower::Item>,
 }
 
-impl std::fmt::Debug for RasterRenderer {
+#[cfg(not(target_arch = "wasm32"))]
+const _: fn() = || {
+    const fn assert_send<T: Send>() {}
+    assert_send::<RasterCore>();
+};
+
+/// Main-thread state for the [`Raster`](crate::Raster) backend's [`Renderer`]
+/// implementation.
+pub struct RasterRenderer {
+    pub(super) filters: filter::Registry,
+    core: RasterCore,
+}
+
+impl RasterRenderer {
+    /// Adopts a prepared [`RasterCore`] onto the owning UI/main thread.
+    #[must_use]
+    pub fn adopt(core: RasterCore) -> Self {
+        Self {
+            filters: filter::Registry::default(),
+            core,
+        }
+    }
+}
+
+impl std::ops::Deref for RasterRenderer {
+    type Target = RasterCore;
+
+    fn deref(&self) -> &Self::Target {
+        &self.core
+    }
+}
+
+impl std::ops::DerefMut for RasterRenderer {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.core
+    }
+}
+
+impl std::fmt::Debug for RasterCore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RasterRenderer")
+        f.debug_struct("RasterCore")
             .field("surfaces", &self.surfaces.len())
             .field("fonts", &self.fonts.len())
             .field("images", &self.images.len())
             .field("image_budget", &self.image_budget)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for RasterRenderer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RasterRenderer")
+            .field("surfaces", &self.core.surfaces.len())
+            .field("fonts", &self.core.fonts.len())
+            .field("images", &self.core.images.len())
+            .field("image_budget", &self.core.image_budget)
             .finish_non_exhaustive()
     }
 }
@@ -236,7 +285,7 @@ impl std::fmt::Debug for RasterRenderer {
 ///
 /// # Errors
 /// [`EngineError::Backend`] when the pool cannot be built.
-pub fn init(config: &RasterConfig) -> Result<(RasterRenderer, RasterInfo), EngineError> {
+pub fn init(config: &RasterConfig) -> Result<(RasterCore, RasterInfo), EngineError> {
     let builder = rayon::ThreadPoolBuilder::new()
         .num_threads(cherenkov::workers::count(config.threads)?.get())
         .thread_name(|i| format!("cherenkov-raster-{i}"));
@@ -258,12 +307,11 @@ pub fn init(config: &RasterConfig) -> Result<(RasterRenderer, RasterInfo), Engin
                 cpu: cpu_model(),
             };
             (
-                RasterRenderer {
+                RasterCore {
                     pool,
                     band_dispatch: Arc::new(raster::BandDispatch::new()),
                     level,
                     surfaces: FxHashMap::default(),
-                    filters: filter::Registry::default(),
                     #[cfg(feature = "shaders")]
                     shader_paints: shader::ShaderPaints::new(MAX_SURFACE, config.budget.cpu.0),
                     fonts: FxHashMap::default(),
@@ -401,7 +449,13 @@ impl RasterRenderer {
 impl Renderer for RasterRenderer {
     type Target = RasterTarget;
     type Font = font::PreparedFont;
-    type FrameCommit = ();
+    type Teardown = RasterCore;
+    #[cfg(not(target_arch = "wasm32"))]
+    type PendingReadback = Readback;
+
+    fn into_teardown(self) -> Self::Teardown {
+        self.core
+    }
 
     fn create_surface(
         &mut self,
@@ -628,7 +682,8 @@ impl Renderer for RasterRenderer {
         layer: LayerId,
         content: Option<ContentOp>,
     ) -> Option<cherenkov::Picture> {
-        let state = self.surfaces.get_mut(&surface)?;
+        let core = &mut self.core;
+        let state = core.surfaces.get_mut(&surface)?;
         match content {
             Some(ContentOp::Replace(list)) => {
                 let had_harvestable = state.harvestable_layers.remove(&layer);
@@ -637,7 +692,7 @@ impl Renderer for RasterRenderer {
                     .insert(layer, ContentData::new(list))
                     .map(|previous| {
                         if had_harvestable {
-                            lower::harvest(&mut self.geometry, &previous);
+                            lower::harvest(&mut core.geometry, &previous);
                         }
                         previous.into_picture()
                     })
@@ -659,7 +714,7 @@ impl Renderer for RasterRenderer {
                 // The edit lowers the content again: its geometry is
                 // offered for reuse first, as a replacement's is.
                 if had_harvestable {
-                    lower::harvest(&mut self.geometry, content);
+                    lower::harvest(&mut core.geometry, content);
                 }
                 content.edit(*edit);
                 None
@@ -671,7 +726,7 @@ impl Renderer for RasterRenderer {
                     .insert(layer, ContentData::picture(picture))
                     .map(|previous| {
                         if had_harvestable {
-                            lower::harvest(&mut self.geometry, &previous);
+                            lower::harvest(&mut core.geometry, &previous);
                         }
                         previous.into_picture()
                     })
@@ -700,8 +755,8 @@ impl Renderer for RasterRenderer {
         &mut self,
         frame: &Frame<'_>,
         stats: &mut FrameStats,
-    ) -> Result<(FrameRedraw, Self::FrameCommit), RenderError> {
-        self.render_frame(frame, stats).map(|redraw| (redraw, ()))
+    ) -> Result<FrameRedraw, RenderError> {
+        self.render_frame(frame, stats)
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -709,16 +764,15 @@ impl Renderer for RasterRenderer {
         &mut self,
         frame: &Frame<'_>,
         stats: &mut FrameStats,
-    ) -> impl core::future::Future<Output = Result<(FrameRedraw, Self::FrameCommit), RenderError>>
-    {
-        core::future::ready(self.render_frame(frame, stats).map(|redraw| (redraw, ())))
+    ) -> impl core::future::Future<Output = Result<FrameRedraw, RenderError>> {
+        core::future::ready(self.render_frame(frame, stats))
     }
 
     /// Materializes a surface's output buffer into `Readback` pixels.
     /// `LinearF16` stores already round once; the readback only widens.
     /// Band-streaming surfaces have no frame buffer to read.
     #[cfg(not(target_arch = "wasm32"))]
-    fn readback(&mut self, surface: SurfaceId) -> Result<Readback, RenderError> {
+    fn start_readback(&mut self, surface: SurfaceId) -> Result<Readback, RenderError> {
         let Some(state) = self.surfaces.get(&surface) else {
             return Err(RenderError::Readback("unknown surface".into()));
         };
@@ -736,6 +790,11 @@ impl Renderer for RasterRenderer {
             height: state.size.1,
             pixels,
         })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn finish_readback(pending: Readback) -> Result<Readback, RenderError> {
+        Ok(pending)
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -979,11 +1038,12 @@ impl RasterRenderer {
     fn refresh_cache_budgets(&mut self) {
         let resident: u64 =
             self.images.values().map(|image| image.bytes()).sum::<u64>() + self.projective_bytes();
-        let available = self.image_budget.saturating_sub(resident);
-        self.bitmap_cache
-            .set_budget(available.saturating_sub(self.glyph_cache.bytes()));
-        self.glyph_cache
-            .set_budget(available.saturating_sub(self.bitmap_cache.bytes()));
+        let core = &mut self.core;
+        let available = core.image_budget.saturating_sub(resident);
+        core.bitmap_cache
+            .set_budget(available.saturating_sub(core.glyph_cache.bytes()));
+        core.glyph_cache
+            .set_budget(available.saturating_sub(core.bitmap_cache.bytes()));
     }
     /// Lowers and rasterizes one surface's frame, adding the time of each
     /// phase to `stats.phases`.
@@ -1033,9 +1093,10 @@ impl RasterRenderer {
                 return Err(err);
             }
         };
-        let Some(surf) = self.surfaces.get_mut(&id) else {
+        let core = &mut self.core;
+        let Some(surf) = core.surfaces.get_mut(&id) else {
             items.clear();
-            self.render_items = items;
+            core.render_items = items;
             return Ok(());
         };
         surf.record_uses(used);
@@ -1046,14 +1107,14 @@ impl RasterRenderer {
             &items,
             h,
             clear,
-            self.image_replacements,
+            core.image_replacements,
             filter_changed,
             has_scopes,
         );
-        let pool = &self.pool;
-        let dispatch = &self.band_dispatch;
-        let level = self.level;
-        let scratches = &mut self.worker_scratches;
+        let pool = &core.pool;
+        let dispatch = &core.band_dispatch;
+        let level = core.level;
+        let scratches = &mut core.worker_scratches;
         let peak = std::sync::atomic::AtomicU64::new(0);
         let has_backdrop = !surf.groups.is_empty();
         let shade_at = cherenkov::Instant::now();
@@ -1175,7 +1236,8 @@ impl RasterRenderer {
         // Lowering borrows the layer caches; the surface borrow ends
         // before glyph resolution touches `self.fonts`/`self.glyph_cache`.
         let lowered = {
-            let Some(surf) = self.surfaces.get_mut(&id) else {
+            let core = &mut self.core;
+            let Some(surf) = core.surfaces.get_mut(&id) else {
                 return Ok((0, false));
             };
             let mut caches = std::mem::take(&mut surf.layers);
@@ -1184,20 +1246,20 @@ impl RasterRenderer {
                 size,
                 Some(&mut self.filters),
                 frame,
-                &mut self.fonts,
-                &self.glyph_cache,
-                &self.bitmap_fonts,
+                &mut core.fonts,
+                &core.glyph_cache,
+                &core.bitmap_fonts,
                 (
-                    &mut self.bitmap_cache,
-                    &mut self.geometry,
-                    &mut self.edge_scratch,
+                    &mut core.bitmap_cache,
+                    &mut core.geometry,
+                    &mut core.edge_scratch,
                 ),
-                self.level,
-                &self.pool,
+                core.level,
+                &core.pool,
             );
             #[cfg(feature = "shaders")]
             {
-                lowering.shader_paints = Some(&mut self.shader_paints);
+                lowering.shader_paints = Some(&mut core.shader_paints);
             }
             lowering.project(local, projected);
             if local.is_none() {
@@ -1208,7 +1270,7 @@ impl RasterRenderer {
                 lowering.damage_rows.clear();
             }
             lowering.harvestable_layers = std::mem::take(&mut surf.harvestable_layers);
-            let result = lowering.run(id, sf.tree, &mut caches, &self.images, &self.text_layouts);
+            let result = lowering.run(id, sf.tree, &mut caches, &core.images, &core.text_layouts);
             surf.harvestable_layers = std::mem::take(&mut lowering.harvestable_layers);
             if local.is_none() {
                 surf.damage.layers = std::mem::take(&mut lowering.damage_layers);
@@ -1285,7 +1347,8 @@ impl RasterRenderer {
             let key =
                 projective::Key::new(&layout, sf.tree.content_stamp(plan.layer), replacements);
             let filters = &self.filters;
-            let hit = self.surfaces.get_mut(&sf.id).and_then(|surf| {
+            let frame_count = self.core.frame_count;
+            let hit = self.core.surfaces.get_mut(&sf.id).and_then(|surf| {
                 surf.projective.get_mut(&plan.layer).and_then(|entries| {
                     entries.iter_mut().find(|entry| {
                         entry.key == key
@@ -1299,7 +1362,7 @@ impl RasterRenderer {
                 })
             });
             let image = if let Some(entry) = hit {
-                entry.last_used = self.frame_count;
+                entry.last_used = frame_count;
                 used.filters.extend(entry.filters.iter().copied());
                 used.groups.extend(entry.groups.iter().copied());
                 Arc::clone(&entry.image)
@@ -1319,11 +1382,12 @@ impl RasterRenderer {
                 let (w, h) = (layout.size.0 as usize, layout.size.1 as usize);
                 let mut base = vec![[0.0_f32; 4]; w * h];
                 let has_backdrop = !local_used.groups.is_empty();
+                let core = &mut self.core;
                 let (draws, edges) = raster::render_bands(
-                    &self.pool,
-                    &self.band_dispatch,
-                    &mut self.worker_scratches,
-                    self.level,
+                    &core.pool,
+                    &core.band_dispatch,
+                    &mut core.worker_scratches,
+                    core.level,
                     &items,
                     index,
                     // A local image stores the linear working space.
