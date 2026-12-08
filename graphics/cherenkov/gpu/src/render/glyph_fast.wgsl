@@ -1,0 +1,54 @@
+// Specialized compact glyph pass shader: 32-byte per-glyph records with
+// straight working-space f32 colour, zero fragment storage reads, and direct
+// texel loads from the glyph atlas.
+
+struct Globals {
+    size: vec2<f32>,
+    origin: vec2<f32>,
+    space: u32,
+    pad0: u32,
+    attachment_origin: vec2<f32>,
+}
+
+struct CompactGlyph {
+    pos: vec2<f32>,
+    atlas_xy: u32,
+    atlas_wh: u32,
+    color: vec4<f32>,
+}
+
+@group(0) @binding(0) var<uniform> globals: Globals;
+@group(0) @binding(1) var<storage, read> glyphs: array<CompactGlyph>;
+@group(0) @binding(2) var atlas: texture_2d<f32>;
+
+struct GlyphOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) tex_pos: vec2<f32>,
+    @location(1) @interpolate(flat) color: vec4<f32>,
+}
+
+@vertex
+fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> GlyphOut {
+    let g = glyphs[ii];
+    let ax = f32(g.atlas_xy & 0xffffu);
+    let ay = f32(g.atlas_xy >> 16u);
+    let aw = f32(g.atlas_wh & 0xffffu);
+    let ah = f32(g.atlas_wh >> 16u);
+    let sx = f32(vi & 1u);
+    let sy = f32(vi >> 1u);
+    let offset = vec2<f32>(sx * aw, sy * ah);
+    let dev = g.pos + offset;
+    let ndc = (dev - globals.origin) / globals.size * 2.0 - 1.0;
+    var out: GlyphOut;
+    out.position = vec4<f32>(ndc.x, -ndc.y, 0.0, 1.0);
+    out.tex_pos = vec2<f32>(ax, ay) + offset;
+    out.color = g.color;
+    return out;
+}
+
+@fragment
+fn fs_main(in: GlyphOut) -> @location(0) vec4<f32> {
+    let cov = textureLoad(atlas, vec2<i32>(in.tex_pos), 0).r;
+    let a = in.color.a * cov;
+    return vec4<f32>(in.color.rgb * a, a);
+}

@@ -300,6 +300,7 @@ fn main() {
         native,
         tile,
         space_convert,
+        glyph_fast,
     ] = [
         "shared",
         "shader",
@@ -318,6 +319,7 @@ fn main() {
         "external_native",
         "composite/tile",
         "space_convert",
+        "glyph_fast",
     ]
     .map(read);
 
@@ -385,6 +387,7 @@ fn main() {
         headroom: &headroom,
         shadow: &shadow,
         space_convert: &space_convert,
+        glyph_fast: &glyph_fast,
         coverage: &coverage,
         tile: &tile,
     };
@@ -624,6 +627,8 @@ struct Modules<'a> {
     shadow: &'a str,
     /// `space_convert.wgsl` behind the space fragment.
     space_convert: &'a str,
+    /// `glyph_fast.wgsl`: compact 32-byte solid-glyph fast path.
+    glyph_fast: &'a str,
     coverage: &'a str,
     /// The Vulkan tile stage interfaces around the fragment bodies.
     tile: &'a str,
@@ -826,6 +831,12 @@ fn helper_specs(m: &Modules<'_>, specs: &mut Vec<Spec>) {
             m.space_convert,
             bindings::SPACE_CONVERT_GROUPS,
             programs::SPACE_CONVERT,
+        ),
+        (
+            "glyph_fast",
+            m.glyph_fast,
+            bindings::GLYPH_FAST_GROUPS,
+            programs::MAIN,
         ),
         (
             "coverage",

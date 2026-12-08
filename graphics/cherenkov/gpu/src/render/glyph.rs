@@ -230,15 +230,14 @@ pub struct StrikeKey {
 }
 
 const STRIKE_L1_LEN: usize = 512;
-const STRIKE_L1_MASK: usize = STRIKE_L1_LEN - 1;
 const STRIKE_L1_BYTES: u64 = (STRIKE_L1_LEN * size_of::<(u64, Entry)>()) as u64;
 const MAX_STRIKE_CACHES: usize = 64;
 const STRIKE_PROMOTE_THRESHOLD: u8 = 8;
 
-/// Direct-mapped per-strike L1 glyph cache (`512` slots, ~12 KiB).
+/// 2-way set-associative per-strike L1 glyph cache (`512` slots, 12 KiB).
 ///
-/// Horizontal text with up to 128 distinct glyphs × 4 x-subpixel bins maps
-/// collision-free, turning per-glyph lookups into a single array load.
+/// 256 sets × 2 ways keep both ways in one cache line with a single shift index
+/// and two tag checks, avoiding `FxHashMap` probes across Latin and CJK runs.
 pub struct StrikeCache {
     slots: Box<[(u64, Entry); STRIKE_L1_LEN]>,
 }
@@ -264,9 +263,9 @@ impl StrikeCache {
     }
 
     #[inline]
-    const fn index(glyph: u32, bin: u8) -> usize {
-        (((glyph as usize) << 2) ^ ((bin >> 2) as usize) ^ (((bin & 3) as usize) * 131))
-            & STRIKE_L1_MASK
+    const fn set_base(glyph: u32, bin: u8) -> usize {
+        let h = glyph.wrapping_mul(0x9e37_79b1) ^ (bin as u32).wrapping_mul(0x85eb_ca6b);
+        ((h >> 24) as usize) << 1
     }
 
     /// Looks up `(glyph, bin)` where `bin = (fx_bin << 2) | fy_bin`.
@@ -276,24 +275,41 @@ impl StrikeCache {
     )]
     #[inline(always)]
     pub fn get(&self, glyph: u32, bin: u8) -> Option<Entry> {
-        let slot = self.slots[Self::index(glyph, bin)];
-        if slot.0 == Self::tag(glyph, bin) {
-            Some(slot.1)
-        } else {
-            None
+        let base = Self::set_base(glyph, bin);
+        let tag = Self::tag(glyph, bin);
+        let s0 = self.slots[base];
+        if s0.0 == tag {
+            return Some(s0.1);
         }
+        let s1 = self.slots[base + 1];
+        if s1.0 == tag {
+            return Some(s1.1);
+        }
+        None
     }
 
     #[inline]
     fn insert(&mut self, glyph: u32, bin: u8, entry: Entry) {
-        self.slots[Self::index(glyph, bin)] = (Self::tag(glyph, bin), entry);
+        let base = Self::set_base(glyph, bin);
+        let tag = Self::tag(glyph, bin);
+        if self.slots[base].0 == tag || self.slots[base].0 == 0 {
+            self.slots[base] = (tag, entry);
+        } else if self.slots[base + 1].0 == tag {
+            self.slots[base + 1] = (tag, entry);
+        } else {
+            self.slots[base + 1] = self.slots[base];
+            self.slots[base] = (tag, entry);
+        }
     }
 
     #[inline]
     fn remove(&mut self, glyph: u32, bin: u8) {
-        let idx = Self::index(glyph, bin);
-        if self.slots[idx].0 == Self::tag(glyph, bin) {
-            self.slots[idx].0 = 0;
+        let base = Self::set_base(glyph, bin);
+        let tag = Self::tag(glyph, bin);
+        if self.slots[base].0 == tag {
+            self.slots[base].0 = 0;
+        } else if self.slots[base + 1].0 == tag {
+            self.slots[base + 1].0 = 0;
         }
     }
 }
@@ -971,6 +987,20 @@ impl Relocation {
     }
 }
 
+/// One dirty atlas region staged into the active `DirectUploads` instances
+/// buffer tail for inline `copy_buffer_to_texture` / `vkCmdCopyBufferToImage`
+/// inside the main render command buffer (zero staging allocation).
+#[cfg(all(unix, not(target_vendor = "apple")))]
+#[derive(Clone, Copy)]
+pub struct InlineAtlasCopy {
+    pub buffer_offset: u64,
+    pub bytes_per_row: u32,
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
 /// The `R8Unorm` coverage atlas.
 pub struct Atlas {
     /// The atlas texture — `None` until the first committed cell writes
@@ -1079,6 +1109,13 @@ pub struct Atlas {
     /// [`Self::upload_committed_deferred`] and prepended to the frame's
     /// submission so `commit_rasters` avoids an extra `queue.submit`.
     pending_upload: Option<wgpu::CommandBuffer>,
+    /// Inline buffer-to-texture copies staged into the active `DirectUploads`
+    /// instances tail for zero-allocation single-command-buffer atlas upload.
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    inline_copies: Vec<InlineAtlasCopy>,
+    /// Atlas texture `generation` already initialized through `wgpu` (so its
+    /// Vulkan image layout is `SHADER_READ_ONLY_OPTIMAL`, never `UNDEFINED`).
+    texture_initialized_gen: u64,
     /// Reusable deduplicated shelf-slot buffer for [`Self::place_path`].
     place_slots: Vec<u32>,
     /// Reusable key drain buffer for [`Self::evict_one`] so recycled shelf slots
@@ -1175,6 +1212,9 @@ impl Atlas {
             upload_shelves: Vec::new(),
             upload_runs: Vec::new(),
             pending_upload: None,
+            #[cfg(all(unix, not(target_vendor = "apple")))]
+            inline_copies: Vec::new(),
+            texture_initialized_gen: 0,
             place_slots: Vec::new(),
             evict_keys: Vec::new(),
             plan_all: Vec::new(),
@@ -1480,6 +1520,35 @@ impl Atlas {
         self.pending_upload.take()
     }
 
+    /// Takes any inline atlas copies staged into the active `DirectUploads`
+    /// `instances` tail buffer.
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    pub fn take_inline_copies(&mut self) -> Vec<InlineAtlasCopy> {
+        std::mem::take(&mut self.inline_copies)
+    }
+
+    /// Reclaims capacity of a consumed inline-copy vector.
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    pub fn return_inline_copies(&mut self, mut copies: Vec<InlineAtlasCopy>) {
+        copies.clear();
+        if self.inline_copies.capacity() < copies.capacity() {
+            self.inline_copies = copies;
+        }
+    }
+
+    /// Marks the current atlas texture generation as transitioned into
+    /// `SHADER_READ_ONLY_OPTIMAL` by a `wgpu` pass.
+    pub const fn mark_texture_initialized(&mut self) {
+        self.texture_initialized_gen = self.generation;
+    }
+
+    /// Whether the current atlas texture generation is in
+    /// `SHADER_READ_ONLY_OPTIMAL` and safe to sample/transition directly.
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    pub const fn is_texture_initialized(&self) -> bool {
+        self.texture_initialized_gen == self.generation
+    }
+
     /// Uploads one commit batch: a single `write_texture` when all dirty
     /// shelves coalesce into one region, or one `mapped_at_creation` staging
     /// buffer + `copy_buffer_to_texture` pass recorded into
@@ -1490,7 +1559,37 @@ impl Atlas {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        cells: CellWrites,
+    ) -> CellWrites {
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        {
+            self.upload_committed_with_tail(device, queue, cells, None)
+        }
+        #[cfg(not(all(unix, not(target_vendor = "apple"))))]
+        {
+            self.upload_committed_with_tail(device, queue, cells)
+        }
+    }
+
+    /// Like [`Self::upload_committed_deferred`], but when `direct` can
+    /// reserve staging space in the frame's persistently mapped `instances`
+    /// buffer tail (and this atlas texture generation was already initialized
+    /// by `wgpu`), stages the dirty runs there into [`Self::take_inline_copies`]
+    /// with zero buffer allocations and zero `queue.write_texture` calls.
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "coalesces dirty shelves and selects inline tail staging vs wgpu upload in one commit"
+    )]
+    pub fn upload_committed_with_tail(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
         mut cells: CellWrites,
+        #[cfg(all(unix, not(target_vendor = "apple")))] direct_tail: Option<(
+            &mut super::upload::DirectUploads,
+            u64,
+        )>,
     ) -> CellWrites {
         if cells.is_empty() {
             // A commit can stage an arena without placing a cell from it
@@ -1501,6 +1600,8 @@ impl Atlas {
         if let Some(previous) = self.pending_upload.take() {
             queue.submit([previous]);
         }
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        self.inline_copies.clear();
         self.ensure_storage(device);
         let n = self.layout.shelves.len();
         self.bucket_counts.clear();
@@ -1541,16 +1642,89 @@ impl Atlas {
                 .push((x0, run_y, run_w, run_h, cursor, end));
             cursor = end;
         }
-        match self.upload_runs.len() {
-            0 => {}
-            1..=8 => {
-                for run_idx in 0..self.upload_runs.len() {
-                    let (x0, run_y, run_w, run_h, start, end) = self.upload_runs[run_idx];
-                    self.upload_run(device, queue, &cells, start..end, (x0, run_y, run_w, run_h));
-                }
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        let staged_inline = if !self.upload_runs.is_empty()
+            && self.texture_initialized_gen == self.generation
+            && let Some((direct, used_inst_bytes)) = direct_tail
+        {
+            const ROW_ALIGN: u32 = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+            let mut total_bytes = 0u64;
+            for &(_, _, run_w, run_h, _, _) in &self.upload_runs {
+                let stride = u64::from(run_w.next_multiple_of(ROW_ALIGN));
+                total_bytes += stride * u64::from(run_h);
             }
-            _ => {
-                self.pending_upload = Some(self.upload_runs_staged(device, &cells));
+            if let Some((base_offset, dst_slice)) =
+                direct.try_stage_tail(used_inst_bytes, total_bytes)
+            {
+                dst_slice.fill(0);
+                let mut offset = 0usize;
+                for &(x0, run_y, run_w, run_h, start, end) in &self.upload_runs {
+                    let stride = run_w.next_multiple_of(ROW_ALIGN);
+                    let stride_us = stride as usize;
+                    let run_bytes = stride_us * run_h as usize;
+                    for &shelf_idx in &self.upload_shelves[start..end] {
+                        let b_end = self.bucket_next[shelf_idx] as usize;
+                        let b_len = self.bucket_counts[shelf_idx] as usize;
+                        let bucket = &self.bucket_order[b_end - b_len..b_end];
+                        for &idx in bucket {
+                            let cell = &cells.cells()[idx as usize];
+                            let xo = (cell.x - x0) as usize;
+                            let yo = (cell.y - run_y) as usize;
+                            for (row, line) in
+                                cells.texels(cell).chunks_exact(cell.w as usize).enumerate()
+                            {
+                                let dst = offset + (yo + row) * stride_us + xo;
+                                dst_slice[dst..dst + cell.w as usize].copy_from_slice(line);
+                            }
+                            crate::diag::atlas_cell(device, (cell.x, cell.y, cell.w, cell.h));
+                        }
+                    }
+                    self.inline_copies.push(InlineAtlasCopy {
+                        buffer_offset: base_offset + offset as u64,
+                        bytes_per_row: stride,
+                        x: x0,
+                        y: run_y,
+                        w: run_w,
+                        h: run_h,
+                    });
+                    crate::diag::upload(
+                        device,
+                        "glyph atlas",
+                        u64::from(run_w) * u64::from(run_h),
+                        Some((x0, run_y, run_w, run_h)),
+                    );
+                    offset += run_bytes;
+                }
+                direct.flush_active_instances(base_offset + total_bytes);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        #[cfg(not(all(unix, not(target_vendor = "apple"))))]
+        let staged_inline = false;
+        if !staged_inline {
+            match self.upload_runs.len() {
+                0 => {}
+                1..=8 => {
+                    for run_idx in 0..self.upload_runs.len() {
+                        let (x0, run_y, run_w, run_h, start, end) = self.upload_runs[run_idx];
+                        self.upload_run(
+                            device,
+                            queue,
+                            &cells,
+                            start..end,
+                            (x0, run_y, run_w, run_h),
+                        );
+                    }
+                    self.texture_initialized_gen = u64::MAX;
+                }
+                _ => {
+                    self.pending_upload = Some(self.upload_runs_staged(device, &cells));
+                    self.texture_initialized_gen = u64::MAX;
+                }
             }
         }
         cells.clear();
@@ -4100,7 +4274,7 @@ fn rasterize_resolved(
     let w = (right - left) as u32;
     let h = (bottom - top) as u32;
     raster.reset(w as usize, h as usize);
-    raster.draw_lines(&outline.segments, (fx - left as f32, fy - top as f32));
+    raster.draw_lines_bounded(&outline.segments, (fx - left as f32, fy - top as f32));
     let texels = raster.coverage_texels();
     CellRaster {
         left,
@@ -4122,12 +4296,54 @@ pub struct PreparedGlyphBatch {
 /// from `atlas` when present) and rasterizes every cell in `cells`, running in
 /// parallel on `pool` when available and large enough.
 #[inline(never)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "cached-outline serial fast path plus parallel and serial general batch rasterization"
+)]
 pub fn prepare_glyph_batch(
     atlas: &Atlas,
     outlines: &[GlyphOutlineJob<'_>],
     cells: &[GlyphCellJob],
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))] pool: Option<&rayon::ThreadPool>,
 ) -> Result<PreparedGlyphBatch, RenderError> {
+    // Fast serial path for steady-state drift batches where every outline is
+    // already cached: borrows `&ResolvedOutline` directly without `Arc::clone`
+    // or temporary `Vec` allocations.
+    if outlines.len() <= 64 && cells.len() < 64 {
+        let mut refs: [Option<&ResolvedOutline>; 64] = [None; 64];
+        let mut all_hit = true;
+        for (dst, job) in refs.iter_mut().zip(outlines.iter()) {
+            if let Some(hit) = atlas.resolved_outline(&job.key) {
+                *dst = hit.as_deref();
+            } else {
+                all_hit = false;
+                break;
+            }
+        }
+        if all_hit {
+            let mut raster = Raster::empty();
+            let mut out_cells = Vec::with_capacity(cells.len());
+            for cell in cells {
+                let (left, top, w, h, texels) =
+                    refs[cell.outline].map_or((0, 0, 0, 0, Vec::new()), |outline| {
+                        let c = rasterize_resolved(outline, cell.subpixel, &mut raster);
+                        (c.left, c.top, c.w, c.h, c.texels)
+                    });
+                out_cells.push(PendingRaster::Glyph {
+                    key: cell.key,
+                    left,
+                    top,
+                    w,
+                    h,
+                    texels,
+                });
+            }
+            return Ok(PreparedGlyphBatch {
+                cells: out_cells,
+                outlines: Vec::new(),
+            });
+        }
+    }
     let mut cached: Vec<Option<Option<Arc<ResolvedOutline>>>> = Vec::with_capacity(outlines.len());
     let mut miss_indices: Vec<usize> = Vec::new();
     for (idx, job) in outlines.iter().enumerate() {
@@ -4141,7 +4357,7 @@ pub fn prepare_glyph_batch(
     let mut new_outlines: Vec<(GlyphOutlineKey, Option<Arc<ResolvedOutline>>)> =
         Vec::with_capacity(miss_indices.len());
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-    let use_parallel = pool.is_some() && (miss_indices.len() >= 8 || cells.len() >= 12);
+    let use_parallel = pool.is_some() && (miss_indices.len() >= 16 || cells.len() >= 64);
     #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
     let use_parallel = false;
 

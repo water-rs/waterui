@@ -254,6 +254,14 @@ pub const REDUCE_GROUP0: &[Entry] = &[
 /// the texture it converts.
 pub const SPACE_CONVERT_GROUP0: &[Entry] = &[Entry::texture(0)];
 
+/// The compact solid-glyph pipeline's single group (`glyph_fast.wgsl`):
+/// per-pass globals, compact 32-byte glyph storage buffer, and the glyph atlas.
+pub const GLYPH_FAST_GROUP0: &[Entry] = &[
+    Entry::uniform(0, VERTEX, true, 32),
+    Entry::storage_read(1, VERTEX),
+    Entry::texture(2),
+];
+
 /// The engine pipelines' two groups, in declaration order.
 ///
 /// Used by `build.rs`; the crate addresses the groups directly.
@@ -353,6 +361,12 @@ pub const REDUCE_GROUPS: &[&[Entry]] = &[REDUCE_GROUP0];
 /// Used by `build.rs`; the crate addresses the group directly.
 #[allow(dead_code)]
 pub const SPACE_CONVERT_GROUPS: &[&[Entry]] = &[SPACE_CONVERT_GROUP0];
+
+/// The compact solid-glyph pipeline's group list.
+///
+/// Used by `build.rs`; the crate addresses the group directly.
+#[allow(dead_code)]
+pub const GLYPH_FAST_GROUPS: &[&[Entry]] = &[GLYPH_FAST_GROUP0];
 
 /// Silhouette convolution: filtered source and the uploaded kernel.
 pub const SHADOW_GROUP0: &[Entry] = &[

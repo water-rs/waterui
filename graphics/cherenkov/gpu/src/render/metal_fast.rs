@@ -59,6 +59,8 @@ pub(super) struct MetalFastPass {
     simple: [[Option<MtlPipeline>; 4]; 2],
     /// `[rect_only][format_i]` for `vs_painter_analytic` + `fs_partial_analytic[_rect]`.
     analytic: [[Option<MtlPipeline>; 4]; 2],
+    glyph_library: Option<Retained<ProtocolObject<dyn MTLLibrary>>>,
+    glyph_pipes: [Option<MtlPipeline>; 4],
     sampler: Retained<ProtocolObject<dyn MTLSamplerState>>,
     pass_desc: Retained<MTLRenderPassDescriptor>,
     color_att: Retained<MTLRenderPassColorAttachmentDescriptor>,
@@ -102,6 +104,13 @@ impl MetalFastPass {
         objc2::rc::autoreleasepool(|_| {
             let data = DispatchData::from_static_bytes(metallib);
             let library = mtl_dev.newLibraryWithData_error(&data).ok()?;
+            let glyph_metallib = shaders::glyph_fast_metallib();
+            let glyph_library = if glyph_metallib.is_empty() {
+                None
+            } else {
+                let g_data = DispatchData::from_static_bytes(glyph_metallib);
+                mtl_dev.newLibraryWithData_error(&g_data).ok()
+            };
 
             let sampler_desc = MTLSamplerDescriptor::new();
             sampler_desc.setMinFilter(MTLSamplerMinMagFilter::Linear);
@@ -152,6 +161,8 @@ impl MetalFastPass {
                 library,
                 simple: [const { [None, None, None, None] }; 2],
                 analytic: [const { [None, None, None, None] }; 2],
+                glyph_library,
+                glyph_pipes: [None, None, None, None],
                 sampler,
                 pass_desc,
                 color_att,
@@ -230,6 +241,194 @@ impl MetalFastPass {
             *slot = Some(built);
         }
         slot.as_deref()
+    }
+
+    fn glyph_pipeline(
+        &mut self,
+        format: wgpu::TextureFormat,
+        format_i: usize,
+    ) -> Option<&ProtocolObject<dyn MTLRenderPipelineState>> {
+        let slot = &mut self.glyph_pipes[format_i];
+        if slot.is_none() {
+            let library = self.glyph_library.as_deref()?;
+            let pixel_format = mtl_pixel_format(format)?;
+            let built = objc2::rc::autoreleasepool(|_| {
+                let vs = library.newFunctionWithName(&NSString::from_str("vs_main"))?;
+                let fs = library.newFunctionWithName(&NSString::from_str("fs_main"))?;
+                let desc = MTLRenderPipelineDescriptor::new();
+                desc.setVertexFunction(Some(&vs));
+                desc.setFragmentFunction(Some(&fs));
+                // SAFETY: color attachment 0 always exists on a fresh descriptor.
+                let color = unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) };
+                color.setPixelFormat(pixel_format);
+                color.setBlendingEnabled(true);
+                color.setSourceRGBBlendFactor(MTLBlendFactor::One);
+                color.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+                color.setRgbBlendOperation(MTLBlendOperation::Add);
+                color.setSourceAlphaBlendFactor(MTLBlendFactor::One);
+                color.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+                color.setAlphaBlendOperation(MTLBlendOperation::Add);
+                self.device
+                    .newRenderPipelineStateWithDescriptor_error(&desc)
+                    .ok()
+            })?;
+            *slot = Some(built);
+        }
+        slot.as_deref()
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "single-pass compact-glyph Metal draw descriptor fields and command encoding"
+    )]
+    pub fn encode_glyph_fast(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        surface_id: SurfaceId,
+        target: &wgpu::Texture,
+        format: wgpu::TextureFormat,
+        format_i: usize,
+        clear: Option<[f32; 4]>,
+        globals: &ProtocolObject<dyn MTLBuffer>,
+        globals_offset: usize,
+        instances: &ProtocolObject<dyn MTLBuffer>,
+        atlas: &wgpu::Texture,
+        atlas_gen: u64,
+        first_instance: usize,
+        instance_count: usize,
+        timestamps: bool,
+    ) -> super::FastEncode {
+        if timestamps && (self.counter_buf.is_none() || self.pending.len() >= FAST_TS_SLOTS) {
+            return super::FastEncode::Skipped;
+        }
+        if self.glyph_pipeline(format, format_i).is_none() {
+            return super::FastEncode::Skipped;
+        }
+        let Some(pso) = self.glyph_pipes[format_i].as_deref() else {
+            return super::FastEncode::Skipped;
+        };
+        let ts_slot = if timestamps {
+            let slot = self.next_slot;
+            self.next_slot = (slot + 1) % FAST_TS_SLOTS;
+            Some(slot)
+        } else {
+            None
+        };
+        let target_changed = self
+            .cached_target
+            .as_ref()
+            .is_none_or(|(s, _)| *s != surface_id);
+        if target_changed {
+            // SAFETY: `target` is a live Metal texture; the `as_hal` guard drops immediately.
+            let mtl = unsafe {
+                target
+                    .as_hal::<wgpu::hal::metal::Api>()
+                    .map(|h| Retained::retain(std::ptr::from_ref(h.raw_handle()).cast_mut()))
+            }
+            .flatten();
+            self.cached_target = mtl.map(|t| (surface_id, t));
+        }
+        let Some((_, target_mtl)) = self.cached_target.as_ref() else {
+            return super::FastEncode::Skipped;
+        };
+        if target_changed {
+            self.color_att.setTexture(Some(target_mtl.as_ref()));
+        }
+        if self
+            .cached_atlas
+            .as_ref()
+            .is_none_or(|(g, _)| *g != atlas_gen)
+        {
+            // SAFETY: `atlas` is a live Metal texture; the `as_hal` guard drops immediately.
+            let mtl = unsafe {
+                atlas
+                    .as_hal::<wgpu::hal::metal::Api>()
+                    .map(|h| Retained::retain(std::ptr::from_ref(h.raw_handle()).cast_mut()))
+            }
+            .flatten();
+            self.cached_atlas = mtl.map(|t| (atlas_gen, t));
+        }
+        let Some((_, atlas_mtl)) = self.cached_atlas.as_ref() else {
+            return super::FastEncode::Skipped;
+        };
+        let atlas_mtl = atlas_mtl.as_ref();
+        // SAFETY: `target_mtl`, `atlas_mtl`, and `encoder` are live Metal objects.
+        let fast_ok = unsafe {
+            encoder.as_hal_mut::<wgpu::hal::metal::Api, _, _>(|hal| {
+                let hal = hal?;
+                let cmd_buf = hal.raw_command_buffer()?;
+                objc2::rc::autoreleasepool(|_| {
+                    let clear_state = match clear {
+                        Some([r, g, b, a]) => {
+                            CachedClear::Clear([r.to_bits(), g.to_bits(), b.to_bits(), a.to_bits()])
+                        }
+                        None => CachedClear::Load,
+                    };
+                    if self.last_clear != clear_state {
+                        if let Some([r, g, b, a]) = clear {
+                            self.color_att.setLoadAction(MTLLoadAction::Clear);
+                            self.color_att.setClearColor(MTLClearColor {
+                                red: f64::from(r),
+                                green: f64::from(g),
+                                blue: f64::from(b),
+                                alpha: f64::from(a),
+                            });
+                        } else {
+                            self.color_att.setLoadAction(MTLLoadAction::Load);
+                        }
+                        self.last_clear = clear_state;
+                    }
+
+                    if let (Some(slot), Some(csb), Some(sba)) = (
+                        ts_slot,
+                        self.counter_buf.as_deref(),
+                        self.sample_att.as_deref(),
+                    ) {
+                        if self.last_timed != Some(true) {
+                            sba.setSampleBuffer(Some(csb));
+                            self.last_timed = Some(true);
+                        }
+                        sba.setStartOfVertexSampleIndex(slot * 2);
+                        sba.setEndOfFragmentSampleIndex(slot * 2 + 1);
+                    } else if let Some(sba) = self.sample_att.as_deref()
+                        && self.last_timed != Some(false)
+                    {
+                        sba.setSampleBuffer(None);
+                        self.last_timed = Some(false);
+                    }
+
+                    let enc = cmd_buf.renderCommandEncoderWithDescriptor(&self.pass_desc)?;
+                    enc.setRenderPipelineState(pso);
+                    let v_bufs: [*const ProtocolObject<dyn MTLBuffer>; 2] = [globals, instances];
+                    let v_offs: [usize; 2] = [globals_offset, 0];
+                    enc.setVertexBuffers_offsets_withRange(
+                        NonNull::new_unchecked(v_bufs.as_ptr().cast_mut()),
+                        NonNull::new_unchecked(v_offs.as_ptr().cast_mut()),
+                        NSRange::new(0, 2),
+                    );
+                    enc.setFragmentTexture_atIndex(Some(atlas_mtl), 0);
+                    if instance_count > 0 {
+                        enc.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
+                            MTLPrimitiveType::TriangleStrip,
+                            0,
+                            4,
+                            instance_count,
+                            first_instance,
+                        );
+                    }
+                    enc.endEncoding();
+                    Some(())
+                })
+            })
+        };
+        match (fast_ok, ts_slot) {
+            (Some(()), Some(slot)) => {
+                super::FastEncode::Timed(u32::try_from(slot).expect("slot fits u32"))
+            }
+            (Some(()), None) => super::FastEncode::Untimed,
+            (None, _) => super::FastEncode::Skipped,
+        }
     }
 
     #[expect(

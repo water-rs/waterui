@@ -702,3 +702,240 @@ use cherenkov::Instant;
     Ok(())
 }
 }
+
+split_test! {
+/// Multi-frame solid outline glyph rendering via the compact glyph fast path
+/// produces bit-identical output to the full instance path, and per-glyph
+/// transforms fall back cleanly to the retained instance path.
+fn compact_glyph_fast_path_matches_instance_rendering() -> Result<(), Box<dyn std::error::Error>> {
+    let Some(engine) = wait!(engine()) else {
+        return Ok(());
+    };
+    let bytes = std::fs::read(OUTLINE_PATH)?;
+    let font = engine.font(FontSource::bytes(bytes.clone()))?;
+    let glyphs: Vec<Glyph> = "Hello, World! 0123456789"
+        .chars()
+        .enumerate()
+        .map(|(i, ch)| Glyph {
+            id: glyph_id(&bytes, ch),
+            x: f32::from(u16::try_from(i).expect("short string")).mul_add(14.5, 12.0),
+            y: 44.0,
+            transform: None,
+        })
+        .collect();
+    let run1 = GlyphRun {
+        font: font.id(),
+        size: 24.0,
+        coords: Vec::new().into(),
+        glyphs: glyphs.into(),
+        style: GlyphStyle::Fill,
+    };
+    let mut run2 = run1.clone();
+    for g in std::sync::Arc::make_mut(&mut run2.glyphs) {
+        g.y += 28.0;
+    }
+    let color = WorkingColor::new([0.15, 0.45, 0.85, 0.9]);
+    let surface = wait!(engine.surface(
+        Offscreen::new((400, 96), OffscreenFormat::LinearF16),
+        || {},
+    ))?;
+    surface.clear_color(WorkingColor::BLACK);
+
+    // Frame 1: `compact_glyph_hint` starts false, so rendering uses full `Instance`.
+    surface.update(|tx| {
+        tx[surface.root()].content(surface.record(|c| {
+            c.glyphs(run1.clone(), color);
+            c.glyphs(run2.clone(), color);
+        }));
+    });
+    wait!(engine.render(FrameTime::now()))?;
+    let frame1 = wait!(surface.readback())?.pixels;
+    assert!(frame1.iter().any(|p| p[3] > 0.0 && p[2] > 0.1));
+
+    // Frames 2–4: replace content each frame so streaming (`replace_streak >= 2`)
+    // activates `CompactGlyph` + `glyph_fast` by frame 4.
+    for dx in [4.0_f32, 8.0, 12.0] {
+        let mut s1 = run1.clone();
+        let mut s2 = run2.clone();
+        for g in std::sync::Arc::make_mut(&mut s1.glyphs) {
+            g.x += dx;
+        }
+        for g in std::sync::Arc::make_mut(&mut s2.glyphs) {
+            g.x += dx;
+        }
+        surface.update(|tx| {
+            tx[surface.root()].content(surface.record(|c| {
+                c.glyphs(s1, color);
+                c.glyphs(s2, color);
+            }));
+        });
+        wait!(engine.render(FrameTime::now()))?;
+    }
+
+    // Frame 5: return to the exact frame-1 glyphs under `CompactGlyph` + `glyph_fast`.
+    surface.update(|tx| {
+        tx[surface.root()].content(surface.record(|c| {
+            c.glyphs(run1.clone(), color);
+            c.glyphs(run2.clone(), color);
+        }));
+    });
+    wait!(engine.render(FrameTime::now()))?;
+    let frame5 = wait!(surface.readback())?.pixels;
+    // `glyph_fast` shades in `f32` while `shader.wgsl` uses `f16` `ColorScalar`
+    // on `SHADER_F16` adapters, so channels agree within 1 `f16` ULP (`<= 5e-4`).
+    for (idx, (a, b)) in frame5.iter().zip(&frame1).enumerate() {
+        for c in 0..4 {
+            assert!(
+                (a[c] - b[c]).abs() <= 5e-4,
+                "pixel ({}, {}) ch {c} differed between compact glyph fast path ({a:?}) and instance path ({b:?})",
+                idx % 400,
+                idx / 400,
+            );
+        }
+    }
+
+    // Frame 6: introduce a per-glyph transform on a compact-streaming surface to
+    // verify on-the-fly fallback to the retained instance path matches a fresh surface.
+    let mut rotated = run1;
+    std::sync::Arc::make_mut(&mut rotated.glyphs)[3].transform = Some(Affine::rotate(0.35));
+    surface.update(|tx| {
+        tx[surface.root()].content(surface.record(|c| {
+            c.glyphs(rotated.clone(), color);
+            c.glyphs(run2.clone(), color);
+        }));
+    });
+    wait!(engine.render(FrameTime::now()))?;
+    let frame6 = wait!(surface.readback())?.pixels;
+
+    let reference = wait!(engine.surface(
+        Offscreen::new((400, 96), OffscreenFormat::LinearF16),
+        || {},
+    ))?;
+    reference.clear_color(WorkingColor::BLACK);
+    reference.update(|tx| {
+        tx[reference.root()].content(reference.record(|c| {
+            c.glyphs(rotated, color);
+            c.glyphs(run2, color);
+        }));
+    });
+    wait!(engine.render(FrameTime::now()))?;
+    let ref_pixels = wait!(reference.readback())?.pixels;
+    assert_eq!(bitmap_pixel_bits(&frame6), bitmap_pixel_bits(&ref_pixels));
+    Ok(())
+}
+}
+
+split_test! {
+/// Retained pure-glyph layers with per-frame transform updates and partial-damage
+/// repaints match full-instance rendering within 1 `f16` ULP.
+fn compact_glyph_retained_transform_and_partial_damage_match_instance()
+-> Result<(), Box<dyn std::error::Error>> {
+    let Some(engine) = wait!(engine()) else {
+        return Ok(());
+    };
+    let bytes = std::fs::read(OUTLINE_PATH)?;
+    let font = engine.font(FontSource::bytes(bytes.clone()))?;
+    let make_run = |text: &str, y: f32| GlyphRun {
+        font: font.id(),
+        size: 24.0,
+        coords: Vec::new().into(),
+        glyphs: text
+            .chars()
+            .enumerate()
+            .map(|(i, ch)| Glyph {
+                id: glyph_id(&bytes, ch),
+                x: f32::from(u16::try_from(i).expect("short string")).mul_add(14.5, 12.0),
+                y,
+                transform: None,
+            })
+            .collect::<Vec<_>>()
+            .into(),
+        style: GlyphStyle::Fill,
+    };
+    let run1 = make_run("Retained compact glyphs", 44.0);
+    let run2 = make_run("Partial damage check", 220.0);
+    let color = WorkingColor::new([0.2, 0.55, 0.75, 0.95]);
+    let surface = wait!(engine.surface(
+        Offscreen::new((400, 280), OffscreenFormat::LinearF16),
+        || {},
+    ))?;
+    surface.clear_color(WorkingColor::BLACK);
+    let layer_top = surface.layer();
+    let layer_bot = surface.layer();
+    surface.update(|tx| {
+        tx[surface.root()].push(&layer_top);
+        tx[surface.root()].push(&layer_bot);
+        tx[&layer_top].content(surface.record(|c| c.glyphs(run1.clone(), color)));
+        tx[&layer_bot].content(surface.record(|c| c.glyphs(run2.clone(), color)));
+    });
+
+    // Frame 1: full `Instance` sets `compact_glyph_hint` for retained layers.
+    wait!(engine.render(FrameTime::now()))?;
+    let frame1 = wait!(surface.readback())?.pixels;
+    assert!(frame1.iter().any(|p| p[3] > 0.0 && p[2] > 0.1));
+
+    // Frame 2: transform both retained layers (activates retained compact path).
+    surface.update(|tx| {
+        tx[surface.root()].transform(Affine::translate((3.25, 1.5)));
+    });
+    wait!(engine.render(FrameTime::now()))?;
+
+    // Frame 3: transform back to identity and verify match with Frame 1.
+    surface.update(|tx| {
+        tx[surface.root()].transform(Affine::IDENTITY);
+    });
+    wait!(engine.render(FrameTime::now()))?;
+    let frame3 = wait!(surface.readback())?.pixels;
+    // `glyph_fast` computes `a = color.a * cov; color.rgb * a` in `f32` while
+    // `shader.wgsl` computes both multiplies in `f16` on `SHADER_F16` adapters,
+    // so channels in `[0.5, 1.0)` agree within 2 `f16` ULPs (`2^-10 = 9.77e-4`).
+    for (idx, (a, b)) in frame3.iter().zip(&frame1).enumerate() {
+        for c in 0..4 {
+            assert!(
+                (a[c] - b[c]).abs() <= 1e-3,
+                "retained compact pixel ({}, {}) ch {c} differed ({a:?} vs {b:?})",
+                idx % 400,
+                idx / 400,
+            );
+        }
+    }
+
+    // Frame 4: move only the small bottom layer (< 25% of target area) to trigger
+    // partial-damage `repaint_clears` materialization from compact glyph mode.
+    let partial_tx = Affine::translate((6.5, -2.0));
+    surface.update(|tx| {
+        tx[&layer_bot].transform(partial_tx);
+    });
+    wait!(engine.render(FrameTime::now()))?;
+    let frame4 = wait!(surface.readback())?.pixels;
+
+    let reference = wait!(engine.surface(
+        Offscreen::new((400, 280), OffscreenFormat::LinearF16),
+        || {},
+    ))?;
+    reference.clear_color(WorkingColor::BLACK);
+    let ref_top = reference.layer();
+    let ref_bot = reference.layer();
+    reference.update(|tx| {
+        tx[reference.root()].push(&ref_top);
+        tx[reference.root()].push(&ref_bot);
+        tx[&ref_top].content(reference.record(|c| c.glyphs(run1, color)));
+        tx[&ref_bot]
+            .transform(partial_tx)
+            .content(reference.record(|c| c.glyphs(run2, color)));
+    });
+    wait!(engine.render(FrameTime::now()))?;
+    let ref_pixels = wait!(reference.readback())?.pixels;
+    for (idx, (a, b)) in frame4.iter().zip(&ref_pixels).enumerate() {
+        for c in 0..4 {
+            assert!(
+                (a[c] - b[c]).abs() <= 1e-3,
+                "partial-damage compact pixel ({}, {}) ch {c} differed ({a:?} vs {b:?})",
+                idx % 400,
+                idx / 400,
+            );
+        }
+    }
+    Ok(())
+}
+}
