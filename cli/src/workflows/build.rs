@@ -2324,7 +2324,11 @@ Automatic meson installation failed: {install_err}\n\n{}",
     /// `target.<triple>` / `CARGO_TARGET_<triple>_RUSTFLAGS` / matching
     /// `target.<cfg>` keys, or `build.rustflags`), evaluating `target.<cfg>`
     /// keys against `rustc --print cfg` for the toolchain this build runs
-    /// under. The `--config` files Cargo also sees have no resolver channel,
+    /// under. When `CARGO_BUILD_RUSTFLAGS` is set alongside config-file
+    /// `[build] rustflags` and no higher-precedence `target.*` rustflags won,
+    /// `CARGO_BUILD_RUSTFLAGS` is appended after the merged file layers (matching
+    /// Cargo, whereas `cargo-config2` replaces the file layers with the env
+    /// value). The `--config` files Cargo also sees have no resolver channel,
     /// so they are laid down as a `.cargo/config.toml` chain the discovery
     /// walk reaches at `--config` depth.
     async fn user_rustflags(
@@ -2355,17 +2359,76 @@ Automatic meson installation failed: {install_err}\n\n{}",
             crate::toolchain::cargo_project_config::config_chain_dir(&self.path, cargo_config_files)
                 .map_err(rustflags_resolution_error)?
         };
-        let options = cargo_config2::ResolveOptions::default()
-            .env(
-                host.envs()
-                    .map(|(k, v)| (k.to_os_string(), v.to_os_string())),
-            )
-            .rustc(self.toolchain_rustc().await?)
-            .cargo_home(cargo_home);
-        let config = cargo_config2::Config::load_with_options(&crate_dir, options)
-            .map_err(rustflags_resolution_error)?;
+        let rustc = self.toolchain_rustc().await?;
+        let triple = self.triple.to_string();
+        let load_config = |env_host: &crate::toolchain::Host| {
+            let options = cargo_config2::ResolveOptions::default()
+                .env(
+                    env_host
+                        .envs()
+                        .map(|(k, v)| (k.to_os_string(), v.to_os_string())),
+                )
+                .rustc(rustc.clone())
+                .cargo_home(cargo_home.clone());
+            cargo_config2::Config::load_with_options(&crate_dir, options)
+                .map_err(rustflags_resolution_error)
+        };
+
+        let has_override_env =
+            host.env("CARGO_ENCODED_RUSTFLAGS").is_some() || host.env("RUSTFLAGS").is_some();
+        let env_build_rustflags = (!has_override_env)
+            .then(|| host.env("CARGO_BUILD_RUSTFLAGS"))
+            .flatten()
+            .map(|raw| {
+                raw.to_os_string().into_string().map_err(|_| {
+                    rustflags_resolution_error("CARGO_BUILD_RUSTFLAGS is not valid UTF-8")
+                })
+            })
+            .transpose()?;
+
+        if let Some(env_build_raw) = env_build_rustflags {
+            let host_without_build = host.without_env("CARGO_BUILD_RUSTFLAGS");
+            let file_config = load_config(&host_without_build)?;
+            let file_build_flags = file_config
+                .build
+                .rustflags
+                .as_ref()
+                .map_or(&[][..], |flags| flags.flags.as_slice());
+            if !file_build_flags.is_empty() {
+                let mut resolved = file_config
+                    .rustflags(triple.as_str())
+                    .map_err(rustflags_resolution_error)?
+                    .map_or_default(|flags| flags.flags);
+                let env_build_flags =
+                    cargo_config2::Flags::from_space_separated(&env_build_raw).flags;
+                if env_build_flags.is_empty() {
+                    return Ok(resolved);
+                }
+                if resolved.as_slice() == file_build_flags {
+                    // Confirm `[build] rustflags` won rather than a `target.*`
+                    // entry that happened to carry the same flags.
+                    let mut sentinel = String::from("--waterui-build-rustflags-probe");
+                    while resolved.iter().any(|flag| flag == &sentinel) {
+                        sentinel.push('_');
+                    }
+                    let probe_host =
+                        host_without_build.with_env("CARGO_BUILD_RUSTFLAGS", &sentinel);
+                    let probe_resolved = load_config(&probe_host)?
+                        .rustflags(triple.as_str())
+                        .map_err(rustflags_resolution_error)?;
+                    if probe_resolved.as_ref().map(|flags| flags.flags.as_slice())
+                        == Some(std::slice::from_ref(&sentinel))
+                    {
+                        resolved.extend(env_build_flags);
+                    }
+                }
+                return Ok(resolved);
+            }
+        }
+
+        let config = load_config(&host)?;
         let flags = config
-            .rustflags(self.triple.to_string().as_str())
+            .rustflags(triple.as_str())
             .map_err(rustflags_resolution_error)?;
         Ok(flags.map_or_default(|flags| flags.flags))
     }
@@ -5963,6 +6026,191 @@ mod tests {
             .expect("the cli config layer resolves");
 
             assert_eq!(flags, ["--cfg=water_cli_probe"]);
+        });
+    }
+
+    fn clean_rustflags_host() -> crate::toolchain::Host {
+        crate::toolchain::Host::current()
+            .without_cargo_target_dir()
+            .without_env("CARGO_ENCODED_RUSTFLAGS")
+            .without_env("RUSTFLAGS")
+            .without_env("CARGO_BUILD_RUSTFLAGS")
+    }
+
+    /// `CARGO_BUILD_RUSTFLAGS` appends after `[build] rustflags` from config
+    /// files, matching Cargo rather than replacing the file layer.
+    #[test]
+    fn cargo_build_rustflags_appends_after_file_build_rustflags() {
+        smol::block_on(async {
+            let temporary = tempdir().expect("tempdir");
+            let fixture = temporary.path().join("fixture");
+            let crate_dir = fixture.join("crate");
+            std::fs::create_dir_all(crate_dir.join("src")).expect("src dir");
+            std::fs::write(
+                crate_dir.join("Cargo.toml"),
+                "[package]\nname = \"rfprobe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            )
+            .expect("Cargo.toml");
+            std::fs::write(
+                crate_dir.join("build.rs"),
+                "fn main() {\n    println!(\n        \"cargo:warning=RFPROBE={}\",\n        std::env::var(\"CARGO_ENCODED_RUSTFLAGS\").unwrap_or_default()\n    );\n}\n",
+            )
+            .expect("build script");
+            std::fs::write(
+                crate_dir.join("src/lib.rs"),
+                "#[cfg(not(all(water_file_build_probe, water_env_build_probe)))]\ncompile_error!(\"both build rustflags layers must reach rustc\");\n",
+            )
+            .expect("lib.rs");
+            std::fs::create_dir_all(fixture.join(".cargo")).expect("config dir");
+            std::fs::write(
+                fixture.join(".cargo").join("config.toml"),
+                "[build]\nrustflags = [\"--cfg=water_file_build_probe\"]\n",
+            )
+            .expect("config");
+
+            let build = super::RustBuild::new(&clean_rustflags_host(), &crate_dir, Triple::host())
+                .with_preferred_dynamic_linking()
+                .with_env("CARGO_HOME", temporary.path().join("cargo-home"))
+                .with_env("CARGO_BUILD_RUSTFLAGS", "--cfg=water_env_build_probe");
+
+            let resolved = build
+                .user_rustflags(&[])
+                .await
+                .expect("joined build rustflags resolve");
+            assert_eq!(
+                resolved,
+                [
+                    "--cfg=water_file_build_probe",
+                    "--cfg=water_env_build_probe"
+                ]
+            );
+
+            let output = probe_build_output(&build).await;
+            let rustflags = probed_rustflags(&output);
+            let file_pos = rustflags.find("--cfg=water_file_build_probe");
+            let env_pos = rustflags.find("--cfg=water_env_build_probe");
+            let cli_pos = rustflags.find("-Cprefer-dynamic");
+            assert!(
+                file_pos.is_some() && env_pos.is_some() && cli_pos.is_some(),
+                "all three flag layers must reach rustc: {rustflags}"
+            );
+            assert!(
+                file_pos < env_pos && env_pos < cli_pos,
+                "precedence order is file build < CARGO_BUILD_RUSTFLAGS < CLI flags: {rustflags}"
+            );
+        });
+    }
+
+    /// An empty `CARGO_BUILD_RUSTFLAGS` preserves `[build] rustflags` from
+    /// config files, matching Cargo.
+    #[test]
+    fn cargo_build_rustflags_empty_preserves_file_build_rustflags() {
+        smol::block_on(async {
+            let temporary = tempdir().expect("tempdir");
+            let crate_dir = temporary.path().join("crate");
+            std::fs::create_dir_all(crate_dir.join(".cargo")).expect("config dir");
+            std::fs::write(
+                crate_dir.join(".cargo").join("config.toml"),
+                "[build]\nrustflags = [\"--cfg=water_file_only\"]\n",
+            )
+            .expect("config");
+
+            let flags = super::RustBuild::new(&clean_rustflags_host(), &crate_dir, Triple::host())
+                .with_env("CARGO_HOME", temporary.path().join("cargo-home"))
+                .with_env("CARGO_BUILD_RUSTFLAGS", "")
+                .user_rustflags(&[])
+                .await
+                .expect("empty CARGO_BUILD_RUSTFLAGS resolves");
+
+            assert_eq!(flags, ["--cfg=water_file_only"]);
+        });
+    }
+
+    /// `CARGO_BUILD_RUSTFLAGS` does not append when `target.<triple>.rustflags`
+    /// is non-empty (even if it carries identical flags to `[build] rustflags`),
+    /// and does append when `target.<triple>.rustflags` is empty.
+    #[test]
+    fn cargo_build_rustflags_respects_target_precedence() {
+        smol::block_on(async {
+            let temporary = tempdir().expect("tempdir");
+            let host_triple = Triple::host().to_string();
+            let cargo_home = temporary.path().join("cargo-home");
+
+            // Case 1: target.<triple>.rustflags matches [build] rustflags exactly —
+            // target still wins, so CARGO_BUILD_RUSTFLAGS must not be appended.
+            let same_dir = temporary.path().join("same");
+            std::fs::create_dir_all(same_dir.join(".cargo")).expect("config dir");
+            let mut same_cfg = toml_edit::DocumentMut::new();
+            same_cfg["build"]["rustflags"] =
+                toml_edit::Item::Value(toml_edit::Array::from_iter(["--cfg=shared"]).into());
+            same_cfg["target"][&host_triple]["rustflags"] =
+                toml_edit::Item::Value(toml_edit::Array::from_iter(["--cfg=shared"]).into());
+            std::fs::write(
+                same_dir.join(".cargo").join("config.toml"),
+                same_cfg.to_string(),
+            )
+            .expect("config");
+
+            let same_flags =
+                super::RustBuild::new(&clean_rustflags_host(), &same_dir, Triple::host())
+                    .with_env("CARGO_HOME", &cargo_home)
+                    .with_env("CARGO_BUILD_RUSTFLAGS", "--cfg=env_build")
+                    .user_rustflags(&[])
+                    .await
+                    .expect("target precedence resolves");
+            assert_eq!(same_flags, ["--cfg=shared"]);
+
+            // Case 2: empty target.<triple>.rustflags falls through to [build] rustflags
+            // joined with CARGO_BUILD_RUSTFLAGS.
+            let empty_dir = temporary.path().join("empty_target");
+            std::fs::create_dir_all(empty_dir.join(".cargo")).expect("config dir");
+            let mut empty_cfg = toml_edit::DocumentMut::new();
+            empty_cfg["build"]["rustflags"] =
+                toml_edit::Item::Value(toml_edit::Array::from_iter(["--cfg=file_build"]).into());
+            empty_cfg["target"][&host_triple]["rustflags"] =
+                toml_edit::Item::Value(toml_edit::Array::new().into());
+            std::fs::write(
+                empty_dir.join(".cargo").join("config.toml"),
+                empty_cfg.to_string(),
+            )
+            .expect("config");
+
+            let empty_flags =
+                super::RustBuild::new(&clean_rustflags_host(), &empty_dir, Triple::host())
+                    .with_env("CARGO_HOME", &cargo_home)
+                    .with_env("CARGO_BUILD_RUSTFLAGS", "--cfg=env_build")
+                    .user_rustflags(&[])
+                    .await
+                    .expect("empty target falls through to joined build flags");
+            assert_eq!(empty_flags, ["--cfg=file_build", "--cfg=env_build"]);
+        });
+    }
+
+    /// `--config` files carrying `[build] rustflags` join with
+    /// `CARGO_BUILD_RUSTFLAGS` in ascending precedence order.
+    #[test]
+    fn cargo_build_rustflags_joins_cli_config_files() {
+        smol::block_on(async {
+            let temporary = tempdir().expect("tempdir");
+            let project = temporary.path().join("project");
+            std::fs::create_dir_all(project.join(".cargo")).expect("config dir");
+            let config = project.join(".cargo").join("config.toml");
+            std::fs::write(
+                &config,
+                "[build]\nrustflags = [\"--cfg=water_cli_build\"]\n",
+            )
+            .expect("config");
+            let crate_dir = temporary.path().join("crate");
+            std::fs::create_dir_all(&crate_dir).expect("crate dir");
+
+            let flags = super::RustBuild::new(&clean_rustflags_host(), &crate_dir, Triple::host())
+                .with_env("CARGO_HOME", temporary.path().join("cargo-home"))
+                .with_env("CARGO_BUILD_RUSTFLAGS", "--cfg=water_env_build")
+                .user_rustflags(&[config])
+                .await
+                .expect("cli config + CARGO_BUILD_RUSTFLAGS resolve");
+
+            assert_eq!(flags, ["--cfg=water_cli_build", "--cfg=water_env_build"]);
         });
     }
 
