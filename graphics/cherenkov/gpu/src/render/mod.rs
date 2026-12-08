@@ -6639,7 +6639,7 @@ impl GpuRenderer {
                     && surf.frame.passes[0].clear.is_some()
                     && surf.frame.passes[0].space == cherenkov::BlendSpace::Linear
                     && (surf.frame.compact_glyphs.is_active()
-                        || surf.frame.streamed_compact_glyphs == len)
+                        || surf.frame.compact_glyph_candidates == len)
                     && !coverage_order(&surf.frame.passes[0])
                     && surf.frame.passes[0].capture.is_none()
                     && surf.frame.passes[0].backdrop_copy.is_none()
@@ -10715,6 +10715,16 @@ impl GpuRenderer {
             );
             stats.surface_pixels += u64::from(surf.size.0) * u64::from(surf.size.1);
             stats.damaged_surface_pixels += surf.draw_demand.surface_pixels(&surf.frame, surf.size);
+            if surf.frame.compact_glyphs.is_active()
+                && surf.frame.passes.first().is_some_and(|pass| {
+                    pass.clear.is_some()
+                        && !surf.draw_demand.pass(0).is_empty()
+                        && surf.draw_demand.pass(0).pixel_area()
+                            < u64::from(pass.region[2]) * u64::from(pass.region[3])
+                })
+            {
+                surf.frame.materialize_compact_glyphs();
+            }
             surf.repaint_clears
                 .prepare(&mut surf.frame, &surf.draw_demand);
         }
@@ -11140,6 +11150,7 @@ impl GpuRenderer {
                 || surf.frame.passes[0].capture.is_some()
                 || surf.frame.passes[0].backdrop_copy.is_some()
                 || resolve::of(&surf.frame.passes[0]).is_some()
+                || surf.repaint_clears.instance(0).is_some()
                 || self.gpu_cov.has_draws())
         {
             surf.frame.materialize_compact_glyphs();
@@ -12397,7 +12408,7 @@ impl GpuRenderer {
                 let pass = &surf.frame.passes[0];
                 let pass_index = self.frame_pass_count;
                 self.frame_pass_count += 1;
-                let begin_index = pass_index * 2;
+                let begin_index = self.query_base + 2 * pass_index;
                 let end_index = begin_index + 1;
                 if self.timestamps {
                     self.pass_meta.push(PassMeta {
