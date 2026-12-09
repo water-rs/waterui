@@ -1589,6 +1589,9 @@ fn vs_opaque(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -
     var inst = instances[ii];
     var ellipse = false;
     var ellipse_half = vec2<f32>(0.0);
+    var rounded_oct = false;
+    var oct_half = vec2<f32>(0.0);
+    var oct_cut = vec2<f32>(0.0);
     var inst_index = ii;
     var corner_vi = vi;
     // cell-buffer
@@ -1627,11 +1630,28 @@ fn vs_opaque(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -
         ellipse = s.exponent == 2.0 && all(s.radii == vec4<f32>(s.half.x));
         ellipse_half = s.half * max(1.0 - length(margin / s.half), 0.0);
         let radius = max(max(s.radii.x, s.radii.y), max(s.radii.z, s.radii.w));
-        // The rectangle inscribed in the circular corners is inside every
-        // supported Lamé corner (exponent >= 2). Inset one complete device
-        // pixel on each local axis, beyond the analytic AA support.
-        let half = s.half - radius * (1.0 - sqrt(0.5)) * vec2<f32>(1.0, s.aspect) - margin;
-        inst.bounds = vec4<f32>(max(inst.bounds.xy, -half), min(inst.bounds.zw, half));
+        let full_half = s.half - margin;
+        let cut = max(full_half - vec2<f32>(radius, radius * s.aspect), vec2<f32>(0.0));
+        if !ellipse
+            && radius > 0.0
+            && all(full_half > vec2<f32>(0.0))
+            && any(cut > vec2<f32>(0.0))
+            && all(inst.bounds.xy <= -full_half)
+            && all(inst.bounds.zw >= full_half)
+        {
+            // Chamfered octagon inscribed in every rounded corner (exponent >= 2)
+            // keeps the full straight edges in the opaque pass up to the 1px AA margin.
+            rounded_oct = true;
+            oct_half = full_half;
+            oct_cut = cut;
+            inst.bounds = vec4<f32>(-full_half, full_half);
+        } else {
+            // The rectangle inscribed in the circular corners is inside every
+            // supported Lamé corner (exponent >= 2). Inset one complete device
+            // pixel on each local axis, beyond the analytic AA support.
+            let half = s.half - radius * (1.0 - sqrt(0.5)) * vec2<f32>(1.0, s.aspect) - margin;
+            inst.bounds = vec4<f32>(max(inst.bounds.xy, -half), min(inst.bounds.zw, half));
+        }
     }
     let corner = array<u32, 4>(0u, 1u, 2u, 5u)[min(corner_vi, 3u)];
     var out = instance_vertex(corner, inst_index, inst);
@@ -1681,6 +1701,21 @@ fn vs_opaque(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -
             let p = vec2<f32>(cos(a), sin(a)) * max(ellipse_half, vec2<f32>(0.0));
             ndc = (apply(inst.affine, p) - globals.origin) / globals.size * 2.0 - 1.0;
         }
+        out.position = vec4<f32>(ndc.x, -ndc.y, 0.0, 1.0);
+    }
+    if rounded_oct {
+        let hx = oct_half.x;
+        let hy = oct_half.y;
+        let cx = oct_cut.x;
+        let cy = oct_cut.y;
+        let polygon = array<vec2<f32>, 8>(
+            vec2<f32>(cx, -hy), vec2<f32>(hx, -cy),
+            vec2<f32>(hx, cy), vec2<f32>(cx, hy),
+            vec2<f32>(-cx, hy), vec2<f32>(-hx, cy),
+            vec2<f32>(-hx, -cy), vec2<f32>(-cx, -hy),
+        );
+        let index = array<u32, 8>(0u, 1u, 7u, 2u, 6u, 3u, 5u, 4u)[corner_vi];
+        let ndc = (apply(inst.affine, polygon[index]) - globals.origin) / globals.size * 2.0 - 1.0;
         out.position = vec4<f32>(ndc.x, -ndc.y, 0.0, 1.0);
     }
     // Each index selects a distinct positive f32 depth starting at 0.125,

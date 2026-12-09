@@ -692,26 +692,6 @@ struct FastDraw {
     instance_count: u32,
 }
 
-/// Depth-tested coverage-order phase supported by direct Vulkan fast passes.
-#[cfg(all(unix, not(target_vendor = "apple")))]
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FastCoveragePhase {
-    Opaque,
-    Partial,
-    PartialAnalytic,
-    PartialShadow,
-}
-
-/// One draw call in a direct Vulkan coverage-order fast pass.
-#[cfg(all(unix, not(target_vendor = "apple")))]
-#[derive(Clone, Copy)]
-struct FastCoverageDraw {
-    phase: FastCoveragePhase,
-    vertex_count: u32,
-    first_instance: u32,
-    instance_count: u32,
-}
-
 /// Whether `SurfaceState` has completed a normal wgpu pass on its current
 /// target/atlas/dummy layouts so steady frames may use direct native encoding.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -772,8 +752,6 @@ struct SurfaceState {
     scratch: FxHashMap<usize, ScratchTarget>,
     /// Transient depth for opaque regions; cleared and discarded in one pass.
     coverage_depth: Option<ScratchTarget>,
-    #[cfg(all(unix, not(target_vendor = "apple")))]
-    coverage_depth_state: FastPassState,
     /// Backdrop copies for blend composites, by the [`format_slot`] of the
     /// target they copy.
     backdrop: [Option<ScratchTarget>; RENDER_FORMATS.len()],
@@ -845,6 +823,9 @@ struct SurfaceState {
     /// read back from a directly attached instance buffer (avoids oscillating
     /// every other frame on scenes whose lowering/damage touches `instances`).
     direct_read_cooldown: u8,
+    /// Exponential backoff ceiling for `direct_read_cooldown` (16 -> 32 -> 64 -> 128 -> 255),
+    /// reset once a directly attached frame completes without reading back.
+    direct_read_backoff: u8,
     /// Direct Metal/Vulkan single-pass readiness for `target`.
     fast_pass: FastPassState,
     /// Bumped whenever a scratch or backdrop texture is (re)created — a
@@ -991,8 +972,6 @@ impl SurfaceState {
             view,
             scratch: FxHashMap::default(),
             coverage_depth: None,
-            #[cfg(all(unix, not(target_vendor = "apple")))]
-            coverage_depth_state: FastPassState::NeedsSetup,
             backdrop: Default::default(),
             backdrop_cleared: Default::default(),
             staging: Default::default(),
@@ -1020,6 +999,7 @@ impl SurfaceState {
             #[cfg(not(target_arch = "wasm32"))]
             compact_glyph_hint: 0,
             direct_read_cooldown: 0,
+            direct_read_backoff: 0,
             fast_pass: FastPassState::NeedsSetup,
             bind_gen: 0,
             binds1: FxHashMap::default(),
@@ -5207,10 +5187,6 @@ impl Renderer for GpuRenderer {
             export.resize(size);
         }
         state.coverage_depth = None;
-        #[cfg(all(unix, not(target_vendor = "apple")))]
-        {
-            state.coverage_depth_state = FastPassState::NeedsSetup;
-        }
         state.scratch.clear();
         #[cfg(target_vendor = "apple")]
         state.tile_targets.clear();
@@ -5614,10 +5590,6 @@ impl Renderer for GpuRenderer {
         if let Some(blur) = &mut core.shadow_blur {
             blur.trim();
         }
-        #[cfg(all(unix, not(target_vendor = "apple")))]
-        if let Some(fast) = &mut core.vulkan_fast {
-            fast.invalidate_all_depths();
-        }
         for surf in core.surfaces.values_mut() {
             let scratch_bytes: u64 = surf.scratch.values().map(ScratchTarget::bytes).sum();
             let backdrop_bytes: u64 = surf
@@ -5663,10 +5635,6 @@ impl Renderer for GpuRenderer {
             #[cfg(target_vendor = "apple")]
             surf.tile_targets.clear();
             surf.coverage_depth = None;
-            #[cfg(all(unix, not(target_vendor = "apple")))]
-            {
-                surf.coverage_depth_state = FastPassState::NeedsSetup;
-            }
             surf.backdrop = Default::default();
             surf.backdrop_cleared = Default::default();
             surf.staging = Default::default();
@@ -7168,8 +7136,16 @@ impl GpuCore {
                 let direct_read =
                     surf.frame.instances.is_direct() && surf.frame.instances.was_direct_read();
                 if direct_read {
-                    surf.direct_read_cooldown = 16;
+                    surf.direct_read_backoff = if surf.direct_read_backoff == 0 {
+                        16
+                    } else {
+                        surf.direct_read_backoff.saturating_mul(2)
+                    };
+                    surf.direct_read_cooldown = surf.direct_read_backoff;
                 } else {
+                    if surf.frame.instances.is_direct() {
+                        surf.direct_read_backoff = 0;
+                    }
                     surf.direct_read_cooldown = surf.direct_read_cooldown.saturating_sub(1);
                 }
                 let read_back = has_hoist
@@ -11892,10 +11868,13 @@ impl GpuCore {
         surf.globals_base = globals_base;
         // Appended `KIND_POLYGON` slots store the painter index locally;
         // shift it into the shared frame buffer's coordinates.
-        for range in surf.frame.passes.iter().flat_map(|p| p.tier_ranges.iter()) {
-            for index in range.clone() {
-                let inst = &mut surf.frame.instances[usize::try_from(index).unwrap_or(usize::MAX)];
-                inst.meta[2] += inst_base;
+        if inst_base != 0 {
+            for range in surf.frame.passes.iter().flat_map(|p| p.tier_ranges.iter()) {
+                for index in range.clone() {
+                    let inst =
+                        &mut surf.frame.instances[usize::try_from(index).unwrap_or(usize::MAX)];
+                    inst.meta[2] += inst_base;
+                }
             }
         }
         {
@@ -13112,211 +13091,6 @@ impl GpuCore {
                     }
                 }
             }
-            #[cfg(all(unix, not(target_vendor = "apple")))]
-            if !fast_encoded
-                && coverage_order(pass)
-                && surf.coverage_depth_state == FastPassState::Ready
-                && inline_clear.is_none()
-                && !surf.frame.compact_glyphs.is_active()
-                && pass.target == Target::Part(0)
-                && pass.region == full_rect
-                && pass.capture.is_none()
-                && pass.backdrop_copy.is_none()
-                && resolve::of(pass).is_none()
-                && let Some(depth) = surf.coverage_depth.as_ref()
-                && let Some(fast) = &mut self.vulkan_fast
-                && let Some((glob, inst, stops)) = self
-                    .direct_uploads
-                    .as_ref()
-                    .and_then(upload::DirectUploads::active_raw_vk)
-                && let Some(arena) = self.gpu_cov.arena().or(self.arena_placeholder.as_ref())
-            {
-                let scissors = repaint::Scissors::new(surf.draw_demand.raster_pass(0), pass.region);
-                let mut rects = scissors.rectangles();
-                let cov_scissor = match (rects.next(), rects.next()) {
-                    (Some(rect), None)
-                        if rect[2] > 0
-                            && rect[3] > 0
-                            && (rect == full_rect || pass.clear.is_none()) =>
-                    {
-                        Some(rect)
-                    }
-                    _ => None,
-                };
-                if let Some(scissor) = cov_scissor
-                    && pass.ranges.iter().all(|r| {
-                        r.pipeline == PipelineKind::SrcOver
-                            && r.source.is_none()
-                            && r.image.is_none()
-                            && r.mask.is_none()
-                            && r.gpu.is_none()
-                            && matches!(r.variant, ShaderVariant::Simple | ShaderVariant::Shadow)
-                    })
-                {
-                    let mut cov_draws = [FastCoverageDraw {
-                        phase: FastCoveragePhase::Opaque,
-                        vertex_count: 4,
-                        first_instance: 0,
-                        instance_count: 0,
-                    }; 32];
-                    let mut cov_len = 0usize;
-                    let mut cov_ok = true;
-                    let mut push_cov =
-                        |phase: FastCoveragePhase,
-                         vertex_count: u32,
-                         first_instance: u32,
-                         instance_count: u32| {
-                            if instance_count == 0 {
-                                return;
-                            }
-                            if cov_len > 0
-                                && cov_draws[cov_len - 1].phase == phase
-                                && cov_draws[cov_len - 1].vertex_count == vertex_count
-                                && cov_draws[cov_len - 1].first_instance
-                                    + cov_draws[cov_len - 1].instance_count
-                                    == first_instance
-                            {
-                                cov_draws[cov_len - 1].instance_count += instance_count;
-                            } else if cov_len < cov_draws.len() {
-                                cov_draws[cov_len] = FastCoverageDraw {
-                                    phase,
-                                    vertex_count,
-                                    first_instance,
-                                    instance_count,
-                                };
-                                cov_len += 1;
-                            } else {
-                                cov_ok = false;
-                            }
-                        };
-                    let opaque_verts = if pass.vertex_flags & lower::PASS_OPAQUE_POLYGON != 0 {
-                        8u32
-                    } else {
-                        4u32
-                    };
-                    if pass.hoisted_waves.is_empty() {
-                        for r in &pass.ranges {
-                            push_cov(
-                                FastCoveragePhase::Opaque,
-                                opaque_verts,
-                                inst_base + r.instances.start,
-                                r.instances.end.saturating_sub(r.instances.start),
-                            );
-                        }
-                    } else {
-                        for wave in &pass.hoisted_waves {
-                            push_cov(
-                                FastCoveragePhase::Opaque,
-                                opaque_verts,
-                                inst_base + wave.inst_start + wave.shadow_count,
-                                wave.simple_count,
-                            );
-                        }
-                    }
-                    for (tier_verts, tier) in
-                        [(16u32, &pass.tier_ranges[0]), (32u32, &pass.tier_ranges[1])]
-                    {
-                        if !tier.is_empty() {
-                            push_cov(
-                                FastCoveragePhase::Opaque,
-                                tier_verts,
-                                inst_base + tier.start,
-                                tier.end.saturating_sub(tier.start),
-                            );
-                        }
-                    }
-                    let simple_phase = if pass.has_analytic_path {
-                        FastCoveragePhase::PartialAnalytic
-                    } else {
-                        FastCoveragePhase::Partial
-                    };
-                    let simple_verts = if pass.has_analytic_path
-                        && pass.vertex_flags & lower::PASS_OUTSET_HULL != 0
-                    {
-                        8u32
-                    } else {
-                        4u32
-                    };
-                    if pass.hoisted_waves.is_empty() {
-                        for r in &pass.ranges {
-                            let (phase, verts) = if r.variant == ShaderVariant::Shadow {
-                                (FastCoveragePhase::PartialShadow, 4u32)
-                            } else {
-                                (simple_phase, simple_verts)
-                            };
-                            push_cov(
-                                phase,
-                                verts,
-                                inst_base + r.instances.start,
-                                r.instances.end.saturating_sub(r.instances.start),
-                            );
-                        }
-                    } else {
-                        for wave in &pass.hoisted_waves {
-                            push_cov(
-                                FastCoveragePhase::PartialShadow,
-                                4,
-                                inst_base + wave.inst_start,
-                                wave.shadow_count,
-                            );
-                            push_cov(
-                                simple_phase,
-                                simple_verts,
-                                inst_base + wave.inst_start + wave.shadow_count,
-                                wave.simple_count,
-                            );
-                        }
-                    }
-                    if cov_ok {
-                        let globals_offset = surf.globals_base * 256;
-                        let format_i = format_slot(surf.format);
-                        let fast_res = fast.encode_coverage(
-                            &mut encoder,
-                            id,
-                            &surf.view,
-                            &depth.view,
-                            surf.size.0,
-                            surf.size.1,
-                            surf.format,
-                            format_i,
-                            pass.clear,
-                            scissor,
-                            glob,
-                            globals_offset,
-                            inst,
-                            stops,
-                            arena,
-                            &self.image_decode,
-                            self.atlas.texture(),
-                            self.atlas.view(),
-                            &self.dummy_view,
-                            self.atlas.generation(),
-                            self.gpu_cov.arena_generation(),
-                            &inline_atlas_copies,
-                            &cov_draws[..cov_len],
-                            self.timestamps,
-                        );
-                        match fast_res {
-                            FastEncode::Skipped => {}
-                            FastEncode::Untimed | FastEncode::Timed(_) => {
-                                if let FastEncode::Timed(slot) = fast_res {
-                                    self.fast_ts = Some(FastTsRecord {
-                                        slot,
-                                        width: surf.size.0,
-                                        height: surf.size.1,
-                                        format: format_name(surf.format),
-                                    });
-                                }
-                                stats.passes += 1;
-                                stats.draws +=
-                                    u32::try_from(cov_len).expect("coverage draw count fits u32");
-                                fast_encoded = true;
-                                i = surf.frame.passes.len();
-                            }
-                        }
-                    }
-                }
-            }
         }
         #[cfg(not(target_arch = "wasm32"))]
         if !fast_encoded && !self.direct_bindings_synced {
@@ -13435,6 +13209,10 @@ impl GpuCore {
                             wgpu::BindGroupEntry {
                                 binding: 2,
                                 resource: wgpu::BindingResource::TextureView(self.atlas.view()),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: wgpu::BindingResource::Sampler(&self.group1.sampler),
                             },
                         ],
                     }));
@@ -15410,10 +15188,6 @@ impl GpuCore {
         if !fast_encoded {
             if stats.passes > 0 {
                 self.atlas.mark_texture_initialized();
-                #[cfg(all(unix, not(target_vendor = "apple")))]
-                if surf.coverage_depth.is_some() && surf.frame.passes.iter().any(coverage_order) {
-                    surf.coverage_depth_state = FastPassState::Ready;
-                }
             }
             surf.fast_pass = if surf.frame.passes.len() == 1
                 && surf.frame.passes[0].target == Target::Part(0)
@@ -15591,7 +15365,12 @@ impl GpuCore {
         };
         if surf.frame.instances.is_direct() && surf.frame.instances.was_direct_read() {
             surf.direct_instance_hint = 0;
-            surf.direct_read_cooldown = 16;
+            surf.direct_read_backoff = if surf.direct_read_backoff == 0 {
+                16
+            } else {
+                surf.direct_read_backoff.saturating_mul(2)
+            };
+            surf.direct_read_cooldown = surf.direct_read_backoff;
         }
         surf.frame.instances.detach_direct();
         surf.frame.compact_glyphs.detach();
