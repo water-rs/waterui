@@ -10266,22 +10266,27 @@ impl GpuCore {
         // The frame's GPU coverage context restarts with its lowers
         // (issue #2543).
         self.gpu_cov.begin_frame(cherenkov::Instant::now());
-        // Evaluate shrink pacing once per commit so non-streaming frames
-        // (which fall past the early-out) do not tick the cooldown twice.
-        let check_shrink = self.atlas.should_check_shrink();
-        if results.iter().all(|r| {
+        // Evaluate shrink pacing once per commit without spilling its flag
+        // across the empty-results scan on the streaming fast path.
+        let check_shrink = if results.iter().all(|r| {
             r.as_ref().is_ok_and(|l| {
                 l.pending.is_empty() && l.cell_patches.is_empty() && l.mask_patches.is_empty()
             })
-        }) && !check_shrink
-            && pending
-                .iter()
-                .all(|surf| surf.layers.values().all(lower::ContentData::is_streaming))
-        {
-            self.gpu_cov.settle(false);
-            self.atlas.begin_commit(&[]);
-            return;
-        }
+        }) {
+            let check = self.atlas.should_check_shrink();
+            if !check
+                && pending
+                    .iter()
+                    .all(|surf| surf.layers.values().all(lower::ContentData::is_streaming))
+            {
+                self.gpu_cov.settle(false);
+                self.atlas.begin_commit(&[]);
+                return;
+            }
+            check
+        } else {
+            self.atlas.should_check_shrink()
+        };
         let rasters: Vec<&glyph::PendingRaster> = results
             .iter()
             .filter_map(|r| r.as_ref().ok())
