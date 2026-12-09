@@ -271,6 +271,7 @@ pub struct SurfaceCore<B: cherenkov::Backend> {
     engine: Rc<cherenkov::Engine<B>>,
     surface: Rc<cherenkov::Surface<B>>,
     size: (u32, u32),
+    clear_color: Option<cherenkov_record::WorkingColor>,
     /// The space the surface stores, which a host sampling its texture
     /// presents from.
     storage_space: cherenkov_record::BlendSpace,
@@ -286,6 +287,7 @@ impl<B: cherenkov::Backend> SurfaceCore<B> {
             engine,
             surface: Rc::new(surface),
             size,
+            clear_color: None,
             storage_space: cherenkov_record::BlendSpace::Linear,
         }
     }
@@ -386,14 +388,22 @@ impl<B: cherenkov::Backend> SurfaceCore<B> {
         }
     }
 
-    /// The colour the surface clears to before content.
-    pub fn clear_color(&self, color: cherenkov_record::WorkingColor) {
+    /// The colour the surface clears to before content, updated only when it
+    /// changes so unchanged frames do not mark the surface dirty.
+    pub fn clear_color(&mut self, color: cherenkov_record::WorkingColor) {
+        if self.clear_color == Some(color) {
+            return;
+        }
+        self.clear_color = Some(color);
         self.surface.clear_color(color);
     }
 
     /// The space the surface stores and composites in:
     /// [`cherenkov::Surface::storage_space`].
     pub fn storage_space(&mut self, space: cherenkov_record::BlendSpace) {
+        if self.storage_space == space {
+            return;
+        }
         self.storage_space = space;
         self.surface.storage_space(space);
     }

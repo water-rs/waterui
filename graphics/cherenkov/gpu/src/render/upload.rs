@@ -17,6 +17,12 @@ use cherenkov::RenderError;
 /// ahead of the GPU's completed copies.
 pub(super) const SLOTS: usize = 2;
 
+/// Directly mappable primary buffer slots on integrated Vulkan GPUs. Three
+/// slots match triple-buffered mobile swapchains so transient GPU jitter at
+/// 120 Hz does not stall the CPU waiting for an earlier submission to retire.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const DIRECT_SLOTS: usize = 3;
+
 /// The slot's buffer is mapped and writable.
 const MAPPED: u8 = 1;
 /// The map callback reported an error.
@@ -742,10 +748,10 @@ impl DirectSlot {
     }
 }
 
-/// 2-slot ring of directly mappable primary frame buffers on UMA adapters.
+/// 3-slot ring of directly mappable primary frame buffers on UMA adapters.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) struct DirectUploads {
-    slots: [DirectSlot; SLOTS],
+    slots: [DirectSlot; DIRECT_SLOTS],
     current: usize,
     globals_scratch: Vec<u8>,
 }
@@ -1194,7 +1200,7 @@ impl DirectUploads {
                     done();
                 }
             });
-            self.current = (self.current + 1) % SLOTS;
+            self.current = (self.current + 1) % DIRECT_SLOTS;
             return true;
         }
         slot.pending_map = remap;
@@ -1221,7 +1227,7 @@ impl DirectUploads {
                     }
                 });
         }
-        self.current = (self.current + 1) % SLOTS;
+        self.current = (self.current + 1) % DIRECT_SLOTS;
         tracked
     }
 }

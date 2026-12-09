@@ -16,24 +16,27 @@ impl Versions {
         self.generation += 1;
         let mut revisions = Vec::with_capacity(ops.len());
         let mut scopes: Vec<(u32, u64)> = Vec::new();
+        let identity = inverse == Affine::IDENTITY;
         for (index, original) in ops.iter().enumerate() {
             let mut op = original.clone();
-            match &mut op {
-                Op::Shaped { local, ambient, .. } | Op::Shadow { local, ambient, .. } => {
-                    *local = inverse * *local;
-                    *ambient = inverse * *ambient;
+            if !identity {
+                match &mut op {
+                    Op::Shaped { local, ambient, .. } | Op::Shadow { local, ambient, .. } => {
+                        *local = inverse * *local;
+                        *ambient = inverse * *ambient;
+                    }
+                    Op::Path { local, .. }
+                    | Op::Convex { local, .. }
+                    | Op::Polyline { local, .. }
+                    | Op::Glyphs { local, .. }
+                    | Op::BitmapGlyph { local, .. }
+                    | Op::BeginClip { local, .. }
+                    | Op::BeginPicture { local, .. } => *local = inverse * *local,
+                    Op::BeginShadow { parameters, .. } => {
+                        parameters.transform = inverse * parameters.transform;
+                    }
+                    Op::BeginIsolate { .. } | Op::End => {}
                 }
-                Op::Path { local, .. }
-                | Op::Convex { local, .. }
-                | Op::Polyline { local, .. }
-                | Op::Glyphs { local, .. }
-                | Op::BitmapGlyph { local, .. }
-                | Op::BeginClip { local, .. }
-                | Op::BeginPicture { local, .. } => *local = inverse * *local,
-                Op::BeginShadow { parameters, .. } => {
-                    parameters.transform = inverse * parameters.transform;
-                }
-                Op::BeginIsolate { .. } | Op::End => {}
             }
             let end = cherenkov::lowering::Operation::end_mut(&mut op).map(|end| {
                 *end -= u32::try_from(first).expect("operation index fits u32");
