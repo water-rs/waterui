@@ -113,6 +113,63 @@ enum Source {
     Local { root: PathBuf },
 }
 
+/// Coordinates of a preview backend declared under
+/// `[package.metadata.waterui.preview-backends.<name>]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviewBackendCoordinates {
+    /// Backend identifier (the TOML table key, e.g. `"apple"`, `"hydrolysis"`, `"gtk4"`).
+    pub name: String,
+    /// Cargo package name supplying the preview entry (e.g. `"waterui-apple"`).
+    pub crate_name: String,
+    /// Cargo feature on `crate_name` enabling its preview entry (e.g. `"preview"`).
+    pub feature: String,
+    /// Fully qualified path to the backend's preview run entry (e.g. `"waterui_apple::preview::run"`).
+    pub entry: String,
+    /// Fully qualified path to the backend's session-driving entry for `water preview test`.
+    pub session_entry: Option<String>,
+    /// Optional item-level macro emitted into the generated preview binary (e.g. `Info.plist`).
+    pub preamble: Option<String>,
+    /// Lowercase preview platform names this backend supports (e.g. `["macos", "ios"]`).
+    pub platforms: Vec<String>,
+}
+
+/// Built-in preview backend coordinates used when resolving against a framework
+/// revision or unit-test manifest that predates `[package.metadata.waterui.preview-backends]`.
+#[must_use]
+pub fn default_preview_backends() -> BTreeMap<String, PreviewBackendCoordinates> {
+    BTreeMap::from([
+        (
+            "apple".to_string(),
+            PreviewBackendCoordinates {
+                name: "apple".to_string(),
+                crate_name: "waterui-apple".to_string(),
+                feature: "preview".to_string(),
+                entry: "waterui_apple::preview::run".to_string(),
+                session_entry: Some("waterui_apple::preview::run_session".to_string()),
+                preamble: Some("waterui_apple::preview_info_plist!();".to_string()),
+                platforms: vec!["macos".to_string(), "ios".to_string()],
+            },
+        ),
+        (
+            "hydrolysis".to_string(),
+            PreviewBackendCoordinates {
+                name: "hydrolysis".to_string(),
+                crate_name: "hydrolysis".to_string(),
+                feature: "preview".to_string(),
+                entry: "hydrolysis::preview::run".to_string(),
+                session_entry: Some("hydrolysis::preview::run_session".to_string()),
+                preamble: None,
+                platforms: vec![
+                    "macos".to_string(),
+                    "linux".to_string(),
+                    "windows".to_string(),
+                    "android".to_string(),
+                ],
+            },
+        ),
+    ])
+}
+
 /// The persisted framework and backend selection used without channel re-resolution.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResolvedFramework {
@@ -510,6 +567,7 @@ impl ResolvedFramework {
         for platform in ["macos", "ios", "tvos", "watchos", "visionos"] {
             self.apple_deployment_target(platform)?;
         }
+        let _ = self.preview_backends()?;
         // The stable split is an invariant of the source, not of the writer:
         // a selection persisted before `experimental-packages` existed keeps
         // the withheld set inside `scaffold`, so re-derive it on load —
@@ -638,6 +696,95 @@ impl ResolvedFramework {
                 })
             })
             .collect()
+    }
+
+    /// Preview backends declared under `[package.metadata.waterui.preview-backends]`.
+    ///
+    /// Revisions predating `preview-backends` return [`default_preview_backends`].
+    ///
+    /// # Errors
+    /// Returns an error when `package.metadata.waterui.preview-backends` is
+    /// present but malformed.
+    pub fn preview_backends(&self) -> Result<BTreeMap<String, PreviewBackendCoordinates>> {
+        let Some(value) = self.metadata.get("preview-backends") else {
+            return Ok(default_preview_backends());
+        };
+        let table = value
+            .as_table()
+            .ok_or_else(|| eyre!("package.metadata.waterui.preview-backends must be a table"))?;
+        let mut backends = BTreeMap::new();
+        for (name, raw) in table {
+            let entry_table = raw.as_table().ok_or_else(|| {
+                eyre!("package.metadata.waterui.preview-backends.{name} must be a table")
+            })?;
+            let required_string = |key: &str| -> Result<String> {
+                let text = entry_table
+                    .get(key)
+                    .and_then(toml::Value::as_str)
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .ok_or_else(|| {
+                        eyre!(
+                            "package.metadata.waterui.preview-backends.{name}.{key} must be a non-empty string"
+                        )
+                    })?;
+                Ok(text.to_owned())
+            };
+            let optional_string = |key: &str| -> Result<Option<String>> {
+                let Some(val) = entry_table.get(key) else {
+                    return Ok(None);
+                };
+                let text = val
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .ok_or_else(|| {
+                        eyre!(
+                            "package.metadata.waterui.preview-backends.{name}.{key} must be a non-empty string"
+                        )
+                    })?;
+                Ok(Some(text.to_owned()))
+            };
+            let platforms = entry_table
+                .get("platforms")
+                .and_then(toml::Value::as_array)
+                .ok_or_else(|| {
+                    eyre!(
+                        "package.metadata.waterui.preview-backends.{name}.platforms must be an array"
+                    )
+                })?
+                .iter()
+                .map(|item| {
+                    item.as_str()
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            eyre!(
+                                "package.metadata.waterui.preview-backends.{name}.platforms entries must be non-empty strings"
+                            )
+                        })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            if platforms.is_empty() {
+                bail!(
+                    "package.metadata.waterui.preview-backends.{name}.platforms must not be empty"
+                );
+            }
+            let normalized = name.to_ascii_lowercase();
+            backends.insert(
+                normalized.clone(),
+                PreviewBackendCoordinates {
+                    name: normalized,
+                    crate_name: required_string("crate")?,
+                    feature: required_string("feature")?,
+                    entry: required_string("entry")?,
+                    session_entry: optional_string("session-entry")?,
+                    preamble: optional_string("preamble")?,
+                    platforms,
+                },
+            );
+        }
+        Ok(backends)
     }
 
     /// The canonical path `member` occupies inside the framework tree —
@@ -8847,5 +8994,44 @@ old-framework-crate = { git = "https://github.com/water-rs/stale" }
             error.contains("select the framework at its Cargo workspace root"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn preview_backends_parse_from_framework_metadata() {
+        let mut framework = dev_framework();
+        let table: toml::Value = toml::from_str(
+            r#"
+[apple]
+crate = "waterui-apple"
+feature = "preview"
+entry = "waterui_apple::preview::run"
+session-entry = "waterui_apple::preview::run_session"
+preamble = "waterui_apple::preview_info_plist!();"
+platforms = ["macos", "ios"]
+
+[tui]
+crate = "waterui-tui"
+feature = "preview"
+entry = "waterui_tui::preview::run"
+platforms = ["linux", "macos"]
+"#,
+        )
+        .unwrap();
+        framework
+            .metadata
+            .insert("preview-backends".to_owned(), table);
+
+        let parsed = framework
+            .preview_backends()
+            .expect("parse preview-backends");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed["apple"].crate_name, "waterui-apple");
+        assert_eq!(
+            parsed["apple"].preamble.as_deref(),
+            Some("waterui_apple::preview_info_plist!();")
+        );
+        assert_eq!(parsed["tui"].crate_name, "waterui-tui");
+        assert_eq!(parsed["tui"].platforms, vec!["linux", "macos"]);
+        assert_eq!(parsed["tui"].session_entry, None);
     }
 }

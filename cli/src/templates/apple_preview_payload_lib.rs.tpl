@@ -32,3 +32,22 @@ pub extern "C" fn waterui_preview_load_view() -> *mut () {
     let view = preview_target::load_preview_view();
     Box::into_raw(Box::new(view)).cast()
 }
+{% if semantic_test %}
+{% if let Some(runtime_ident) = apple_runtime_ident %}
+
+/// Runs the semantic preview automation block against the mounted Apple
+/// offscreen session across the preview payload boundary.
+///
+/// # Safety
+/// `app` must point to a live `waterui_testing::SemanticApp<waterui_apple::preview::PreviewSession>`
+/// constructed by the preview runner built in the same Cargo invocation.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn waterui_preview_run_semantic(app: *mut ()) {
+    // SAFETY: Caller passes a valid mutable reference to the shared session wrapper.
+    let app: &mut waterui_testing::SemanticApp<
+        {{ runtime_ident }}::waterui_apple::preview::PreviewSession,
+    > = unsafe { &mut *app.cast() };
+    preview_target::run_semantic_automation(app);
+}
+{% endif %}
+{% endif %}

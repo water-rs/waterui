@@ -14,6 +14,7 @@
 //!   the `water mcp` `preview` tool
 
 pub(crate) mod apple;
+pub(crate) mod generic;
 pub(crate) mod hydrolysis;
 pub(crate) mod hydrolysis_android;
 pub(crate) mod ios_sim;
@@ -29,7 +30,11 @@ use eyre::{Result, bail};
 
 pub use apple::{
     ApplePreviewBinary, ApplePreviewRenderOptions, ApplePreviewRequest, build_preview_with_apple,
-    render_preview_with_apple,
+    discover_apple_previews, render_preview_with_apple, test_preview_with_apple,
+};
+pub use generic::{
+    GenericPreviewRequest, discover_generic_previews, render_preview_with_generic,
+    test_preview_with_generic,
 };
 pub use hydrolysis::{
     HydrolysisPreviewRequest, HydrolysisPreviewTheme, discover_hydrolysis_previews,
@@ -206,20 +211,24 @@ pub(crate) struct PreviewTargetTemplate<'a> {
     crate_name_ident: &'a str,
     preview_theme_style: Option<&'a str>,
     semantic_automation_body: Option<&'a str>,
-    offscreen_semantic_test: bool,
 }
 
 impl<'a> PreviewTargetTemplate<'a> {
-    /// The Apple preview package's `preview_target.rs`.
-    pub(crate) const fn apple(source: PreviewSource<'a>, crate_name_ident: &'a str) -> Self {
+    /// Preview target module for a standalone preview binary (`apple`, `gtk4`,
+    /// `winui`, `tui`, or any metadata-declared backend).
+    pub(crate) const fn standalone(
+        backend_label: &'a str,
+        source: PreviewSource<'a>,
+        crate_name_ident: &'a str,
+        automation_body: Option<&'a str>,
+    ) -> Self {
         Self::new(
-            "Apple",
-            "waterui_apple_preview_entry",
+            backend_label,
+            "waterui_preview_entry",
             source,
             crate_name_ident,
             None,
-            None,
-            false,
+            automation_body,
         )
     }
 
@@ -230,7 +239,6 @@ impl<'a> PreviewTargetTemplate<'a> {
         crate_name_ident: &'a str,
         theme_style: &'a str,
         automation_body: Option<&'a str>,
-        offscreen_semantic_test: bool,
     ) -> Self {
         Self::new(
             "Hydrolysis",
@@ -239,7 +247,6 @@ impl<'a> PreviewTargetTemplate<'a> {
             crate_name_ident,
             Some(theme_style),
             automation_body,
-            offscreen_semantic_test,
         )
     }
 
@@ -250,7 +257,6 @@ impl<'a> PreviewTargetTemplate<'a> {
         crate_name_ident: &'a str,
         preview_theme_style: Option<&'a str>,
         semantic_automation_body: Option<&'a str>,
-        offscreen_semantic_test: bool,
     ) -> Self {
         let (expression_mode, preview_symbol, preview_expression) = match source {
             PreviewSource::Symbol(symbol) => (false, symbol, ""),
@@ -265,7 +271,6 @@ impl<'a> PreviewTargetTemplate<'a> {
             crate_name_ident,
             preview_theme_style,
             semantic_automation_body,
-            offscreen_semantic_test,
         }
     }
 }
@@ -277,21 +282,20 @@ mod tests {
     use super::{PreviewSource, PreviewTargetTemplate};
 
     #[test]
-    fn offscreen_preview_target_template_wires_hdr_recording() {
-        let rendered = PreviewTargetTemplate::hydrolysis(
+    fn semantic_preview_target_template_is_generic_over_offscreen_session() {
+        let rendered = PreviewTargetTemplate::standalone(
+            "Apple",
             PreviewSource::Symbol("waterui_preview_demo"),
             "demo_app",
-            "hydrolysis_m3::Material3::defaults()",
             Some("let _ = app.snapshot();"),
-            true,
         )
         .render()
-        .expect("render offscreen preview target template");
-        assert!(rendered.contains("hdr: bool"));
-        assert!(rendered.contains(".hdr(hdr)"));
-        assert!(rendered.contains("RawFrameStreamWriter::create_hdr"));
-        assert!(rendered.contains("start_hdr_frame_recording"));
-        assert!(rendered.contains("write_hdr_frame_f32"));
+        .expect("render semantic preview target template");
+        assert!(
+            rendered.contains("fn run_semantic_automation<S: waterui_testing::OffscreenSession>")
+        );
+        assert!(rendered.contains("app: &mut waterui_testing::SemanticApp<S>"));
+        assert!(!rendered.contains("RawFrameStreamWriter"));
     }
 
     #[test]
@@ -301,7 +305,6 @@ mod tests {
             "demo_app",
             "hydrolysis_m3::Material3::defaults()",
             None,
-            false,
         )
         .render()
         .expect("render hydrolysis preview target template");

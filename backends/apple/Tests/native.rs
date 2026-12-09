@@ -5429,8 +5429,9 @@ mod gpu_surface {
         // is measured, so the capture rasters at the backing scale AppKit
         // reports for that window — the screen's, not a detached view's
         // `1.0`.
-        let scale = cocoa_ui::bitmap::capture_window(super::mtm(), cocoa_ui::Size::new(64.0, 64.0))
-            .backingScaleFactor();
+        let scale =
+            cocoa_ui::bitmap::capture_window(super::mtm(), cocoa_ui::Size::new(64.0, 64.0), None)
+                .backingScaleFactor();
         #[expect(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,

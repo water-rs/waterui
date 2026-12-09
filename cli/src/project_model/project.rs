@@ -657,10 +657,18 @@ impl Project {
 
     /// Get the generated Apple preview shared `waterui-apple` runtime `dylib`
     /// crate name (emitted when the application crate depends directly on
-    /// `waterui-apple`).
+    /// `waterui-apple` or when semantic preview tests link `PreviewSession`
+    /// across the `runner`/`payload` boundary).
     #[must_use]
     pub fn apple_preview_runtime_crate_name(&self) -> CrateName {
         generated_crate_name(&self.crate_name, "apple-preview-runtime", &self.root)
+    }
+
+    /// Get the generated preview binary crate name for a metadata-declared backend.
+    #[must_use]
+    pub fn generic_preview_crate_name(&self, backend: &str) -> CrateName {
+        let suffix = format!("{backend}-preview");
+        generated_crate_name(&self.crate_name, &suffix, &self.root)
     }
 
     /// Get configured or default GTK backend crate name.
@@ -785,6 +793,12 @@ impl Project {
     #[must_use]
     pub fn apple_preview_crate_path(&self) -> PathBuf {
         self.managed_backends_root.join("apple-preview")
+    }
+
+    /// Get the full path to a metadata-declared preview backend's generated package.
+    #[must_use]
+    pub fn generic_preview_crate_path(&self, backend: &str) -> PathBuf {
+        self.managed_backends_root.join("preview").join(backend)
     }
 
     /// The canonical local backend sources the `waterui_path` checkout
@@ -2289,6 +2303,8 @@ impl Project {
     /// Returns an error when the generated workspace cannot be written.
     pub(crate) async fn scaffold_apple_preview_companion(
         &self,
+        coordinates: &crate::framework::PreviewBackendCoordinates,
+        semantic_test: bool,
     ) -> Result<bool, crate::backend::FailToInitBackend> {
         let targets = [
             TargetPlatform::MacOS.triple(),
@@ -2301,7 +2317,7 @@ impl Project {
             self.links_runtime_package(&targets[1], "waterui-apple")
                 .map_err(crate::backend::FailToInitBackend::Config),
         )?;
-        let use_apple_runtime = macos_uses_apple || ios_uses_apple;
+        let use_apple_runtime = semantic_test || macos_uses_apple || ios_uses_apple;
 
         let crate_path = self.apple_preview_crate_path();
         smol::fs::create_dir_all(&crate_path)
@@ -2317,11 +2333,72 @@ impl Project {
             &self.apple_preview_crate_name(),
             &self.apple_preview_payload_crate_name(),
             runtime_name.as_deref(),
+            coordinates,
+            semantic_test,
         )
         .await
         .map_err(crate::backend::FailToInitBackend::Io)?;
 
         Ok(use_apple_runtime)
+    }
+
+    /// Scaffold the standalone preview binary crate for a metadata-declared
+    /// preview backend.
+    ///
+    /// # Errors
+    /// Returns an error when the framework cannot be resolved or the generated
+    /// crate cannot be written.
+    pub(crate) async fn scaffold_generic_preview_companion(
+        &self,
+        coordinates: &crate::framework::PreviewBackendCoordinates,
+        semantic_test: bool,
+    ) -> Result<(), crate::backend::FailToInitBackend> {
+        let crate_path = self.generic_preview_crate_path(&coordinates.name);
+        let framework = self
+            .resolved_framework()
+            .await
+            .map_err(|error| crate::backend::FailToInitBackend::Io(std::io::Error::other(error)))?;
+        let app_name = self
+            .manifest()
+            .package()
+            .name()
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect::<String>();
+        let ctx = templates::TemplateContext::for_project_manifest(
+            self.host(),
+            self.manifest(),
+            self.crate_name().clone(),
+            app_name,
+            framework,
+            self.local_sources(),
+        )
+        .with_backend_project_path(crate_path.clone())
+        .with_project_root_path(self.root().to_path_buf())
+        .with_project_packages(
+            self.project_packages(framework, &[target_lexicon::Triple::host()])
+                .await
+                .map_err(|error| {
+                    crate::backend::FailToInitBackend::Io(std::io::Error::other(error))
+                })?,
+        );
+
+        smol::fs::create_dir_all(&crate_path)
+            .await
+            .map_err(crate::backend::FailToInitBackend::Io)?;
+        self.seed_managed_crate_lock(&crate_path, framework).await?;
+
+        templates::generic_preview::scaffold(
+            &crate_path,
+            &ctx,
+            &self.generic_preview_crate_name(&coordinates.name),
+            coordinates,
+            semantic_test,
+        )
+        .await
+        .map_err(crate::backend::FailToInitBackend::Io)?;
+
+        Ok(())
     }
 
     /// Create a new `WaterUI` project at the specified path.

@@ -5,11 +5,14 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use accesskit::{Action as AccessibilityAction, ActionData as AccessibilityActionData};
+#[cfg(feature = "harness")]
 use hydrolysis::{AccessibilityActivationPointError, HeadlessRuntime};
-use waterui::component::input::ContentType;
+use waterui_controls::input::ContentType;
 
 use crate::app::SemanticApp;
-use crate::semantics::{CheckedState, NodeBounds, NodeId, NodeSnapshot, Role};
+#[cfg(feature = "harness")]
+use crate::semantics::NodeBounds;
+use crate::semantics::{CheckedState, NodeId, NodeSnapshot, Role};
 use waterui_backend_core::offscreen::OffscreenSession;
 
 /// Chainable semantic selector.
@@ -539,14 +542,21 @@ impl ElementAnchor {
 /// parameter is what splits the surface: accessibility actions exist on every
 /// `ElementRef`, while the geometry and pointer methods exist only on
 /// `ElementRef<HeadlessRuntime>` — a semantic element has no `bounds()`.
-pub struct ElementRef<R = hydrolysis::SemanticRuntime> {
+pub struct SessionElementRef<R> {
     pub(crate) node_id: NodeId,
     pub(crate) node: NodeSnapshot,
     pub(crate) revision: u64,
     marker: PhantomData<fn() -> R>,
 }
 
-impl<R> Clone for ElementRef<R> {
+/// Resolved element handle.
+#[cfg(feature = "harness")]
+pub type ElementRef<R = hydrolysis::SemanticRuntime> = SessionElementRef<R>;
+/// Resolved element handle.
+#[cfg(not(feature = "harness"))]
+pub type ElementRef<R> = SessionElementRef<R>;
+
+impl<R> Clone for SessionElementRef<R> {
     fn clone(&self) -> Self {
         Self::new(self.node_id, self.node.clone(), self.revision)
     }
@@ -750,6 +760,7 @@ impl<R: OffscreenSession> ElementRef<R> {
 }
 
 /// Asserts normalized element coordinates are finite and inside `[0, 1]`.
+#[cfg(feature = "harness")]
 #[track_caller]
 fn assert_normalized(normalized_x: f32, normalized_y: f32) {
     assert!(
@@ -768,6 +779,7 @@ fn assert_normalized(normalized_x: f32, normalized_y: f32) {
 /// Every pointer method resolves its point through the element's clip
 /// chain and the window bounds — the spot a real pointer could reach —
 /// never against the raw logical bounds, which may lie under a clip.
+#[cfg(feature = "harness")]
 impl ElementRef<HeadlessRuntime> {
     /// Resolves normalized coordinates to the point a pointer can reach on
     /// the element: the fraction inside its interaction owner's region,
@@ -968,12 +980,19 @@ impl ElementRef<HeadlessRuntime> {
 }
 
 /// A collection of resolved elements.
-pub struct ElementSet<R = hydrolysis::SemanticRuntime> {
+pub struct SessionElementSet<R> {
     elements: Vec<ElementRef<R>>,
     by_id: BTreeMap<NodeId, usize>,
 }
 
-impl<R> core::fmt::Debug for ElementSet<R> {
+/// A collection of resolved elements.
+#[cfg(feature = "harness")]
+pub type ElementSet<R = hydrolysis::SemanticRuntime> = SessionElementSet<R>;
+/// A collection of resolved elements.
+#[cfg(not(feature = "harness"))]
+pub type ElementSet<R> = SessionElementSet<R>;
+
+impl<R> core::fmt::Debug for SessionElementSet<R> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("ElementSet")
             .field("len", &self.elements.len())

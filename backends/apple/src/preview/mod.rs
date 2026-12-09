@@ -16,25 +16,21 @@ pub(crate) mod ios_sim;
 #[cfg(target_os = "macos")]
 mod macos;
 
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+#[cfg(target_os = "macos")]
+use std::time::Duration;
 
 pub use cocoa_ui::bitmap::HdrRaster;
 use waterui_backend_core::Environment;
-use waterui_backend_core::input::InputEvent;
-use waterui_backend_core::offscreen::{HdrFrame, OffscreenSession as _};
+#[cfg(target_os = "macos")]
+use waterui_backend_core::offscreen::{CaptureColor, HdrFrame, MountRequest};
 use waterui_capture::content_ledger::ContentError;
-use waterui_capture::view_renderer::RenderResult;
 use waterui_core::AnyView;
 #[cfg(target_os = "macos")]
+use waterui_core::layout::Size;
+#[cfg(target_os = "macos")]
 use waterui_preview_protocol::run::PreviewColorScheme;
-use waterui_preview_protocol::run::{
-    Alpha, PngError, PreviewRunConfig, RawFrameError, RawFrameStreamWriter, ScenarioEvent,
-    VideoCaptureConfig, plan_scenario_timeline, write_hdr_png, write_png,
-};
+use waterui_preview_protocol::run::{PngError, PreviewRunConfig, RawFrameError};
 use waterui_resources::ResourceContext;
-
-use crate::offscreen_session::{AppleOffscreenSession, SessionHost};
 
 #[cfg(not(feature = "gpu_surface"))]
 use crate::capture::CaptureError;
@@ -48,6 +44,22 @@ type CaptureFailure = ImageCaptureFailure;
 /// See the `gpu_surface` alias.
 #[cfg(not(feature = "gpu_surface"))]
 type CaptureFailure = CaptureError;
+
+/// What the preview's session host fails a capture with: the offscreen
+/// window's readback on macOS, the simulator framebuffer's on the iOS
+/// Simulator.
+#[cfg(target_os = "macos")]
+type HostFailure = CaptureFailure;
+/// See the macOS alias.
+#[cfg(ios_sim_preview)]
+type HostFailure = ios_sim::SimFramebufferError;
+
+/// The mounted offscreen session an Apple preview binary drives.
+#[cfg(target_os = "macos")]
+pub type PreviewSession = crate::offscreen_session::AppleOffscreenSession;
+/// See the macOS alias.
+#[cfg(ios_sim_preview)]
+pub type PreviewSession = crate::offscreen_session::AppleOffscreenSession<ios_sim::SimSceneHost>;
 
 /// The iOS Simulator preview binary's `Info.plist`: a bundle identity,
 /// `UIDeviceFamily` 1 (iPhone idiom), and `UIApplicationSceneManifest`.
@@ -86,6 +98,10 @@ pub enum PreviewError {
     #[error(transparent)]
     Content(#[from] ContentError),
 
+    /// The preview host failed to settle, capture or write the run.
+    #[cfg(any(target_os = "macos", ios_sim_preview))]
+    #[error(transparent)]
+    Host(#[from] waterui_preview_host::PreviewHostError<HostFailure>),
     /// The offscreen session could not mount the view.
     #[cfg(target_os = "macos")]
     #[error(transparent)]
@@ -117,25 +133,19 @@ pub enum PreviewError {
     SimulatorBootstrap(String),
     /// Reading a presented frame from `SimFramebuffer` failed or timed out.
     #[cfg(ios_sim_preview)]
-    #[error("{0}")]
-    SimulatorFramebuffer(String),
-}
-
-/// What a preview run executes once bring-up succeeds.
-pub(super) enum RunTask {
-    Image {
-        output: PathBuf,
-    },
-    Scenario {
-        output_dir: Option<PathBuf>,
-        captures_ms: Vec<u64>,
-        events: Vec<ScenarioEvent>,
-        video: Option<VideoCaptureConfig>,
-    },
+    #[error(transparent)]
+    SimulatorFramebuffer(#[from] ios_sim::SimFramebufferError),
 }
 
 pub(super) type ComposeFn = Box<dyn FnOnce(Environment) -> Environment>;
-pub(super) type ViewFn = Box<dyn FnOnce() -> AnyView>;
+pub(super) type ViewFn = Box<dyn Fn() -> AnyView>;
+#[cfg(any(target_os = "macos", ios_sim_preview))]
+pub(super) type DriveFn = Box<
+    dyn FnOnce(
+        PreviewSession,
+        PreviewRunConfig,
+    ) -> Result<(), waterui_preview_host::PreviewHostError<HostFailure>>,
+>;
 
 /// Runs one preview capture and answers its result.
 ///
@@ -151,31 +161,63 @@ pub(super) type ViewFn = Box<dyn FnOnce() -> AnyView>;
 /// fails.
 pub fn run(
     compose: impl FnOnce(Environment) -> Environment + 'static,
-    view: impl FnOnce() -> AnyView + 'static,
+    view: impl Fn() -> AnyView + 'static,
     resources: ResourceContext,
     config: PreviewRunConfig,
 ) -> Result<(), PreviewError> {
-    run_erased(Box::new(compose), Box::new(view), resources, config)
+    run_session(compose, view, resources, config, |mut session, config| {
+        waterui_preview_host::drive(&mut session, config.mode(), config.content_deadline())
+    })
 }
 
+/// Brings up the Apple preview runtime, mounts `view` under the composed
+/// environment, and hands the live [`PreviewSession`] to `drive`.
+///
+/// # Errors
+///
+/// Returns a [`PreviewError`] if platform bring-up, mounting, or `drive` fails.
+#[cfg(any(target_os = "macos", ios_sim_preview))]
+pub fn run_session(
+    compose: impl FnOnce(Environment) -> Environment + 'static,
+    view: impl Fn() -> AnyView + 'static,
+    resources: ResourceContext,
+    config: PreviewRunConfig,
+    drive: impl FnOnce(
+        PreviewSession,
+        PreviewRunConfig,
+    ) -> Result<(), waterui_preview_host::PreviewHostError<HostFailure>>
+    + 'static,
+) -> Result<(), PreviewError> {
+    run_erased(
+        Box::new(compose),
+        Box::new(view),
+        resources,
+        config,
+        Box::new(drive),
+    )
+}
+
+#[cfg(any(target_os = "macos", ios_sim_preview))]
 fn run_erased(
     compose: ComposeFn,
     view: ViewFn,
     resources: ResourceContext,
     config: PreviewRunConfig,
+    drive: DriveFn,
 ) -> Result<(), PreviewError> {
     #[cfg(target_os = "macos")]
-    let result = macos::drive(compose, view, resources, config);
+    let result = macos::drive(compose, view, resources, config, drive);
     #[cfg(ios_sim_preview)]
-    let result = ios_sim::drive(compose, view, resources, config);
+    let result = ios_sim::drive(compose, view, resources, config, drive);
     if let Err(error) = &result {
         tracing::error!("preview run failed: {error}");
     }
     result
 }
 
-/// Runs one headless HDR preview capture on macOS and returns its unclamped
-/// extended linear Display P3 `f32` RGBA raster (`HdrRaster`).
+/// Runs one headless HDR preview capture on macOS of `size` points at
+/// `scale` pixels per point and returns its unclamped extended linear
+/// Display P3 `f32` RGBA raster (`HdrRaster`).
 ///
 /// # Errors
 ///
@@ -183,10 +225,10 @@ fn run_erased(
 #[cfg(target_os = "macos")]
 pub fn capture_hdr(
     compose: impl FnOnce(Environment) -> Environment + 'static,
-    view: impl FnOnce() -> AnyView + 'static,
+    view: impl Fn() -> AnyView + 'static,
     resources: ResourceContext,
-    width: u32,
-    height: u32,
+    size: Size,
+    scale: f32,
     color_scheme: Option<PreviewColorScheme>,
     content_deadline: Duration,
 ) -> Result<HdrRaster, PreviewError> {
@@ -194,8 +236,7 @@ pub fn capture_hdr(
         Box::new(compose),
         Box::new(view),
         resources,
-        width,
-        height,
+        MountRequest::new(size, scale).with_color(CaptureColor::HdrDisplayP3),
         color_scheme,
         content_deadline,
     )
@@ -206,8 +247,7 @@ fn capture_hdr_erased(
     compose: ComposeFn,
     view: ViewFn,
     resources: ResourceContext,
-    width: u32,
-    height: u32,
+    request: MountRequest,
     color_scheme: Option<PreviewColorScheme>,
     content_deadline: Duration,
 ) -> Result<HdrRaster, PreviewError> {
@@ -215,8 +255,7 @@ fn capture_hdr_erased(
         compose,
         view,
         resources,
-        width,
-        height,
+        request,
         color_scheme,
         content_deadline,
     );
@@ -226,93 +265,8 @@ fn capture_hdr_erased(
     result
 }
 
-pub(super) fn write_scenario_sdr_sample(
-    result: RenderResult,
-    png_capture_ms: Option<u64>,
-    record_video: bool,
-    offset: Duration,
-    output_dir: Option<&Path>,
-    video_writer: Option<&mut RawFrameStreamWriter>,
-) -> Result<(), PreviewError> {
-    let (rgba_data, width, height) = result.into_parts();
-    match (png_capture_ms, record_video) {
-        (Some(capture_ms), true) => {
-            if let Some(output_dir) = output_dir {
-                write_png(
-                    &output_dir.join(format!("frame-{capture_ms:04}ms.png")),
-                    width,
-                    height,
-                    rgba_data.clone(),
-                    Alpha::Premultiplied,
-                )?;
-            }
-            if let Some(writer) = video_writer {
-                writer.write_frame(width, height, rgba_data, Alpha::Premultiplied, offset)?;
-            }
-        }
-        (Some(capture_ms), false) => {
-            if let Some(output_dir) = output_dir {
-                write_png(
-                    &output_dir.join(format!("frame-{capture_ms:04}ms.png")),
-                    width,
-                    height,
-                    rgba_data,
-                    Alpha::Premultiplied,
-                )?;
-            }
-        }
-        (None, true) => {
-            if let Some(writer) = video_writer {
-                writer.write_frame(width, height, rgba_data, Alpha::Premultiplied, offset)?;
-            }
-        }
-        (None, false) => {}
-    }
-    Ok(())
-}
-
-pub(super) fn write_scenario_hdr_sample(
-    raster: HdrRaster,
-    png_capture_ms: Option<u64>,
-    record_video: bool,
-    offset: Duration,
-    output_dir: Option<&Path>,
-    video_writer: Option<&mut RawFrameStreamWriter>,
-) -> Result<(), PreviewError> {
-    // Write video first from a slice borrow so the PNG writer can take
-    // ownership of `raster.pixels` without cloning the frame buffer.
-    if record_video && let Some(writer) = video_writer {
-        writer.write_hdr_frame_f32(
-            raster.width,
-            raster.height,
-            &raster.pixels,
-            Alpha::Premultiplied,
-            offset,
-        )?;
-    }
-    if let (Some(capture_ms), Some(output_dir)) = (png_capture_ms, output_dir) {
-        write_hdr_png(
-            &output_dir.join(format!("frame-{capture_ms:04}ms.png")),
-            raster.width,
-            raster.height,
-            raster.pixels,
-            Alpha::Premultiplied,
-        )?;
-    }
-    Ok(())
-}
-
-/// A session host `water preview` encodes frames from.
-pub(super) trait PreviewHost: SessionHost<Failure: Into<PreviewError>> {
-    /// The current frame in standard dynamic range, as the preview encodes
-    /// it.
-    ///
-    /// # Errors
-    /// [`PreviewError`] when the frame cannot be read back.
-    fn preview_sdr(&self) -> Result<RenderResult, PreviewError>;
-}
-
 /// The raster an HDR session frame carries.
+#[cfg(target_os = "macos")]
 pub(super) fn raster(frame: HdrFrame) -> HdrRaster {
     let (width, height, pixels, _headroom) = frame.into_parts();
     HdrRaster {
@@ -320,116 +274,4 @@ pub(super) fn raster(frame: HdrFrame) -> HdrRaster {
         width,
         height,
     }
-}
-
-/// Captures the session's settled frame into `output`.
-pub(super) fn write_image<H: PreviewHost>(
-    session: &mut AppleOffscreenSession<H>,
-    hdr: bool,
-    output: &Path,
-    render_started: Instant,
-) -> Result<(), PreviewError> {
-    let outcome = session
-        .pump_visual(Instant::now(), hdr)
-        .map_err(Into::into)?;
-    tracing::info!(
-        phase = "render",
-        elapsed_ms = render_started.elapsed().as_millis(),
-        "Apple preview phase"
-    );
-    let encode_started = Instant::now();
-    if hdr {
-        let raster = raster(
-            outcome
-                .hdr_frame
-                .expect("a capture pump of an HDR session returns its HDR frame"),
-        );
-        write_hdr_png(
-            output,
-            raster.width,
-            raster.height,
-            raster.pixels,
-            Alpha::Premultiplied,
-        )?;
-    } else {
-        let (rgba, width, height) = session.host().preview_sdr()?.into_parts();
-        write_png(output, width, height, rgba, Alpha::Premultiplied)?;
-    }
-    tracing::info!(
-        phase = "encode",
-        elapsed_ms = encode_started.elapsed().as_millis(),
-        "Apple preview phase"
-    );
-    Ok(())
-}
-
-pub(super) struct ScenarioRun<'a> {
-    pub(super) content_deadline: Duration,
-    hdr: bool,
-    pub(super) output_dir: Option<&'a Path>,
-    pub(super) captures_ms: &'a [u64],
-    pub(super) events: &'a [ScenarioEvent],
-    pub(super) video: Option<&'a VideoCaptureConfig>,
-}
-
-/// Replays the scenario's input on the session's timeline and writes a
-/// capture at every sample instant.
-pub(super) fn render_scenario<H: PreviewHost>(
-    session: &mut AppleOffscreenSession<H>,
-    scenario: &ScenarioRun<'_>,
-) -> Result<(), PreviewError> {
-    let samples = plan_scenario_timeline(scenario.captures_ms, scenario.video, scenario.events)?;
-    let mut video_writer = match scenario.video {
-        Some(video) if scenario.hdr => Some(RawFrameStreamWriter::create_hdr(
-            video.output(),
-            video.fps(),
-        )?),
-        Some(video) => Some(RawFrameStreamWriter::create(video.output(), video.fps())?),
-        None => None,
-    };
-
-    let start = Instant::now();
-    session.pump(start, false).map_err(Into::into)?;
-    let mut events = scenario.events.iter().copied().peekable();
-    for sample in samples {
-        while let Some(event) =
-            events.next_if(|event| Duration::from_millis(event.at_ms()) <= sample.offset())
-        {
-            session.push_input_event(InputEvent::from(event));
-            session
-                .pump(start + Duration::from_millis(event.at_ms()), false)
-                .map_err(Into::into)?;
-        }
-        let at = start + sample.offset();
-        session.pump(at, false).map_err(Into::into)?;
-        session.await_content(scenario.content_deadline)?;
-        let outcome = session.pump(at, scenario.hdr).map_err(Into::into)?;
-        if scenario.hdr {
-            write_scenario_hdr_sample(
-                raster(
-                    outcome
-                        .hdr_frame
-                        .expect("a capture pump of an HDR session returns its HDR frame"),
-                ),
-                sample.png_capture_ms(),
-                sample.record_video(),
-                sample.offset(),
-                scenario.output_dir,
-                video_writer.as_mut(),
-            )?;
-        } else {
-            write_scenario_sdr_sample(
-                session.host().preview_sdr()?,
-                sample.png_capture_ms(),
-                sample.record_video(),
-                sample.offset(),
-                scenario.output_dir,
-                video_writer.as_mut(),
-            )?;
-        }
-    }
-    if let Some(writer) = video_writer {
-        let _ = writer.finish()?;
-    }
-    Ok(())
 }

@@ -4547,6 +4547,8 @@ dependencies = [
  "waterui-locale",
  "waterui-map-gpu",
  "waterui-navigation",
+ "waterui-preview-host",
+ "waterui-preview-protocol",
  "waterui-shape",
  "waterui-signal",
  "waterui-structural-transition",
@@ -12495,6 +12497,7 @@ dependencies = [
  "waterui-locale",
  "waterui-map",
  "waterui-meta",
+ "waterui-preview-host",
  "waterui-preview-protocol",
  "waterui-resources",
  "waterui-shape",
@@ -13514,6 +13517,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "waterui-preview-host"
+version = "0.5.1"
+dependencies = [
+ "thiserror 2.0.21",
+ "tracing",
+ "waterui-backend-core",
+ "waterui-capture",
+ "waterui-preview-protocol",
+]
+
+[[package]]
 name = "waterui-preview-protocol"
 version = "0.5.1"
 dependencies = [
@@ -13588,6 +13602,7 @@ dependencies = [
  "hydrolysis",
  "hydrolysis-m3",
  "image",
+ "keyboard-types",
  "kurbo",
  "png",
  "pollster",
@@ -13600,8 +13615,10 @@ dependencies = [
  "waterui-assets-planner",
  "waterui-backend-core",
  "waterui-capture",
+ "waterui-controls",
  "waterui-core",
  "waterui-graphics",
+ "waterui-preview-host",
  "waterui-preview-protocol",
 ]
 

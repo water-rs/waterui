@@ -149,7 +149,7 @@ pub async fn render_preview_with_hydrolysis(
     }
     let theme = request.theme;
     let build_started = Instant::now();
-    let (project, built) = build_preview_session(&request, None, false).await?;
+    let (project, built) = build_preview_session(&request, None).await?;
     tracing::info!(
         phase = "build",
         elapsed_ms = build_started.elapsed().as_millis(),
@@ -213,8 +213,7 @@ pub async fn test_preview_with_hydrolysis(
     video: Option<&PreviewVideoOptions>,
 ) -> Result<String> {
     let theme = request.theme;
-    let (project, built) =
-        build_preview_session(&request, Some(automation_body), video.is_some()).await?;
+    let (project, built) = build_preview_session(&request, Some(automation_body)).await?;
     let symbols = built.app_symbols().await?;
     let (width, height) = effective_preview_frame(
         &symbols,
@@ -267,21 +266,13 @@ pub async fn ensure_glass_theme_available(project: &Project) -> Result<()> {
 async fn build_preview_session(
     request: &HydrolysisPreviewRequest<'_>,
     automation_body: Option<&str>,
-    offscreen_semantic_test: bool,
 ) -> Result<(Project, BuiltTarget)> {
     let project =
         crate::hydrolysis::backend::open_ready(request.host, request.project_path).await?;
     if request.theme == HydrolysisPreviewTheme::Glass {
         ensure_glass_theme_available(&project).await?;
     }
-    write_preview_bindings(
-        &project,
-        request.source,
-        request.theme,
-        automation_body,
-        offscreen_semantic_test,
-    )
-    .await?;
+    write_preview_bindings(&project, request.source, request.theme, automation_body).await?;
 
     let mut build_options = BuildOptions::default_development(TargetBackend::Hydrolysis);
     if let Some(stow_path) = request.stow_path.clone() {
@@ -342,7 +333,7 @@ pub async fn discover_hydrolysis_previews(
         stow_path,
         progress,
     };
-    let (_project, built) = build_preview_session(&request, None, false).await?;
+    let (_project, built) = build_preview_session(&request, None).await?;
     built.app_symbols().await?.preview_records()
 }
 
@@ -391,7 +382,6 @@ pub async fn write_preview_bindings(
     source: PreviewSource<'_>,
     theme: HydrolysisPreviewTheme,
     automation_body: Option<&str>,
-    offscreen_semantic_test: bool,
 ) -> Result<()> {
     let file_name = if automation_body.is_some() {
         "preview_test.rs"
@@ -408,7 +398,6 @@ pub async fn write_preview_bindings(
         crate_name_ident.as_str(),
         theme.style(),
         automation_body,
-        offscreen_semantic_test,
     )
     .render()
     .wrap_err("Failed to render hydrolysis preview bindings template")?;

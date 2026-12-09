@@ -170,6 +170,23 @@ hydrolysis-glass = { version = "0.1.0", git = "https://github.com/water-rs/hydro
 waterui-gtk = { version = "0.2.1", git = "https://github.com/water-rs/gtk-backend", rev = "0173db0e8e066305ff49bc4e12197c1056321831" }
 waterui-winui = { version = "0.1.0", git = "https://github.com/water-rs/winui-backend", rev = "4c8c82bb133940d1d2671c1d29c5b448ad035255" }
 
+# Preview backends `water preview` and `water preview test` build and run from
+# metadata coordinates rather than a closed CLI list.
+[package.metadata.waterui.preview-backends.apple]
+crate = "waterui-apple"
+feature = "preview"
+entry = "waterui_apple::preview::run"
+session-entry = "waterui_apple::preview::run_session"
+preamble = "waterui_apple::preview_info_plist!();"
+platforms = ["macos", "ios"]
+
+[package.metadata.waterui.preview-backends.hydrolysis]
+crate = "hydrolysis"
+feature = "preview"
+entry = "hydrolysis::preview::run"
+session-entry = "hydrolysis::preview::run_session"
+platforms = ["macos", "linux", "windows", "android"]
+
 [lib]
 path = "facade.rs"
 
@@ -344,6 +361,7 @@ waterui-inspector-protocol = { version = "0.5.1", path = "components/devtools/in
 waterui-inspector-runtime = { version = "0.5.1", path = "components/devtools/inspector/runtime" }
 waterui-preview-protocol = { version = "0.5.1", path = "components/devtools/preview/protocol" }
 waterui-catalog = { version = "0.5.1", path = "components/devtools/preview/catalog" }
+waterui-preview-host = { version = "0.5.1", path = "components/devtools/preview/host" }
 waterui-mcp-protocol = { version = "0.5.1", path = "components/devtools/mcp/protocol" }
 waterui-testing = { version = "0.5.1", path = "testing" }
 waterui-internal = { version = "0.5.1", path = "src", default-features = false }

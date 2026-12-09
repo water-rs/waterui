@@ -13,9 +13,161 @@ use std::time::{Duration, Instant};
 
 use accesskit::{ActionRequest, NodeId, TreeUpdate};
 use waterui_capture::RenderResult;
+use waterui_capture::content_ledger::ContentError;
+use waterui_capture::view_renderer::RenderError;
 use waterui_controls::input::ContentType;
+use waterui_core::Environment;
+use waterui_core::handler::ViewBuilder;
+use waterui_core::layout::Size;
 
 use crate::input::InputEvent;
+
+/// The pixels a session's captures produce.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "every backend maps each capture color to a readback; a new color must reach every backend, not a wildcard"
+)]
+pub enum CaptureColor {
+    /// 8-bit sRGB.
+    SdrSrgb,
+    /// 8-bit Display P3.
+    SdrDisplayP3,
+    /// Extended linear Display P3 floats, with headroom above `1.0`.
+    HdrDisplayP3,
+}
+
+/// What an [`OffscreenMount::mount`] mounts its tree into.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MountRequest {
+    size: Size,
+    scale: f32,
+    color: CaptureColor,
+}
+
+impl MountRequest {
+    /// An sRGB surface `size` points large, rasterized at `scale` pixels per
+    /// point.
+    #[must_use]
+    pub const fn new(size: Size, scale: f32) -> Self {
+        Self {
+            size,
+            scale,
+            color: CaptureColor::SdrSrgb,
+        }
+    }
+
+    /// Makes the session's captures `color`.
+    #[must_use]
+    pub const fn with_color(mut self, color: CaptureColor) -> Self {
+        self.color = color;
+        self
+    }
+
+    /// The surface's size, in points.
+    #[must_use]
+    pub const fn size(&self) -> Size {
+        self.size
+    }
+
+    /// Pixels per point the session's captures rasterize at.
+    #[must_use]
+    pub const fn scale(&self) -> f32 {
+        self.scale
+    }
+
+    /// The pixels the session's captures produce.
+    #[must_use]
+    pub const fn color(&self) -> CaptureColor {
+        self.color
+    }
+
+    /// Whether the session's captures are high dynamic range.
+    #[must_use]
+    pub const fn hdr(&self) -> bool {
+        matches!(self.color, CaptureColor::HdrDisplayP3)
+    }
+}
+
+/// An offscreen renderer that mounts a live view tree as a
+/// [`MountedSession`] — what a preview host or test drives beyond one still
+/// frame.
+pub trait OffscreenMount {
+    /// The session a mount returns.
+    type Session: MountedSession;
+
+    /// Mounts the tree `content` builds under `env` in an offscreen surface
+    /// shaped by `request`, and returns the session driving it.
+    ///
+    /// # Errors
+    /// [`RenderError`] when the backend cannot create the surface `request`
+    /// describes.
+    fn mount(
+        &self,
+        content: impl ViewBuilder,
+        env: &Environment,
+        request: MountRequest,
+    ) -> Result<Self::Session, RenderError>;
+}
+
+/// How a captured frame's color channels relate to its alpha.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "color is either multiplied by alpha or not; there is no third convention"
+)]
+pub enum FrameAlpha {
+    /// Color channels are multiplied by alpha.
+    Premultiplied,
+    /// Color channels are independent of alpha.
+    Straight,
+}
+
+/// A captured frame in the color its session was mounted for.
+#[derive(Debug)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "a frame is 8-bit or float; every consumer encodes both and no other"
+)]
+pub enum CapturedFrame {
+    /// An 8-bit frame, sRGB or Display P3 as mounted.
+    Sdr(RenderResult),
+    /// An extended linear Display P3 frame.
+    Hdr(HdrFrame),
+}
+
+/// A frame [`MountedSession::capture_at`] read back.
+#[derive(Debug)]
+pub struct Capture {
+    /// The pixels.
+    pub frame: CapturedFrame,
+    /// How the pixels' color relates to their alpha.
+    pub alpha: FrameAlpha,
+}
+
+/// A session [`OffscreenMount::mount`] returns: a tree whose owed content it
+/// tracks, and whose frame it reads back in the color it was mounted for.
+pub trait MountedSession: OffscreenSession {
+    /// Why a frame could not be read back.
+    type Failure: core::error::Error + 'static;
+
+    /// How pixels this session captures relate their color channels to alpha.
+    fn frame_alpha(&self) -> FrameAlpha;
+
+    /// Pumps at `at` until the tree stops changing and its views owe no
+    /// content, without moving the instant.
+    ///
+    /// # Errors
+    /// [`ContentError`] when content is still owed after `deadline`, or fails
+    /// to load.
+    fn await_content(&mut self, at: Instant, deadline: Duration) -> Result<(), ContentError>;
+
+    /// Pumps one frame at `at` and reads back what it composited.
+    ///
+    /// # Errors
+    /// [`Self::Failure`] when the frame cannot be read back.
+    fn capture_at(&mut self, at: Instant) -> Result<Capture, Self::Failure>;
+}
 
 /// A mounted offscreen view tree driven one frame at a time.
 pub trait OffscreenSession {
@@ -113,6 +265,25 @@ impl HdrFrame {
             rgba,
             headroom,
         }
+    }
+
+    /// The frame's width, in pixels.
+    #[must_use]
+    pub const fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// The frame's height, in pixels.
+    #[must_use]
+    pub const fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// The frame's RGBA pixels, four extended linear Display P3 channels
+    /// each.
+    #[must_use]
+    pub fn rgba(&self) -> &[f32] {
+        &self.rgba
     }
 
     /// Splits the frame into width, height, pixels and headroom.

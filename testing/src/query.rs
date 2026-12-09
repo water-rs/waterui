@@ -3,10 +3,13 @@ use core::marker::PhantomData;
 use core::time::Duration;
 
 use accesskit::{Action as AccessibilityAction, ActionData as AccessibilityActionData};
+#[cfg(feature = "harness")]
 use hydrolysis::HeadlessRuntime;
-use waterui::component::input::ContentType;
+use waterui_controls::input::ContentType;
 
-use crate::app::{DragOptions, SemanticApp};
+#[cfg(feature = "harness")]
+use crate::app::DragOptions;
+use crate::app::SemanticApp;
 use crate::selector::{ElementRef, ElementSet, Selector, define_selector_filters};
 use crate::semantics::{NodeId, Role};
 use crate::wait::{Expectation, WaitOptions, WaitResult};
@@ -151,6 +154,7 @@ impl QueryMode for Queued {
 }
 
 /// Geometry dispatch behavior for [`Query<'_, HeadlessRuntime, M>`].
+#[cfg(feature = "harness")]
 pub trait RenderedQueryMode: QueryMode {
     #[doc(hidden)]
     #[track_caller]
@@ -179,6 +183,7 @@ pub trait RenderedQueryMode: QueryMode {
     fn magnify_at(app: &mut SemanticApp<HeadlessRuntime>, x: f32, y: f32, factor: f32);
 }
 
+#[cfg(feature = "harness")]
 impl RenderedQueryMode for Settled {
     #[track_caller]
     fn pointer_point(
@@ -216,6 +221,7 @@ impl RenderedQueryMode for Settled {
     }
 }
 
+#[cfg(feature = "harness")]
 impl RenderedQueryMode for Queued {
     #[track_caller]
     fn pointer_point(
@@ -269,13 +275,20 @@ impl RenderedQueryMode for Queued {
 /// query has no way to reach for pixels.
 #[derive(Debug)]
 #[must_use = "a query does nothing until a terminal call such as `tap`, `assert_exists`, or `wait_for_existence`"]
-pub struct Query<'a, R = hydrolysis::SemanticRuntime, M = Settled> {
+pub struct SessionQuery<'a, R, M = Settled> {
     pub(crate) app: &'a mut SemanticApp<R>,
     pub(crate) selector: Selector,
     _mode: PhantomData<fn() -> M>,
 }
 
-impl<'a, R> Query<'a, R, Settled> {
+/// Chainable query builder bound to a mounted app session.
+#[cfg(feature = "harness")]
+pub type Query<'a, R = hydrolysis::SemanticRuntime, M = Settled> = SessionQuery<'a, R, M>;
+/// Chainable query builder bound to a mounted app session.
+#[cfg(not(feature = "harness"))]
+pub type Query<'a, R, M = Settled> = SessionQuery<'a, R, M>;
+
+impl<'a, R> SessionQuery<'a, R, Settled> {
     pub(crate) fn settled(app: &'a mut SemanticApp<R>) -> Self {
         Self {
             app,
@@ -285,6 +298,7 @@ impl<'a, R> Query<'a, R, Settled> {
     }
 }
 
+#[cfg(feature = "harness")]
 impl<'a, R> Query<'a, R, Queued> {
     pub(crate) fn queued(app: &'a mut SemanticApp<R>) -> Self {
         Self {
@@ -710,6 +724,7 @@ impl<R: OffscreenSession> Query<'_, R, Settled> {
 }
 
 /// The geometry terminals a query reaches only on the rendered runtime.
+#[cfg(feature = "harness")]
 impl<M: RenderedQueryMode> Query<'_, HeadlessRuntime, M> {
     /// Moves hover to the matching element center.
     #[track_caller]

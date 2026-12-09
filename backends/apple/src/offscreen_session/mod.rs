@@ -35,12 +35,17 @@ use cocoa_ui::objc2_app_kit::NSWindow as Window;
 use cocoa_ui::objc2_ui_kit::UIWindow as Window;
 use objc2_quartz_core::CALayer;
 use objc2_quartz_core::CAMediaTiming as _;
+use waterui_backend_core::Environment;
 use waterui_backend_core::input::InputEvent;
-use waterui_backend_core::offscreen::{OffscreenSession, PumpOutcome};
-use waterui_backend_core::{Environment, View};
+use waterui_backend_core::offscreen::{
+    Capture, CaptureColor, CapturedFrame, FrameAlpha, MountRequest, MountedSession, OffscreenMount,
+    OffscreenSession, PumpOutcome,
+};
 use waterui_capture::ContentLedger;
+use waterui_capture::content_ledger::ContentError;
 use waterui_capture::view_renderer::RenderError;
 use waterui_core::env::With;
+use waterui_core::handler::ViewBuilder;
 use waterui_core::layout::Size;
 
 #[cfg(not(any(
@@ -48,7 +53,7 @@ use waterui_core::layout::Size;
     render_server_capture
 )))]
 pub use host::HdrCaptureUnavailable;
-pub use host::{CaptureFailure, OffscreenHost, SessionHost};
+pub use host::{CaptureFailure, OffscreenHost, ScaleUnavailable, SessionHost};
 
 use crate::components::view_renderer::{
     AppleOffscreenRenderer, CaptureHost, apply_env_color_scheme, lay_out,
@@ -60,7 +65,7 @@ pub struct AppleOffscreenSession<H: SessionHost = OffscreenHost> {
     ledger: ContentLedger,
     timeline: VirtualTimeline,
     size: Size,
-    hdr: bool,
+    color: CaptureColor,
     /// The first pump's instant and the media time it maps to.
     epoch: Option<(Instant, f64)>,
     input: VecDeque<InputEvent>,
@@ -73,7 +78,7 @@ impl<H: SessionHost> core::fmt::Debug for AppleOffscreenSession<H> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("AppleOffscreenSession")
             .field("size", &self.size)
-            .field("hdr", &self.hdr)
+            .field("color", &self.color)
             .finish_non_exhaustive()
     }
 }
@@ -115,14 +120,14 @@ impl<H: SessionHost> AppleOffscreenSession<H> {
         ledger: ContentLedger,
         timeline: VirtualTimeline,
         size: Size,
-        hdr: bool,
+        color: CaptureColor,
     ) -> Self {
         Self {
             host,
             ledger,
             timeline,
             size,
-            hdr,
+            color,
             epoch: None,
             input: VecDeque::new(),
             pointer: input::PointerState::new(),
@@ -137,24 +142,32 @@ impl<H: SessionHost> AppleOffscreenSession<H> {
     }
 }
 
-impl AppleOffscreenRenderer {
-    /// Mounts `view` under `env` in an offscreen window `size` points large
-    /// and returns the session driving it. `hdr` makes captures high dynamic
-    /// range.
+impl OffscreenMount for AppleOffscreenRenderer {
+    type Session = AppleOffscreenSession;
+
+    /// Mounts the tree `content` builds under `env` in an offscreen window
+    /// shaped by `request` and returns the session driving it.
     ///
     /// # Errors
-    /// [`RenderError`] when the capture window cannot be created.
+    /// [`RenderError`] when the capture window cannot be created, when this
+    /// build has no HDR capture and `request` asks for one, or with
+    /// [`ScaleUnavailable`] when the window cannot rasterize at the requested
+    /// scale — a `UIWindow` takes its screen's.
     ///
     /// # Panics
     /// If the capture host attaches the leaf without a window, which the host
     /// never does.
-    pub fn mount<V: View>(
+    fn mount(
         &self,
-        view: V,
+        content: impl ViewBuilder,
         env: &Environment,
-        size: Size,
-        hdr: bool,
+        request: MountRequest,
     ) -> Result<AppleOffscreenSession, RenderError> {
+        let (size, hdr) = (request.size(), request.hdr());
+        #[cfg(target_os = "ios")]
+        if request.color() == CaptureColor::SdrDisplayP3 {
+            return Err(RenderError::Capture(Box::new(host::DisplayP3Unavailable)));
+        }
         #[cfg(not(any(
             all(feature = "gpu_surface", macos_drive_capture),
             render_server_capture
@@ -164,14 +177,22 @@ impl AppleOffscreenRenderer {
         }
         let mtm = self.main_thread();
         let ledger = ContentLedger::new();
-        let leaf = crate::dispatch::render(With::new(view, ledger.clone()), env, mtm);
+        let leaf = crate::dispatch::render(With::new(content.build(), ledger.clone()), env, mtm);
         let points = cocoa_ui::Size::new(f64::from(size.width), f64::from(size.height));
         let platform_view = leaf.view();
         cocoa_ui::view::set_frame(
             platform_view,
             cocoa_ui::Rect::new(0.0, 0.0, points.width, points.height),
         );
-        let capture_host = CaptureHost::attach(platform_view, points, mtm)?;
+        let capture_host =
+            CaptureHost::attach(platform_view, points, Some(f64::from(request.scale())), mtm)?;
+        let realized = cocoa_ui::view::backing_scale_factor(platform_view);
+        if (realized - f64::from(request.scale())).abs() > f64::EPSILON {
+            return Err(RenderError::Capture(Box::new(ScaleUnavailable {
+                requested: request.scale(),
+                realized,
+            })));
+        }
         let window = cocoa_ui::view::window(platform_view)
             .expect("the capture host attaches the leaf to a window");
         #[cfg(target_os = "ios")]
@@ -190,7 +211,11 @@ impl AppleOffscreenRenderer {
             _host: capture_host,
         };
         Ok(AppleOffscreenSession::new(
-            host, ledger, timeline, size, hdr,
+            host,
+            ledger,
+            timeline,
+            size,
+            request.color(),
         ))
     }
 }
@@ -213,25 +238,6 @@ fn content_layer(window: &Window) -> Option<Retained<CALayer>> {
 }
 
 impl<H: SessionHost> AppleOffscreenSession<H> {
-    /// Waits up to `deadline` for the content the mounted views owe — a
-    /// decoded photo, a loaded font — without advancing the timeline.
-    ///
-    /// # Errors
-    /// [`ContentError`] naming the views still owing content at the
-    /// deadline, or the load that failed.
-    #[cfg(preview_entry)]
-    pub(crate) fn await_content(
-        &self,
-        deadline: Duration,
-    ) -> Result<(), waterui_capture::content_ledger::ContentError> {
-        run_loop::block_on(crate::content::await_content_with(
-            &self.ledger,
-            self.host.root(),
-            deadline,
-            || self.host.on_content_drain(),
-        ))
-    }
-
     /// [`OffscreenSession::pump_at`], reporting a failed capture instead of
     /// panicking on it.
     ///
@@ -247,13 +253,12 @@ impl<H: SessionHost> AppleOffscreenSession<H> {
     }
 
     /// Pumps the session for an image-only preview capture without walking the
-    /// platform accessibility tree, since single-image previews never inspect
+    /// platform accessibility tree, since image-only captures never inspect
     /// `tree_update` or `ui_focus`.
     ///
     /// # Errors
     /// The host's failure when `capture` asks for a frame it could not read
     /// back.
-    #[cfg(preview_entry)]
     pub(crate) fn pump_visual(
         &mut self,
         at: Instant,
@@ -269,6 +274,7 @@ impl<H: SessionHost> AppleOffscreenSession<H> {
         collect_semantics: bool,
     ) -> Result<PumpOutcome<Duration>, H::Failure> {
         let started = Instant::now();
+        let first_pump = self.epoch.is_none();
         let (epoch, media_base) = *self
             .epoch
             .get_or_insert_with(|| (at, objc2_quartz_core::CACurrentMediaTime()));
@@ -284,7 +290,8 @@ impl<H: SessionHost> AppleOffscreenSession<H> {
         }
         self.timeline.tick(media_base + offset);
         run_loop::drain();
-        if core::mem::take(&mut self.redraw) {
+        let had_redraw = core::mem::take(&mut self.redraw);
+        if had_redraw {
             #[cfg(target_os = "macos")]
             view.setNeedsDisplay(true);
             #[cfg(target_os = "ios")]
@@ -293,10 +300,10 @@ impl<H: SessionHost> AppleOffscreenSession<H> {
         cocoa_ui::view::layout_immediately(view);
         cocoa_ui::view::display_immediately(view);
         cocoa_ui::core_animation::flush_transaction();
-        let (frame, hdr_frame) = match (capture, self.hdr) {
+        let (frame, hdr_frame) = match (capture, self.color) {
             (false, _) => (None, None),
-            (true, false) => (Some(self.host.capture_sdr()?), None),
-            (true, true) => (None, Some(self.host.capture_hdr()?)),
+            (true, CaptureColor::HdrDisplayP3) => (None, Some(self.host.capture_hdr()?)),
+            (true, color) => (Some(self.host.capture_sdr(color)?), None),
         };
         let (tree_update, ui_focus) = if collect_semantics {
             let snapshot = accessibility::snapshot(window, view);
@@ -306,7 +313,7 @@ impl<H: SessionHost> AppleOffscreenSession<H> {
             (None, None)
         };
         Ok(PumpOutcome {
-            rebuilt: had_input,
+            rebuilt: first_pump || had_input || had_redraw,
             profile: started.elapsed(),
             tree_update,
             content_types: BTreeMap::new(),
@@ -373,5 +380,40 @@ impl<H: SessionHost> OffscreenSession for AppleOffscreenSession<H> {
 
     fn wait_for_local_work(&self, timeout: Duration) -> bool {
         run_loop::wait(timeout)
+    }
+}
+
+impl<H: SessionHost<Failure: 'static>> MountedSession for AppleOffscreenSession<H> {
+    type Failure = H::Failure;
+
+    fn frame_alpha(&self) -> FrameAlpha {
+        FrameAlpha::Premultiplied
+    }
+
+    /// Lays the tree out at `at`, then waits up to `deadline` for the content
+    /// the mounted views owe — a decoded photo, a loaded font — draining
+    /// layout, display and the Core Animation transaction between polls.
+    fn await_content(&mut self, at: Instant, deadline: Duration) -> Result<(), ContentError> {
+        let _ = self.pump_visual(at, false);
+        run_loop::block_on(crate::content::await_content_with(
+            &self.ledger,
+            self.host.root(),
+            deadline,
+            || self.host.on_content_drain(),
+        ))
+    }
+
+    /// Every Apple readback is premultiplied.
+    fn capture_at(&mut self, at: Instant) -> Result<Capture, H::Failure> {
+        let outcome = self.pump_visual(at, true)?;
+        let frame = match (outcome.frame, outcome.hdr_frame) {
+            (_, Some(hdr)) => CapturedFrame::Hdr(hdr),
+            (Some(sdr), None) => CapturedFrame::Sdr(sdr),
+            (None, None) => unreachable!("a capture pump returns its frame"),
+        };
+        Ok(Capture {
+            frame,
+            alpha: FrameAlpha::Premultiplied,
+        })
     }
 }

@@ -2118,7 +2118,7 @@ pub fn with_capture_rehost<R>(
     device_band: cocoa_ui::objc2_ui_kit::UIEdgeInsets,
     inspect: impl FnOnce(cocoa_ui::Rect) -> R,
 ) -> R {
-    let _host = crate::capture_image::WindowHost::attach_if_windowless(view, mtm)
+    let _host = crate::capture_image::WindowHost::attach_if_windowless(view, None, mtm)
         .expect("the harness application owns a window scene")
         .expect("a detached view has no window to begin with");
     cocoa_ui::view::window(view)

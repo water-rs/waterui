@@ -17,13 +17,19 @@ use waterui_cli::preview::request::{
     PreviewTarget, ResolvedPreviewBackend,
 };
 use waterui_cli::preview::{
-    ApplePreviewRequest, DEFAULT_VIDEO_FPS, HydrolysisPreviewRequest, HydrolysisPreviewTheme,
-    PreviewEventKind, PreviewPointerButton, PreviewScenario, PreviewScenarioEvent,
-    PreviewVideoOptions, discover_hydrolysis_previews, render_preview_with_apple,
-    render_preview_with_hydrolysis, test_preview_with_hydrolysis,
+    ApplePreviewRequest, DEFAULT_VIDEO_FPS, GenericPreviewRequest, HydrolysisPreviewRequest,
+    HydrolysisPreviewTheme, PreviewEventKind, PreviewPointerButton, PreviewScenario,
+    PreviewScenarioEvent, PreviewVideoOptions, discover_apple_previews, discover_generic_previews,
+    discover_hydrolysis_previews, render_preview_with_apple, render_preview_with_generic,
+    render_preview_with_hydrolysis, test_preview_with_apple, test_preview_with_generic,
+    test_preview_with_hydrolysis,
 };
-use waterui_cli::project::{Manifest, read_project_crate_name};
+use waterui_cli::project::{Project, read_project_crate_name};
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "keeps preview test lifecycle linear across backend dispatch"
+)]
 async fn run_preview_test(shell: &Shell, args: PreviewTestArgs) -> Result<()> {
     let video = resolve_video_options(args.video.clone(), args.fps)?;
     if video.is_some() && args.all {
@@ -33,15 +39,18 @@ async fn run_preview_test(shell: &Shell, args: PreviewTestArgs) -> Result<()> {
     }
     let host = waterui_cli::toolchain::Host::current().with_offline(args.offline);
     let project_path = crate::project_path::canonicalize(&args.path)?;
-    let manifest = Manifest::open(project_path.join("Water.toml")).await?;
+    let project = Project::open_for_preview_build(&host, &project_path).await?;
+    let backends = project.resolved_framework().await?.preview_backends()?;
+    let manifest = project.manifest();
     let platform = request::resolve_preview_platform(args.platform)?;
-    let target_platform = request::resolve_hydrolysis_test_platform(&manifest, platform)?;
-    request::check_toolchain_for_backend(
-        &host,
-        &project_path,
-        ResolvedPreviewBackend::Hydrolysis(target_platform),
-    )
-    .await?;
+    let backend = request::resolve_preview_test_backend_with(
+        manifest,
+        platform,
+        args.backend.as_ref(),
+        &backends,
+    )?;
+    let hydrolysis_theme = request::resolve_hydrolysis_preview_theme(&backend, args.theme)?;
+    request::check_toolchain_for_backend(&host, &project_path, &backend).await?;
     let explicit_frame = args.frame.is_some();
     let (default_width, default_height) =
         request::parse_frame(args.frame.as_deref().unwrap_or(request::DEFAULT_FRAME))?;
@@ -54,7 +63,8 @@ async fn run_preview_test(shell: &Shell, args: PreviewTestArgs) -> Result<()> {
         &project_path,
         &crate_name,
         &args,
-        target_platform,
+        &backend,
+        hydrolysis_theme,
         stow_path.as_deref(),
         Some(&shell.build_progress()),
     )
@@ -73,28 +83,73 @@ async fn run_preview_test(shell: &Shell, args: PreviewTestArgs) -> Result<()> {
             declared_frame.unwrap_or((default_width, default_height))
         };
         header!(shell, "Preview test: {}", target.display_name());
-        let spinner = shell.spinner("Building and testing with hydrolysis...");
-        let output = Box::pin(test_preview_with_hydrolysis(
-            HydrolysisPreviewRequest {
-                host: &host,
-                project_path: &project_path,
-                source: target.source(),
-                theme: args.theme.into(),
-                platform: target_platform,
-                width,
-                height,
-                explicit_frame,
-                content_deadline: request::DEFAULT_CONTENT_DEADLINE,
-                color_scheme,
-                scale,
-                hdr: args.hdr,
-                stow_path: stow_path.clone(),
-                progress: Some(shell.build_progress()),
-            },
-            &automation_body,
-            video.as_ref(),
-        ))
-        .await?;
+        let spinner = shell.spinner(format!("Building and testing with {}...", backend.name()));
+        let output = if backend.is_hydrolysis() {
+            Box::pin(test_preview_with_hydrolysis(
+                HydrolysisPreviewRequest {
+                    host: &host,
+                    project_path: &project_path,
+                    source: target.source(),
+                    theme: hydrolysis_theme.expect("hydrolysis preview theme must be resolved"),
+                    platform: backend.platform(),
+                    width,
+                    height,
+                    explicit_frame,
+                    content_deadline: request::DEFAULT_CONTENT_DEADLINE,
+                    color_scheme,
+                    scale,
+                    hdr: args.hdr,
+                    stow_path: stow_path.clone(),
+                    progress: Some(shell.build_progress()),
+                },
+                &automation_body,
+                video.as_ref(),
+            ))
+            .await?
+        } else if backend.is_apple() {
+            Box::pin(test_preview_with_apple(
+                ApplePreviewRequest {
+                    host: &host,
+                    project_path: &project_path,
+                    platform: backend.platform(),
+                    source: target.source(),
+                    width,
+                    height,
+                    explicit_frame,
+                    content_deadline: request::DEFAULT_CONTENT_DEADLINE,
+                    color_scheme,
+                    scale,
+                    hdr: args.hdr,
+                    stow_path: stow_path.clone(),
+                    progress: Some(shell.build_progress()),
+                },
+                &automation_body,
+                video.as_ref(),
+            ))
+            .await?
+        } else {
+            Box::pin(test_preview_with_generic(
+                GenericPreviewRequest {
+                    host: &host,
+                    project_path: &project_path,
+                    coordinates: backend.coordinates(),
+                    platform: backend.platform(),
+                    source: target.source(),
+                    width,
+                    height,
+                    explicit_frame,
+                    content_deadline: request::DEFAULT_CONTENT_DEADLINE,
+                    color_scheme,
+                    scale,
+                    hdr: args.hdr,
+                    stow_path: stow_path.clone(),
+                    progress: Some(shell.build_progress()),
+                },
+                &automation_body,
+                video.as_ref(),
+            ))
+            .await?
+        };
         if let Some(s) = spinner {
             s.finish_and_clear();
         }
@@ -136,7 +191,7 @@ pub struct Args {
     platform: Option<CliPreviewPlatform>,
 
     /// Rendering backend (must agree with any Water.toml platform declaration).
-    #[arg(long, value_enum)]
+    #[arg(long)]
     backend: Option<CliPreviewBackend>,
 
     /// Theme package for Hydrolysis preview.
@@ -225,7 +280,7 @@ impl Args {
             target: target.to_string(),
             expr: self.expr,
             frame: self.frame.clone(),
-            backend: self.backend,
+            backend: self.backend.clone(),
             theme: self.theme,
             color_scheme: self.color_scheme,
             scale: self.scale,
@@ -264,9 +319,13 @@ struct PreviewTestArgs {
     #[arg(short, long, value_enum)]
     platform: Option<CliPreviewPlatform>,
 
+    /// Rendering backend (must agree with any Water.toml platform declaration).
+    #[arg(long)]
+    backend: Option<CliPreviewBackend>,
+
     /// Theme package for Hydrolysis preview testing.
-    #[arg(long, value_enum, default_value = "material3")]
-    theme: CliHydrolysisPreviewTheme,
+    #[arg(long, value_enum)]
+    theme: Option<CliHydrolysisPreviewTheme>,
 
     /// Color scheme override (`light` or `dark`).
     #[arg(long, value_enum)]
@@ -342,13 +401,15 @@ pub async fn run(shell: &Shell, args: Args) -> Result<()> {
     let crate_name = read_project_crate_name(&project_path).await?;
 
     // Resolve through the shared `PreviewArgs` contract — the same arguments
-    // the MCP `preview` tool takes.
-    let manifest = Manifest::open(project_path.join("Water.toml")).await?;
-    let request = args.preview_args(target).resolve(&manifest, &crate_name)?;
-    if args.device.is_some()
-        && request.backend()
-            != ResolvedPreviewBackend::Hydrolysis(waterui_cli::platform::TargetPlatform::Android)
-    {
+    // the MCP `preview` tool takes — against the framework's metadata table.
+    let project = Project::open_for_preview_build(&host, &project_path).await?;
+    let backends = project.resolved_framework().await?.preview_backends()?;
+    let request = args.preview_args(target).resolve_with_backends(
+        project.manifest(),
+        &crate_name,
+        &backends,
+    )?;
+    if args.device.is_some() && !request.backend().is_hydrolysis_android() {
         bail!("`--device` is supported only with `--platform android`.");
     }
     header!(shell, "Preview: {}", request.target().display_name());
@@ -367,7 +428,9 @@ pub async fn run(shell: &Shell, args: Args) -> Result<()> {
     )
     .await?;
 
-    if let ResolvedPreviewBackend::Hydrolysis(platform) = request.backend() {
+    let backend = request.backend();
+    if backend.is_hydrolysis() {
+        let platform = backend.platform();
         let android = if platform == waterui_cli::platform::TargetPlatform::Android {
             let spinner = shell.spinner("Scanning for devices...");
             let target = super::select_android_target(
@@ -421,13 +484,13 @@ pub async fn run(shell: &Shell, args: Args) -> Result<()> {
         return Ok(());
     }
 
-    if let ResolvedPreviewBackend::Apple(platform) = request.backend() {
+    if backend.is_apple() {
         let spinner = shell.spinner("Building and rendering with the Apple backend...");
         render_preview_with_apple(
             ApplePreviewRequest {
                 host: &host,
                 project_path: &project_path,
-                platform,
+                platform: backend.platform(),
                 source: request.target().source(),
                 width: request.width(),
                 height: request.height(),
@@ -450,6 +513,32 @@ pub async fn run(shell: &Shell, args: Args) -> Result<()> {
         return Ok(());
     }
 
+    let spinner = shell.spinner(format!("Building and rendering with {}...", backend.name()));
+    Box::pin(render_preview_with_generic(
+        GenericPreviewRequest {
+            host: &host,
+            project_path: &project_path,
+            coordinates: backend.coordinates(),
+            platform: backend.platform(),
+            source: request.target().source(),
+            width: request.width(),
+            height: request.height(),
+            explicit_frame: request.explicit_frame(),
+            content_deadline: request.content_deadline(),
+            color_scheme: request.color_scheme(),
+            scale: request.scale(),
+            hdr: request.hdr(),
+            stow_path,
+            progress: Some(shell.build_progress()),
+        },
+        &args.output,
+        scenario.as_ref(),
+    ))
+    .await?;
+    if let Some(s) = spinner {
+        s.finish_and_clear();
+    }
+    report_preview_outputs(shell, &args.output, scenario.as_ref());
     Ok(())
 }
 
@@ -619,12 +708,17 @@ fn parse_scenario_event(event: &ScenarioEventFile) -> Result<PreviewScenarioEven
         .with_scroll_delta(dx, dy, event.is_line_delta.unwrap_or(false)))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "forwards discovery options for the resolved preview backend"
+)]
 async fn resolve_test_targets(
     host: &waterui_cli::toolchain::Host,
     project_path: &Path,
     crate_name: &str,
     args: &PreviewTestArgs,
-    target_platform: waterui_cli::platform::TargetPlatform,
+    backend: &ResolvedPreviewBackend,
+    hydrolysis_theme: Option<HydrolysisPreviewTheme>,
     stow_path: Option<&Path>,
     progress: Option<&BuildProgress>,
 ) -> Result<Vec<(PreviewTarget, Option<(f32, f32)>)>> {
@@ -640,8 +734,8 @@ async fn resolve_test_targets(
                 host,
                 project_path,
                 crate_name,
-                args.theme.into(),
-                target_platform,
+                backend,
+                hydrolysis_theme,
                 stow_path,
                 progress,
             )
@@ -668,28 +762,48 @@ async fn resolve_test_targets(
     }
 }
 
-/// Probe-build the project through its hydrolysis backend and read the
+/// Probe-build the project through its resolved preview backend and read the
 /// `waterui_meta_preview_*` `.wmeta` records off the app library the build
-/// produced. The probe shares its Cargo profile with the per-target builds
-/// `run_preview_test` then performs, so discovery costs one warm build.
+/// produced.
 async fn discover_preview_targets(
     host: &waterui_cli::toolchain::Host,
     project_path: &Path,
     crate_name: &str,
-    theme: HydrolysisPreviewTheme,
-    target_platform: waterui_cli::platform::TargetPlatform,
+    backend: &ResolvedPreviewBackend,
+    hydrolysis_theme: Option<HydrolysisPreviewTheme>,
     stow_path: Option<&Path>,
     progress: Option<&BuildProgress>,
 ) -> Result<Vec<(PreviewTarget, Option<(f32, f32)>)>> {
-    let records = discover_hydrolysis_previews(
-        host,
-        project_path,
-        theme,
-        target_platform,
-        stow_path.map(Path::to_path_buf),
-        progress.cloned(),
-    )
-    .await?;
+    let records = if backend.is_hydrolysis() {
+        discover_hydrolysis_previews(
+            host,
+            project_path,
+            hydrolysis_theme.expect("hydrolysis preview theme must be resolved"),
+            backend.platform(),
+            stow_path.map(Path::to_path_buf),
+            progress.cloned(),
+        )
+        .await?
+    } else if backend.is_apple() {
+        discover_apple_previews(
+            host,
+            project_path,
+            backend.platform(),
+            stow_path.map(Path::to_path_buf),
+            progress.cloned(),
+        )
+        .await?
+    } else {
+        discover_generic_previews(
+            host,
+            project_path,
+            backend.coordinates(),
+            backend.platform(),
+            stow_path.map(Path::to_path_buf),
+            progress.cloned(),
+        )
+        .await?
+    };
     let normalized_crate = crate_name.replace('-', "_");
     let found: Vec<_> = records
         .into_iter()
@@ -737,6 +851,8 @@ fn emit_child_output(shell: &Shell, output: &str) {
 
 #[cfg(test)]
 mod tests {
+    use waterui_cli::project::Manifest;
+
     fn project_manifest() -> Manifest {
         Manifest::parse("[package]\nname = 'Demo'\nbundle_identifier = 'dev.example.demo'\n[platforms.linux]\nbackend = 'hydrolysis'").unwrap()
     }
@@ -876,17 +992,24 @@ mod tests {
 
     #[test]
     fn hydrolysis_preview_theme_defaults_to_material3() {
-        let result = request::resolve_hydrolysis_preview_theme(
-            ResolvedPreviewBackend::Hydrolysis(waterui_cli::platform::TargetPlatform::Linux),
-            None,
+        let backends = waterui_cli::framework::default_preview_backends();
+        let backend = ResolvedPreviewBackend::new(
+            backends["hydrolysis"].clone(),
+            waterui_cli::platform::TargetPlatform::Linux,
         );
+        let result = request::resolve_hydrolysis_preview_theme(&backend, None);
         assert_eq!(result.unwrap(), Some(HydrolysisPreviewTheme::Material3));
     }
 
     #[test]
     fn rejects_theme_for_non_hydrolysis_preview() {
+        let backends = waterui_cli::framework::default_preview_backends();
+        let backend = ResolvedPreviewBackend::new(
+            backends["apple"].clone(),
+            waterui_cli::platform::TargetPlatform::MacCatalyst,
+        );
         let result = request::resolve_hydrolysis_preview_theme(
-            ResolvedPreviewBackend::Apple(waterui_cli::platform::TargetPlatform::MacCatalyst),
+            &backend,
             Some(CliHydrolysisPreviewTheme::Material3),
         );
         assert!(result.is_err());

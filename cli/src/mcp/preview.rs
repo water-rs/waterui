@@ -15,15 +15,16 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use tracing::info;
 
+use crate::framework::PreviewBackendCoordinates;
 use crate::preview::request::{
     self, CliHydrolysisPreviewTheme, CliPreviewBackend, CliPreviewColorScheme, CliPreviewPlatform,
-    DEFAULT_FRAME, PreviewRequest, ResolvedPreviewBackend,
+    DEFAULT_FRAME, PreviewRequest,
 };
 use crate::preview::{
-    ApplePreviewRequest, HydrolysisPreviewRequest, render_preview_with_apple,
-    render_preview_with_hydrolysis,
+    ApplePreviewRequest, GenericPreviewRequest, HydrolysisPreviewRequest,
+    render_preview_with_apple, render_preview_with_generic, render_preview_with_hydrolysis,
 };
-use crate::project::{Manifest, read_project_crate_name};
+use crate::project::{Manifest, Project, read_project_crate_name};
 
 /// Render a `#[preview]` function or `WaterUI` expression to a PNG image.
 ///
@@ -92,21 +93,45 @@ pub struct PreviewArgs {
 }
 
 impl PreviewArgs {
-    /// Resolves the shared [`PreviewRequest`] — the same construction
-    /// `water preview` applies to its clap arguments.
+    /// Resolves the shared [`PreviewRequest`] using the built-in default
+    /// preview backend coordinates.
     ///
     /// # Errors
     /// Returns an error for a malformed frame or content timeout, or an
     /// unsupported platform/backend/theme combination.
     pub fn resolve(&self, project: &Manifest, crate_name: &str) -> Result<PreviewRequest> {
+        self.resolve_with_backends(
+            project,
+            crate_name,
+            &crate::framework::default_preview_backends(),
+        )
+    }
+
+    /// Resolves the shared [`PreviewRequest`] against `backends` read from
+    /// `[package.metadata.waterui.preview-backends]`.
+    ///
+    /// # Errors
+    /// Returns an error for a malformed frame or content timeout, or an
+    /// unsupported platform/backend/theme combination.
+    pub fn resolve_with_backends(
+        &self,
+        project: &Manifest,
+        crate_name: &str,
+        backends: &std::collections::BTreeMap<String, PreviewBackendCoordinates>,
+    ) -> Result<PreviewRequest> {
         let explicit_frame = self.frame.is_some();
         let frame = self.frame.as_deref().unwrap_or(DEFAULT_FRAME);
         let (width, height) = request::parse_frame(frame)?;
         let content_deadline = request::parse_content_timeout(self.content_timeout)?;
         let scale = request::parse_scale(self.scale)?;
         let platform = request::resolve_preview_platform(self.platform)?;
-        let backend = request::resolve_preview_backend(project, platform, self.backend)?;
-        let hydrolysis_theme = request::resolve_hydrolysis_preview_theme(backend, self.theme)?;
+        let backend = request::resolve_preview_backend_with(
+            project,
+            platform,
+            self.backend.as_ref(),
+            backends,
+        )?;
+        let hydrolysis_theme = request::resolve_hydrolysis_preview_theme(&backend, self.theme)?;
         let target = request::resolve_preview_target(crate_name, &self.target, self.expr);
         Ok(PreviewRequest::new(
             platform,
@@ -191,18 +216,103 @@ impl PreviewTool {
         )))
     }
 
+    async fn render_backend_preview(
+        &self,
+        request: &PreviewRequest,
+        output_path: &std::path::Path,
+        kotlin_toolchain: Option<&crate::android::KotlinToolchain>,
+        android: Option<crate::android::device::AndroidTarget>,
+    ) -> Result<()> {
+        let backend = request.backend();
+        if backend.is_hydrolysis() {
+            Box::pin(render_preview_with_hydrolysis(
+                HydrolysisPreviewRequest {
+                    host: &self.host,
+                    project_path: &self.project_path,
+                    source: request.target().source(),
+                    theme: request
+                        .hydrolysis_theme()
+                        .expect("resolve guarantees a theme for hydrolysis"),
+                    platform: backend.platform(),
+                    width: request.width(),
+                    height: request.height(),
+                    explicit_frame: request.explicit_frame(),
+                    content_deadline: request.content_deadline(),
+                    color_scheme: request.color_scheme(),
+                    scale: request.scale(),
+                    hdr: request.hdr(),
+                    stow_path: self.stow_path.clone(),
+                    // MCP serves JSON-RPC over stdio — there is no
+                    // terminal sink to render compile progress into.
+                    progress: None,
+                },
+                output_path,
+                None,
+                kotlin_toolchain,
+                android,
+            ))
+            .await?;
+        } else if backend.is_apple() {
+            render_preview_with_apple(
+                ApplePreviewRequest {
+                    host: &self.host,
+                    project_path: &self.project_path,
+                    platform: backend.platform(),
+                    source: request.target().source(),
+                    width: request.width(),
+                    height: request.height(),
+                    explicit_frame: request.explicit_frame(),
+                    content_deadline: request.content_deadline(),
+                    color_scheme: request.color_scheme(),
+                    scale: request.scale(),
+                    hdr: request.hdr(),
+                    stow_path: self.stow_path.clone(),
+                    // MCP serves JSON-RPC over stdio — there is no
+                    // terminal sink to render compile progress into.
+                    progress: None,
+                },
+                output_path,
+                None,
+            )
+            .await?;
+        } else {
+            Box::pin(render_preview_with_generic(
+                GenericPreviewRequest {
+                    host: &self.host,
+                    project_path: &self.project_path,
+                    coordinates: backend.coordinates(),
+                    platform: backend.platform(),
+                    source: request.target().source(),
+                    width: request.width(),
+                    height: request.height(),
+                    explicit_frame: request.explicit_frame(),
+                    content_deadline: request.content_deadline(),
+                    color_scheme: request.color_scheme(),
+                    scale: request.scale(),
+                    hdr: request.hdr(),
+                    stow_path: self.stow_path.clone(),
+                    progress: None,
+                },
+                output_path,
+                None,
+            ))
+            .await?;
+        }
+        Ok(())
+    }
+
     async fn run(&self, args: &PreviewArgs) -> Result<(PathBuf, Vec<u8>)> {
-        let manifest = Manifest::open(self.project_path.join("Water.toml")).await?;
+        let project = Project::open_for_preview_build(&self.host, &self.project_path).await?;
+        let backends = project.resolved_framework().await?.preview_backends()?;
+        let manifest = project.manifest();
         let crate_name = read_project_crate_name(&self.project_path).await?;
-        let request = args.resolve(&manifest, &crate_name)?;
+        let request = args.resolve_with_backends(manifest, &crate_name, &backends)?;
         let kotlin_toolchain =
             request::check_toolchain_for_backend(&self.host, &self.project_path, request.backend())
                 .await?;
         let output_path = self.output_path(&request).await?;
 
-        let android = if request.backend()
-            == ResolvedPreviewBackend::Hydrolysis(crate::platform::TargetPlatform::Android)
-        {
+        let android = if request.backend().is_hydrolysis_android() {
             Some(
                 crate::android::device::AndroidTarget::resolve(
                     &self.host,
@@ -221,61 +331,13 @@ impl PreviewTool {
             None
         };
 
-        match request.backend() {
-            ResolvedPreviewBackend::Hydrolysis(platform) => {
-                Box::pin(render_preview_with_hydrolysis(
-                    HydrolysisPreviewRequest {
-                        host: &self.host,
-                        project_path: &self.project_path,
-                        source: request.target().source(),
-                        theme: request
-                            .hydrolysis_theme()
-                            .expect("resolve guarantees a theme for hydrolysis"),
-                        platform,
-                        width: request.width(),
-                        height: request.height(),
-                        explicit_frame: request.explicit_frame(),
-                        content_deadline: request.content_deadline(),
-                        color_scheme: request.color_scheme(),
-                        scale: request.scale(),
-                        hdr: request.hdr(),
-                        stow_path: self.stow_path.clone(),
-                        // MCP serves JSON-RPC over stdio — there is no
-                        // terminal sink to render compile progress into.
-                        progress: None,
-                    },
-                    &output_path,
-                    None,
-                    kotlin_toolchain.as_ref(),
-                    android,
-                ))
-                .await?;
-            }
-            ResolvedPreviewBackend::Apple(platform) => {
-                render_preview_with_apple(
-                    ApplePreviewRequest {
-                        host: &self.host,
-                        project_path: &self.project_path,
-                        platform,
-                        source: request.target().source(),
-                        width: request.width(),
-                        height: request.height(),
-                        explicit_frame: request.explicit_frame(),
-                        content_deadline: request.content_deadline(),
-                        color_scheme: request.color_scheme(),
-                        scale: request.scale(),
-                        hdr: request.hdr(),
-                        stow_path: self.stow_path.clone(),
-                        // MCP serves JSON-RPC over stdio — there is no
-                        // terminal sink to render compile progress into.
-                        progress: None,
-                    },
-                    &output_path,
-                    None,
-                )
-                .await?;
-            }
-        }
+        Box::pin(self.render_backend_preview(
+            &request,
+            &output_path,
+            kotlin_toolchain.as_ref(),
+            android,
+        ))
+        .await?;
 
         let bytes = smol::fs::read(&output_path).await?;
         Ok((output_path, bytes))
@@ -338,7 +400,10 @@ mod tests {
         .expect("full args parse");
         assert!(args.expr);
         assert_eq!(args.frame.as_deref(), Some("800x600"));
-        assert_eq!(args.backend, Some(CliPreviewBackend::Hydrolysis));
+        assert_eq!(
+            args.backend.as_ref().map(CliPreviewBackend::as_str),
+            Some("hydrolysis")
+        );
         assert_eq!(args.theme, Some(CliHydrolysisPreviewTheme::Material3));
         assert_eq!(args.platform, Some(CliPreviewPlatform::Android));
         assert_eq!(args.device.as_deref(), Some("emulator-5554"));
@@ -365,10 +430,8 @@ mod tests {
         let request = args
             .resolve(&project_manifest(), "demo_app")
             .expect("resolve");
-        assert_eq!(
-            request.backend(),
-            ResolvedPreviewBackend::Apple(TargetPlatform::IOSSimulator)
-        );
+        assert!(request.backend().is_apple());
+        assert_eq!(request.backend().platform(), TargetPlatform::IOSSimulator);
         assert_eq!(request.hydrolysis_theme(), None);
     }
 
@@ -410,11 +473,15 @@ mod tests {
         let request = args
             .resolve(&project_manifest(), "demo_app")
             .expect("resolve");
+        let expected_backend = crate::preview::request::ResolvedPreviewBackend::new(
+            crate::framework::default_preview_backends()["hydrolysis"].clone(),
+            target,
+        );
         assert_eq!(
             request,
             PreviewRequest::new(
                 platform,
-                ResolvedPreviewBackend::Hydrolysis(target),
+                expected_backend,
                 Some(crate::preview::HydrolysisPreviewTheme::Material3),
                 PreviewTarget::Expression {
                     expression: "text(\"hi\")".to_string(),

@@ -126,7 +126,7 @@ async fn capture_leaf_to_rgba(
         view,
         cocoa_ui::Rect::new(0.0, 0.0, proposed.width, proposed.height),
     );
-    let host = host::CaptureHost::attach(view, proposed, mtm)?;
+    let host = host::CaptureHost::attach(view, proposed, None, mtm)?;
     // Establish UIKit view-controller containment for any embedded controllers
     // (`UITabBarController`, `UINavigationController`, `UISearchController`)
     // now that `view` lives under the capture window's root controller; unwind
@@ -294,14 +294,17 @@ mod host {
 
     impl CaptureHost {
         /// Attaches `view`, already framed at the proposal, to a capture
-        /// window sized from it.
+        /// window sized from it, rasterizing at `scale` (the screen's when
+        /// `None`).
         pub fn attach(
             view: &cocoa_ui::PlatformView,
             _proposed: cocoa_ui::Size,
+            scale: Option<f64>,
             mtm: cocoa_ui::MainThreadMarker,
         ) -> Result<Self, RenderError> {
             crate::capture_image::WindowHost::attach_if_windowless(
                 &cocoa_ui::view::retain_base(view),
+                scale,
                 mtm,
             )
             .map(|host| Self { _host: host })
@@ -324,7 +327,8 @@ mod host {
     }
 
     impl CaptureHost {
-        /// Attaches `view` to a never-ordered window sized `proposed`.
+        /// Attaches `view` to a never-ordered window sized `proposed`,
+        /// rasterizing at `scale` (the screen's when `None`).
         #[expect(
             clippy::unnecessary_wraps,
             reason = "only UIKit's window-scene lookup can fail; AppKit's offscreen window always attaches"
@@ -332,9 +336,10 @@ mod host {
         pub fn attach(
             view: &cocoa_ui::PlatformView,
             proposed: cocoa_ui::Size,
+            scale: Option<f64>,
             mtm: cocoa_ui::MainThreadMarker,
         ) -> Result<Self, RenderError> {
-            let window = cocoa_ui::bitmap::capture_window(mtm, proposed);
+            let window = cocoa_ui::bitmap::capture_window(mtm, proposed, scale);
             let content = window
                 .contentView()
                 .expect("a window built by `capture_window` has a content view");
@@ -367,7 +372,9 @@ mod host {
     pub struct CaptureHost(Retained<CaptureWindow>);
 
     impl CaptureHost {
-        /// Attaches `view` to an offscreen window sized `proposed`.
+        /// Attaches `view` to an offscreen window sized `proposed`. A
+        /// `UIWindow` rasterizes at its screen's scale, so `scale` is not
+        /// applied; the caller compares it with the realized one.
         #[cfg_attr(
             all(render_server_capture, catalyst),
             expect(
@@ -378,6 +385,7 @@ mod host {
         pub fn attach(
             view: &PlatformView,
             proposed: Size,
+            _scale: Option<f64>,
             mtm: MainThreadMarker,
         ) -> Result<Self, RenderError> {
             #[cfg(all(render_server_capture, catalyst))]

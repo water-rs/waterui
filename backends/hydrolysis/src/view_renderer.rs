@@ -70,6 +70,22 @@ impl core::fmt::Debug for HydrolysisOffscreenRenderer {
 struct OffscreenUnavailableError(&'static str);
 
 impl HydrolysisOffscreenRenderer {
+    /// How the renderer resolves a named font family, or why it cannot
+    /// render at all.
+    #[cfg(all(
+        feature = "offscreen-session",
+        not(target_arch = "wasm32"),
+        hydrolysis_cherenkov
+    ))]
+    pub(crate) const fn family_resolution(&self) -> Result<FontFamilyResolution, &'static str> {
+        match &self.state {
+            OffscreenState::Cherenkov {
+                family_resolution, ..
+            } => Ok(*family_resolution),
+            OffscreenState::Unavailable(reason) => Err(reason),
+        }
+    }
+
     /// Returns a renderer that fails captures with `reason` (used by
     /// `SemanticRuntime` and targets without Cherenkov offscreen support).
     #[cfg(waterui_feature = "capture")]

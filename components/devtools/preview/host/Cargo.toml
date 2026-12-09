@@ -1,0 +1,21 @@
+[package]
+name = "waterui-preview-host"
+version = "0.5.1"
+edition = "2024"
+rust-version.workspace = true
+authors = ["Lexo Liu"]
+description = "The preview host `water preview` runs on every backend: image, scenario and video runs driven through a backend's offscreen session"
+license.workspace = true
+repository.workspace = true
+keywords = ["ui", "waterui", "preview"]
+categories = ["gui"]
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror.workspace = true
+tracing.workspace = true
+waterui-backend-core = { workspace = true, default-features = false, features = ["offscreen-session"] }
+waterui-capture.workspace = true
+waterui-preview-protocol = { workspace = true, features = ["input-event"] }

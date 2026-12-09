@@ -2665,7 +2665,7 @@ fn capture_window_draws_controls_with_active_key_appearance() {
     use cocoa_ui::view::{add_subview, prepare_for_capture, retain_base, set_frame};
 
     let mtm = marker();
-    let window = capture_window(mtm, Size::new(200.0, 200.0));
+    let window = capture_window(mtm, Size::new(200.0, 200.0), None);
     assert!(
         !window.isVisible(),
         "capture_window must never order onto the screen"
@@ -2757,7 +2757,7 @@ fn capture_preserves_background_behind_prominent_glass_button() {
     use crate::harness::{await_fence, capture_target, count_pixels, fence_flag, readback};
 
     let mtm = marker();
-    let window = capture_window(mtm, Size::new(220.0, 80.0));
+    let window = capture_window(mtm, Size::new(220.0, 80.0), None);
     // SAFETY: `NSAppearanceNameAqua` is an AppKit string constant.
     let aqua = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameAqua })
         .expect("system Aqua appearance exists");
@@ -2830,7 +2830,7 @@ fn render_server_captures_glass_and_orientation_without_windows() {
     );
 
     let size = Size::new(260.0, 140.0);
-    let window = capture_window(mtm, size);
+    let window = capture_window(mtm, size, None);
     assert!(
         !window.isVisible(),
         "capture_window must never order onto the screen"

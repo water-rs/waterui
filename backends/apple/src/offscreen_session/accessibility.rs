@@ -3,9 +3,15 @@
 //!
 //! # Safety
 //!
-//! Every message here is an `NSAccessibility` informal-protocol method sent
-//! on the main thread to an element the hierarchy itself returned; the
-//! elements are retained for as long as the snapshot that names them.
+//! Every message here is sent on the main thread to an element the
+//! hierarchy itself returned, retained for as long as the snapshot that
+//! names it. The walk sends `NSAccessibility` property methods only to an
+//! object that implements them ([`has_properties`]).
+//!
+//! An object that does not — `NSAccessibilityRemoteUIElement`, the root of
+//! a web view's content — stands for a tree that lives in another process:
+//! in this one it answers no role and no children, so the walk leaves it
+//! out.
 
 use accesskit::{
     Action, ActionData, ActionRequest, Node, NodeId, Rect, Role, Toggled, TreeId, TreeInfo,
@@ -128,7 +134,19 @@ fn bounds(window: &NSWindow, frame: NSRect) -> Rect {
     )
 }
 
-/// The accessibility children of `object`.
+/// Whether `object` implements the `NSAccessibility` property methods.
+fn has_properties(object: &AnyObject) -> bool {
+    // SAFETY: `respondsToSelector:` is defined on every `NSObject`.
+    unsafe {
+        msg_send![
+            object,
+            respondsToSelector: cocoa_ui::objc2::sel!(isAccessibilityElement)
+        ]
+    }
+}
+
+/// The accessibility children of `object`, which implements the property
+/// methods.
 fn children(object: &AnyObject) -> Vec<Retained<AnyObject>> {
     // SAFETY: see the module documentation.
     let children: Option<Retained<NSArray<AnyObject>>> =
@@ -146,6 +164,13 @@ impl Walk<'_> {
     /// Visits `object`, appending the ids of the elements it exposes — itself
     /// when it is an element, otherwise its exposed descendants — to `out`.
     fn visit(&mut self, object: Retained<AnyObject>, out: &mut Vec<NodeId>) {
+        if !has_properties(&object) {
+            tracing::debug!(
+                class = %object.class().name().to_string_lossy(),
+                "the accessibility walk leaves out an element whose tree lives in another process"
+            );
+            return;
+        }
         // SAFETY: see the module documentation.
         let is_element: bool = unsafe { msg_send![&*object, isAccessibilityElement] };
         if !is_element {
@@ -220,7 +245,14 @@ impl Walk<'_> {
         let value: Option<Retained<AnyObject>> = unsafe { msg_send![object, accessibilityValue] };
         let Some(value) = value else { return };
         if let Some(text) = value.downcast_ref::<NSString>() {
-            node.set_value(text.to_string());
+            let text = text.to_string();
+            // AppKit exposes `AXStaticText` content through `accessibilityValue`
+            // rather than `accessibilityLabel`; mirror it onto AccessKit's
+            // `label` so `Role::Label` queries match UIKit and Hydrolysis.
+            if role == Role::Label && node.label().is_none() && !text.is_empty() {
+                node.set_label(text.clone());
+            }
+            node.set_value(text);
         } else if let Some(number) = value.downcast_ref::<NSNumber>() {
             let number = number.doubleValue();
             match role {

@@ -9,9 +9,13 @@ use waterui_dylib as _;
 use {{ runtime_ident }} as _;
 {% endif %}
 
+{% if let Some(preamble) = preamble %}
+{{ preamble }}
+{% else %}
 // Embeds the preview `Info.plist` on iOS Simulator (`UIDeviceFamily` 1 so
 // `UIKit` runs under the iPhone idiom). Expands to nothing on macOS.
 waterui_apple::preview_info_plist!();
+{% endif %}
 
 // Apple `<dlfcn.h>` constants: resolve all symbols eagerly and keep payload
 // symbols local to the loaded image.
@@ -26,6 +30,9 @@ unsafe extern "C" {
 
 type ComposeEnvFn = unsafe extern "C" fn(*mut ()) -> *mut ();
 type LoadViewFn = extern "C" fn() -> *mut ();
+{% if semantic_session_entry.is_some() %}
+type RunSemanticFn = unsafe extern "C" fn(*mut ());
+{% endif %}
 
 fn last_dlerror() -> String {
     // SAFETY: `dlerror` returns null or a valid NUL-terminated C string.
@@ -40,7 +47,11 @@ fn last_dlerror() -> String {
     }
 }
 
+{% if semantic_session_entry.is_some() %}
+fn load_payload_entry() -> (ComposeEnvFn, LoadViewFn, RunSemanticFn) {
+{% else %}
 fn load_payload_entry() -> (ComposeEnvFn, LoadViewFn) {
+{% endif %}
     let payload_path = std::env::var_os("WATERUI_PREVIEW_PAYLOAD_LIB")
         .expect("WATERUI_PREVIEW_PAYLOAD_LIB must be set before launching the Apple preview runner");
     let c_path = CString::new(payload_path.as_encoded_bytes())
@@ -68,13 +79,27 @@ fn load_payload_entry() -> (ComposeEnvFn, LoadViewFn) {
         "Apple preview payload is missing `waterui_preview_load_view`: {}",
         last_dlerror()
     );
+    {% if semantic_session_entry.is_some() %}
+    // SAFETY: `handle` is a non-null handle returned by `dlopen`.
+    let run_semantic_ptr = unsafe { dlsym(handle, c"waterui_preview_run_semantic".as_ptr()) };
+    assert!(
+        !run_semantic_ptr.is_null(),
+        "Apple preview payload is missing `waterui_preview_run_semantic`: {}",
+        last_dlerror()
+    );
+    {% endif %}
 
-    // SAFETY: Both symbols are exported by the payload built in the same Cargo
+    // SAFETY: Symbols are exported by the payload built in the same Cargo
     // invocation against the same shared runtime. Keeping `handle` open for the
     // process lifetime keeps payload vtables and closures valid through teardown.
     let compose_fn: ComposeEnvFn = unsafe { std::mem::transmute(compose_ptr) };
     let load_view_fn: LoadViewFn = unsafe { std::mem::transmute(load_view_ptr) };
+    {% if semantic_session_entry.is_some() %}
+    let run_semantic_fn: RunSemanticFn = unsafe { std::mem::transmute(run_semantic_ptr) };
+    (compose_fn, load_view_fn, run_semantic_fn)
+    {% else %}
     (compose_fn, load_view_fn)
+    {% endif %}
 }
 
 fn main() -> Result<(), waterui_apple::preview::PreviewError> {
@@ -87,8 +112,42 @@ fn main() -> Result<(), waterui_apple::preview::PreviewError> {
     );
     let config = waterui_preview_protocol::run::PreviewRunConfig::load_from_env()
         .expect("the CLI writes the run configuration before exec");
+    {% if let Some(session_entry) = semantic_session_entry %}
+    let (compose_fn, load_view_fn, run_semantic_fn) = load_payload_entry();
+    {{ session_entry }}(
+        move |env| {
+            let raw_in = Box::into_raw(Box::new(env)).cast();
+            // SAFETY: `compose_fn` takes ownership of `Box<Environment>` and
+            // returns a boxed `Environment` allocated by the shared `libstd`.
+            let raw_out = unsafe { compose_fn(raw_in) };
+            let composed: Box<waterui::env::Environment> = unsafe { Box::from_raw(raw_out.cast()) };
+            *composed
+        },
+        move || {
+            let raw = load_view_fn();
+            // SAFETY: `load_view_fn` returns ownership of `Box<AnyView>`
+            // allocated by the shared `libstd`.
+            let view: Box<waterui::AnyView> = unsafe { Box::from_raw(raw.cast()) };
+            *view
+        },
+        resources,
+        config,
+        move |session, config| {
+            waterui_testing::preview::drive_semantic(
+                session,
+                config.mode(),
+                config.content_deadline(),
+                |app| {
+                    // SAFETY: `run_semantic_fn` expects a valid `&mut SemanticApp<PreviewSession>`
+                    // built against the shared `apple-runtime` dylib in the same Cargo invocation.
+                    unsafe { run_semantic_fn(std::ptr::from_mut(app).cast()) }
+                },
+            )
+        },
+    )
+    {% else %}
     let (compose_fn, load_view_fn) = load_payload_entry();
-    waterui_apple::preview::run(
+    {{ entry }}(
         move |env| {
             let raw_in = Box::into_raw(Box::new(env)).cast();
             // SAFETY: `compose_fn` takes ownership of `Box<Environment>` and
@@ -107,4 +166,5 @@ fn main() -> Result<(), waterui_apple::preview::PreviewError> {
         resources,
         config,
     )
+    {% endif %}
 }
