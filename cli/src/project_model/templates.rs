@@ -7578,7 +7578,7 @@ pub mod hydrolysis {
     use super::{
         FeatureTables, GeneratedBinSection, GeneratedCargoManifest, GeneratedDependencyDetail,
         GeneratedDependencyValue, GeneratedTargetSection, GeneratedWorkspaceSection, HYDROLYSIS,
-        NativeBackendDependencySource, NativeBackendDependencySpec, Path, PathBuf, TemplateContext,
+        NativeBackendDependencySource, NativeBackendDependencySpec, Path, TemplateContext,
         TemplateNamespace, embedded, io, scaffold_dir, write_generated_cargo_toml,
     };
     use std::collections::BTreeMap;
@@ -8115,17 +8115,7 @@ pub mod hydrolysis {
             ),
             (
                 "hydrolysis-m3".to_string(),
-                GeneratedDependencyValue::detailed(
-                    super::generated_dependency_from_spec(
-                        ctx,
-                        NativeBackendDependencySpec::new(
-                            "hydrolysis-m3",
-                            &[],
-                            NativeBackendDependencySource::WorkspaceDependency,
-                        ),
-                    )?
-                    .with_default_features(false),
-                ),
+                hydrolysis_m3_dependency_value(ctx)?,
             ),
             (
                 "jni".to_string(),
@@ -8207,17 +8197,7 @@ pub mod hydrolysis {
             ),
             (
                 "hydrolysis-m3".to_string(),
-                GeneratedDependencyValue::detailed(
-                    super::generated_dependency_from_spec(
-                        ctx,
-                        NativeBackendDependencySpec::new(
-                            "hydrolysis-m3",
-                            &[],
-                            NativeBackendDependencySource::WorkspaceDependency,
-                        ),
-                    )?
-                    .with_default_features(false),
-                ),
+                hydrolysis_m3_dependency_value(ctx)?,
             ),
         ]);
         let mut dependencies = dependencies;
@@ -8225,6 +8205,30 @@ pub mod hydrolysis {
             dependencies.insert("hydrolysis-glass".to_string(), glass);
         }
         Ok(dependencies)
+    }
+
+    fn hydrolysis_m3_dependency_value(
+        ctx: &TemplateContext,
+    ) -> io::Result<GeneratedDependencyValue> {
+        if let Some(project_root) = ctx.project_root_path.as_deref()
+            && let Some(local_path) =
+                super::local_project_crate_path(project_root, "hydrolysis-m3")?
+        {
+            return Ok(GeneratedDependencyValue::detailed(
+                GeneratedDependencyDetail::path(&local_path).with_default_features(false),
+            ));
+        }
+        Ok(GeneratedDependencyValue::detailed(
+            super::generated_dependency_from_spec(
+                ctx,
+                NativeBackendDependencySpec::new(
+                    "hydrolysis-m3",
+                    &[],
+                    NativeBackendDependencySource::WorkspaceDependency,
+                ),
+            )?
+            .with_default_features(false),
+        ))
     }
 
     fn hydrolysis_glass_dependency_value(
@@ -8249,7 +8253,8 @@ pub mod hydrolysis {
         ctx: &TemplateContext,
     ) -> io::Result<Option<GeneratedDependencyDetail>> {
         if let Some(project_root) = ctx.project_root_path.as_deref()
-            && let Some(local_path) = local_project_glass_path(project_root)?
+            && let Some(local_path) =
+                super::local_project_crate_path(project_root, "hydrolysis-glass")?
         {
             return Ok(Some(GeneratedDependencyDetail::path(&local_path)));
         }
@@ -8272,32 +8277,6 @@ pub mod hydrolysis {
         .map(Some)
     }
 
-    fn local_project_glass_path(project_root: &Path) -> io::Result<Option<PathBuf>> {
-        use cargo_toml::Dependency;
-
-        use super::parse_cargo_manifest;
-
-        let manifest_path = project_root.join("Cargo.toml");
-        if !manifest_path.is_file() {
-            return Ok(None);
-        }
-        let manifest = parse_cargo_manifest(&manifest_path)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        if manifest
-            .package
-            .as_ref()
-            .is_some_and(|package| package.name == "hydrolysis-glass")
-        {
-            return Ok(Some(project_root.to_path_buf()));
-        }
-        if let Some(Dependency::Detailed(detail)) = manifest.dependencies.get("hydrolysis-glass")
-            && let Some(path) = detail.path.as_deref()
-        {
-            return Ok(Some(project_root.join(path)));
-        }
-        Ok(None)
-    }
-
     fn wasm_target_dependencies(
         ctx: &TemplateContext,
     ) -> io::Result<BTreeMap<String, GeneratedDependencyValue>> {
@@ -8312,17 +8291,7 @@ pub mod hydrolysis {
             ),
             (
                 "hydrolysis-m3".to_string(),
-                GeneratedDependencyValue::detailed(
-                    super::generated_dependency_from_spec(
-                        ctx,
-                        NativeBackendDependencySpec::new(
-                            "hydrolysis-m3",
-                            &[],
-                            NativeBackendDependencySource::WorkspaceDependency,
-                        ),
-                    )?
-                    .with_default_features(false),
-                ),
+                hydrolysis_m3_dependency_value(ctx)?,
             ),
         ]);
         if let Some(glass) = hydrolysis_glass_dependency_value(ctx)? {
@@ -8881,11 +8850,52 @@ pub fn collect_framework_checkout_patches(
 /// The `[patch]` tables a generated crate resolves with: the framework's
 /// ([`framework_crate_patches`]) with the project's own merged over them
 /// through [`with_project_patches`].
+fn local_project_crate_path(project_root: &Path, crate_name: &str) -> io::Result<Option<PathBuf>> {
+    use cargo_toml::Dependency;
+
+    let manifest_path = project_root.join("Cargo.toml");
+    if !manifest_path.is_file() {
+        return Ok(None);
+    }
+    let manifest = parse_cargo_manifest(&manifest_path)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    if manifest
+        .package
+        .as_ref()
+        .is_some_and(|package| package.name == crate_name)
+    {
+        return Ok(Some(project_root.to_path_buf()));
+    }
+    if let Some(Dependency::Detailed(detail)) = manifest.dependencies.get(crate_name)
+        && let Some(path) = detail.path.as_deref()
+    {
+        return Ok(Some(project_root.join(path)));
+    }
+    Ok(None)
+}
+
 fn generated_crate_patches(ctx: &TemplateContext) -> io::Result<cargo_toml::PatchSet> {
-    with_project_patches(
+    let mut patches = with_project_patches(
         framework_crate_patches(ctx)?,
         ctx.project_root_path.as_deref(),
-    )
+    )?;
+    if let Some(project_root) = ctx.project_root_path.as_deref() {
+        for crate_name in ["hydrolysis-m3", "hydrolysis-glass"] {
+            if let Some(local_path) = local_project_crate_path(project_root, crate_name)? {
+                let resolved = std::fs::canonicalize(&local_path).unwrap_or(local_path);
+                let crates_io = patches.entry("crates-io".to_string()).or_default();
+                let detail = cargo_toml::DependencyDetail {
+                    path: Some(resolved.to_string_lossy().into_owned()),
+                    ..Default::default()
+                };
+                crates_io.insert(
+                    crate_name.to_string(),
+                    cargo_toml::Dependency::Detailed(Box::new(detail)),
+                );
+            }
+        }
+    }
+    Ok(patches)
 }
 
 /// The framework's `[patch]` tables for a generated crate: the checkout's own
@@ -10301,6 +10311,7 @@ pub mod apple_companion {
 struct PreviewMainTemplate<'a> {
     backend_label: &'a str,
     crate_name_ident: &'a str,
+    has_app: bool,
     preamble: Option<&'a str>,
     entry: &'a str,
     semantic_session_entry: Option<&'a str>,
@@ -10334,6 +10345,7 @@ pub mod apple_preview {
         ctx: &TemplateContext,
         package_name: &str,
         coordinates: &PreviewBackendCoordinates,
+        has_app: bool,
         semantic_test: bool,
     ) -> io::Result<()> {
         generate_cargo_toml(
@@ -10363,6 +10375,7 @@ pub mod apple_preview {
         let rendered = PreviewMainTemplate {
             backend_label: coordinates.name.as_str(),
             crate_name_ident: crate_name_ident.as_str(),
+            has_app,
             preamble: coordinates.preamble.as_deref(),
             entry: coordinates.entry.as_str(),
             semantic_session_entry,
@@ -10446,6 +10459,7 @@ pub mod apple_preview {
             let rendered = PreviewMainTemplate {
                 backend_label: apple.name.as_str(),
                 crate_name_ident: "demo_app",
+                has_app: true,
                 preamble: apple.preamble.as_deref(),
                 entry: apple.entry.as_str(),
                 semantic_session_entry: None,
@@ -10470,12 +10484,14 @@ pub mod apple_preview {
             let semantic = PreviewMainTemplate {
                 backend_label: "tui",
                 crate_name_ident: "demo_app",
+                has_app: false,
                 preamble: None,
                 entry: "waterui_tui::preview::run",
                 semantic_session_entry: Some("waterui_tui::preview::run_session"),
             }
             .render()
             .expect("render generic semantic preview main template");
+            assert!(!semantic.contains("demo_app::app("), "{semantic}");
             assert!(
                 semantic.contains("waterui_tui::preview::run_session("),
                 "{semantic}"
@@ -10512,6 +10528,7 @@ pub mod generic_preview {
         ctx: &TemplateContext,
         package_name: &str,
         coordinates: &PreviewBackendCoordinates,
+        has_app: bool,
         semantic_test: bool,
     ) -> io::Result<()> {
         generate_cargo_toml(base_dir, ctx, package_name, coordinates, semantic_test).await?;
@@ -10533,6 +10550,7 @@ pub mod generic_preview {
         let rendered = PreviewMainTemplate {
             backend_label: coordinates.name.as_str(),
             crate_name_ident: crate_name_ident.as_str(),
+            has_app,
             preamble: coordinates.preamble.as_deref(),
             entry: coordinates.entry.as_str(),
             semantic_session_entry,
@@ -10620,10 +10638,25 @@ pub mod generic_preview {
         );
 
         manifest.workspace = Some(cargo_toml::Workspace::default());
-        manifest.patch = super::with_project_patches(
+        let mut patch = super::with_project_patches(
             super::framework_crate_patches(ctx)?,
             ctx.project_root_path.as_deref(),
         )?;
+        if let Some(project_root) = ctx.project_root_path.as_deref()
+            && let Some(local_path) =
+                super::local_project_crate_path(project_root, coordinates.crate_name.as_str())?
+        {
+            let resolved = std::fs::canonicalize(&local_path).unwrap_or(local_path);
+            let crates_io = patch.entry("crates-io".to_string()).or_default();
+            crates_io.insert(
+                coordinates.crate_name.clone(),
+                Dependency::Detailed(Box::new(DependencyDetail {
+                    path: Some(super::normalize_path_for_config(&resolved)),
+                    ..Default::default()
+                })),
+            );
+        }
+        manifest.patch = patch;
 
         let toml_string = toml::to_string_pretty(&manifest)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
@@ -10638,6 +10671,16 @@ pub mod generic_preview {
     ) -> io::Result<DependencyDetail> {
         let pkg = coordinates.crate_name.as_str();
         let feature = coordinates.feature.as_str();
+        if let Some(project_root) = ctx.project_root_path.as_deref()
+            && let Some(local_path) = super::local_project_crate_path(project_root, pkg)?
+        {
+            let resolved = std::fs::canonicalize(&local_path).unwrap_or(local_path);
+            return Ok(DependencyDetail {
+                path: Some(super::normalize_path_for_config(&resolved)),
+                features: vec![feature.to_string()],
+                ..Default::default()
+            });
+        }
         if let Some(member) = ctx
             .local_sources
             .workspace_members()

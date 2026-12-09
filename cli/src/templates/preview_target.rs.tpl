@@ -4,16 +4,48 @@
 pub(crate) fn load_preview_view() -> waterui::AnyView {
     use {{ crate_name_ident }}::*;
     use waterui::prelude::*;
-    use waterui::prelude::picker::picker;
     use waterui as waterui;
     use waterui::binding;
 
     let view = { {{ preview_expression }} };
     waterui::AnyView::new(view)
 }
+{% elif batch_mode %}
+fn ensure_preview_crate_is_linked() {
+    {% if has_app %}
+    let _: fn(waterui::env::Environment) -> _ = {{ crate_name_ident }}::app;
+    {% else %}
+    use {{ crate_name_ident }} as _;
+    {% endif %}
+}
+
+{% for item in batch_entries %}
+unsafe extern "C" {
+    #[link_name = "{{ item.symbol }}"]
+    fn {{ item.extern_fn_name }}() -> *mut ();
+}
+{% endfor %}
+
+pub(crate) fn load_preview_view() -> waterui::AnyView {
+    ensure_preview_crate_is_linked();
+    let symbol = std::env::var("WATERUI_PREVIEW_SYMBOL")
+        .expect("WATERUI_PREVIEW_SYMBOL must be set for batch preview runs");
+    let ptr = match symbol.as_str() {
+        {% for item in batch_entries %}
+        "{{ item.symbol }}" => unsafe { {{ item.extern_fn_name }}() },
+        {% endfor %}
+        other => panic!("unknown preview symbol `{other}`"),
+    };
+    let boxed: Box<waterui::AnyView> = unsafe { Box::from_raw(ptr.cast()) };
+    *boxed
+}
 {% else %}
 fn ensure_preview_crate_is_linked() {
+    {% if has_app %}
     let _: fn(waterui::env::Environment) -> _ = {{ crate_name_ident }}::app;
+    {% else %}
+    use {{ crate_name_ident }} as _;
+    {% endif %}
 }
 
 unsafe extern "C" {
@@ -39,12 +71,10 @@ pub(crate) fn preview_style(
 
 /// The environment previews resolve under.
 ///
-/// This goes through the application's own composition root — `app(env)` is
-/// what installs the realizations and options the application configures
-/// (`waterui_map_gpu::MapGpu`, provider options, fonts) — so a preview sees
-/// the same environment a run would, with baseline theme tokens,
-/// `SystemColorScheme`, `ReduceMotion`, and the preview style already
-/// installed before `app(env)` runs.
+/// For applications this goes through the application's own composition root
+/// (`app(env)`) so previews see the same realizations and options a run would.
+/// For component libraries without `app(env)`, the assembled baseline
+/// environment is returned directly.
 pub(crate) fn app_environment(
     color_scheme: Option<waterui::theme::ColorScheme>,
 ) -> waterui::env::Environment {
@@ -62,7 +92,11 @@ pub(crate) fn app_environment(
     if let Some(scheme) = color_scheme {
         waterui::theme::install_color_scheme(&mut env, waterui::Computed::constant(scheme));
     }
+    {% if has_app %}
     {{ crate_name_ident }}::app(env).into_parts().into_env()
+    {% else %}
+    env
+    {% endif %}
 }
 {% endif -%}
 {% if let Some(body) = semantic_automation_body %}

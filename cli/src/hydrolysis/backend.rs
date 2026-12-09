@@ -317,6 +317,32 @@ pub async fn open_ready(
     Ok(project)
 }
 
+/// Open a project or library crate for Hydrolysis preview rendering, creating
+/// or refreshing the managed Hydrolysis backend when required.
+///
+/// Unlike [`open_ready`], this accepts library crates without a `Water.toml`
+/// (such as `waterui-catalog`, component libraries, or Hydrolysis style
+/// packages).
+///
+/// # Errors
+/// Returns an error if the project cannot be opened or the Hydrolysis backend
+/// cannot be generated.
+pub async fn open_ready_for_preview(
+    host: &crate::toolchain::Host,
+    project_path: &Path,
+) -> eyre::Result<Project> {
+    let project = Project::open_for_preview_build_with_backends(
+        host,
+        project_path,
+        ManagedBackends::for_backend(TargetBackend::Hydrolysis),
+    )
+    .await?;
+    if HydrolysisBackend::requires_regeneration(&project).await? {
+        reinit_backend::<HydrolysisBackend>(&project).await?;
+    }
+    Ok(project)
+}
+
 fn default_hydrolysis_project_path() -> PathBuf {
     PathBuf::from("hydrolysis")
 }

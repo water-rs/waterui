@@ -133,6 +133,9 @@ waterui-meta.workspace = true
 # `waterui_meta_widget_*` records carry.
 waterui-widgets.workspace = true
 waterui-preview-protocol.workspace = true
+# Perceptual FLIP diffing and HTML/JSON gallery reporting for `water preview --all`
+# without pulling `hydrolysis`, `waterui`, or `wgpu`.
+waterui-testing = { workspace = true, default-features = false, features = ["gallery"] }
 # Hardware video encoding and MP4 muxing for `water preview --video` and
 # `water preview test --video`. `default-features = false` omits `wgpu` and
 # software codecs so encoding uses only the host's hardware encoder and fails

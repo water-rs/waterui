@@ -7,9 +7,12 @@
 //! check the output the run was asked to produce.
 
 use std::path::{Path, PathBuf};
-use std::process::Output;
+use std::process::{Output, Stdio};
+use std::time::Duration;
 
 use eyre::{Context as _, Result, bail};
+use futures_lite::future;
+use futures_lite::io::AsyncReadExt as _;
 
 use crate::utils::command;
 
@@ -54,15 +57,102 @@ pub async fn run_preview_binary(
     run_config_path: &Path,
     label: &str,
 ) -> Result<Output> {
-    let mut child = host.command(binary_path)?;
-    let child = command(&mut child, host.std_output());
-    child.current_dir(working_dir);
-    child.env(PREVIEW_RUN_CONFIG_ENV, run_config_path);
+    run_preview_binary_with_options(
+        host,
+        working_dir,
+        binary_path,
+        run_config_path,
+        label,
+        &[],
+        None,
+    )
+    .await
+}
 
-    let output = child
-        .output()
-        .await
-        .wrap_err_with(|| format!("Failed to run {label} binary {}", binary_path.display()))?;
+/// Spawns the preview binary with optional extra environment variables and an
+/// optional per-run wall-clock timeout, killing the spawned child on timeout.
+///
+/// # Errors
+/// Returns an error if the binary cannot be spawned, times out, or exits
+/// non-zero.
+pub async fn run_preview_binary_with_options(
+    host: &crate::toolchain::Host,
+    working_dir: &Path,
+    binary_path: &Path,
+    run_config_path: &Path,
+    label: &str,
+    extra_env: &[(&str, &str)],
+    timeout: Option<Duration>,
+) -> Result<Output> {
+    let mut cmd = host.command(binary_path)?;
+    let cmd = command(&mut cmd, host.std_output());
+    cmd.current_dir(working_dir);
+    cmd.env(PREVIEW_RUN_CONFIG_ENV, run_config_path);
+    for (key, value) in extra_env {
+        cmd.env(key, value);
+    }
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .wrap_err_with(|| format!("Failed to spawn {label} binary {}", binary_path.display()))?;
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+
+    let read_stdout = async move {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut buf).await;
+        }
+        buf
+    };
+    let read_stderr = async move {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf).await;
+        }
+        buf
+    };
+
+    let (status, (stdout, stderr)) = if let Some(limit) = timeout {
+        enum WaitOutcome {
+            Exited(std::io::Result<std::process::ExitStatus>),
+            TimedOut,
+        }
+        let outcome = future::race(async { WaitOutcome::Exited(child.status().await) }, async {
+            smol::Timer::after(limit).await;
+            WaitOutcome::TimedOut
+        })
+        .await;
+        match outcome {
+            WaitOutcome::Exited(status) => {
+                let status = status.wrap_err_with(|| {
+                    format!("Failed waiting on {label} binary {}", binary_path.display())
+                })?;
+                let streams = future::zip(read_stdout, read_stderr).await;
+                (status, streams)
+            }
+            WaitOutcome::TimedOut => {
+                let _ = child.kill();
+                let _ = child.status().await;
+                bail!("{label} binary timed out after {:.1}s", limit.as_secs_f64());
+            }
+        }
+    } else {
+        let (status, streams) =
+            future::zip(child.status(), future::zip(read_stdout, read_stderr)).await;
+        let status = status.wrap_err_with(|| {
+            format!("Failed waiting on {label} binary {}", binary_path.display())
+        })?;
+        (status, streams)
+    };
+
+    let output = Output {
+        status,
+        stdout,
+        stderr,
+    };
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();

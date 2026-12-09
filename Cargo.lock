@@ -12861,6 +12861,7 @@ dependencies = [
  "waterui-mcp-protocol",
  "waterui-meta",
  "waterui-preview-protocol",
+ "waterui-testing",
  "waterui-widgets",
  "which",
  "whoami",

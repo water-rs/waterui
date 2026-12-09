@@ -268,7 +268,8 @@ async fn build_preview_session(
     automation_body: Option<&str>,
 ) -> Result<(Project, BuiltTarget)> {
     let project =
-        crate::hydrolysis::backend::open_ready(request.host, request.project_path).await?;
+        crate::hydrolysis::backend::open_ready_for_preview(request.host, request.project_path)
+            .await?;
     if request.theme == HydrolysisPreviewTheme::Glass {
         ensure_glass_theme_available(&project).await?;
     }
@@ -337,6 +338,90 @@ pub async fn discover_hydrolysis_previews(
     built.app_symbols().await?.preview_records()
 }
 
+/// Discover all `#[preview]` records and build a single Hydrolysis preview
+/// binary linking every discovered symbol for batch gallery rendering.
+///
+/// # Errors
+/// Returns an error if discovery, resource staging, or the batch build fails.
+pub async fn prepare_hydrolysis_batch_preview(
+    host: &crate::toolchain::Host,
+    project_path: &Path,
+    theme: HydrolysisPreviewTheme,
+    platform: TargetPlatform,
+    stow_path: Option<PathBuf>,
+    progress: Option<BuildProgress>,
+) -> Result<crate::preview::gallery::PreparedBatchPreview> {
+    let probe = HydrolysisPreviewRequest {
+        host,
+        project_path,
+        source: PreviewSource::Expression("text(\"\")"),
+        theme,
+        platform,
+        width: 0.0,
+        height: 0.0,
+        explicit_frame: false,
+        content_deadline: DEFAULT_CONTENT_DEADLINE,
+        color_scheme: None,
+        scale: DEFAULT_PREVIEW_SCALE,
+        hdr: false,
+        stow_path: stow_path.clone(),
+        progress: progress.clone(),
+    };
+    let (probe_project, probe_built) = build_preview_session(&probe, None).await?;
+    let crate_name = probe_project.crate_name().to_string();
+    let (probe_symbols, catalog_symbols) =
+        futures_util::try_join!(probe_built.app_symbols(), probe_built.catalog_symbols(),)?;
+    // Release the binary artifact lock held by `probe_built` before rebuilding
+    // the same launcher binary in batch mode.
+    drop(probe_built);
+    drop(probe_project);
+    let (previews, catalog) =
+        crate::preview::gallery::merge_batch_symbols(&probe_symbols, &catalog_symbols)?;
+    let symbols: Vec<String> = previews
+        .iter()
+        .map(|meta| meta.symbol().to_string())
+        .collect();
+    if symbols.is_empty() {
+        return Ok(crate::preview::gallery::PreparedBatchPreview::empty(
+            crate_name,
+            "hydrolysis".to_string(),
+            platform,
+            catalog,
+        ));
+    }
+    let batch_request = HydrolysisPreviewRequest {
+        host,
+        project_path,
+        source: PreviewSource::Batch(&symbols),
+        theme,
+        platform,
+        width: 0.0,
+        height: 0.0,
+        explicit_frame: false,
+        content_deadline: DEFAULT_CONTENT_DEADLINE,
+        color_scheme: None,
+        scale: DEFAULT_PREVIEW_SCALE,
+        hdr: false,
+        stow_path,
+        progress,
+    };
+    let (project, built) = build_preview_session(&batch_request, None).await?;
+    let built_symbols = built.app_symbols().await?;
+    stage_hydrolysis_resources(&project, platform, theme, &built_symbols, &built.features).await?;
+    stage_hydrolysis_shared_runtime(&project, &built, platform).await?;
+    let working_dir = project.backend_path::<HydrolysisBackend>();
+    let binary_path = built.executable()?.to_path_buf();
+    Ok(crate::preview::gallery::PreparedBatchPreview::new(
+        crate_name,
+        "hydrolysis".to_string(),
+        platform,
+        working_dir,
+        binary_path,
+        previews,
+        catalog,
+    ))
+}
+
 /// Stages the project's assets and the selected theme's fonts into the
 /// generated backend's `resources/` directory. Shared by the preview and MCP
 /// runtime modes. `symbols` is the app library artifact the build just
@@ -396,6 +481,7 @@ pub async fn write_preview_bindings(
     let rendered = PreviewTargetTemplate::hydrolysis(
         source,
         crate_name_ident.as_str(),
+        project.has_app_entry(),
         theme.style(),
         automation_body,
     )

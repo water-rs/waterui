@@ -15,6 +15,7 @@ use color_eyre::eyre::{Context as _, Result, bail};
 use object::read::archive::ArchiveFile;
 use object::{File, FileKind, Object, ObjectSection, ObjectSymbol};
 use waterui_assets_planner::BundleMountMeta;
+use waterui_meta::catalog::{CATALOG_META_NAME, CatalogEntry, decode_catalog};
 use waterui_meta::{DIR_SECTION, PREVIEW_META_PREFIX, PreviewMeta, dir_records};
 
 /// Symbols of one compiled Rust artifact: an rlib/staticlib archive (every
@@ -220,6 +221,35 @@ impl ArtifactSymbols {
                 .then_with(|| left.symbol().cmp(right.symbol()))
         });
         Ok(records)
+    }
+
+    /// Component-catalog entries embedded in the artifact's `.wmeta` directory
+    /// under `waterui_meta_catalog`, when the crate declares catalog cases.
+    ///
+    /// # Errors
+    /// Returns an error when the artifact carries conflicting catalog records
+    /// or when a catalog record fails to decode.
+    pub fn catalog_entries(&self) -> Result<Option<Vec<CatalogEntry>>> {
+        let mut payloads = BTreeSet::new();
+        for_each_object(&self.data, |file| {
+            for_each_dir_section(&file, |data| {
+                payloads.extend(
+                    dir_records(data)
+                        .filter(|record| record.name == CATALOG_META_NAME.as_bytes())
+                        .map(|record| record.payload.to_vec()),
+                );
+            });
+        });
+        let mut payloads = payloads.into_iter();
+        let Some(payload) = payloads.next() else {
+            return Ok(None);
+        };
+        if payloads.next().is_some() {
+            bail!("artifact defines `{CATALOG_META_NAME}` more than once with different payloads");
+        }
+        decode_catalog(&payload)
+            .map(Some)
+            .map_err(|error| eyre::eyre!("failed to decode `{CATALOG_META_NAME}`: {error}"))
     }
 }
 

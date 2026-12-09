@@ -33,7 +33,7 @@ containers = ["waterui/avatar", "waterui/list", "waterui/navigation", "waterui/p
 controls = ["waterui/link", "waterui/picker", "waterui/slider", "waterui/stepper", "waterui/text-field", "waterui/toggle"]
 effects = []
 graphics = ["waterui/canvas"]
-media = ["waterui/camera", "waterui/map", "waterui/video"]
+media = ["waterui/camera", "waterui/map-gpu", "waterui/video-gpu"]
 presentation = [
     "waterui/calendar",
     "waterui/color-picker",

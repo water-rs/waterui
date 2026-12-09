@@ -1020,6 +1020,7 @@ pub async fn package_apple(
             entry_binary: None,
             shared_runtime: built.shared_runtime.clone(),
             app_library: None,
+            catalog_library: None,
             library_rlibs: Vec::new(),
             cef_helper: None,
             services: Vec::new(),
