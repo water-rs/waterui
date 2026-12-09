@@ -266,6 +266,55 @@ fn capture_window_tree_renders_mixed_widgets() {
 
 #[test]
 #[cfg(hydrolysis_gpu_painter)]
+fn staged_initial_window_tree_matches_capture_window_tree() {
+    let env = test_environment();
+    let mut single_pass = test_renderer();
+    let mut staged_pass = test_renderer();
+    let bounds = Rect::new(0.0, 0.0, 220.0, 200.0);
+
+    let make_view = || {
+        AnyView::new(vstack((
+            waterui_text::text("Title"),
+            button("Tap").action(|| {}),
+        )))
+    };
+
+    single_pass.begin_rebuild_frame();
+    single_pass.capture_window_tree(
+        make_view(),
+        &env,
+        bounds,
+        Affine::IDENTITY,
+        Affine::IDENTITY,
+    );
+    let single_stats = single_pass.commit_mirror();
+    single_pass.finish_rebuild_frame();
+
+    staged_pass.begin_rebuild_frame();
+    let mut staged = staged_pass.build_initial_window_tree(
+        make_view(),
+        &env,
+        bounds,
+        Affine::IDENTITY,
+        Affine::IDENTITY,
+    );
+    assert!(
+        !staged_pass.has_render_tree(),
+        "render_tree is installed only after the flush stage completes"
+    );
+    staged_pass.layout_initial_window_tree(&mut staged, &env);
+    staged_pass.flush_initial_window_tree(staged, &env);
+    let staged_stats = staged_pass.commit_mirror();
+    staged_pass.finish_rebuild_frame();
+
+    assert!(staged_pass.has_render_tree());
+    assert_eq!(staged_stats.created, single_stats.created);
+    assert_eq!(staged_stats.scene_layers, single_stats.scene_layers);
+    assert!(staged_pass.flush_window_tree(&env, bounds, Affine::IDENTITY, Affine::IDENTITY));
+}
+
+#[test]
+#[cfg(hydrolysis_gpu_painter)]
 fn flush_window_tree_reuses_retained_tree() {
     let env = test_environment();
     let mut renderer = test_renderer();

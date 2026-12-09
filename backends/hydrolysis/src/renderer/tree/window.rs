@@ -716,6 +716,109 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
             .as_ref()
             .is_some_and(RenderNode::has_unmounted_gpu_leaves)
     }
+}
+
+/// Staged initial window render tree produced by
+/// [`HydrolysisRenderer::build_initial_window_tree`], laid out by
+/// [`HydrolysisRenderer::layout_initial_window_tree`], and flushed into
+/// `render_tree` by [`HydrolysisRenderer::flush_initial_window_tree`].
+///
+/// Keeping the three startup phases separable lets the browser runner yield a
+/// macrotask between them on the first frame so view construction, initial
+/// text shaping/layout, and scene emission do not combine into a single
+/// >50 ms main-thread task.
+pub struct InitialWindowTree<E: crate::text::TextEngine> {
+    node: RenderNode<E>,
+    bounds: kurbo::Rect,
+    content_rect: kurbo::Rect,
+    size: Size,
+    safe_area: safe_area::SafeAreaLayout,
+    proposal: ProposalSize,
+    hit_transform: kurbo::Affine,
+}
+
+impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
+    /// Builds the initial retained render tree from `content` without running
+    /// layout or scene emission yet.
+    pub(crate) fn build_initial_window_tree(
+        &mut self,
+        content: impl View,
+        env: &Environment,
+        bounds: kurbo::Rect,
+        transform: kurbo::Affine,
+        hit_transform: kurbo::Affine,
+    ) -> InitialWindowTree<E> {
+        self.app_frame_rate_vote = None;
+        let (content_rect, size, safe_area) = window_root_layout(self, env, bounds, transform);
+        let proposal = ProposalSize::new(Some(size.width), Some(size.height));
+        #[cfg(feature = "frame-profile")]
+        let update_started_at = Instant::now();
+        self.set_window_viewport(bounds, transform);
+        #[cfg(feature = "frame-profile")]
+        {
+            self.frame_stage_times
+                .set_update(self.frame_stage_times.update() + update_started_at.elapsed());
+        }
+        self.render_depth = 0;
+        let node = RenderNode::build(content, env, self);
+        node.core().cell.set_parent(self.root_cell());
+        // The build is the flush for every mark it raised (dev's rebuild
+        // generation dropped the same marks): only a mark raised by the
+        // layout/flush passes below may schedule more work.
+        self.clear_all_marks();
+        let _ = self.signals.take_patch_request();
+        InitialWindowTree {
+            node,
+            bounds,
+            content_rect,
+            size,
+            safe_area,
+            proposal,
+            hit_transform,
+        }
+    }
+
+    /// Runs initial layout on a staged window tree from
+    /// [`Self::build_initial_window_tree`].
+    pub(crate) fn layout_initial_window_tree(
+        &mut self,
+        staged: &mut InitialWindowTree<E>,
+        env: &Environment,
+    ) {
+        self.run_window_layout(
+            &mut staged.node,
+            env,
+            &staged.safe_area,
+            staged.proposal,
+            staged.size,
+        );
+    }
+
+    /// Emits scene recordings for a laid-out staged window tree and installs it
+    /// as the renderer's retained `render_tree`.
+    pub(crate) fn flush_initial_window_tree(
+        &mut self,
+        staged: InitialWindowTree<E>,
+        env: &Environment,
+    ) {
+        let (ctx, hit_delta) = safe_area_context(staged.content_rect, staged.hit_transform);
+        #[cfg(feature = "frame-profile")]
+        let encode_started_at = Instant::now();
+        self.present_window_backdrop(staged.bounds, env);
+        self.core.begin_emit_pass();
+        let root = self.core.root_core.clone();
+        self.record_host(&root, |renderer| {
+            staged.node.flush(renderer, ctx, env, hit_delta);
+        });
+        self.record_presentation_hosts(env, kurbo::Affine::IDENTITY, &staged.safe_area);
+        self.core.finish_emit_pass();
+        #[cfg(feature = "frame-profile")]
+        {
+            self.frame_stage_times
+                .set_encode(self.frame_stage_times.encode() + encode_started_at.elapsed());
+        }
+        self.render_tree = Some(staged.node);
+    }
 
     /// Build the window render tree from `content`, lay it out at `bounds`, and
     /// flush it into the scene — the render-tree analogue of
@@ -730,24 +833,14 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         hit_transform: kurbo::Affine,
     ) {
         let _flush_span = tracing::debug_span!("hydrolysis_capture_window_tree").entered();
-        self.app_frame_rate_vote = None;
-        let (content_rect, size, safe_area) = window_root_layout(self, env, bounds, transform);
-        let proposal = ProposalSize::new(Some(size.width), Some(size.height));
-        // The viewport is recorded here rather than by each caller: every host
-        // that builds a window tree — the runner, and a `HydrolysisGpuView`
-        // embedding one in someone else's surface — has to agree on where the
-        // window lands in device pixels, and forgetting to say so left the
-        // embedded host reading a stale one.
-        #[cfg(feature = "frame-profile")]
-        let update_started_at = Instant::now();
-        self.set_window_viewport(bounds, transform);
-        let (ctx, hit_delta) = safe_area_context(content_rect, hit_transform);
-        // The tree is built once and persists. A later "rebuild" request reuses
-        // it — applying pending Dynamic patches, relaying out, and re-flushing —
-        // rather than rebuilding (which would re-connect each `Dynamic`, and a
-        // `Dynamic` can only connect once). Called within a begin/finish rebuild
-        // frame, so scene/layer flushing is handled by the caller.
         if let Some(mut tree) = self.render_tree.take() {
+            self.app_frame_rate_vote = None;
+            let (content_rect, size, safe_area) = window_root_layout(self, env, bounds, transform);
+            let proposal = ProposalSize::new(Some(size.width), Some(size.height));
+            #[cfg(feature = "frame-profile")]
+            let update_started_at = Instant::now();
+            self.set_window_viewport(bounds, transform);
+            let (ctx, hit_delta) = safe_area_context(content_rect, hit_transform);
             self.drain_producer_wakes();
             self.clear_all_marks();
             self.begin_outside_read_frame();
@@ -778,36 +871,10 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
             self.render_tree = Some(tree);
             return;
         }
-        #[cfg(feature = "frame-profile")]
-        {
-            self.frame_stage_times
-                .set_update(self.frame_stage_times.update() + update_started_at.elapsed());
-        }
-        self.render_depth = 0;
-        let mut node = RenderNode::build(content, env, self);
-        node.core().cell.set_parent(self.root_cell());
-        // The build is the flush for every mark it raised (dev's rebuild
-        // generation dropped the same marks): only a mark raised by the
-        // layout/flush passes below may schedule more work.
-        self.clear_all_marks();
-        let _ = self.signals.take_patch_request();
-        self.run_window_layout(&mut node, env, &safe_area, proposal, size);
-        #[cfg(feature = "frame-profile")]
-        let encode_started_at = Instant::now();
-        self.present_window_backdrop(bounds, env);
-        self.core.begin_emit_pass();
-        let root = self.core.root_core.clone();
-        self.record_host(&root, |renderer| {
-            node.flush(renderer, ctx, env, hit_delta);
-        });
-        self.record_presentation_hosts(env, kurbo::Affine::IDENTITY, &safe_area);
-        self.core.finish_emit_pass();
-        #[cfg(feature = "frame-profile")]
-        {
-            self.frame_stage_times
-                .set_encode(self.frame_stage_times.encode() + encode_started_at.elapsed());
-        }
-        self.render_tree = Some(node);
+        let mut staged =
+            self.build_initial_window_tree(content, env, bounds, transform, hit_transform);
+        self.layout_initial_window_tree(&mut staged, env);
+        self.flush_initial_window_tree(staged, env);
     }
 
     /// Apply pending structural changes, run layout when structure, layout
