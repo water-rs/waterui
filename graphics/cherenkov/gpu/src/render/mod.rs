@@ -3632,14 +3632,11 @@ fn make_bind0(
     })
 }
 
-/// `view`'s `VkImageView` — the descriptor-set write operand for the
-/// native operation (#166).
-#[cfg(all(unix, not(target_vendor = "apple")))]
 /// Finishes `encoder` into a command buffer and replaces it with a fresh
 /// one: wgpu forbids mixing its encoding API with raw `as_hal_mut` access
 /// on a single encoder, so native work is spliced between finished wgpu
 /// buffers inside the one ordered submission.
-#[cfg(all(unix, not(target_vendor = "apple")))]
+#[cfg(unix)]
 fn split_encoder(encoder: &mut wgpu::CommandEncoder, device: &wgpu::Device) -> wgpu::CommandBuffer {
     std::mem::replace(
         encoder,
@@ -5940,6 +5937,10 @@ impl Renderer for GpuRenderer {
             );
             core.bound_arena_gen = core.gpu_cov.arena_generation();
             core.glyph_fast_bind0 = None;
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(direct) = &mut core.direct_uploads {
+                direct.invalidate_all_bind0();
+            }
         }
         if let Some(blur) = &mut core.shadow_blur {
             blur.trim();
@@ -10729,7 +10730,7 @@ impl GpuCore {
         let mut draws_coverage = false;
         for raster in &rasters {
             if let glyph::PendingRaster::GpuPath { draw, .. } = raster {
-                self.gpu_cov.touch(draw.key);
+                self.gpu_cov.touch_draw(draw);
                 draws_coverage = true;
             }
         }
@@ -12621,19 +12622,25 @@ impl GpuCore {
         }
         let defer_bindings = dirty.len() == 1
             && self.surfaces.get(&dirty[0].id).is_some_and(|surf| {
-                let fast_ready = surf.fast_pass == FastPassState::Ready || {
-                    #[cfg(all(unix, not(target_vendor = "apple")))]
-                    {
-                        self.vulkan_fast.is_some()
-                    }
-                    #[cfg(not(all(unix, not(target_vendor = "apple"))))]
-                    {
-                        false
-                    }
-                };
+                let fast_ready = surf.fast_pass == FastPassState::Ready
+                    || (cfg!(target_vendor = "apple")
+                        && surf.frame.passes.len() == 1
+                        && surf.frame.passes[0].ranges.len() == 1
+                        && surf.frame.passes[0].ranges[0].gpu.is_some()
+                        && surf.frame.passes[0].ranges[0].module() == ShaderVariant::CellSimple)
+                    || {
+                        #[cfg(all(unix, not(target_vendor = "apple")))]
+                        {
+                            self.vulkan_fast.is_some()
+                        }
+                        #[cfg(not(all(unix, not(target_vendor = "apple"))))]
+                        {
+                            false
+                        }
+                    };
                 fast_ready && surf.frame.passes.len() == 1 && !surf.promotes
             });
-        if self.timestamps && passes > 0 && !defer_bindings {
+        if self.timestamps && passes > 0 && (!defer_bindings || self.gpu_cov.has_misses()) {
             let coverage_passes = u32::from(self.gpu_cov.has_misses());
             self.ensure_query_capacity(
                 2 * (u32::try_from(passes).expect("frame pass count fits u32") + coverage_passes),
@@ -13122,7 +13129,8 @@ impl GpuCore {
         // Decision S2: the whole frame's coverage dispatch runs once,
         // in this encoder ahead of the raster passes — whichever dirty
         // surface is encoded first records it (#2543).
-        if self.gpu_cov.needs_prologue() {
+        let prologue_recorded = self.gpu_cov.needs_prologue();
+        if prologue_recorded {
             // Only a coverage miss records a compute pass: all-hit
             // frames need just the count-word copies (#3081).
             let misses = self.gpu_cov.has_misses();
@@ -13548,6 +13556,126 @@ impl GpuCore {
                             fast_encoded = true;
                             i = surf.frame.passes.len();
                         }
+                    }
+                }
+            }
+        }
+        #[cfg(target_vendor = "apple")]
+        if !fast_encoded
+            && allow_fast
+            && gpu_active
+            && buffers.is_empty()
+            && upload_buffer.is_none()
+            && !upload_inline
+            && surf.frame.passes.len() == 1
+            && surf.frame.external.is_empty()
+            && surf.composed.is_empty()
+            && surf.realized.is_empty()
+            && surf.frame.shadows.is_empty()
+            && surf.frame.reduces.is_empty()
+            && surf.frame.mips.is_empty()
+            && surf.composition.epochs().next().is_none()
+            && !surf.promotes
+            && surf.format != wgpu::TextureFormat::Rgba32Float
+            && !surf.draw_demand.pass(0).is_empty()
+            && !surf.frame.compact_glyphs.is_active()
+            && surf.repaint_clears.instance(0).is_none()
+        {
+            let pass = &surf.frame.passes[0];
+            let full_rect = [0, 0, surf.size.0, surf.size.1];
+            let full_scissor = pass.target == Target::Part(0)
+                && pass.region == full_rect
+                && pass.capture.is_none()
+                && pass.backdrop_copy.is_none()
+                && resolve::of(pass).is_none()
+                && {
+                    let scissors =
+                        repaint::Scissors::new(surf.draw_demand.raster_pass(0), pass.region);
+                    let mut rects = scissors.rectangles();
+                    matches!((rects.next(), rects.next()), (Some(rect), None) if rect == full_rect)
+                };
+            if full_scissor
+                && (surf.fast_pass == FastPassState::Ready || pass.clear.is_some())
+                && pass.ranges.len() == 1
+                && let Some(g) = pass.ranges[0].gpu
+                && pass.ranges[0].module() == ShaderVariant::CellSimple
+                && pass.ranges[0].pipeline == PipelineKind::SrcOver
+                && pass.ranges[0].source.is_none()
+                && pass.ranges[0].image.is_none()
+                && pass.ranges[0].mask.is_none()
+                && let Some(fast) = &mut self.metal_fast
+                && let Some((glob, inst, _stops)) = self
+                    .direct_uploads
+                    .as_ref()
+                    .and_then(upload::DirectUploads::active_raw_mtl)
+                && let Some((arena_mtl, draws_mtl)) = self.gpu_cov.raw_mtl()
+            {
+                let fast_clear = if surf.fast_pass == FastPassState::NeedsSetup {
+                    let [r, g_c, b, a] = pass.clear.expect("clear checked above");
+                    drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("gpu cov target init"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &surf.view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color {
+                                    r: f64::from(r),
+                                    g: f64::from(g_c),
+                                    b: f64::from(b),
+                                    a: f64::from(a),
+                                }),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    }));
+                    buffers.push(split_encoder(&mut encoder, &self.device));
+                    None
+                } else {
+                    if prologue_recorded {
+                        buffers.push(split_encoder(&mut encoder, &self.device));
+                    }
+                    pass.clear
+                };
+                let globals_offset = (surf.globals_base * 256) as usize;
+                let format_i = format_slot(surf.format);
+                let indirect_offset =
+                    (gpu_cov::GpuCoverage::draw_base(g) + u64::from(gpu_cov::ARGS_OPAQUE)) as usize;
+                let fast_res = fast.encode_gpu_cov(
+                    &mut encoder,
+                    id,
+                    &surf.target,
+                    surf.format,
+                    format_i,
+                    fast_clear,
+                    glob,
+                    globals_offset,
+                    inst,
+                    arena_mtl,
+                    draws_mtl,
+                    indirect_offset,
+                    self.timestamps && !prologue_recorded,
+                );
+                match fast_res {
+                    FastEncode::Skipped => {}
+                    FastEncode::Untimed | FastEncode::Timed(_) => {
+                        if let FastEncode::Timed(slot) = fast_res {
+                            self.fast_ts = Some(FastTsRecord {
+                                slot,
+                                width: surf.size.0,
+                                height: surf.size.1,
+                                format: format_name(surf.format),
+                            });
+                        }
+                        surf.fast_pass = FastPassState::Ready;
+                        stats.passes += 1;
+                        stats.draws += 1;
+                        fast_encoded = true;
+                        i = surf.frame.passes.len();
                     }
                 }
             }

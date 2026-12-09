@@ -301,6 +301,7 @@ fn main() {
         tile,
         space_convert,
         glyph_fast,
+        cell_fast,
     ] = [
         "shared",
         "shader",
@@ -320,6 +321,7 @@ fn main() {
         "composite/tile",
         "space_convert",
         "glyph_fast",
+        "cell_fast",
     ]
     .map(read);
 
@@ -327,14 +329,15 @@ fn main() {
     // shares: filtrate-core's `space::WGSL`, rendered from the same
     // constants as the CPU conversion. It precedes `shared.wgsl` (and so
     // every module built on it), `present.wgsl`, `resolve.wgsl`,
-    // `headroom.wgsl` and `space_convert.wgsl`;
+    // `headroom.wgsl`, `space_convert.wgsl`, and `cell_fast.wgsl`;
     // the producer and shader-paint preludes are `cherenkov::wgsl`'s. Every
     // module spec lands in `OUT_DIR` below; the `shared` prelude, which the
     // runtime and the tests compose with their own sources, lands there too,
     // so nothing can drift from what this script compiles.
     let space = filtrate_core::space::WGSL;
-    let [shared, present, resolve, headroom, space_convert] =
-        [shared, present, resolve, headroom, space_convert].map(|s| format!("{space}\n{s}"));
+    let [shared, present, resolve, headroom, space_convert, cell_fast] =
+        [shared, present, resolve, headroom, space_convert, cell_fast]
+            .map(|s| format!("{space}\n{s}"));
     std::fs::write(out_dir.join("shared.wgsl"), &shared).unwrap();
 
     // The union member cap the WGSL fold is compiled against:
@@ -389,7 +392,7 @@ fn main() {
         tile: &tile,
     };
     write_effect_templates(&out_dir, &manifest, &modules);
-    compile_specs(&out_dir, &module_specs(&modules));
+    compile_specs(&out_dir, &module_specs(&modules), &cell_fast);
 }
 
 fn build_specialized(stripped: &Stripped, manifest: &Path) -> [String; 4] {
@@ -926,7 +929,7 @@ fn helper_specs(m: &Modules<'_>, specs: &mut Vec<Spec>) {
     });
 }
 
-fn compile_specs(out_dir: &Path, specs: &[Spec]) {
+fn compile_specs(out_dir: &Path, specs: &[Spec], cell_fast: &str) {
     // wasm builds embed no passthrough artifacts, and Apple builds embed
     // no `.spv` (issue #241), so `xcrun` is required only on the targets
     // that consume its artifacts; the WGSL is still parsed and validated
@@ -1004,6 +1007,23 @@ fn compile_specs(out_dir: &Path, specs: &[Spec]) {
             (3, 0),
             None,
             &[],
+        );
+        compile(
+            out_dir,
+            &Spec {
+                name: "cell_fast".into(),
+                source: half_colour(&format!("enable f16;\n{cell_fast}")),
+                groups: bindings::CELL_FAST_GROUPS,
+                programs: programs::MAIN,
+                metal: true,
+                merge_pair: None,
+                attachment: false,
+            },
+            Some(apple),
+            false,
+            false,
+            &mut entries,
+            None,
         );
     }
 }

@@ -254,19 +254,25 @@ fn join_gpu_instance(vi: u32, ii: u32) -> GpuJoin {
     let a = (vi >> 3u) - 1u;
     var inst = instances[a];
     let shift = inst.shape.half;
-    let base = ii * 6u + 4u;
-    let bounds = bitcast<vec4<f32>>(vec4<u32>(
-        coverage_arena[base], coverage_arena[base + 1u],
-        coverage_arena[base + 2u], coverage_arena[base + 3u]));
-    let offset = coverage_arena[base + 4u];
-    let interior = coverage_arena[base + 5u];
+    let base = ii * 3u + 3u;
+    let w0 = coverage_arena[base];
+    let w1 = coverage_arena[base + 1u];
+    let offset = coverage_arena[base + 2u];
+    let x0 = f32(w0 & 0xffffu);
+    let x1 = f32(w0 >> 16u);
+    let y0 = f32(w1 & 0xffffu);
+    let sh = f32(((w1 >> 16u) & 3u) + 1u);
+    let int_s = (w1 >> 18u) & 31u;
+    let int_e = (w1 >> 23u) & 31u;
+    let interior = int_s | (int_e << 16u);
+    let bounds = vec4<f32>(x0, y0, x1, y0 + sh);
     inst.bounds = bounds + shift.xyxy;
     var kind = select(KIND_GLYPH, KIND_SPAN, offset == 0xffffffffu);
     var texel = 0u;
     if kind == KIND_GLYPH {
-        inst.shape.half = vec2<f32>(f32(interior & 0xffffu), f32(interior >> 16u));
+        inst.shape.half = vec2<f32>(f32(int_s), f32(int_e));
         texel = bitcast<u32>(inst.uv.x) + offset;
-        inst.uv.y = bounds.z - bounds.x;
+        inst.uv.y = x1 - x0;
         inst.meta_.w = inst.meta_.w | (FLAG_CELL_BUFFER << 24u);
         if interior != 0u && inst.meta_.y == PAINT_SOLID {
             kind = KIND_REGION;

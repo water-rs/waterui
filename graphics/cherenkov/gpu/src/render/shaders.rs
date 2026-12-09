@@ -128,6 +128,11 @@ pub(super) const fn engine1_metallib() -> &'static [u8] {
 }
 
 #[cfg(target_vendor = "apple")]
+pub(super) const fn cell_fast_metallib() -> &'static [u8] {
+    CELL_FAST_METALLIB
+}
+
+#[cfg(target_vendor = "apple")]
 pub(super) const fn engine12_metallib() -> &'static [u8] {
     ENGINE_METALLIB[12]
 }
@@ -602,6 +607,8 @@ const GLYPH_FAST_F32_METALLIB: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/glyph_fast_f32.metallib"));
 #[cfg(not(target_vendor = "apple"))]
 const GLYPH_FAST_F32_METALLIB: &[u8] = &[];
+#[cfg(target_vendor = "apple")]
+const CELL_FAST_METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cell_fast.metallib"));
 
 #[cfg(target_vendor = "apple")]
 const HEADROOM_METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/headroom.metallib"));

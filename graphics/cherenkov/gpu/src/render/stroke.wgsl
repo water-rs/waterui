@@ -163,7 +163,7 @@ fn cap_chords(pi: u32, kind: u32) -> u32 {
 fn join_total_chords(r: StrokeRecord) -> u32 {
     let code = join_code(r);
     if code == JOIN_BEVEL { return 2u; }
-    if code == JOIN_MITER { return 4u; }
+    if code == JOIN_MITER { return 3u; }
     if code == JOIN_ROUND { return (r.aux.x & 0xffffu) + 1u; }
     return 0u;
 }
@@ -190,16 +190,16 @@ fn emit_join_side(c: ptr<function, Chain>, r: StrokeRecord, tp: vec2<f32>, bwd: 
     if code == JOIN_MITER {
         let hy = length(vec2<f32>(cr, dt));
         let ml = paths[pi].miter_limit;
-        if 2.0 * hy < (hy + dt) * ml * ml && cr != 0.0 {
-            // The outer side is the forward one for a left turn.
-            if bwd == (cr < 0.0) {
+        // The outer side is the forward one for a left turn; it emits 2 chords
+        // (via the miter apex, or bevel midpoint when miter-clipped). The inner
+        // side takes the single straight bevel chord, matching JOIN_ROUND.
+        if bwd == (cr < 0.0) {
+            if 2.0 * hy < (hy + dt) * ml * ml && cr != 0.0 {
                 let d = select(-paths[pi].half_width, paths[pi].half_width, bwd);
                 chain_local(c, miter_point(p0, tp, t0, d));
             } else {
-                chain_local(c, p0);
+                chain_local(c, 0.5 * (prev.local + cur.local));
             }
-        } else {
-            chain_local(c, 0.5 * (prev.local + cur.local));
         }
         chain_to(c, cur.device);
         return;

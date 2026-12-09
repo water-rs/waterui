@@ -1169,6 +1169,12 @@ impl DirectUploads {
         self.slots[self.current].bind0 = None;
     }
 
+    pub fn invalidate_all_bind0(&mut self) {
+        for slot in &mut self.slots {
+            slot.bind0 = None;
+        }
+    }
+
     /// Marks the active slot submitted and registers completion tracking.
     /// For persistently mapped slots, registers one `queue.on_submitted_work_done`
     /// callback (zero `map_async`); otherwise re-maps the written buffers.
