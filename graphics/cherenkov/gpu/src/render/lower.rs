@@ -141,6 +141,8 @@ pub enum ShaderVariant {
     Glyph,
     /// An unclipped source-over span sampling a rendered layer in its stored space.
     Composite,
+    /// Unclipped, unmasked plain short-gradient fills and spans (`<= GRADIENT_LINEAR_STOPS`).
+    Gradient,
 }
 
 /// A texture identity scoped to its resource owner.
@@ -1666,6 +1668,12 @@ fn variant_of(inst: &Instance, stops: &[Stop]) -> ShaderVariant {
     if is_gradient(inst) && inst.meta[3] & 0xffff > GRADIENT_LINEAR_STOPS {
         return ShaderVariant::LongGradient;
     }
+    if is_gradient(inst)
+        && (flags & (FLAG_HAS_CLIP | FLAG_HAS_MASK | FLAG_HAS_INNER)) == 0
+        && matches!(inst.meta[0], KIND_FILL | KIND_SPAN)
+    {
+        return ShaderVariant::Gradient;
+    }
     if (flags & (FLAG_HAS_CLIP | FLAG_HAS_MASK | FLAG_HAS_INNER)) != 0
         || inst.meta[1] != PAINT_SOLID
         || matches!(inst.meta[0], KIND_STROKE_OFFSET | KIND_STROKE_DIST)
@@ -1719,7 +1727,7 @@ const fn is_gradient(inst: &Instance) -> bool {
 fn variant_after(open: ShaderVariant, inst: &Instance, stops: &[Stop]) -> ShaderVariant {
     let variant = variant_of(inst, stops);
     if matches!(open, ShaderVariant::LongGradient)
-        && matches!(variant, ShaderVariant::Full)
+        && matches!(variant, ShaderVariant::Full | ShaderVariant::Gradient)
         && is_gradient(inst)
     {
         return ShaderVariant::LongGradient;
@@ -19304,6 +19312,12 @@ mod tests {
         assert_eq!(variant_after(open, &image, &[]), ShaderVariant::Full);
         assert_eq!(
             variant_after(ShaderVariant::Full, &gradient(2), &[]),
+            ShaderVariant::Gradient
+        );
+        let mut clipped_gradient = gradient(2);
+        clipped_gradient.meta[3] |= FLAG_HAS_CLIP << 24;
+        assert_eq!(
+            variant_after(ShaderVariant::Full, &clipped_gradient, &[]),
             ShaderVariant::Full
         );
     }

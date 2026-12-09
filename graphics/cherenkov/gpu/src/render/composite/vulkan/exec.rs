@@ -227,7 +227,7 @@ pub fn encode(
             ShaderVariant::Union => {
                 unreachable!("a union sample reads its capture; no tile epoch admits it")
             }
-            ShaderVariant::LongGradient => 4,
+            ShaderVariant::LongGradient | ShaderVariant::Gradient => 4,
             ShaderVariant::Image => 6,
             ShaderVariant::Glyph => 7,
             ShaderVariant::Composite => 8,

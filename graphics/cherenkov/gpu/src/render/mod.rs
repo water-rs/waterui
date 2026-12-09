@@ -649,6 +649,25 @@ enum FastEncode {
     Timed(u32),
 }
 
+/// Shader specialization supported by direct Metal/Vulkan multi-range fast passes.
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FastVariant {
+    Simple,
+    SimpleReplace,
+    Shadow,
+    Gradient,
+}
+
+/// One draw call in a direct Metal/Vulkan multi-range fast pass.
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+struct FastDraw {
+    variant: FastVariant,
+    first_instance: u32,
+    instance_count: u32,
+}
+
 /// Whether `SurfaceState` has completed a normal wgpu pass on its current
 /// target/atlas/dummy layouts so steady frames may use direct native encoding.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1806,7 +1825,7 @@ pub struct GpuCore {
     /// outer-band member, the first GPU-routed draw and the first image
     /// paint with source flags (on wasm, by `prepare_lazy_pipelines`
     /// before the frame that needs them).
-    pipelines: FormatCells<[[Option<wgpu::RenderPipeline>; 12]; 2]>,
+    pipelines: FormatCells<[[Option<wgpu::RenderPipeline>; 13]; 2]>,
     /// `[format slot][module][opaque, partial]` coverage pipelines, same cell policy
     /// as the core set: the simple module's pair is built at init under
     /// `core_pipelines_eager()` on non-Vulkan backends (and always on wasm), else
@@ -3322,6 +3341,7 @@ const fn variant_index(variant: ShaderVariant) -> usize {
         ShaderVariant::Image => 6,
         ShaderVariant::Glyph => 7,
         ShaderVariant::Composite => 8,
+        ShaderVariant::Gradient => 12,
     }
 }
 
@@ -3605,7 +3625,7 @@ impl PipelineFactory<'_> {
 /// layers whose formats coincide, and an empty cell is created at first
 /// use so preparation lands inside the frame that needs it (#170).
 fn core_pipeline<'m>(
-    pipelines: &'m mut FormatCells<[[Option<wgpu::RenderPipeline>; 12]; 2]>,
+    pipelines: &'m mut FormatCells<[[Option<wgpu::RenderPipeline>; 13]; 2]>,
     factory: &PipelineFactory<'_>,
     format: wgpu::TextureFormat,
     replace: bool,
@@ -12615,65 +12635,108 @@ impl GpuCore {
             && surf.composition.epochs().next().is_none()
             && !surf.promotes
             && surf.format != wgpu::TextureFormat::Rgba32Float
-            && surf.repaint_clears.instance(0).is_none()
             && !surf.draw_demand.pass(0).is_empty()
         {
             let pass = &surf.frame.passes[0];
             let full_rect = [0, 0, surf.size.0, surf.size.1];
-            let single_full_scissor = pass.target == Target::Part(0)
+            let inline_clear = surf.repaint_clears.instance(0);
+            let single_scissor = if pass.target == Target::Part(0)
                 && pass.region == full_rect
                 && pass.capture.is_none()
                 && pass.backdrop_copy.is_none()
                 && resolve::of(pass).is_none()
                 && !coverage_order(pass)
-                && {
-                    let scissors =
-                        repaint::Scissors::new(surf.draw_demand.raster_pass(0), pass.region);
-                    let mut rects = scissors.rectangles();
-                    rects.next() == Some(full_rect) && rects.next().is_none()
-                };
-            if single_full_scissor {
-                let mut contiguous = true;
-                let mut first = 0u32;
-                let mut end = 0u32;
-                for (ri, range) in pass.ranges.iter().enumerate() {
-                    if range.pipeline != PipelineKind::SrcOver
-                        || range.variant != ShaderVariant::Simple
-                        || range.source.is_some()
-                        || range.image.is_some()
-                        || range.mask.is_some()
-                        || range.gpu.is_some()
+            {
+                let scissors = repaint::Scissors::new(surf.draw_demand.raster_pass(0), pass.region);
+                let mut rects = scissors.rectangles();
+                match (rects.next(), rects.next()) {
+                    (Some(rect), None)
+                        if rect[2] > 0
+                            && rect[3] > 0
+                            && (rect == full_rect
+                                || pass.clear.is_none()
+                                || inline_clear.is_some()) =>
                     {
-                        contiguous = false;
-                        break;
+                        Some(rect)
                     }
-                    if ri == 0 {
-                        first = range.instances.start;
-                        end = range.instances.end;
-                    } else if range.instances.start == end {
-                        end = range.instances.end;
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some(scissor) = single_scissor {
+                let mut draws = [FastDraw {
+                    variant: FastVariant::Simple,
+                    first_instance: 0,
+                    instance_count: 0,
+                }; 8];
+                let mut draw_len = 0usize;
+                let mut fast_eligible = true;
+                if let Some(clear_idx) = inline_clear {
+                    draws[0] = FastDraw {
+                        variant: FastVariant::SimpleReplace,
+                        first_instance: inst_base + clear_idx,
+                        instance_count: 1,
+                    };
+                    draw_len = 1;
+                }
+                for range in &pass.ranges {
+                    let Some(variant) = (if range.pipeline == PipelineKind::SrcOver
+                        && range.source.is_none()
+                        && range.image.is_none()
+                        && range.mask.is_none()
+                        && range.gpu.is_none()
+                    {
+                        match range.variant {
+                            ShaderVariant::Simple => Some(FastVariant::Simple),
+                            ShaderVariant::Shadow => Some(FastVariant::Shadow),
+                            ShaderVariant::Gradient => Some(FastVariant::Gradient),
+                            _ => None,
+                        }
                     } else {
-                        contiguous = false;
+                        None
+                    }) else {
+                        fast_eligible = false;
+                        break;
+                    };
+                    let start = inst_base + range.instances.start;
+                    let count = range.instances.end.saturating_sub(range.instances.start);
+                    if count == 0 {
+                        continue;
+                    }
+                    if draw_len > 0
+                        && draws[draw_len - 1].variant == variant
+                        && draws[draw_len - 1].first_instance + draws[draw_len - 1].instance_count
+                            == start
+                    {
+                        draws[draw_len - 1].instance_count += count;
+                    } else if draw_len < draws.len() {
+                        draws[draw_len] = FastDraw {
+                            variant,
+                            first_instance: start,
+                            instance_count: count,
+                        };
+                        draw_len += 1;
+                    } else {
+                        fast_eligible = false;
                         break;
                     }
                 }
-                if contiguous {
-                    let analytic = painter_analytic(pass);
-                    let rect_only = (pass.vertex_flags & lower::PASS_GENERAL_SHAPE) == 0;
-                    let vertex_count = if analytic {
-                        if (pass.vertex_flags & lower::PASS_OUTSET_HULL) == 0 {
-                            4u32
-                        } else {
-                            8u32
-                        }
-                    } else {
-                        6u32
-                    };
-                    let first_instance = inst_base + first;
-                    let instance_count = end.saturating_sub(first);
+                if fast_eligible {
                     let globals_offset = surf.globals_base * 256;
                     let format_i = format_slot(surf.format);
                     let compact = surf.frame.compact_glyphs.is_active();
+                    let is_single_full_simple = scissor == full_rect
+                        && inline_clear.is_none()
+                        && (draw_len == 0
+                            || (draw_len == 1 && draws[0].variant == FastVariant::Simple));
+                    let pass_clear = pass.clear.filter(|_| inline_clear.is_none());
+                    let drawn_calls: u32 = draws[..draw_len]
+                        .iter()
+                        .filter(|d| d.instance_count > 0)
+                        .count()
+                        .try_into()
+                        .expect("draw count fits u32");
                     #[cfg(target_vendor = "apple")]
                     let fast_res = if let Some(fast) = &mut self.metal_fast
                         && let Some((glob, inst, stops)) = self
@@ -12681,44 +12744,84 @@ impl GpuCore {
                             .as_ref()
                             .and_then(upload::DirectUploads::active_raw_mtl)
                     {
-                        if compact {
-                            fast.encode_glyph_fast(
+                        if is_single_full_simple {
+                            let (first_instance, instance_count) = if draw_len == 1 {
+                                (draws[0].first_instance, draws[0].instance_count)
+                            } else {
+                                (inst_base, 0)
+                            };
+                            if compact {
+                                fast.encode_glyph_fast(
+                                    &mut encoder,
+                                    id,
+                                    &surf.target,
+                                    surf.format,
+                                    format_i,
+                                    pass_clear,
+                                    glob,
+                                    globals_offset as usize,
+                                    inst,
+                                    self.atlas.texture(),
+                                    self.atlas.generation(),
+                                    first_instance as usize,
+                                    instance_count as usize,
+                                    self.timestamps,
+                                )
+                            } else {
+                                let analytic = painter_analytic(pass);
+                                let rect_only =
+                                    (pass.vertex_flags & lower::PASS_GENERAL_SHAPE) == 0;
+                                let vertex_count = if analytic {
+                                    if (pass.vertex_flags & lower::PASS_OUTSET_HULL) == 0 {
+                                        4u32
+                                    } else {
+                                        8u32
+                                    }
+                                } else {
+                                    6u32
+                                };
+                                fast.encode(
+                                    &mut encoder,
+                                    id,
+                                    &surf.target,
+                                    surf.format,
+                                    format_i,
+                                    pass_clear,
+                                    glob,
+                                    globals_offset as usize,
+                                    inst,
+                                    stops,
+                                    self.atlas.texture(),
+                                    self.atlas.generation(),
+                                    analytic,
+                                    rect_only,
+                                    vertex_count as usize,
+                                    first_instance as usize,
+                                    instance_count as usize,
+                                    self.timestamps,
+                                )
+                            }
+                        } else if !compact {
+                            fast.encode_multi(
                                 &mut encoder,
                                 id,
                                 &surf.target,
                                 surf.format,
                                 format_i,
-                                pass.clear,
-                                glob,
-                                globals_offset as usize,
-                                inst,
-                                self.atlas.texture(),
-                                self.atlas.generation(),
-                                first_instance as usize,
-                                instance_count as usize,
-                                self.timestamps,
-                            )
-                        } else {
-                            fast.encode(
-                                &mut encoder,
-                                id,
-                                &surf.target,
-                                surf.format,
-                                format_i,
-                                pass.clear,
+                                pass_clear,
+                                scissor,
+                                scissor != full_rect,
                                 glob,
                                 globals_offset as usize,
                                 inst,
                                 stops,
                                 self.atlas.texture(),
                                 self.atlas.generation(),
-                                analytic,
-                                rect_only,
-                                vertex_count as usize,
-                                first_instance as usize,
-                                instance_count as usize,
+                                &draws[..draw_len],
                                 self.timestamps,
                             )
+                        } else {
+                            FastEncode::Skipped
                         }
                     } else {
                         FastEncode::Skipped
@@ -12730,31 +12833,84 @@ impl GpuCore {
                             .as_ref()
                             .and_then(upload::DirectUploads::active_raw_vk)
                     {
-                        if compact {
-                            fast.encode_glyph_fast(
-                                &mut encoder,
-                                id,
-                                &surf.view,
-                                surf.size.0,
-                                surf.size.1,
-                                surf.format,
-                                format_i,
-                                pass.clear,
-                                glob,
-                                globals_offset,
-                                inst,
-                                self.atlas.texture(),
-                                self.atlas.view(),
-                                self.atlas.generation(),
-                                &inline_atlas_copies,
-                                first_instance,
-                                instance_count,
-                                self.timestamps,
-                            )
-                        } else if let Some(arena) =
-                            self.gpu_cov.arena().or(self.arena_placeholder.as_ref())
+                        if is_single_full_simple {
+                            let (first_instance, instance_count) = if draw_len == 1 {
+                                (draws[0].first_instance, draws[0].instance_count)
+                            } else {
+                                (inst_base, 0)
+                            };
+                            if compact {
+                                fast.encode_glyph_fast(
+                                    &mut encoder,
+                                    id,
+                                    &surf.view,
+                                    surf.size.0,
+                                    surf.size.1,
+                                    surf.format,
+                                    format_i,
+                                    pass_clear,
+                                    glob,
+                                    globals_offset,
+                                    inst,
+                                    self.atlas.texture(),
+                                    self.atlas.view(),
+                                    self.atlas.generation(),
+                                    &inline_atlas_copies,
+                                    first_instance,
+                                    instance_count,
+                                    self.timestamps,
+                                )
+                            } else if let Some(arena) =
+                                self.gpu_cov.arena().or(self.arena_placeholder.as_ref())
+                            {
+                                let analytic = painter_analytic(pass);
+                                let rect_only =
+                                    (pass.vertex_flags & lower::PASS_GENERAL_SHAPE) == 0;
+                                let vertex_count = if analytic {
+                                    if (pass.vertex_flags & lower::PASS_OUTSET_HULL) == 0 {
+                                        4u32
+                                    } else {
+                                        8u32
+                                    }
+                                } else {
+                                    6u32
+                                };
+                                fast.encode(
+                                    &mut encoder,
+                                    id,
+                                    &surf.view,
+                                    surf.size.0,
+                                    surf.size.1,
+                                    surf.format,
+                                    format_i,
+                                    pass_clear,
+                                    glob,
+                                    globals_offset,
+                                    inst,
+                                    stops,
+                                    arena,
+                                    &self.image_decode,
+                                    self.atlas.texture(),
+                                    self.atlas.view(),
+                                    &self.dummy_view,
+                                    self.atlas.generation(),
+                                    self.gpu_cov.arena_generation(),
+                                    &inline_atlas_copies,
+                                    analytic,
+                                    rect_only,
+                                    vertex_count,
+                                    first_instance,
+                                    instance_count,
+                                    self.timestamps,
+                                )
+                            } else {
+                                FastEncode::Skipped
+                            }
+                        } else if !compact
+                            && let Some(arena) =
+                                self.gpu_cov.arena().or(self.arena_placeholder.as_ref())
                         {
-                            fast.encode(
+                            fast.encode_multi(
                                 &mut encoder,
                                 id,
                                 &surf.view,
@@ -12762,7 +12918,8 @@ impl GpuCore {
                                 surf.size.1,
                                 surf.format,
                                 format_i,
-                                pass.clear,
+                                pass_clear,
+                                scissor,
                                 glob,
                                 globals_offset,
                                 inst,
@@ -12775,11 +12932,7 @@ impl GpuCore {
                                 self.atlas.generation(),
                                 self.gpu_cov.arena_generation(),
                                 &inline_atlas_copies,
-                                analytic,
-                                rect_only,
-                                vertex_count,
-                                first_instance,
-                                instance_count,
+                                &draws[..draw_len],
                                 self.timestamps,
                             )
                         } else {
@@ -12800,9 +12953,7 @@ impl GpuCore {
                                 });
                             }
                             stats.passes += 1;
-                            if instance_count > 0 {
-                                stats.draws += 1;
-                            }
+                            stats.draws += drawn_calls;
                             fast_encoded = true;
                             i = surf.frame.passes.len();
                         }
