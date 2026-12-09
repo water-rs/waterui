@@ -210,7 +210,7 @@ extern "C" fn on_scene_ready(window_ptr: *mut c_void, user_data: *mut c_void) {
             mtm,
             window,
             &installed_theme,
-            view,
+            &view,
             SceneRun {
                 color_scheme,
                 color,
@@ -264,7 +264,7 @@ fn execute(
     mtm: MainThreadMarker,
     window: Retained<UIWindow>,
     installed_theme: &Rc<theme::ThemeSignals>,
-    view: ViewFn,
+    view: &ViewFn,
     run: SceneRun,
 ) -> Result<(), PreviewError> {
     let controller = ViewController::new(mtm, window_root(mtm));
@@ -334,7 +334,7 @@ impl SimSceneHost {
         window: Retained<UIWindow>,
         controller: Retained<ViewController>,
         root: Retained<HostView>,
-        view: ViewFn,
+        view: &ViewFn,
         content_deadline: Duration,
         color: CaptureColor,
     ) -> AppleOffscreenSession<Self> {

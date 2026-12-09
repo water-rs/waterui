@@ -16,13 +16,13 @@ pub(crate) mod ios_sim;
 #[cfg(target_os = "macos")]
 mod macos;
 
+#[cfg(target_os = "macos")]
 use std::time::Duration;
 
 pub use cocoa_ui::bitmap::HdrRaster;
 use waterui_backend_core::Environment;
-use waterui_backend_core::offscreen::HdrFrame;
 #[cfg(target_os = "macos")]
-use waterui_backend_core::offscreen::{CaptureColor, MountRequest};
+use waterui_backend_core::offscreen::{CaptureColor, HdrFrame, MountRequest};
 use waterui_capture::content_ledger::ContentError;
 use waterui_core::AnyView;
 #[cfg(target_os = "macos")]
@@ -266,6 +266,7 @@ fn capture_hdr_erased(
 }
 
 /// The raster an HDR session frame carries.
+#[cfg(target_os = "macos")]
 pub(super) fn raster(frame: HdrFrame) -> HdrRaster {
     let (width, height, pixels, _headroom) = frame.into_parts();
     HdrRaster {
