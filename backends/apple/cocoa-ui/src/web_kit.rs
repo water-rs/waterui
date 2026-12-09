@@ -43,8 +43,8 @@ use objc2::{
 use objc2_core_foundation::CFError;
 use objc2_foundation::{
     NSArray, NSData, NSDictionary, NSError, NSHTTPCookie, NSHTTPURLResponse, NSInteger, NSObject,
-    NSRect, NSString, NSURL, NSURLAuthenticationChallenge, NSURLCredential, NSURLRequest,
-    NSURLSessionAuthChallengeDisposition,
+    NSRect, NSString, NSURL, NSURLAuthenticationChallenge, NSURLComponents, NSURLCredential,
+    NSURLRequest, NSURLSessionAuthChallengeDisposition,
 };
 use objc2_security::SecTrust;
 pub use objc2_web_kit::WKNavigation;
@@ -913,26 +913,11 @@ fn respond_to_scheme_task(task: &ProtocolObject<dyn WKURLSchemeTask>, handler: &
         .and_then(|url| url.host())
         .is_some_and(|host| host.to_string() == handler.host);
     let response = if served {
+        let (path, query) = scheme_url_parts(url.as_deref());
         let request = SchemeRequest {
             method,
-            // `percentEncodedPath`/`percentEncodedQuery`: the dispatcher
-            // wants the raw URI components, not `path`'s decoded form.
-            // `objc2-foundation` does not bind the percent-encoded getters.
-            path: url.as_ref().map_or_else(
-                || String::from("/"),
-                |url| {
-                    // SAFETY: documented above — no binding for percentEncodedPath.
-                    let path: Option<Retained<NSString>> =
-                        unsafe { msg_send![&**url, percentEncodedPath] };
-                    path.map_or_else(|| String::from("/"), |path| path.to_string())
-                },
-            ),
-            query: url.as_ref().and_then(|url| {
-                // SAFETY: documented above — no binding for percentEncodedQuery.
-                let query: Option<Retained<NSString>> =
-                    unsafe { msg_send![&**url, percentEncodedQuery] };
-                query.map(|query| query.to_string())
-            }),
+            path,
+            query,
         };
         (handler.respond)(&request)
     } else {
@@ -1828,5 +1813,58 @@ impl AnsweredNavigations {
             })
         });
         answered
+    }
+}
+
+fn scheme_url_parts(url: Option<&NSURL>) -> (String, Option<String>) {
+    let Some(components) =
+        url.and_then(|url| NSURLComponents::componentsWithURL_resolvingAgainstBaseURL(url, false))
+    else {
+        return (String::from("/"), None);
+    };
+    let path = components
+        .percentEncodedPath()
+        .map(|path| path.to_string())
+        .filter(|path| !path.is_empty())
+        .unwrap_or_else(|| String::from("/"));
+    let query = components
+        .percentEncodedQuery()
+        .map(|query| query.to_string());
+    (path, query)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scheme_url_parts;
+    use objc2_foundation::{NSString, NSURL};
+
+    #[test]
+    fn scheme_url_parts_preserves_percent_encoding_via_url_components() {
+        let simple = NSURL::URLWithString(&NSString::from_str("waterui://localhost/index.html"))
+            .expect("valid asset URL");
+        assert_eq!(
+            scheme_url_parts(Some(&simple)),
+            (String::from("/index.html"), None)
+        );
+
+        let encoded = NSURL::URLWithString(&NSString::from_str(
+            "waterui://localhost/a%20b/app.js?q=hello%20world&n=1",
+        ))
+        .expect("valid encoded URL");
+        assert_eq!(
+            scheme_url_parts(Some(&encoded)),
+            (
+                String::from("/a%20b/app.js"),
+                Some(String::from("q=hello%20world&n=1"))
+            )
+        );
+
+        let bare_host = NSURL::URLWithString(&NSString::from_str("waterui://localhost"))
+            .expect("valid bare host URL");
+        assert_eq!(
+            scheme_url_parts(Some(&bare_host)),
+            (String::from("/"), None)
+        );
+        assert_eq!(scheme_url_parts(None), (String::from("/"), None));
     }
 }
