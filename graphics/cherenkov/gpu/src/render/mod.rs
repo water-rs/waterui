@@ -113,7 +113,7 @@ enum Bound {
     Projective(bool),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum CoveragePhase {
     Opaque = 0,
     Partial = 1,
@@ -15883,6 +15883,64 @@ async fn browser_wait<T>(
     }
 }
 
+/// wasm: collects every `(format_slot, phase, gpu)` coverage pipeline cell
+/// that `encode_surface` may bind for `pass`.
+///
+/// Simple coverage (`gpu = false`) cannot skip `WORKING_FORMAT` or
+/// `scratch_format`: wasm init only prepares `Opaque` and `Partial` on
+/// `WORKING_FORMAT` (leaving `PartialAnalytic` and `PartialShadow` as `None`)
+/// and prepares no coverage slots for a distinct `scratch_format`.
+#[cfg(any(target_arch = "wasm32", test))]
+fn collect_lazy_coverage(
+    pass: &lower::Pass,
+    format: wgpu::TextureFormat,
+    coverage: &mut FxHashSet<(usize, CoveragePhase, bool)>,
+) {
+    if !coverage_order(pass) {
+        return;
+    }
+    let format_i = format_slot(format);
+    let simple_partial = if pass.has_analytic_path {
+        CoveragePhase::PartialAnalytic
+    } else {
+        CoveragePhase::Partial
+    };
+    let initial_partial = if pass.hoisted_shadow_count > 0
+        || pass
+            .ranges
+            .first()
+            .is_some_and(|r| r.gpu.is_none() && r.variant == ShaderVariant::Shadow)
+    {
+        CoveragePhase::PartialShadow
+    } else {
+        simple_partial
+    };
+    coverage.insert((format_i, CoveragePhase::Opaque, false));
+    coverage.insert((format_i, initial_partial, false));
+    if pass.hoisted_shadow_count > 0 {
+        coverage.insert((format_i, simple_partial, false));
+    }
+    for range in &pass.ranges {
+        if range.gpu.is_some() {
+            coverage.insert((format_i, CoveragePhase::Opaque, true));
+            coverage.insert((format_i, CoveragePhase::Partial, true));
+        } else if range.variant == ShaderVariant::Shadow {
+            coverage.insert((format_i, CoveragePhase::PartialShadow, false));
+        } else {
+            coverage.insert((format_i, simple_partial, false));
+        }
+    }
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn coverage_slot_needs_prepare<T>(
+    slots: &[[Option<T>; 4]; 2],
+    phase: CoveragePhase,
+    gpu: bool,
+) -> bool {
+    slots[usize::from(gpu)][phase as usize].is_none()
+}
+
 #[cfg(target_arch = "wasm32")]
 impl GpuCore {
     #[expect(
@@ -15958,8 +16016,8 @@ impl GpuCore {
         let mut core = FxHashSet::default();
         let mut effects = FxHashSet::default();
         let mut content_effects = FxHashSet::default();
-        // Format slots whose simple-module coverage pair a coverage pass
-        // draws with and init did not build.
+        // `(format slot, phase, gpu)` coverage pipeline cells a coverage pass
+        // draws with; `prepare_lazy_coverage` skips cells already built at init.
         let mut coverage = FxHashSet::default();
         let mut analytic = FxHashSet::default();
         for (index, pass) in surface.frame.passes.iter().enumerate() {
@@ -15983,16 +16041,11 @@ impl GpuCore {
                 }
             };
             let format_i = format_slot(format);
-            // Init builds every eager cell of the working and scratch
+            // Init builds every eager core cell of the working and scratch
             // formats; a surface's own format has none of them.
             let eager = format == WORKING_FORMAT || format == self.scratch_format;
             if coverage_order(pass) {
-                if !eager {
-                    coverage.insert((format_i, false));
-                }
-                if pass.ranges.iter().any(|range| range.gpu.is_some()) {
-                    coverage.insert((format_i, true));
-                }
+                collect_lazy_coverage(pass, format, &mut coverage);
             } else if painter_analytic(pass) {
                 let rect_only = (pass.vertex_flags & lower::PASS_GENERAL_SHAPE) == 0;
                 for range in &pass.ranges {
@@ -16020,8 +16073,8 @@ impl GpuCore {
         for (variant, format_i, replace) in core {
             self.prepare_lazy_core(variant, format_i, replace).await?;
         }
-        for (format_i, gpu) in coverage {
-            self.prepare_lazy_coverage(format_i, gpu).await?;
+        for (format_i, phase, gpu) in coverage {
+            self.prepare_lazy_coverage(format_i, phase, gpu).await?;
         }
         for (format_i, has_shadow, rect_only) in analytic {
             self.prepare_lazy_painter_analytic(format_i, has_shadow, rect_only)
@@ -16172,7 +16225,7 @@ impl GpuCore {
         Ok(())
     }
 
-    /// wasm: a `[opaque, partial]` coverage pair not built at initialization.
+    /// wasm: builds one coverage phase pipeline if `init` did not already prepare it.
     #[cfg(target_arch = "wasm32")]
     #[expect(
         clippy::future_not_send,
@@ -16181,52 +16234,43 @@ impl GpuCore {
     async fn prepare_lazy_coverage(
         &mut self,
         format_i: usize,
+        phase: CoveragePhase,
         gpu: bool,
     ) -> Result<(), RenderError> {
-        if self.coverage_pipelines[format_i][usize::from(gpu)]
-            .iter()
-            .all(Option::is_some)
-        {
+        if !coverage_slot_needs_prepare(&self.coverage_pipelines[format_i], phase, gpu) {
             return Ok(());
         }
-        for phase in [
-            CoveragePhase::Opaque,
-            CoveragePhase::Partial,
-            CoveragePhase::PartialAnalytic,
-            CoveragePhase::PartialShadow,
-        ] {
-            let phase_variant = if gpu {
-                variant_index(ShaderVariant::Cell)
-            } else if matches!(phase, CoveragePhase::PartialShadow) {
-                variant_index(ShaderVariant::Shadow)
-            } else {
-                variant_index(ShaderVariant::Simple)
-            };
-            let module = self
-                .lazy_modules
-                .entry((phase_variant, format_i))
-                .or_insert_with(|| {
-                    self.shader_delivery.engine_programs(
-                        &self.device,
-                        phase_variant,
-                        RENDER_FORMATS[format_i],
-                    )
-                });
-            let mode = CoveragePass::Coverage(phase);
-            self.coverage_pipelines[format_i][usize::from(gpu)][phase as usize] = Some(
-                create_pipeline(
+        let phase_variant = if gpu {
+            variant_index(ShaderVariant::Cell)
+        } else if matches!(phase, CoveragePhase::PartialShadow) {
+            variant_index(ShaderVariant::Shadow)
+        } else {
+            variant_index(ShaderVariant::Simple)
+        };
+        let module = self
+            .lazy_modules
+            .entry((phase_variant, format_i))
+            .or_insert_with(|| {
+                self.shader_delivery.engine_programs(
                     &self.device,
-                    &self.config,
-                    &self.pipeline_layout,
-                    self.pipeline_cache.handle.as_ref(),
-                    &module[mode.program()],
+                    phase_variant,
                     RENDER_FORMATS[format_i],
-                    mode,
                 )
-                .await
-                .map_err(|e| RenderError::Render(e.to_string()))?,
-            );
-        }
+            });
+        let mode = CoveragePass::Coverage(phase);
+        self.coverage_pipelines[format_i][usize::from(gpu)][phase as usize] = Some(
+            create_pipeline(
+                &self.device,
+                &self.config,
+                &self.pipeline_layout,
+                self.pipeline_cache.handle.as_ref(),
+                &module[mode.program()],
+                RENDER_FORMATS[format_i],
+                mode,
+            )
+            .await
+            .map_err(|e| RenderError::Render(e.to_string()))?,
+        );
         Ok(())
     }
 
@@ -16692,5 +16736,123 @@ mod tests {
             .map(|rect| rect.xywh().into())
             .collect();
         assert_eq!(rects, [[10, 5, 20, 10], [60, 200, 40, 12]]);
+    }
+
+    fn make_test_coverage_pass(
+        has_analytic_path: bool,
+        hoisted_shadow_count: u32,
+        variant: ShaderVariant,
+        gpu: Option<u32>,
+    ) -> lower::Pass {
+        lower::Pass {
+            color_range: present::ColorRange::Standard,
+            target: lower::Target::Part(0),
+            clear: Some([0.0; 4]),
+            ranges: vec![lower::DrawRange {
+                instances: 0..1,
+                source: None,
+                image: None,
+                mask: None,
+                pipeline: lower::PipelineKind::SrcOver,
+                variant,
+                gpu,
+            }],
+            space: cherenkov::BlendSpace::Linear,
+            region: [0, 0, 128, 128],
+            backdrop_copy: None,
+            capture: None,
+            tier_ranges: [0..0, 0..0],
+            has_opaque_interior: true,
+            has_analytic_path,
+            vertex_flags: 0,
+            hoisted_shadow_count,
+        }
+    }
+
+    fn apply_test_lazy_coverage(
+        prepared: &mut FormatCells<[[Option<()>; 4]; 2]>,
+        pass: &lower::Pass,
+        format: wgpu::TextureFormat,
+    ) -> FxHashSet<(usize, CoveragePhase, bool)> {
+        let mut coverage = FxHashSet::default();
+        collect_lazy_coverage(pass, format, &mut coverage);
+        for &(format_i, phase, gpu) in &coverage {
+            if coverage_slot_needs_prepare(&prepared[format_i], phase, gpu) {
+                prepared[format_i][usize::from(gpu)][phase as usize] = Some(());
+            }
+        }
+        coverage
+    }
+
+    #[test]
+    fn wasm_lazy_coverage_prepares_missing_phases_for_working_and_scratch_formats() {
+        // Mirrors wasm32 init: only WORKING_FORMAT simple Opaque and Partial are populated.
+        let mut prepared = FormatCells::<[[Option<()>; 4]; 2]>::default();
+        prepared[format_slot(WORKING_FORMAT)][0] = [Some(()), Some(()), None, None];
+        let scratch_format = wgpu::TextureFormat::Rgba8Unorm;
+
+        // 1. WORKING_FORMAT analytic coverage pass needs PartialAnalytic
+        // without recreating already-initialized Opaque/Partial cells.
+        let analytic_pass = make_test_coverage_pass(true, 0, ShaderVariant::Simple, None);
+        assert!(!coverage_slot_needs_prepare(
+            &prepared[format_slot(WORKING_FORMAT)],
+            CoveragePhase::Opaque,
+            false,
+        ));
+        assert!(!coverage_slot_needs_prepare(
+            &prepared[format_slot(WORKING_FORMAT)],
+            CoveragePhase::Partial,
+            false,
+        ));
+        apply_test_lazy_coverage(&mut prepared, &analytic_pass, WORKING_FORMAT);
+        assert!(
+            prepared[format_slot(WORKING_FORMAT)][0][CoveragePhase::PartialAnalytic as usize]
+                .is_some(),
+            "WORKING_FORMAT PartialAnalytic pipeline must be prepared before encode"
+        );
+        assert!(
+            prepared[format_slot(WORKING_FORMAT)][0][CoveragePhase::PartialShadow as usize]
+                .is_none(),
+            "analytic-only pass should not eagerly prepare PartialShadow"
+        );
+
+        // 2. WORKING_FORMAT hoisted-shadow coverage pass needs PartialShadow.
+        let shadow_pass = make_test_coverage_pass(false, 1, ShaderVariant::Shadow, None);
+        apply_test_lazy_coverage(&mut prepared, &shadow_pass, WORKING_FORMAT);
+        assert!(
+            prepared[format_slot(WORKING_FORMAT)][0][CoveragePhase::PartialShadow as usize]
+                .is_some(),
+            "WORKING_FORMAT PartialShadow pipeline must be prepared before encode"
+        );
+
+        // 3. scratch_format coverage pass needs Opaque and Partial when scratch != WORKING_FORMAT.
+        let simple_pass = make_test_coverage_pass(false, 0, ShaderVariant::Simple, None);
+        apply_test_lazy_coverage(&mut prepared, &simple_pass, scratch_format);
+        assert!(
+            prepared[format_slot(scratch_format)][0][CoveragePhase::Opaque as usize].is_some(),
+            "scratch_format Opaque pipeline must be prepared before encode"
+        );
+        assert!(
+            prepared[format_slot(scratch_format)][0][CoveragePhase::Partial as usize].is_some(),
+            "scratch_format Partial pipeline must be prepared before encode"
+        );
+
+        // 4. GPU-routed coverage ranges prepare gpu=true Opaque and Partial.
+        let gpu_pass = make_test_coverage_pass(false, 0, ShaderVariant::Simple, Some(0));
+        apply_test_lazy_coverage(&mut prepared, &gpu_pass, WORKING_FORMAT);
+        assert!(
+            prepared[format_slot(WORKING_FORMAT)][1][CoveragePhase::Opaque as usize].is_some(),
+            "gpu=true Opaque pipeline must be prepared before encode"
+        );
+        assert!(
+            prepared[format_slot(WORKING_FORMAT)][1][CoveragePhase::Partial as usize].is_some(),
+            "gpu=true Partial pipeline must be prepared before encode"
+        );
+
+        // 5. Non-coverage passes collect no coverage pipelines.
+        let mut non_coverage_pass = make_test_coverage_pass(true, 0, ShaderVariant::Simple, None);
+        non_coverage_pass.has_opaque_interior = false;
+        let coverage = apply_test_lazy_coverage(&mut prepared, &non_coverage_pass, WORKING_FORMAT);
+        assert!(coverage.is_empty());
     }
 }
