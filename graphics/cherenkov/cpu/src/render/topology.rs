@@ -395,11 +395,13 @@ impl Sweep {
     }
 
     /// Canonical supporting lines merge coincident winding before the sweep.
+    /// Uses `edge.top..edge.bottom` so clipped strip edges keep their exact
+    /// supporting lines.
     fn normalize(&mut self, edges: &[IntegerEdge]) {
         self.pending.clear();
         self.lines.clear();
         for (i, &edge) in edges.iter().enumerate() {
-            if edge.y0 != edge.y1 {
+            if edge.y0 != edge.y1 && edge.top < edge.bottom {
                 self.lines.push((Line::of(edge).0.key(), i));
             }
         }
@@ -413,20 +415,15 @@ impl Sweep {
             if last == first + 1 {
                 let source = self.lines[first].1;
                 let edge = edges[source];
-                self.add(
-                    source,
-                    edge.y0.min(edge.y1),
-                    edge.y0.max(edge.y1),
-                    Line::of(edge).1,
-                );
+                self.add(source, edge.top, edge.bottom, Line::of(edge).1);
             } else {
                 self.coincident.clear();
                 self.live.clear();
                 for &(_, source) in &self.lines[first..last] {
                     let edge = edges[source];
                     let sign = Line::of(edge).1;
-                    self.coincident.push((edge.y0.min(edge.y1), sign, source));
-                    self.coincident.push((edge.y0.max(edge.y1), -sign, source));
+                    self.coincident.push((edge.top, sign, source));
+                    self.coincident.push((edge.bottom, -sign, source));
                 }
                 self.coincident.sort_unstable();
                 let (mut at, mut weight) = (0, 0);
@@ -436,8 +433,8 @@ impl Sweep {
                         let (_, change, source) = self.coincident[at];
                         weight += change;
                         let edge = edges[source];
-                        if y == edge.y0.min(edge.y1) {
-                            self.live.push(Reverse((edge.y0.max(edge.y1), source)));
+                        if y == edge.top {
+                            self.live.push(Reverse((edge.bottom, source)));
                         }
                         at += 1;
                     }
@@ -789,5 +786,49 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn sweep_respects_clipped_top_and_bottom_intervals() {
+        // Two clipped vertical sides of a rectangle whose supporting lines
+        // span [0, 100], plus a coincident overlapping segment on the left
+        // side clipped to a sub-interval inside [20, 40].
+        let mut left = IntegerEdge::new(10 << 16, 0, 10 << 16, 100 << 16);
+        left.top = 20 << 16;
+        left.bottom = 40 << 16;
+
+        let mut left_coincident = IntegerEdge::new(10 << 16, 100 << 16, 10 << 16, 0);
+        left_coincident.top = 25 << 16;
+        left_coincident.bottom = 35 << 16;
+
+        let mut right = IntegerEdge::new(30 << 16, 100 << 16, 30 << 16, 0);
+        right.top = 20 << 16;
+        right.bottom = 40 << 16;
+
+        let mut sweep = Sweep::default();
+        sweep.compile(&[left, left_coincident, right], FillRule::NonZero);
+        assert!(
+            !sweep.output.is_empty(),
+            "expected visible intervals inside clipped strip"
+        );
+        for v in &sweep.output {
+            assert!(
+                v.top >= 20 << 16 && v.bottom <= 40 << 16 && v.top < v.bottom,
+                "visible interval {v:?} escaped clipped range [20, 40]"
+            );
+        }
+        // In [25, 35], `left` (+1) and `left_coincident` (-1) cancel out,
+        // leaving visible left edges only on [20, 25] and [35, 40].
+        let mut left_intervals: Vec<(i64, i64)> = sweep
+            .output
+            .iter()
+            .filter(|v| v.source == 0 || v.source == 1)
+            .map(|v| (v.top, v.bottom))
+            .collect();
+        left_intervals.sort_unstable();
+        assert_eq!(
+            left_intervals,
+            vec![(20 << 16, 25 << 16), (35 << 16, 40 << 16)]
+        );
     }
 }
