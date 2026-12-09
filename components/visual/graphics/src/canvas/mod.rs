@@ -83,7 +83,7 @@ use waterui_core::{Environment, Str, View};
 use waterui_layout::Affine2;
 
 #[cfg(feature = "input")]
-use crate::input::SurfaceInputEvent;
+use crate::input::{SurfaceInputEvent, SurfaceInputHandling};
 
 #[cfg(any(feature = "gpu", feature = "cpu"))]
 pub(crate) use scene::lower_drawing;
@@ -110,7 +110,7 @@ pub use text::TextPlacement;
 use view::CanvasView;
 
 #[cfg(feature = "input")]
-pub(crate) type CanvasInputHandler = Rc<dyn Fn(&SurfaceInputEvent)>;
+pub(crate) type CanvasInputHandler = Rc<dyn Fn(&SurfaceInputEvent) -> SurfaceInputHandling>;
 #[cfg(feature = "input")]
 pub(crate) type CanvasCaretQuery = Rc<dyn Fn() -> Option<Rect>>;
 
@@ -156,10 +156,18 @@ impl Canvas {
 
     /// Receives pointer, keyboard, scroll and IME events the backend routes to
     /// this canvas.
+    ///
+    /// Return [`SurfaceInputHandling::Handled`] to consume platform menu
+    /// shortcuts (such as `Cmd+W` on macOS) instead of letting the host menu
+    /// handle them, or `()` / [`SurfaceInputHandling::Ignored`] to keep
+    /// default platform dispatch.
     #[cfg(feature = "input")]
     #[must_use]
-    pub fn on_input(mut self, handler: impl Fn(&SurfaceInputEvent) + 'static) -> Self {
-        self.input = Some(Rc::new(handler));
+    pub fn on_input<R: Into<SurfaceInputHandling>>(
+        mut self,
+        handler: impl Fn(&SurfaceInputEvent) -> R + 'static,
+    ) -> Self {
+        self.input = Some(Rc::new(move |event| handler(event).into()));
         self
     }
 

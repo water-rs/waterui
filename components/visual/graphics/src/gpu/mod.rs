@@ -77,7 +77,7 @@ use wgpu::{Adapter, Device, Instance, Queue, Texture, TextureFormat, TextureView
 
 use crate::draw::kurbo;
 use crate::gpu::content::ErasedGpuContent;
-use crate::input::SurfaceInputEvent;
+use crate::input::{SurfaceInputEvent, SurfaceInputHandling};
 
 /// The GPU layer's shared pointer: `Arc` where device handles and frames
 /// really travel between threads, `Rc` on WebGPU, whose wgpu handles are
@@ -373,7 +373,7 @@ fn measure_by_intrinsic_size(intrinsic: Option<Size>, proposal: ProposalSize) ->
 
 /// A UI-side handler for input the backend routes to a [`GpuView`](crate::GpuView)
 /// or an [`ExternalFrameView`].
-pub type InputHandler = Rc<dyn Fn(&SurfaceInputEvent)>;
+pub type InputHandler = Rc<dyn Fn(&SurfaceInputEvent) -> SurfaceInputHandling>;
 
 /// A UI-side hook the backend runs once per frame, before the content renders.
 ///
@@ -415,10 +415,10 @@ impl SurfaceHooks {
         self.input.is_some()
     }
 
-    fn input(&self, event: &SurfaceInputEvent) {
-        if let Some(handler) = &self.input {
-            handler(event);
-        }
+    fn input(&self, event: &SurfaceInputEvent) -> SurfaceInputHandling {
+        self.input
+            .as_ref()
+            .map_or(SurfaceInputHandling::Ignored, |handler| handler(event))
     }
 
     fn set_visible(&self, visible: bool) {

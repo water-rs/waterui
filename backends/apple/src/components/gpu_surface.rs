@@ -91,7 +91,7 @@ trait HostedView {
     /// The dynamic range the view resolves to, when it declares one.
     fn resolved_hdr_preference(&self) -> Option<bool>;
     /// Routes an input event; only called when the view takes input.
-    fn input(&self, event: &SurfaceInputEvent);
+    fn input(&self, event: &SurfaceInputEvent) -> waterui_graphics::input::SurfaceInputHandling;
     /// The view's text caret, in logical view-local coordinates.
     fn ime_caret(&self) -> Option<kurbo::Rect>;
     /// Runs the view's per-frame UI hook before the engine pass.
@@ -316,8 +316,8 @@ impl HostedView for GpuContentLeaf {
         Self::resolved_hdr_preference(self)
     }
 
-    fn input(&self, event: &SurfaceInputEvent) {
-        Self::input(self, event);
+    fn input(&self, event: &SurfaceInputEvent) -> waterui_graphics::input::SurfaceInputHandling {
+        Self::input(self, event)
     }
 
     fn ime_caret(&self) -> Option<kurbo::Rect> {
@@ -381,8 +381,8 @@ impl HostedView for ExternalFrameView {
         Self::resolved_hdr_preference(self)
     }
 
-    fn input(&self, event: &SurfaceInputEvent) {
-        Self::input(self, event);
+    fn input(&self, event: &SurfaceInputEvent) -> waterui_graphics::input::SurfaceInputHandling {
+        Self::input(self, event)
     }
 
     fn ime_caret(&self) -> Option<kurbo::Rect> {
@@ -2446,12 +2446,13 @@ fn install_input(
     }
     let input = platform_input_view(mtm);
     let translator = crate::gpu_input::Translator::default();
-    let deliver: Rc<dyn Fn(cocoa_ui::input::SurfaceEvent)> = {
+    let deliver: Rc<dyn Fn(cocoa_ui::input::SurfaceEvent) -> bool> = {
         let state = Rc::clone(state);
         let host = view.clone();
         Rc::new(move |event| {
+            let mut handled = false;
             for event in translator.translate(&event) {
-                state.view.borrow().input(&event);
+                handled |= state.view.borrow().input(&event).is_handled();
             }
             // The event's frame request rides the same coalescing as a redraw
             // request.
@@ -2462,9 +2463,21 @@ fn install_input(
                 state.presentation.borrow_mut().set_keep_redrawing(true);
                 update_presentation_demand(&state, &host);
             }
+            handled
+        })
+    };
+    let deliver_void: Rc<dyn Fn(cocoa_ui::input::SurfaceEvent)> = {
+        let deliver = Rc::clone(&deliver);
+        Rc::new(move |event| {
+            let _ = deliver(event);
         })
     };
     input.set_event_handler({
+        let deliver = Rc::clone(&deliver_void);
+        move |event| deliver(event)
+    });
+    #[cfg(target_os = "macos")]
+    input.set_key_equivalent_handler({
         let deliver = Rc::clone(&deliver);
         move |event| deliver(event)
     });
@@ -2482,7 +2495,9 @@ fn install_input(
         }
     };
     input.set_text_input_client(Rc::new(cocoa_ui::text_input::StreamTextInputClient::new(
-        deliver, caret, &input,
+        deliver_void,
+        caret,
+        &input,
     )));
     // The responder fills the surface's content rect and sits on top of it.
     cocoa_ui::view::set_frame(input.as_ref(), view.content_rect());
