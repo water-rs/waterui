@@ -9,6 +9,8 @@
 //! that copy when every slot is still in flight.
 
 use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use cherenkov::RenderError;
@@ -670,11 +672,41 @@ const BIT_GLOBALS: u8 = 1 << 2;
 #[cfg(not(target_arch = "wasm32"))]
 const MAP_FAILED: u8 = 1 << 7;
 
+/// Process-global monotonic generation for [`DirectSlot`] buffer sets.
+///
+/// Raw Vulkan handles (`VkBuffer`) are host pointers whose addresses can be
+/// reused by the allocator after `vkDestroyBuffer` + `vkCreateBuffer` (e.g.
+/// when a direct ring slot grows or when `trim(Pressure::Critical)` replaces
+/// the whole ring). Carrying a process-global generation in every raw
+/// descriptor-set cache key guarantees a recreated buffer never aliases a
+/// stale descriptor set whose GPU VA has been unmapped.
+#[cfg(not(target_arch = "wasm32"))]
+static NEXT_DIRECT_BUFFER_GEN: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(not(target_arch = "wasm32"))]
+fn next_direct_buffer_gen() -> u64 {
+    NEXT_DIRECT_BUFFER_GEN.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Outcome of [`DirectUploads::write`].
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug)]
+pub(super) struct DirectWriteOutcome {
+    /// Bytes written/flushed into the active slot.
+    pub uploaded: u64,
+    /// Previous generation of the active slot if any of its primary buffers
+    /// were reallocated during this write (the slot was already GPU-idle when
+    /// acquired, so descriptor sets bound to this generation are safe to free).
+    #[cfg(any(test, all(unix, not(target_vendor = "apple"))))]
+    pub retired_gen: Option<u64>,
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 struct DirectSlot {
     instances: PersistentBuffer,
     stops: PersistentBuffer,
     globals: PersistentBuffer,
+    buffer_gen: u64,
     globals_shadow: Vec<u8>,
     bind0: Option<wgpu::BindGroup>,
     bound_atlas: u64,
@@ -735,6 +767,7 @@ impl DirectSlot {
             instances: Self::make_storage(device, "instances (direct)", inst_size, true),
             stops: Self::make_storage(device, "stops (direct)", stop_size, false),
             globals: Self::make_uniform(device, "globals (direct)", glob_size, true),
+            buffer_gen: next_direct_buffer_gen(),
             globals_shadow: Vec::new(),
             bind0: None,
             bound_atlas: u64::MAX,
@@ -851,6 +884,13 @@ impl DirectUploads {
 
     pub const fn has_written(&self) -> bool {
         self.slots[self.current].written_mask != 0
+    }
+
+    /// Monotonic generation of the active slot's `(globals, instances, stops)`
+    /// primary buffer set.
+    #[cfg(any(test, all(unix, not(target_vendor = "apple"))))]
+    pub const fn active_buffer_gen(&self) -> u64 {
+        self.slots[self.current].buffer_gen
     }
 
     pub fn acquire(&mut self, device: &wgpu::Device) -> Result<Acquire, RenderError> {
@@ -972,7 +1012,7 @@ impl DirectUploads {
         stop_size: u64,
         fill_inst: impl FnOnce(&mut DirectTarget<'_>),
         fill_stop: impl FnOnce(&mut DirectTarget<'_>),
-    ) -> u64 {
+    ) -> DirectWriteOutcome {
         let slot = &mut self.slots[self.current];
         let mut mapped = slot.mapped.load(Ordering::Acquire);
         let need_inst = inst.size > 0;
@@ -1097,8 +1137,19 @@ impl DirectUploads {
             mapped &= !BIT_GLOBALS;
         }
 
+        #[cfg(any(test, all(unix, not(target_vendor = "apple"))))]
+        let retired_gen = if rebind {
+            slot.bind0 = None;
+            let old_gen = slot.buffer_gen;
+            slot.buffer_gen = next_direct_buffer_gen();
+            Some(old_gen)
+        } else {
+            None
+        };
+        #[cfg(not(any(test, all(unix, not(target_vendor = "apple")))))]
         if rebind {
             slot.bind0 = None;
+            slot.buffer_gen = next_direct_buffer_gen();
         }
         slot.mapped.store(mapped, Ordering::Release);
         let mut wrote = 0u8;
@@ -1123,7 +1174,11 @@ impl DirectUploads {
         }
         slot.written_mask = wrote | BIT_INSTANCES;
         slot.remap_mask = remap;
-        uploaded
+        DirectWriteOutcome {
+            uploaded,
+            #[cfg(any(test, all(unix, not(target_vendor = "apple"))))]
+            retired_gen,
+        }
     }
 
     pub fn active_bindings(
@@ -1166,14 +1221,14 @@ impl DirectUploads {
     #[cfg(all(unix, not(target_vendor = "apple")))]
     pub const fn active_raw_vk(
         &self,
-    ) -> Option<(ash::vk::Buffer, ash::vk::Buffer, ash::vk::Buffer)> {
+    ) -> Option<(ash::vk::Buffer, ash::vk::Buffer, ash::vk::Buffer, u64)> {
         let slot = &self.slots[self.current];
         match (
             slot.globals.raw_vk,
             slot.instances.raw_vk,
             slot.stops.raw_vk,
         ) {
-            (Some(g), Some(i), Some(s)) => Some((g, i, s)),
+            (Some(g), Some(i), Some(s)) => Some((g, i, s, slot.buffer_gen)),
             _ => None,
         }
     }
@@ -1342,5 +1397,86 @@ impl TimestampBuffer {
             let _ = len;
             None
         }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    fn test_device() -> Option<wgpu::Device> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::default(),
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            ..Default::default()
+        }))
+        .ok()?;
+        let mut features = wgpu::Features::empty();
+        if adapter
+            .features()
+            .contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS)
+        {
+            features |= wgpu::Features::MAPPABLE_PRIMARY_BUFFERS;
+        }
+        let (device, _queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("upload direct gen test"),
+                required_features: features,
+                required_limits: wgpu::Limits::default(),
+                ..Default::default()
+            }))
+            .ok()?;
+        Some(device)
+    }
+
+    #[test]
+    fn direct_slot_buffer_gen_is_monotonic_across_growth_and_recreation() {
+        let Some(device) = test_device() else {
+            return;
+        };
+        let mut ring1 = DirectUploads::new(&device, 256, 256, 256);
+        let gen0 = ring1.active_buffer_gen();
+        assert!(gen0 > 0);
+        // Distinct ring instances (e.g. after `trim(Pressure::Critical)`) must
+        // never reuse an earlier ring's buffer generation.
+        let ring2 = DirectUploads::new(&device, 256, 256, 256);
+        let gen_ring2 = ring2.active_buffer_gen();
+        assert!(gen_ring2 > gen0);
+
+        // Non-growing write preserves `buffer_gen` and reports no retirement.
+        let out_same = ring1.write(
+            &device,
+            DirectInstanceWrite {
+                size: 64,
+                reserve_size: 64,
+                prewritten: false,
+            },
+            0,
+            |dst| dst.copy_at(0, &[0u8; 64]),
+            |_| {},
+        );
+        assert_eq!(out_same.retired_gen, None);
+        assert_eq!(ring1.active_buffer_gen(), gen0);
+
+        // Re-acquiring the unsubmitted slot (persistent or mapped) and growing
+        // `instances` past 256 B must retire `gen0` and advance `buffer_gen`.
+        let _ = ring1.acquire(&device).expect("acquire");
+        let gen_before_grow = ring1.active_buffer_gen();
+        let out_grow = ring1.write(
+            &device,
+            DirectInstanceWrite {
+                size: 1024,
+                reserve_size: 1024,
+                prewritten: false,
+            },
+            0,
+            |dst| dst.copy_at(0, &[1u8; 1024]),
+            |_| {},
+        );
+        assert_eq!(out_grow.retired_gen, Some(gen_before_grow));
+        assert!(ring1.active_buffer_gen() > gen_before_grow);
+        assert!(ring1.active_buffer_gen() > gen_ring2);
     }
 }
