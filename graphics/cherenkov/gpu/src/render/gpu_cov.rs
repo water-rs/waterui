@@ -143,6 +143,8 @@ const BOUNCE_BYTES: u64 = 4 << 20;
 /// prologue time, after any compaction has settled (water-rs/waterui#3081).
 #[derive(Clone, Copy)]
 struct Draw {
+    /// The entry's `(content, rule, surface)` bucket.
+    bucket: ContentBucket,
     /// The entry's retention key.
     key: CoverageKey,
     /// The integer translation the anchor's `shape.half` carries into
@@ -176,47 +178,247 @@ fn draw_device_frame(draw: &GpuDraw) -> (Affine, [f32; 4], [i32; 2], bool) {
 
 type ContentBucket = (u64, u32, [u32; 2]);
 
-/// Inline single-key storage for `(content, rule, surface)` buckets so the
-/// common single-placement-per-path case allocates zero heap memory.
-enum ContentKeys {
-    One(CoverageKey),
-    Many(Vec<CoverageKey>),
+struct EntrySlot {
+    key: CoverageKey,
+    entry: Entry,
 }
 
-impl ContentKeys {
-    const fn as_slice(&self) -> &[CoverageKey] {
+/// Inline single-entry storage per `(content, rule, surface)` bucket so the
+/// common single-placement-per-path case needs one 16-byte hash lookup and
+/// zero heap allocations.
+enum EntryBucket {
+    One(EntrySlot),
+    Many(Vec<EntrySlot>),
+}
+
+impl EntryBucket {
+    const fn as_slice(&self) -> &[EntrySlot] {
         match self {
-            Self::One(key) => std::slice::from_ref(key),
-            Self::Many(keys) => keys.as_slice(),
+            Self::One(slot) => std::slice::from_ref(slot),
+            Self::Many(slots) => slots.as_slice(),
         }
     }
 
-    fn push(&mut self, key: CoverageKey) {
+    const fn as_mut_slice(&mut self) -> &mut [EntrySlot] {
         match self {
-            Self::One(first) => {
-                *self = Self::Many(vec![*first, key]);
+            Self::One(slot) => std::slice::from_mut(slot),
+            Self::Many(slots) => slots.as_mut_slice(),
+        }
+    }
+
+    fn push(&mut self, slot: EntrySlot) {
+        match self {
+            Self::One(_) => {
+                let placeholder = EntrySlot {
+                    key: slot.key,
+                    entry: Entry {
+                        base: 0,
+                        texel_base: 0,
+                        words: 0,
+                        geometry_slots: 0,
+                        record: 0,
+                        slices: 0,
+                        generated: false,
+                        retained: false,
+                        src: None,
+                        last_used: 0,
+                        clipped: false,
+                        origin: [0.0; 2],
+                        full_raster: Affine::IDENTITY,
+                        full_rect: [0.0; 4],
+                        gen_offset: [0; 2],
+                    },
+                };
+                let Self::One(first) = std::mem::replace(self, Self::One(placeholder)) else {
+                    unreachable!();
+                };
+                *self = Self::Many(vec![first, slot]);
             }
-            Self::Many(keys) => keys.push(key),
+            Self::Many(slots) => slots.push(slot),
         }
     }
 
-    fn remove_key(&mut self, key: &CoverageKey) -> bool {
+    fn remove_key(&mut self, key: &CoverageKey) -> (Option<Entry>, bool) {
         match self {
-            Self::One(first) => first == key,
-            Self::Many(keys) => {
-                keys.retain(|k| k != key);
-                if keys.len() == 1 {
-                    *self = Self::One(keys[0]);
-                    false
+            Self::One(slot) => {
+                if slot.key == *key {
+                    (Some(slot.entry), true)
                 } else {
-                    keys.is_empty()
+                    (None, false)
+                }
+            }
+            Self::Many(slots) => {
+                let Some(pos) = slots.iter().position(|s| s.key == *key) else {
+                    return (None, false);
+                };
+                let removed = slots.swap_remove(pos).entry;
+                if slots.len() == 1 {
+                    let only = slots.pop().expect("len == 1");
+                    *self = Self::One(only);
+                    (Some(removed), false)
+                } else {
+                    (Some(removed), slots.is_empty())
                 }
             }
         }
     }
 }
 
+/// Retained coverage entry map indexed by `(content, rule, surface)` for O(1)
+/// exact-key and sub-pixel transform reuse in a single hash table.
+struct EntryTable {
+    map: FxHashMap<ContentBucket, EntryBucket>,
+    count: usize,
+}
+
+impl EntryTable {
+    fn new() -> Self {
+        Self {
+            map: FxHashMap::default(),
+            count: 0,
+        }
+    }
+
+    const fn len(&self) -> usize {
+        self.count
+    }
+
+    const fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.count = 0;
+    }
+
+    fn capacity_bytes(&self) -> usize {
+        self.map.capacity() * std::mem::size_of::<(ContentBucket, EntryBucket)>()
+    }
+
+    fn get_in_bucket(&self, bucket: ContentBucket, key: &CoverageKey) -> Option<&Entry> {
+        let slots = self.map.get(&bucket)?.as_slice();
+        slots.iter().find(|s| s.key == *key).map(|s| &s.entry)
+    }
+
+    fn get_in_bucket_mut(
+        &mut self,
+        bucket: ContentBucket,
+        key: &CoverageKey,
+    ) -> Option<&mut Entry> {
+        let slots = self.map.get_mut(&bucket)?.as_mut_slice();
+        slots
+            .iter_mut()
+            .find(|s| s.key == *key)
+            .map(|s| &mut s.entry)
+    }
+
+    fn insert(&mut self, bucket: ContentBucket, key: CoverageKey, entry: Entry) {
+        use std::collections::hash_map::Entry as MapEntry;
+        match self.map.entry(bucket) {
+            MapEntry::Vacant(slot) => {
+                slot.insert(EntryBucket::One(EntrySlot { key, entry }));
+                self.count += 1;
+            }
+            MapEntry::Occupied(mut slot) => {
+                let bucket_val = slot.get_mut();
+                if let Some(existing) = bucket_val.as_mut_slice().iter_mut().find(|s| s.key == key)
+                {
+                    existing.entry = entry;
+                } else {
+                    bucket_val.push(EntrySlot { key, entry });
+                    self.count += 1;
+                }
+            }
+        }
+    }
+
+    fn remove_in_bucket(&mut self, bucket: ContentBucket, key: &CoverageKey) -> Option<Entry> {
+        let (removed, empty) = self.map.get_mut(&bucket)?.remove_key(key);
+        if empty {
+            self.map.remove(&bucket);
+        }
+        if removed.is_some() {
+            self.count -= 1;
+        }
+        removed
+    }
+
+    fn retain(&mut self, mut pred: impl FnMut(&Entry) -> bool) -> usize {
+        let mut removed = 0usize;
+        self.map.retain(|_, bucket| match bucket {
+            EntryBucket::One(slot) => {
+                if pred(&slot.entry) {
+                    true
+                } else {
+                    removed += 1;
+                    false
+                }
+            }
+            EntryBucket::Many(slots) => {
+                let before = slots.len();
+                slots.retain(|slot| pred(&slot.entry));
+                removed += before - slots.len();
+                if slots.len() == 1 {
+                    let only = slots.pop().expect("len == 1");
+                    *bucket = EntryBucket::One(only);
+                    true
+                } else {
+                    !slots.is_empty()
+                }
+            }
+        });
+        self.count -= removed;
+        removed
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (ContentBucket, CoverageKey, &Entry)> {
+        self.map
+            .iter()
+            .flat_map(|(&bucket, b)| b.as_slice().iter().map(move |s| (bucket, s.key, &s.entry)))
+    }
+
+    fn values(&self) -> impl Iterator<Item = &Entry> {
+        self.map
+            .values()
+            .flat_map(|b| b.as_slice().iter().map(|s| &s.entry))
+    }
+
+    fn values_mut(&mut self) -> impl Iterator<Item = &mut Entry> {
+        self.map
+            .values_mut()
+            .flat_map(|b| b.as_mut_slice().iter_mut().map(|s| &mut s.entry))
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, key: &CoverageKey) -> bool {
+        self.iter().any(|(_, k, _)| k == *key)
+    }
+
+    #[cfg(test)]
+    fn get_by_key_mut(&mut self, key: &CoverageKey) -> Option<&mut Entry> {
+        self.map
+            .values_mut()
+            .flat_map(|b| b.as_mut_slice().iter_mut())
+            .find(|s| s.key == *key)
+            .map(|s| &mut s.entry)
+    }
+}
+
+#[cfg(test)]
+impl std::ops::Index<&CoverageKey> for EntryTable {
+    type Output = Entry;
+
+    fn index(&self, key: &CoverageKey) -> &Self::Output {
+        self.iter()
+            .find(|(_, k, _)| k == key)
+            .map(|(_, _, e)| e)
+            .expect("entry key present")
+    }
+}
+
 /// A retained coverage entry: one arena block per placement key.
+#[derive(Clone, Copy)]
 struct Entry {
     /// First word of the block — the count word's address.
     base: u32,
@@ -243,10 +445,6 @@ struct Entry {
     src: Option<u32>,
     /// Commit epoch of last use — the undrawn-eviction order.
     last_used: u64,
-    /// Fill rule (`0` non-zero, `1` even-odd).
-    rule: u32,
-    /// Target surface dimensions in pixels.
-    surface: [u32; 2],
     /// Whether the generating placement was clipped to the surface.
     clipped: bool,
     /// Biased generation-frame grid origin `(bound.rect.xy - 2.0)` that packed
@@ -454,11 +652,9 @@ pub struct GpuCoverage {
     batch: Batch,
     batches: Vec<Batch>,
     uploads: Vec<wgpu::Buffer>,
-    /// Retained coverage entries by placement key (water-rs/waterui#3081).
-    entries: FxHashMap<CoverageKey, Entry>,
-    /// Secondary lookup `(content, rule, surface) -> resident keys` for
-    /// sub-pixel transform reuse within [`REUSE_TOL_PX`].
-    by_content: FxHashMap<(u64, u32, [u32; 2]), ContentKeys>,
+    /// Retained coverage entries indexed by `(content, rule, surface)`
+    /// (water-rs/waterui#3081).
+    entries: EntryTable,
     /// Commit ordinal — `Entry::last_used`'s clock.
     epoch: u64,
     /// Coverage generations this commit — `stats.paths_rasterized`.
@@ -747,8 +943,7 @@ impl GpuCoverage {
             batch: Batch::default(),
             batches: Vec::new(),
             uploads: Vec::new(),
-            entries: FxHashMap::default(),
-            by_content: FxHashMap::default(),
+            entries: EntryTable::new(),
             epoch: 0,
             generated: 0,
             live_words: 0,
@@ -814,10 +1009,7 @@ impl GpuCoverage {
         self.draws.clear();
         self.draw_args.clear();
         self.generated = 0;
-        let before = self.entries.len();
-        self.entries.retain(|_, e| e.generated);
-        if self.entries.len() != before {
-            self.rebuild_by_content();
+        if self.entries.retain(|e| e.generated) > 0 {
             self.draws_synced = None;
         }
         self.live_words = self.entries.values().map(|e| u64::from(e.words)).sum();
@@ -834,10 +1026,11 @@ impl GpuCoverage {
             && *arena_gen == self.arena.generation
             && *args == self.draw_args
             && bases.len() == self.draws.len()
-            && bases
-                .iter()
-                .zip(&self.draws)
-                .all(|(&base, draw)| self.entries.get(&draw.key).is_some_and(|e| e.base == base))
+            && bases.iter().zip(&self.draws).all(|(&base, draw)| {
+                self.entries
+                    .get_in_bucket(draw.bucket, &draw.key)
+                    .is_some_and(|e| e.base == base)
+            })
     }
 
     /// Whether the frame carries GPU draws — the prologue and the
@@ -953,9 +1146,7 @@ impl GpuCoverage {
 
     /// Retained host input/draw-list allocation capacities.
     pub fn cpu_bytes(&self) -> u64 {
-        (self.entries.capacity() * std::mem::size_of::<(CoverageKey, Entry)>()
-            + self.by_content.capacity()
-                * std::mem::size_of::<((u64, u32, [u32; 2]), ContentKeys)>()
+        (self.entries.capacity_bytes()
             + self.uploads.capacity() * std::mem::size_of::<wgpu::Buffer>()
             + self.batches.capacity() * std::mem::size_of::<Batch>()
             + self.paths.capacity() * std::mem::size_of::<[u32; PATH_WORDS]>()
@@ -1018,7 +1209,7 @@ impl GpuCoverage {
     /// evict it: the frame's drawn entries are never evicted (§3.3).
     #[cfg(test)]
     pub fn touch(&mut self, key: CoverageKey) {
-        if let Some(entry) = self.entries.get_mut(&key)
+        if let Some(entry) = self.entries.get_by_key_mut(&key)
             && entry.last_used != self.epoch
         {
             self.undrawn_bytes -= u64::from(entry.words) * 4;
@@ -1030,31 +1221,31 @@ impl GpuCoverage {
     /// within [`REUSE_TOL_PX`]) live for this commit before any miss may
     /// evict it.
     pub fn touch_draw(&mut self, draw: &GpuDraw) {
-        if let Some((key, _)) = self.match_entry(draw)
-            && let Some(entry) = self.entries.get_mut(&key)
-            && entry.last_used != self.epoch
+        let epoch = self.epoch;
+        if let Some((_, _, entry)) = self.match_entry_mut(draw)
+            && entry.last_used != epoch
         {
-            self.undrawn_bytes -= u64::from(entry.words) * 4;
-            entry.last_used = self.epoch;
+            let words = u64::from(entry.words);
+            entry.last_used = epoch;
+            self.undrawn_bytes -= words * 4;
         }
     }
 
-    /// Look up a resident entry matching `draw`: exact key first, then any
-    /// entry for the same `(content, rule, surface)` whose corners under
-    /// `draw`'s transform land within [`REUSE_TOL_PX`] of an integer-shifted
-    /// replay of the cached entry.
+    /// Look up a resident entry matching `draw` in its single
+    /// `(content, rule, surface)` bucket: exact key first, then any entry
+    /// whose corners under `draw`'s transform land within [`REUSE_TOL_PX`] of
+    /// an integer-shifted replay of the cached entry.
     #[expect(
         clippy::cast_possible_truncation,
         reason = "integer shift is bounded by target coordinates"
     )]
-    fn match_entry(&self, draw: &GpuDraw) -> Option<(CoverageKey, [i32; 2])> {
-        if let Some(entry) = self.entries.get(&draw.key)
-            && entry.rule == draw.rule
-        {
-            return Some((draw.key, draw.shift));
-        }
+    fn match_entry_mut(&mut self, draw: &GpuDraw) -> Option<(CoverageKey, [i32; 2], &mut Entry)> {
         let bucket = (draw.key.content(), draw.rule, draw.key.surface());
-        let candidates = self.by_content.get(&bucket)?;
+        let slots = self.entries.map.get_mut(&bucket)?.as_mut_slice();
+        if let Some(pos) = slots.iter().position(|s| s.key == draw.key) {
+            let slot = &mut slots[pos];
+            return Some((slot.key, draw.shift, &mut slot.entry));
+        }
         let [xx, yx, xy, yy, ntx, nty] = draw.raster.as_coeffs();
         let draw_t = [
             ntx + f64::from(draw.shift[0]),
@@ -1062,10 +1253,9 @@ impl GpuCoverage {
         ];
         let new_clipped = draw.path.bound.clipped;
         let new_linear = draw.key.linear();
-        for &cand_key in candidates.as_slice() {
-            let Some(entry) = self.entries.get(&cand_key) else {
-                continue;
-            };
+        for slot in slots {
+            let cand_key = slot.key;
+            let entry = &slot.entry;
             // A resident unclipped block holds the complete path, so it stays
             // valid even if a drifted conservative hull nudges past a viewport
             // edge (render pass scissor clips it). Only a clipped resident
@@ -1079,7 +1269,7 @@ impl GpuCoverage {
                 let dy = draw_t[1] - oty;
                 if entry.clipped {
                     if dx.abs() <= REUSE_TOL_PX && dy.abs() <= REUSE_TOL_PX {
-                        return Some((cand_key, [0, 0]));
+                        return Some((cand_key, [0, 0], &mut slot.entry));
                     }
                 } else {
                     let rx = dx.round();
@@ -1095,7 +1285,7 @@ impl GpuCoverage {
                             entry.gen_offset[1].checked_add(ry as i32),
                         )
                     {
-                        return Some((cand_key, [sx, sy]));
+                        return Some((cand_key, [sx, sy], &mut slot.entry));
                     }
                 }
                 continue;
@@ -1143,45 +1333,10 @@ impl GpuCoverage {
                     .max((ny - (y + shift_y)).abs());
             }
             if max_err <= REUSE_TOL_PX {
-                return Some((cand_key, draw_shift));
+                return Some((cand_key, draw_shift, &mut slot.entry));
             }
         }
         None
-    }
-
-    fn insert_by_content(&mut self, bucket: ContentBucket, key: CoverageKey) {
-        use std::collections::hash_map::Entry as MapEntry;
-        match self.by_content.entry(bucket) {
-            MapEntry::Vacant(slot) => {
-                slot.insert(ContentKeys::One(key));
-            }
-            MapEntry::Occupied(mut slot) => {
-                slot.get_mut().push(key);
-            }
-        }
-    }
-
-    fn rebuild_by_content(&mut self) {
-        self.by_content.clear();
-        let keys: Vec<(ContentBucket, CoverageKey)> = self
-            .entries
-            .iter()
-            .map(|(&key, entry)| ((key.content(), entry.rule, entry.surface), key))
-            .collect();
-        for (bucket, key) in keys {
-            self.insert_by_content(bucket, key);
-        }
-    }
-
-    fn remove_entry(&mut self, key: &CoverageKey) -> Option<Entry> {
-        let entry = self.entries.remove(key)?;
-        let bucket = (key.content(), entry.rule, entry.surface);
-        if let Some(list) = self.by_content.get_mut(&bucket)
-            && list.remove_key(key)
-        {
-            self.by_content.remove(&bucket);
-        }
-        Some(entry)
     }
 
     /// The frame's submit landed: entries it generated are replayable
@@ -1215,14 +1370,18 @@ impl GpuCoverage {
     /// ([`GpuCoverage::finish_pictures`]). Nothing is allocated here:
     /// `ensure` creates the planned arena once admission accepted it.
     pub fn draw(&mut self, draw: &GpuDraw, retain: bool) -> Result<u32, RenderError> {
-        if let Some((key, shift)) = self.match_entry(draw) {
-            let entry = self.entries.get_mut(&key).expect("matched entry exists");
+        let epoch = self.epoch;
+        let bucket = (draw.key.content(), draw.rule, draw.key.surface());
+        if let Some((key, shift, entry)) = self.match_entry_mut(draw) {
             entry.retained |= retain;
-            if entry.last_used != self.epoch {
-                self.undrawn_bytes -= u64::from(entry.words) * 4;
-                entry.last_used = self.epoch;
-            }
-            self.draws.push(Draw { key, shift });
+            let words = if entry.last_used == epoch {
+                0
+            } else {
+                entry.last_used = epoch;
+                u64::from(entry.words)
+            };
+            self.undrawn_bytes -= words * 4;
+            self.draws.push(Draw { bucket, key, shift });
             return Ok(u32::try_from(self.draws.len() - 1).expect("draw count fits u32"));
         }
         self.draw_miss(draw, retain)
@@ -1291,14 +1450,73 @@ impl GpuCoverage {
             .min(prepared.bound.texels.div_ceil(4));
         let geometry_slots = u32::try_from(geometry_slots).expect("instance cap fits u32");
         let texels = u32::try_from(texels).expect("texel words fit u32");
-        let surface = key.surface();
-        let bucket = (key.content(), rule, surface);
-        self.evict_superseded(bucket);
-        let (base, texel_base, block_words) = self.alloc_block(geometry_slots, texels)?;
+        let bucket = (key.content(), rule, key.surface());
+        let block_words = (BLOCK_HEADER_WORDS + geometry_slots * GEOMETRY_WORDS + texels)
+            .next_multiple_of(GEOMETRY_WORDS);
         let record = u32::try_from(self.paths.len()).expect("path count fits u32");
         // Bias the relative origin by -2 px so a 1-ULP f32 bbox undershoot
         // inside `grid_rect` never wraps the unsigned 16-bit relative offset.
         let origin = [prepared.bound.rect[0] - 2.0, prepared.bound.rect[1] - 2.0];
+        let (full_raster, full_rect, gen_offset, clipped) = draw_device_frame(draw);
+        let slice_count = u32::try_from(slices.len()).expect("slice count fits u32");
+        let (base, texel_base) = if self.entries.len() == 1
+            && block_words <= self.arena.words
+            && let Some(EntryBucket::One(slot)) = self.entries.map.get_mut(&bucket)
+            && slot.entry.last_used < self.epoch
+        {
+            // Single-entry steady-state replacement: reuse the bucket slot and
+            // arena front in place with one hash lookup and zero allocations.
+            let old_words = u64::from(slot.entry.words);
+            let texel_base = BLOCK_HEADER_WORDS + geometry_slots * GEOMETRY_WORDS;
+            slot.key = key;
+            slot.entry = Entry {
+                base: 0,
+                texel_base,
+                words: block_words,
+                geometry_slots,
+                record,
+                slices: slice_count,
+                generated: false,
+                retained: retain,
+                src: None,
+                last_used: self.epoch,
+                clipped,
+                origin,
+                full_raster,
+                full_rect,
+                gen_offset,
+            };
+            self.undrawn_bytes -= old_words * 4;
+            self.live_words = u64::from(block_words);
+            self.arena.tail = block_words;
+            self.compaction = None;
+            (0, texel_base)
+        } else {
+            self.evict_superseded(bucket);
+            let (base, texel_base, block_words) = self.alloc_block(geometry_slots, texels)?;
+            self.entries.insert(
+                bucket,
+                key,
+                Entry {
+                    base,
+                    texel_base,
+                    words: block_words,
+                    geometry_slots,
+                    record,
+                    slices: slice_count,
+                    generated: false,
+                    retained: retain,
+                    src: None,
+                    last_used: self.epoch,
+                    clipped,
+                    origin,
+                    full_raster,
+                    full_rect,
+                    gen_offset,
+                },
+            );
+            (base, texel_base)
+        };
         for (index, slice) in slices.iter().enumerate() {
             self.push_slice(
                 prepared,
@@ -1309,32 +1527,8 @@ impl GpuCoverage {
                 origin,
             );
         }
-        let (full_raster, full_rect, gen_offset, clipped) = draw_device_frame(draw);
-        self.entries.insert(
-            key,
-            Entry {
-                base,
-                texel_base,
-                words: block_words,
-                geometry_slots,
-                record,
-                slices: u32::try_from(slices.len()).expect("slice count fits u32"),
-                generated: false,
-                retained: retain,
-                src: None,
-                last_used: self.epoch,
-                rule,
-                surface,
-                clipped,
-                origin,
-                full_raster,
-                full_rect,
-                gen_offset,
-            },
-        );
-        self.insert_by_content(bucket, key);
         self.generated += 1;
-        self.draws.push(Draw { key, shift });
+        self.draws.push(Draw { bucket, key, shift });
         Ok(u32::try_from(self.draws.len() - 1).expect("draw count fits u32"))
     }
 
@@ -1677,49 +1871,44 @@ impl GpuCoverage {
     /// supersedes its prior-frame placement in O(1) without allocating or
     /// retaining dead copies until the undrawn budget fills. Entries drawn this
     /// frame (`last_used == epoch`) are untouched.
-    fn evict_superseded(&mut self, bucket: (u64, u32, [u32; 2])) {
+    fn evict_superseded(&mut self, bucket: ContentBucket) {
         let mut evicted = 0u64;
-        let remove_bucket = match self.by_content.get_mut(&bucket) {
+        let mut removed_count = 0usize;
+        let remove_bucket = match self.entries.map.get_mut(&bucket) {
             None => return,
-            Some(ContentKeys::One(old_key)) => {
-                if self
-                    .entries
-                    .get(old_key)
-                    .is_some_and(|e| e.last_used < self.epoch)
-                {
-                    if let Some(entry) = self.entries.remove(old_key) {
-                        evicted += u64::from(entry.words);
-                    }
+            Some(EntryBucket::One(slot)) => {
+                if slot.entry.last_used < self.epoch {
+                    evicted += u64::from(slot.entry.words);
+                    removed_count += 1;
                     true
                 } else {
                     false
                 }
             }
-            Some(ContentKeys::Many(keys)) => {
-                let entries = &mut self.entries;
+            Some(EntryBucket::Many(slots)) => {
                 let epoch = self.epoch;
-                keys.retain(|k| {
-                    if entries.get(k).is_some_and(|e| e.last_used < epoch) {
-                        if let Some(entry) = entries.remove(k) {
-                            evicted += u64::from(entry.words);
-                        }
+                slots.retain(|slot| {
+                    if slot.entry.last_used < epoch {
+                        evicted += u64::from(slot.entry.words);
+                        removed_count += 1;
                         false
                     } else {
                         true
                     }
                 });
-                if keys.len() == 1 {
-                    let only = keys[0];
-                    self.by_content.insert(bucket, ContentKeys::One(only));
+                if slots.len() == 1 {
+                    let only = slots.pop().expect("len == 1");
+                    self.entries.map.insert(bucket, EntryBucket::One(only));
                     false
                 } else {
-                    keys.is_empty()
+                    slots.is_empty()
                 }
             }
         };
         if remove_bucket {
-            self.by_content.remove(&bucket);
+            self.entries.map.remove(&bucket);
         }
+        self.entries.count -= removed_count;
         if evicted > 0 {
             self.undrawn_bytes -= evicted * 4;
             self.live_words -= evicted;
@@ -1734,18 +1923,21 @@ impl GpuCoverage {
         if self.undrawn_bytes <= self.budget {
             return;
         }
-        let mut undrawn: Vec<CoverageKey> = self
+        let mut undrawn: Vec<(ContentBucket, CoverageKey, u64)> = self
             .entries
             .iter()
-            .filter(|(_, e)| e.last_used < self.epoch)
-            .map(|(&key, _)| key)
+            .filter(|(_, _, e)| e.last_used < self.epoch)
+            .map(|(bucket, key, e)| (bucket, key, e.last_used))
             .collect();
-        undrawn.sort_by_key(|&key| self.entries[&key].last_used);
-        for key in undrawn {
+        undrawn.sort_by_key(|&(_, _, last_used)| last_used);
+        for (bucket, key, _) in undrawn {
             if self.undrawn_bytes <= self.budget {
                 break;
             }
-            let entry = self.remove_entry(&key).expect("undrawn entry");
+            let entry = self
+                .entries
+                .remove_in_bucket(bucket, &key)
+                .expect("undrawn entry");
             self.undrawn_bytes -= u64::from(entry.words) * 4;
             self.live_words -= u64::from(entry.words);
         }
@@ -1789,18 +1981,21 @@ impl GpuCoverage {
     #[cold]
     #[inline(never)]
     fn evict_undrawn_to_fit(&mut self, extra: u32) {
-        let mut undrawn: Vec<CoverageKey> = self
+        let mut undrawn: Vec<(ContentBucket, CoverageKey, u64)> = self
             .entries
             .iter()
-            .filter(|(_, e)| e.last_used < self.epoch)
-            .map(|(&key, _)| key)
+            .filter(|(_, _, e)| e.last_used < self.epoch)
+            .map(|(bucket, key, e)| (bucket, key, e.last_used))
             .collect();
-        undrawn.sort_by_key(|&key| self.entries[&key].last_used);
-        for key in undrawn {
+        undrawn.sort_by_key(|&(_, _, last_used)| last_used);
+        for (bucket, key, _) in undrawn {
             if self.live_words + u64::from(extra) <= self.limit.words() {
                 break;
             }
-            let entry = self.remove_entry(&key).expect("undrawn entry");
+            let entry = self
+                .entries
+                .remove_in_bucket(bucket, &key)
+                .expect("undrawn entry");
             self.undrawn_bytes -= u64::from(entry.words) * 4;
             self.live_words -= u64::from(entry.words);
         }
@@ -1814,14 +2009,17 @@ impl GpuCoverage {
         if self.live_words + u64::from(extra) > self.limit.words() {
             self.evict_undrawn_to_fit(extra);
         }
-        let mut order: Vec<CoverageKey> = self.entries.keys().copied().collect();
-        order.sort_by_key(|key| self.entries[key].base);
+        let mut order: Vec<(ContentBucket, CoverageKey, u32, u32)> = self
+            .entries
+            .iter()
+            .map(|(bucket, key, entry)| (bucket, key, entry.base, entry.words))
+            .collect();
+        order.sort_by_key(|&(_, _, base, _)| base);
         let mut tail = 0u32;
         let mut moves = Vec::with_capacity(order.len());
-        for key in order {
-            let entry = &self.entries[&key];
-            moves.push((key, tail));
-            tail += entry.words;
+        for (bucket, key, _, words) in order {
+            moves.push((bucket, key, tail));
+            tail += words;
         }
         if u64::from(tail) + u64::from(extra) > self.limit.words() {
             return Err(RenderError::Unsupported(
@@ -1861,8 +2059,11 @@ impl GpuCoverage {
         // every generated block.
         let in_place = !self.arena.pending && source.as_ref() == self.arena.buffer.as_ref();
         let mut copies = Vec::new();
-        for (key, new_base) in moves {
-            let entry = self.entries.get_mut(&key).expect("compaction entry");
+        for (bucket, key, new_base) in moves {
+            let entry = self
+                .entries
+                .get_in_bucket_mut(bucket, &key)
+                .expect("compaction entry");
             if entry.generated {
                 let src = entry.src.unwrap_or(entry.base);
                 if !(in_place && src == new_base) {
@@ -1904,7 +2105,10 @@ impl GpuCoverage {
     )]
     pub fn write_draw(&mut self, index: u32, anchor_global: u32, anchor: &mut Instance) {
         let draw = self.draws[index as usize];
-        let entry = &self.entries[&draw.key];
+        let entry = self
+            .entries
+            .get_in_bucket(draw.bucket, &draw.key)
+            .expect("drawn entry exists");
         anchor.shape.half = [
             draw.shift[0] as f32 + entry.origin[0],
             draw.shift[1] as f32 + entry.origin[1],
@@ -2040,12 +2244,9 @@ impl GpuCoverage {
     /// All surfaces have encoded their draws. Picture-only coverage can leave
     /// now: submitted commands own the old arena until its readers complete.
     pub fn finish_pictures(&mut self) {
-        let before = self.entries.len();
-        self.entries.retain(|_, entry| entry.retained);
-        if self.entries.len() == before {
+        if self.entries.retain(|entry| entry.retained) == 0 {
             return;
         }
-        self.rebuild_by_content();
         self.live_words = self
             .entries
             .values()
@@ -2092,7 +2293,6 @@ impl GpuCoverage {
     pub fn trim(&mut self) {
         self.generation_bytes = 0;
         self.entries.clear();
-        self.by_content.clear();
         self.compaction = None;
         self.live_words = 0;
         self.undrawn_bytes = 0;
@@ -2175,7 +2375,11 @@ impl GpuCoverage {
         // finalized once `finalize_headers` ran.
         let mut bases = Vec::with_capacity(self.draws.len());
         for (index, draw) in self.draws.iter().enumerate() {
-            let base = self.entries[&draw.key].base;
+            let base = self
+                .entries
+                .get_in_bucket(draw.bucket, &draw.key)
+                .expect("drawn entry exists")
+                .base;
             bases.push(base);
             let count_word = u64::from(base) * 4;
             let record = index as u64 * u64::from(ARGS_WORDS) * 4;
