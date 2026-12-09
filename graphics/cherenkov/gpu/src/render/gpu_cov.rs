@@ -655,6 +655,13 @@ pub struct GpuCoverage {
     /// Retained coverage entries indexed by `(content, rule, surface)`
     /// (water-rs/waterui#3081).
     entries: EntryTable,
+    /// True while `entries` may hold an entry whose `generated` flag has not
+    /// been flipped by `submitted()` yet; avoids scanning `entries` on steady
+    /// `begin_frame()` calls.
+    has_ungenerated: bool,
+    /// Key that missed in `touch_draw` during this commit, letting `draw()`
+    /// skip a redundant lookup when no new entry was generated in between.
+    last_touch_miss: Option<CoverageKey>,
     /// Commit ordinal — `Entry::last_used`'s clock.
     epoch: u64,
     /// Coverage generations this commit — `stats.paths_rasterized`.
@@ -944,6 +951,8 @@ impl GpuCoverage {
             batches: Vec::new(),
             uploads: Vec::new(),
             entries: EntryTable::new(),
+            has_ungenerated: false,
+            last_touch_miss: None,
             epoch: 0,
             generated: 0,
             live_words: 0,
@@ -1009,10 +1018,14 @@ impl GpuCoverage {
         self.draws.clear();
         self.draw_args.clear();
         self.generated = 0;
-        if self.entries.retain(|e| e.generated) > 0 {
-            self.draws_synced = None;
+        self.last_touch_miss = None;
+        if self.has_ungenerated {
+            if self.entries.retain(|e| e.generated) > 0 {
+                self.draws_synced = None;
+            }
+            self.live_words = self.entries.values().map(|e| u64::from(e.words)).sum();
+            self.has_ungenerated = false;
         }
-        self.live_words = self.entries.values().map(|e| u64::from(e.words)).sum();
         // Every surviving entry predates the bumped epoch: all undrawn.
         self.undrawn_bytes = self.live_words * 4;
         self.encoded = false;
@@ -1222,12 +1235,14 @@ impl GpuCoverage {
     /// evict it.
     pub fn touch_draw(&mut self, draw: &GpuDraw) {
         let epoch = self.epoch;
-        if let Some((_, _, entry)) = self.match_entry_mut(draw)
-            && entry.last_used != epoch
-        {
-            let words = u64::from(entry.words);
-            entry.last_used = epoch;
-            self.undrawn_bytes -= words * 4;
+        if let Some((_, _, entry)) = self.match_entry_mut(draw) {
+            if entry.last_used != epoch {
+                let words = u64::from(entry.words);
+                entry.last_used = epoch;
+                self.undrawn_bytes -= words * 4;
+            }
+        } else {
+            self.last_touch_miss = Some(draw.key);
         }
     }
 
@@ -1237,15 +1252,27 @@ impl GpuCoverage {
     /// an integer-shifted replay of the cached entry.
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "integer shift is bounded by target coordinates"
+        clippy::too_many_lines,
+        reason = "integer shift is bounded by target coordinates and keeps exact/translation/affine reuse in one lookup"
     )]
     fn match_entry_mut(&mut self, draw: &GpuDraw) -> Option<(CoverageKey, [i32; 2], &mut Entry)> {
         let bucket = (draw.key.content(), draw.rule, draw.key.surface());
-        let slots = self.entries.map.get_mut(&bucket)?.as_mut_slice();
-        if let Some(pos) = slots.iter().position(|s| s.key == draw.key) {
-            let slot = &mut slots[pos];
-            return Some((slot.key, draw.shift, &mut slot.entry));
-        }
+        let entry_bucket = self.entries.map.get_mut(&bucket)?;
+        let slots = match entry_bucket {
+            EntryBucket::One(slot) => {
+                if slot.key == draw.key {
+                    return Some((slot.key, draw.shift, &mut slot.entry));
+                }
+                std::slice::from_mut(slot)
+            }
+            EntryBucket::Many(slots) => {
+                if let Some(pos) = slots.iter().position(|s| s.key == draw.key) {
+                    let slot = &mut slots[pos];
+                    return Some((slot.key, draw.shift, &mut slot.entry));
+                }
+                slots.as_mut_slice()
+            }
+        };
         let [xx, yx, xy, yy, ntx, nty] = draw.raster.as_coeffs();
         let draw_t = [
             ntx + f64::from(draw.shift[0]),
@@ -1356,6 +1383,7 @@ impl GpuCoverage {
             entry.generated = true;
             entry.src = None;
         }
+        self.has_ungenerated = false;
         self.compaction = None;
         self.uploads.clear();
     }
@@ -1370,6 +1398,9 @@ impl GpuCoverage {
     /// ([`GpuCoverage::finish_pictures`]). Nothing is allocated here:
     /// `ensure` creates the planned arena once admission accepted it.
     pub fn draw(&mut self, draw: &GpuDraw, retain: bool) -> Result<u32, RenderError> {
+        if self.last_touch_miss == Some(draw.key) {
+            return self.draw_miss(draw, retain);
+        }
         let epoch = self.epoch;
         let bucket = (draw.key.content(), draw.rule, draw.key.surface());
         if let Some((key, shift, entry)) = self.match_entry_mut(draw) {
@@ -1527,6 +1558,8 @@ impl GpuCoverage {
                 origin,
             );
         }
+        self.has_ungenerated = true;
+        self.last_touch_miss = None;
         self.generated += 1;
         self.draws.push(Draw { bucket, key, shift });
         Ok(u32::try_from(self.draws.len() - 1).expect("draw count fits u32"))
@@ -2293,6 +2326,8 @@ impl GpuCoverage {
     pub fn trim(&mut self) {
         self.generation_bytes = 0;
         self.entries.clear();
+        self.has_ungenerated = false;
+        self.last_touch_miss = None;
         self.compaction = None;
         self.live_words = 0;
         self.undrawn_bytes = 0;
