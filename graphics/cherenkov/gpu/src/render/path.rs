@@ -1698,6 +1698,11 @@ impl CoverageKey {
     pub const fn surface(&self) -> [u32; 2] {
         self.surface
     }
+
+    /// The quantized `f32` bits of the 2x2 linear transform `[xx, yx, xy, yy]`.
+    pub const fn linear(&self) -> [u32; 4] {
+        self.linear
+    }
 }
 
 /// Emits `coverage` as spans and atlas cells: one cell when the grid is

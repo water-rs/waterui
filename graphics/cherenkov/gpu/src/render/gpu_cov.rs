@@ -159,15 +159,61 @@ struct Draw {
 )]
 fn draw_device_frame(draw: &GpuDraw) -> (Affine, [f32; 4], [i32; 2], bool) {
     let gen_offset = draw.shift;
-    let full_raster = if gen_offset == [0, 0] {
-        draw.raster
-    } else {
-        Affine::translate((f64::from(gen_offset[0]), f64::from(gen_offset[1]))) * draw.raster
-    };
+    let [xx, yx, xy, yy, tx, ty] = draw.raster.as_coeffs();
+    let full_raster = Affine::new([
+        xx,
+        yx,
+        xy,
+        yy,
+        tx + f64::from(gen_offset[0]),
+        ty + f64::from(gen_offset[1]),
+    ]);
     let [x0, y0, x1, y1] = draw.path.bound.rect;
     let (ox, oy) = (gen_offset[0] as f32, gen_offset[1] as f32);
     let full_rect = [x0 + ox, y0 + oy, x1 + ox, y1 + oy];
     (full_raster, full_rect, gen_offset, draw.path.bound.clipped)
+}
+
+type ContentBucket = (u64, u32, [u32; 2]);
+
+/// Inline single-key storage for `(content, rule, surface)` buckets so the
+/// common single-placement-per-path case allocates zero heap memory.
+enum ContentKeys {
+    One(CoverageKey),
+    Many(Vec<CoverageKey>),
+}
+
+impl ContentKeys {
+    const fn as_slice(&self) -> &[CoverageKey] {
+        match self {
+            Self::One(key) => std::slice::from_ref(key),
+            Self::Many(keys) => keys.as_slice(),
+        }
+    }
+
+    fn push(&mut self, key: CoverageKey) {
+        match self {
+            Self::One(first) => {
+                *self = Self::Many(vec![*first, key]);
+            }
+            Self::Many(keys) => keys.push(key),
+        }
+    }
+
+    fn remove_key(&mut self, key: &CoverageKey) -> bool {
+        match self {
+            Self::One(first) => first == key,
+            Self::Many(keys) => {
+                keys.retain(|k| k != key);
+                if keys.len() == 1 {
+                    *self = Self::One(keys[0]);
+                    false
+                } else {
+                    keys.is_empty()
+                }
+            }
+        }
+    }
 }
 
 /// A retained coverage entry: one arena block per placement key.
@@ -206,9 +252,8 @@ struct Entry {
     /// Biased generation-frame grid origin `(bound.rect.xy - 2.0)` that packed
     /// 3-word geometry records are encoded relative to.
     origin: [f32; 2],
-    /// Cached inverse of the full device-space raster transform the block was
-    /// generated under (`None` when singular).
-    inv_full_raster: Option<Affine>,
+    /// Full device-space raster transform the block was generated under.
+    full_raster: Affine,
     /// Full device-space visible rect `[x0, y0, x1, y1]` under `full_raster`.
     full_rect: [f32; 4],
     /// Integer generation offset subtracted from unclipped arena geometry.
@@ -413,7 +458,7 @@ pub struct GpuCoverage {
     entries: FxHashMap<CoverageKey, Entry>,
     /// Secondary lookup `(content, rule, surface) -> resident keys` for
     /// sub-pixel transform reuse within [`REUSE_TOL_PX`].
-    by_content: FxHashMap<(u64, u32, [u32; 2]), Vec<CoverageKey>>,
+    by_content: FxHashMap<(u64, u32, [u32; 2]), ContentKeys>,
     /// Commit ordinal — `Entry::last_used`'s clock.
     epoch: u64,
     /// Coverage generations this commit — `stats.paths_rasterized`.
@@ -500,6 +545,41 @@ pub struct GpuCoverage {
     stroke_snapshot: Option<(wgpu::Buffer, u64)>,
 }
 
+/// Inline storage for a slice's input index runs so unsliced misses avoid
+/// allocating a transient 1-element `Vec` on every commit.
+enum SliceRuns {
+    Empty,
+    One([u32; 2]),
+    Many(Vec<[u32; 2]>),
+}
+
+impl SliceRuns {
+    const fn as_slice(&self) -> &[[u32; 2]] {
+        match self {
+            Self::Empty => &[],
+            Self::One(run) => std::slice::from_ref(run),
+            Self::Many(runs) => runs.as_slice(),
+        }
+    }
+
+    fn push_coalesced(&mut self, next: [u32; 2]) {
+        match self {
+            Self::Empty => *self = Self::One(next),
+            Self::One(run) => {
+                if run[1] == next[0] {
+                    run[1] = next[1];
+                } else {
+                    *self = Self::Many(vec![*run, next]);
+                }
+            }
+            Self::Many(runs) => match runs.last_mut() {
+                Some(run) if run[1] == next[0] => run[1] = next[1],
+                _ => runs.push(next),
+            },
+        }
+    }
+}
+
 /// One generation record of a miss: the bound of the rows it generates,
 /// the generation-frame clip narrowed to them, and the inputs that reach
 /// them ([`GpuCoverage::slices`]). `bound.segments` is the inputs'.
@@ -509,7 +589,7 @@ struct Slice {
     inputs: InputCounts,
     /// Runs `[first, end)` of the path's elements, or of its stroke
     /// records, each a whole number of [`InputUnit`]s.
-    runs: Vec<[u32; 2]>,
+    runs: SliceRuns,
     /// Precomputed `(rows, totals)` against an empty batch, reused by `place`
     /// whenever the slice starts a fresh batch.
     solo: (BufferBounds, FrameTotals),
@@ -529,7 +609,11 @@ impl Slice {
             bound,
             clip,
             inputs,
-            runs: (count > 0).then_some([0, count]).into_iter().collect(),
+            runs: if count > 0 {
+                SliceRuns::One([0, count])
+            } else {
+                SliceRuns::Empty
+            },
             solo,
         }
     }
@@ -871,7 +955,7 @@ impl GpuCoverage {
     pub fn cpu_bytes(&self) -> u64 {
         (self.entries.capacity() * std::mem::size_of::<(CoverageKey, Entry)>()
             + self.by_content.capacity()
-                * std::mem::size_of::<((u64, u32, [u32; 2]), Vec<CoverageKey>)>()
+                * std::mem::size_of::<((u64, u32, [u32; 2]), ContentKeys)>()
             + self.uploads.capacity() * std::mem::size_of::<wgpu::Buffer>()
             + self.batches.capacity() * std::mem::size_of::<Batch>()
             + self.paths.capacity() * std::mem::size_of::<[u32; PATH_WORDS]>()
@@ -971,8 +1055,14 @@ impl GpuCoverage {
         }
         let bucket = (draw.key.content(), draw.rule, draw.key.surface());
         let candidates = self.by_content.get(&bucket)?;
-        let (new_raster, _, _, new_clipped) = draw_device_frame(draw);
-        for &cand_key in candidates {
+        let [xx, yx, xy, yy, ntx, nty] = draw.raster.as_coeffs();
+        let draw_t = [
+            ntx + f64::from(draw.shift[0]),
+            nty + f64::from(draw.shift[1]),
+        ];
+        let new_clipped = draw.path.bound.clipped;
+        let new_linear = draw.key.linear();
+        for &cand_key in candidates.as_slice() {
             let Some(entry) = self.entries.get(&cand_key) else {
                 continue;
             };
@@ -983,10 +1073,38 @@ impl GpuCoverage {
             if entry.clipped && !new_clipped {
                 continue;
             }
-            let Some(inv) = entry.inv_full_raster else {
+            if cand_key.linear() == new_linear {
+                let [_, _, _, _, otx, oty] = entry.full_raster.as_coeffs();
+                let dx = draw_t[0] - otx;
+                let dy = draw_t[1] - oty;
+                if entry.clipped {
+                    if dx.abs() <= REUSE_TOL_PX && dy.abs() <= REUSE_TOL_PX {
+                        return Some((cand_key, [0, 0]));
+                    }
+                } else {
+                    let rx = dx.round();
+                    let ry = dy.round();
+                    if (dx - rx).abs() <= REUSE_TOL_PX
+                        && (dy - ry).abs() <= REUSE_TOL_PX
+                        && rx.is_finite()
+                        && ry.is_finite()
+                        && rx.abs() < 1e9
+                        && ry.abs() < 1e9
+                        && let (Some(sx), Some(sy)) = (
+                            entry.gen_offset[0].checked_add(rx as i32),
+                            entry.gen_offset[1].checked_add(ry as i32),
+                        )
+                    {
+                        return Some((cand_key, [sx, sy]));
+                    }
+                }
                 continue;
-            };
-            let delta = new_raster * inv;
+            }
+            if entry.full_raster.determinant().abs() <= 1e-12 {
+                continue;
+            }
+            let new_raster = Affine::new([xx, yx, xy, yy, draw_t[0], draw_t[1]]);
+            let delta = new_raster * entry.full_raster.inverse();
             let [a, b, c, d, tx, ty] = delta.as_coeffs();
             let [x0, y0, x1, y1] = entry.full_rect.map(f64::from);
             let (ds, draw_shift) = if entry.clipped {
@@ -1031,24 +1149,37 @@ impl GpuCoverage {
         None
     }
 
+    fn insert_by_content(&mut self, bucket: ContentBucket, key: CoverageKey) {
+        use std::collections::hash_map::Entry as MapEntry;
+        match self.by_content.entry(bucket) {
+            MapEntry::Vacant(slot) => {
+                slot.insert(ContentKeys::One(key));
+            }
+            MapEntry::Occupied(mut slot) => {
+                slot.get_mut().push(key);
+            }
+        }
+    }
+
     fn rebuild_by_content(&mut self) {
         self.by_content.clear();
-        for (&key, entry) in &self.entries {
-            self.by_content
-                .entry((key.content(), entry.rule, entry.surface))
-                .or_default()
-                .push(key);
+        let keys: Vec<(ContentBucket, CoverageKey)> = self
+            .entries
+            .iter()
+            .map(|(&key, entry)| ((key.content(), entry.rule, entry.surface), key))
+            .collect();
+        for (bucket, key) in keys {
+            self.insert_by_content(bucket, key);
         }
     }
 
     fn remove_entry(&mut self, key: &CoverageKey) -> Option<Entry> {
         let entry = self.entries.remove(key)?;
         let bucket = (key.content(), entry.rule, entry.surface);
-        if let Some(list) = self.by_content.get_mut(&bucket) {
-            list.retain(|k| k != key);
-            if list.is_empty() {
-                self.by_content.remove(&bucket);
-            }
+        if let Some(list) = self.by_content.get_mut(&bucket)
+            && list.remove_key(key)
+        {
+            self.by_content.remove(&bucket);
         }
         Some(entry)
     }
@@ -1160,7 +1291,9 @@ impl GpuCoverage {
             .min(prepared.bound.texels.div_ceil(4));
         let geometry_slots = u32::try_from(geometry_slots).expect("instance cap fits u32");
         let texels = u32::try_from(texels).expect("texel words fit u32");
-        self.evict_superseded(key.content());
+        let surface = key.surface();
+        let bucket = (key.content(), rule, surface);
+        self.evict_superseded(bucket);
         let (base, texel_base, block_words) = self.alloc_block(geometry_slots, texels)?;
         let record = u32::try_from(self.paths.len()).expect("path count fits u32");
         // Bias the relative origin by -2 px so a 1-ULP f32 bbox undershoot
@@ -1177,9 +1310,6 @@ impl GpuCoverage {
             );
         }
         let (full_raster, full_rect, gen_offset, clipped) = draw_device_frame(draw);
-        let inv_full_raster =
-            (full_raster.determinant().abs() > 1e-12).then(|| full_raster.inverse());
-        let surface = key.surface();
         self.entries.insert(
             key,
             Entry {
@@ -1197,15 +1327,12 @@ impl GpuCoverage {
                 surface,
                 clipped,
                 origin,
-                inv_full_raster,
+                full_raster,
                 full_rect,
                 gen_offset,
             },
         );
-        self.by_content
-            .entry((key.content(), rule, surface))
-            .or_default()
-            .push(key);
+        self.insert_by_content(bucket, key);
         self.generated += 1;
         self.draws.push(Draw { key, shift });
         Ok(u32::try_from(self.draws.len() - 1).expect("draw count fits u32"))
@@ -1321,7 +1448,7 @@ impl GpuCoverage {
                             clip[3].min(rows_bottom),
                         ],
                         inputs,
-                        runs: Vec::new(),
+                        runs: SliceRuns::Empty,
                         solo: (rows, totals),
                     };
                     (slice, rows.arena)
@@ -1363,10 +1490,7 @@ impl GpuCoverage {
         // reaches.
         for (first, last, unit) in units() {
             for slice in &mut slices[slice_of[first]..=slice_of[last]] {
-                match slice.runs.last_mut() {
-                    Some(run) if run[1] == unit.inputs[0] => run[1] = unit.inputs[1],
-                    _ => slice.runs.push(unit.inputs),
-                }
+                slice.runs.push_coalesced(unit.inputs);
             }
         }
         Ok(slices)
@@ -1521,7 +1645,7 @@ impl GpuCoverage {
         }
         self.dash_sources.push(dash.clone());
         let first_run = self.input_runs.len();
-        self.input_runs.extend_from_slice(runs);
+        self.input_runs.extend_from_slice(runs.as_slice());
         self.record_runs.push(first_run..self.input_runs.len());
         self.batch.seg_total += u32::try_from(bound.segments).expect("segments");
         self.batch.bin_total += u32::try_from(bound.bins).expect("bins");
@@ -1548,23 +1672,55 @@ impl GpuCoverage {
         }
     }
 
-    /// Drop undrawn placements of the same path `content` before allocating a
-    /// new placement for it: a transforming or scaling path supersedes its
-    /// prior-frame placement rather than retaining dead copies until the
-    /// undrawn budget fills. Entries drawn this frame (`last_used == epoch`)
-    /// are untouched.
-    fn evict_superseded(&mut self, content: u64) {
+    /// Drop undrawn placements in the same `(content, rule, surface)` bucket
+    /// before allocating a new placement for it: a transforming or scaling path
+    /// supersedes its prior-frame placement in O(1) without allocating or
+    /// retaining dead copies until the undrawn budget fills. Entries drawn this
+    /// frame (`last_used == epoch`) are untouched.
+    fn evict_superseded(&mut self, bucket: (u64, u32, [u32; 2])) {
         let mut evicted = 0u64;
-        self.entries.retain(|key, entry| {
-            if key.content() == content && entry.last_used < self.epoch {
-                evicted += u64::from(entry.words);
-                false
-            } else {
-                true
+        let remove_bucket = match self.by_content.get_mut(&bucket) {
+            None => return,
+            Some(ContentKeys::One(old_key)) => {
+                if self
+                    .entries
+                    .get(old_key)
+                    .is_some_and(|e| e.last_used < self.epoch)
+                {
+                    if let Some(entry) = self.entries.remove(old_key) {
+                        evicted += u64::from(entry.words);
+                    }
+                    true
+                } else {
+                    false
+                }
             }
-        });
+            Some(ContentKeys::Many(keys)) => {
+                let entries = &mut self.entries;
+                let epoch = self.epoch;
+                keys.retain(|k| {
+                    if entries.get(k).is_some_and(|e| e.last_used < epoch) {
+                        if let Some(entry) = entries.remove(k) {
+                            evicted += u64::from(entry.words);
+                        }
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if keys.len() == 1 {
+                    let only = keys[0];
+                    self.by_content.insert(bucket, ContentKeys::One(only));
+                    false
+                } else {
+                    keys.is_empty()
+                }
+            }
+        };
+        if remove_bucket {
+            self.by_content.remove(&bucket);
+        }
         if evicted > 0 {
-            self.rebuild_by_content();
             self.undrawn_bytes -= evicted * 4;
             self.live_words -= evicted;
             if self.live_words == 0 {
