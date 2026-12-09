@@ -260,7 +260,7 @@ impl Toolchain for Stow {
                 ))
             }
         } else if cfg!(windows) {
-            if host.which("powershell").await.is_ok() || host.which("pwsh").await.is_ok() {
+            if select_powershell(host).await.is_some() {
                 Err(ToolchainError::fixable(StowInstallation::OfficialInstaller))
             } else {
                 Err(ToolchainError::unfixable(
@@ -317,6 +317,23 @@ pub enum FailToInstallStow {
     Command(#[from] CommandError),
 }
 
+/// Choose a PowerShell executable on Windows, preferring PowerShell 7 (`pwsh`)
+/// over Windows PowerShell 5.1 (`powershell`).
+///
+/// When falling back to Windows PowerShell 5.1, `PSModulePath` is stripped from
+/// the returned `Host` because inheriting PowerShell 7's `PSModulePath` breaks
+/// `Microsoft.PowerShell.Security` (`Get-ExecutionPolicy`) inside 5.1; with it
+/// unset, Windows PowerShell 5.1 reconstructs its own default module path.
+pub(crate) async fn select_powershell(host: &Host) -> Option<(&'static str, Host)> {
+    if host.which("pwsh").await.is_ok() {
+        Some(("pwsh", host.clone()))
+    } else if host.which("powershell").await.is_ok() {
+        Some(("powershell", host.without_env("PSModulePath")))
+    } else {
+        None
+    }
+}
+
 /// Run `stow setup --yes --no-install-skill` against `host`.
 async fn run_stow_setup(host: &Host, stow_path: &Path) -> Result<(), FailToInstallStow> {
     host.run(stow_path, ["setup", "--yes", "--no-install-skill"])
@@ -343,25 +360,22 @@ impl Installation for StowInstallation {
                     };
                     host.run("sh", ["-c", script.as_str()]).await?;
                 } else if cfg!(windows) {
-                    let shell = if host.which("powershell").await.is_ok() {
-                        "powershell"
-                    } else if host.which("pwsh").await.is_ok() {
-                        "pwsh"
-                    } else {
+                    let Some((shell, shell_host)) = select_powershell(host).await else {
                         return Err(FailToInstallStow::PowerShellNotFound);
                     };
                     let command = format!("irm {STOW_INSTALLER_PS1_URL} | iex");
-                    host.run(
-                        shell,
-                        [
-                            "-NoProfile",
-                            "-ExecutionPolicy",
-                            "Bypass",
-                            "-Command",
-                            command.as_str(),
-                        ],
-                    )
-                    .await?;
+                    shell_host
+                        .run(
+                            shell,
+                            [
+                                "-NoProfile",
+                                "-ExecutionPolicy",
+                                "Bypass",
+                                "-Command",
+                                command.as_str(),
+                            ],
+                        )
+                        .await?;
                 } else {
                     return Err(FailToInstallStow::UnsupportedPlatform);
                 }
@@ -384,6 +398,7 @@ mod tests {
     use super::{
         DISABLE_STOW_ENV, Stow, StowInstallation, configure_compilation_cache,
         disable_compilation_cache, has_explicit_non_stow_wrapper, is_disabled, parse_setup_env,
+        select_powershell,
     };
     use crate::toolchain::testing::TestMachine;
     use crate::toolchain::{Installation as _, Toolchain as _, ToolchainError};
@@ -596,5 +611,42 @@ STOW_EDGE_URL=https://stow.waterui.dev\n";
         // Ensure the function compiles cleanly and accepts any Command; the
         // exact env overrides are asserted via RustBuild / fake cargo tests.
         assert_eq!(OsStr::new("cargo"), Path::new("cargo").as_os_str());
+    }
+
+    #[test]
+    fn select_powershell_prefers_pwsh_over_windows_powershell() {
+        let machine = TestMachine::new();
+        machine.install("powershell");
+        machine.install("pwsh");
+        let host = machine.host([("PSModulePath", r"C:\Program Files\PowerShell\7\Modules")]);
+        let (shell, shell_host) = smol::block_on(select_powershell(&host)).expect("select pwsh");
+        assert_eq!(shell, "pwsh");
+        assert_eq!(
+            shell_host.env("PSModulePath"),
+            Some(OsStr::new(r"C:\Program Files\PowerShell\7\Modules")),
+            "pwsh keeps PSModulePath intact"
+        );
+    }
+
+    #[test]
+    fn select_powershell_strips_psmodulepath_for_windows_powershell_fallback() {
+        let machine = TestMachine::new();
+        machine.install("powershell");
+        let host = machine.host([("PSModulePath", r"C:\Program Files\PowerShell\7\Modules")]);
+        let (shell, shell_host) =
+            smol::block_on(select_powershell(&host)).expect("fallback to powershell");
+        assert_eq!(shell, "powershell");
+        assert_eq!(
+            shell_host.env("PSModulePath"),
+            None,
+            "Windows PowerShell 5.1 must not inherit PowerShell 7 PSModulePath"
+        );
+    }
+
+    #[test]
+    fn select_powershell_returns_none_when_neither_shell_exists() {
+        let machine = TestMachine::new();
+        let host = machine.host(Vec::<(String, String)>::new());
+        assert!(smol::block_on(select_powershell(&host)).is_none());
     }
 }
