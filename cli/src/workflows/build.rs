@@ -1319,8 +1319,9 @@ impl BuildProfile {
     /// debug = false` and keep the generated root crate and project packages
     /// at `opt-level = 0` with `debug = "line-tables-only"`. `Optimized`
     /// disables `debug-assertions` and `overflow-checks` across the profile
-    /// (with [`RustBuild::debug_assertions_config_arg`] re-enabling
-    /// `debug-assertions` for the user's own package) without raising the
+    /// (with [`RustBuild::debug_assertions_config_args`] re-enabling
+    /// `debug-assertions` for the user's own package and any linked
+    /// `waterui-catalog` dependency) without raising the
     /// generated root crate's `opt-level` or `debug` level, so incremental
     /// edits do not re-optimize or emit full DWARF for the generated entry
     /// crate.
@@ -2832,7 +2833,7 @@ Automatic meson installation failed: {install_err}\n\n{}",
                 .flat_map(|path| [OsString::from("--config"), path.clone().into_os_string()]),
         );
 
-        if let Some(config) = self.debug_assertions_config_arg(release) {
+        for config in self.debug_assertions_config_args(release).await? {
             cmd = cmd.arg("--config").arg(config);
         }
 
@@ -2915,27 +2916,45 @@ Automatic meson installation failed: {install_err}\n\n{}",
             .map_err(RustBuildError::FailToExecuteCargoBuild)
     }
 
-    /// The `--config` argument re-enabling `debug_assertions` for the
-    /// project's own package on a development-profile build whose profile
+    /// The `--config` arguments re-enabling `debug_assertions` for packages
+    /// whose `#[cfg(debug_assertions)]` `waterui_meta_*` / `waterui_preview_*`
+    /// symbols the CLI reads on a development-profile build whose profile
     /// disables them (Optimized).
     ///
     /// The framework gates its `waterui_meta_*` statics and
     /// `waterui_preview_*` exports on `debug_assertions` so release binaries
-    /// stay free of them, but those symbols are how the CLI discovers mounts
-    /// and previews — so the Optimized development profile would compile the
-    /// project's own library artifact without them. Scoping the flag back on
-    /// for the project package only leaves dependencies on the profile's
+    /// stay free of them, but those symbols are how the CLI discovers mounts,
+    /// previews, and catalog entries — so the Optimized development profile
+    /// would compile the project's own library artifact (and any linked
+    /// `waterui-catalog` dependency) without them. Scoping the flag back on
+    /// for those packages leaves all other dependencies on the profile's
     /// setting; a release build keeps the gate.
-    fn debug_assertions_config_arg(&self, release: bool) -> Option<String> {
+    async fn debug_assertions_config_args(
+        &self,
+        release: bool,
+    ) -> Result<Vec<String>, RustBuildError> {
         if release {
-            return None;
+            return Ok(Vec::new());
         }
-        self.project.as_ref().map(|project| {
-            format!(
-                "profile.dev.package.{}.debug-assertions=true",
-                project.crate_name()
-            )
-        })
+        let Some(project) = self.project.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let crate_name = project.crate_name().as_str();
+        let links_catalog = if crate_name == "waterui-catalog" {
+            false
+        } else {
+            project
+                .links_runtime_package(&self.triple, "waterui-catalog")
+                .await
+                .map_err(|error| {
+                    RustBuildError::FailToBuildRustLibrary(std::io::Error::other(error.to_string()))
+                })?
+        };
+        Ok(debug_assertions_config_args_for_packages(
+            crate_name,
+            links_catalog,
+            release,
+        ))
     }
 
     /// The arguments after `cargo rustc --`: this build's trailing rustc
@@ -3566,6 +3585,23 @@ fn catalog_library_artifact(artifacts: &[cargo_metadata::Artifact]) -> Option<Pa
     } else {
         None
     }
+}
+
+fn debug_assertions_config_args_for_packages(
+    crate_name: &str,
+    links_catalog: bool,
+    release: bool,
+) -> Vec<String> {
+    if release {
+        return Vec::new();
+    }
+    let mut args = vec![format!(
+        "profile.dev.package.{crate_name}.debug-assertions=true"
+    )];
+    if links_catalog && crate_name != "waterui-catalog" {
+        args.push("profile.dev.package.waterui-catalog.debug-assertions=true".to_string());
+    }
+    args
 }
 
 fn target_rlib_artifacts(
@@ -6770,6 +6806,29 @@ mod tests {
                 "@rpath/libwaterui_dylib-abc123.dylib".to_string(),
                 "/usr/lib/libSystem.B.dylib".to_string(),
             ]
+        );
+    }
+
+    #[test]
+    fn debug_assertions_config_args_enables_linked_waterui_catalog_in_dev() {
+        assert_eq!(
+            super::debug_assertions_config_args_for_packages("hydrolysis-gallery", true, false),
+            vec![
+                "profile.dev.package.hydrolysis-gallery.debug-assertions=true".to_string(),
+                "profile.dev.package.waterui-catalog.debug-assertions=true".to_string(),
+            ]
+        );
+        assert_eq!(
+            super::debug_assertions_config_args_for_packages("my-app", false, false),
+            vec!["profile.dev.package.my-app.debug-assertions=true".to_string()]
+        );
+        assert_eq!(
+            super::debug_assertions_config_args_for_packages("waterui-catalog", true, false),
+            vec!["profile.dev.package.waterui-catalog.debug-assertions=true".to_string()]
+        );
+        assert_eq!(
+            super::debug_assertions_config_args_for_packages("hydrolysis-gallery", true, true),
+            [] as [std::string::String; 0]
         );
     }
 }
