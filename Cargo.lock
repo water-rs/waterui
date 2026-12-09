@@ -4584,6 +4584,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "hydrolysis-gallery"
+version = "0.1.0"
+dependencies = [
+ "waterui-catalog",
+]
+
+[[package]]
 name = "hydrolysis-m3"
 version = "0.3.1"
 source = "git+https://github.com/water-rs/hydrolysis-m3?branch=main#3ab06e369f33ab17362808a3c9474cf3cd8fa0d5"

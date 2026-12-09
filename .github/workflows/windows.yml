@@ -153,7 +153,7 @@ jobs:
       # No example carries a doc comment, so the glob loses no doctest.
       - run: cargo test --timings --locked --doc --workspace --exclude waterui-apple --exclude cocoa-ui --exclude waterui-dylib --exclude '*-example'
       - name: Upload Test Snapshots
-        if: always()
+        if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: test-snapshots-windows-latest
@@ -287,7 +287,7 @@ jobs:
       - name: Test (waterui-core, every stable feature)
         run: cargo nextest run --timings --locked -p waterui-core --features std,serde --profile ci
       - name: Upload Test Snapshots
-        if: always()
+        if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: test-snapshots-windows-latest-all-features

@@ -30,6 +30,7 @@ members = [
     "backends/apple/Tests/IOSTestHost",
     "backends/core",
     "backends/hydrolysis",
+    "backends/hydrolysis/gallery",
     "backends/hydrolysis-style",
     # The Android debug app's Rust half is a package nested inside the
     # backend's directory, so it joins the workspace explicitly.
