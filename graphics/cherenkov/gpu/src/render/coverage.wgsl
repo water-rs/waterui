@@ -673,31 +673,29 @@ fn inside(winding: i32, rule: u32) -> f32 {
     return f32(u32(winding) & 1u);
 }
 
+fn inside_bit(winding: u32, rule: u32) -> u32 {
+    if rule == 0u { return select(0u, 1u, winding != 0u); }
+    return winding & 1u;
+}
+
 fn pack_seed_cov(seed: vec4<i32>, sh: u32, rule: u32) -> u32 {
-    var p = 0u;
-    for (var r = 0u; r < sh; r += 1u) {
-        let q = select(0u, 255u, inside(seed[r], rule) != 0.0);
-        p |= q << (r * 8u);
-    }
+    var p = select(0u, 255u, inside(seed.x, rule) != 0.0);
+    if sh > 1u { p |= select(0u, 255u, inside(seed.y, rule) != 0.0) << 8u; }
+    if sh > 2u { p |= select(0u, 255u, inside(seed.z, rule) != 0.0) << 16u; }
+    if sh > 3u { p |= select(0u, 255u, inside(seed.w, rule) != 0.0) << 24u; }
     return p;
 }
 
-fn count_empty_spans(sh: u32, winding: vec4<u32>, rule: u32) -> u32 {
-    var count = 0u;
-    var r = 0u;
-    while r < sh {
-        if inside(bitcast<i32>(winding[r]), rule) == 0.0 {
-            r += 1u;
-            continue;
-        }
-        var r_end = r + 1u;
-        while r_end < sh && inside(bitcast<i32>(winding[r_end]), rule) != 0.0 {
-            r_end += 1u;
-        }
-        count += 1u;
-        r = r_end;
-    }
-    return count;
+fn empty_inside_mask(w0: u32, w1: u32, w2: u32, w3: u32, sh: u32, rule: u32) -> u32 {
+    var m = inside_bit(w0, rule);
+    if sh > 1u { m |= inside_bit(w1, rule) << 1u; }
+    if sh > 2u { m |= inside_bit(w2, rule) << 2u; }
+    if sh > 3u { m |= inside_bit(w3, rule) << 3u; }
+    return m;
+}
+
+fn count_empty_spans(mask: u32) -> u32 {
+    return countOneBits(mask & ~(mask << 1u));
 }
 
 fn emit_empty_spans_at(
@@ -707,19 +705,17 @@ fn emit_empty_spans_at(
     x0: u32,
     x1: u32,
     sy: u32,
-    sh: u32,
-    winding: vec4<u32>,
-    rule: u32,
+    mask: u32,
 ) -> u32 {
     var slot = slot_in;
     var r = 0u;
-    while r < sh {
-        if inside(bitcast<i32>(winding[r]), rule) == 0.0 {
+    while r < 4u {
+        if (mask & (1u << r)) == 0u {
             r += 1u;
             continue;
         }
         var r_end = r + 1u;
-        while r_end < sh && inside(bitcast<i32>(winding[r_end]), rule) != 0.0 {
+        while r_end < 4u && (mask & (1u << r_end)) != 0u {
             r_end += 1u;
         }
         let b = vec4<f32>(
@@ -755,17 +751,27 @@ fn prefix_strips(@builtin(global_invocation_id) gid: vec3<u32>) {
     let active_tiles_in_strip = (width + 15u) >> 4u;
     let tile_row_base = paths[pi].tile_base + strip * tiles_per_strip;
 
-    var init_w = vec4<u32>(0u);
-    for (var r = 0u; r < sh; r += 1u) {
-        init_w[r] = atomicLoad(&work.words[paths[pi].row_base + sy + r]);
-    }
+    let rbase = paths[pi].row_base + sy;
+    let init0 = atomicLoad(&work.words[rbase]);
+    var init1 = 0u;
+    var init2 = 0u;
+    var init3 = 0u;
+    if sh > 1u { init1 = atomicLoad(&work.words[rbase + 1u]); }
+    if sh > 2u { init2 = atomicLoad(&work.words[rbase + 2u]); }
+    if sh > 3u { init3 = atomicLoad(&work.words[rbase + 3u]); }
 
     // Pass 1: count active tiles and empty-tile solid spans in this strip.
-    var w = init_w;
+    // Keep the four row windings in scalars rather than dynamically indexed
+    // `vec4<u32>` locals, which Mali-G715 Vulkan miscompiles when mixed with
+    // whole-vector copies and `OpVectorExtractDynamic`.
+    var w0 = init0;
+    var w1 = init1;
+    var w2 = init2;
+    var w3 = init3;
     var active_cnt = 0u;
     var span_cnt = 0u;
     var empty_open = false;
-    var empty_w = vec4<u32>(0u);
+    var empty_mask = 0u;
     var tc = 0u;
     while tc < active_tiles_in_strip {
         let t = tile_row_base + tc;
@@ -774,7 +780,7 @@ fn prefix_strips(@builtin(global_invocation_id) gid: vec3<u32>) {
         if bit_off == 0u && word == 0u {
             if !empty_open {
                 empty_open = true;
-                empty_w = w;
+                empty_mask = empty_inside_mask(w0, w1, w2, w3, sh, rule);
             }
             tc = min(tc + 32u, active_tiles_in_strip);
             continue;
@@ -782,24 +788,25 @@ fn prefix_strips(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (word & (1u << bit_off)) == 0u {
             if !empty_open {
                 empty_open = true;
-                empty_w = w;
+                empty_mask = empty_inside_mask(w0, w1, w2, w3, sh, rule);
             }
             tc += 1u;
             continue;
         }
         if empty_open {
-            span_cnt += count_empty_spans(sh, empty_w, rule);
+            span_cnt += count_empty_spans(empty_mask);
             empty_open = false;
         }
         active_cnt += 1u;
         let dbase = params.tile_delta_base + t * 4u;
-        for (var r = 0u; r < sh; r += 1u) {
-            w[r] += atomicLoad(&work.words[dbase + r]);
-        }
+        w0 += atomicLoad(&work.words[dbase]);
+        if sh > 1u { w1 += atomicLoad(&work.words[dbase + 1u]); }
+        if sh > 2u { w2 += atomicLoad(&work.words[dbase + 2u]); }
+        if sh > 3u { w3 += atomicLoad(&work.words[dbase + 3u]); }
         tc += 1u;
     }
     if empty_open {
-        span_cnt += count_empty_spans(sh, empty_w, rule);
+        span_cnt += count_empty_spans(empty_mask);
     }
 
     var span_slot = 0u;
@@ -813,8 +820,12 @@ fn prefix_strips(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // Pass 2: write non-atomic `active_tiles` ([tile_id, head, seed0..3]),
     // self-clean `tile_head` & `tile_delta` to 0, and emit empty-tile solid spans.
-    w = init_w;
+    w0 = init0;
+    w1 = init1;
+    w2 = init2;
+    w3 = init3;
     empty_open = false;
+    empty_mask = 0u;
     var cursor_tc = 0u;
     tc = 0u;
     while tc < active_tiles_in_strip {
@@ -825,7 +836,7 @@ fn prefix_strips(@builtin(global_invocation_id) gid: vec3<u32>) {
             if !empty_open {
                 empty_open = true;
                 cursor_tc = tc;
-                empty_w = w;
+                empty_mask = empty_inside_mask(w0, w1, w2, w3, sh, rule);
             }
             tc = min(tc + 32u, active_tiles_in_strip);
             continue;
@@ -834,13 +845,15 @@ fn prefix_strips(@builtin(global_invocation_id) gid: vec3<u32>) {
             if !empty_open {
                 empty_open = true;
                 cursor_tc = tc;
-                empty_w = w;
+                empty_mask = empty_inside_mask(w0, w1, w2, w3, sh, rule);
             }
             tc += 1u;
             continue;
         }
         if empty_open {
-            span_slot = emit_empty_spans_at(pi, span_slot, rect, cursor_tc * 16u, tc * 16u, sy, sh, empty_w, rule);
+            if empty_mask != 0u {
+                span_slot = emit_empty_spans_at(pi, span_slot, rect, cursor_tc * 16u, tc * 16u, sy, empty_mask);
+            }
             empty_open = false;
         }
         let head = atomicExchange(&work.words[params.tile_head_base + t], 0u);
@@ -848,16 +861,19 @@ fn prefix_strips(@builtin(global_invocation_id) gid: vec3<u32>) {
         coverage[at_base] = t;
         coverage[at_base + 1u] = head;
         let dbase = params.tile_delta_base + t * 4u;
-        for (var r = 0u; r < 4u; r += 1u) {
-            coverage[at_base + 2u + r] = w[r];
-            let d = atomicExchange(&work.words[dbase + r], 0u);
-            w[r] += d;
-        }
+        coverage[at_base + 2u] = w0;
+        coverage[at_base + 3u] = w1;
+        coverage[at_base + 4u] = w2;
+        coverage[at_base + 5u] = w3;
+        w0 += atomicExchange(&work.words[dbase], 0u);
+        w1 += atomicExchange(&work.words[dbase + 1u], 0u);
+        w2 += atomicExchange(&work.words[dbase + 2u], 0u);
+        w3 += atomicExchange(&work.words[dbase + 3u], 0u);
         tile_slot += 1u;
         tc += 1u;
     }
-    if empty_open {
-        _ = emit_empty_spans_at(pi, span_slot, rect, cursor_tc * 16u, width, sy, sh, empty_w, rule);
+    if empty_open && empty_mask != 0u {
+        _ = emit_empty_spans_at(pi, span_slot, rect, cursor_tc * 16u, width, sy, empty_mask);
     }
 }
 

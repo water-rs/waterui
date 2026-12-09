@@ -4650,4 +4650,70 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn empty_tile_interior_spans_cover_nonzero_and_evenodd() {
+        let Some((device, queue, delivery)) = delivery_device() else {
+            return;
+        };
+        // Two concentric rectangles on a 128x128 surface spanning multiple 16x4
+        // tiles horizontally and vertically:
+        // - Outer [4.5, 4.5]..[100.5, 61.5] exercises full 4-row empty tiles,
+        //   a partial bottom strip (`sh < 4`), and mixed-row empty tiles where
+        //   only a subset of rows in a 4-row strip are inside.
+        // - Inner [20.5, 16.5]..[84.5, 48.5] wound in the same direction raises
+        //   interior winding to 2 across empty tiles (`NonZero` = 1, `EvenOdd` = 0).
+        let mut elements = Vec::new();
+        for &(x0, y0, x1, y1) in &[(4.5, 4.5, 100.5, 61.5), (20.5, 16.5, 84.5, 48.5)] {
+            elements.extend([
+                PathEl::MoveTo(Point::new(x0, y0)),
+                PathEl::LineTo(Point::new(x1, y0)),
+                PathEl::LineTo(Point::new(x1, y1)),
+                PathEl::LineTo(Point::new(x0, y1)),
+                PathEl::ClosePath,
+            ]);
+        }
+        let path = crate::render::path::prepare_gpu(&elements, Affine::IDENTITY, (128.0, 128.0));
+        for rule in [0u32, 1u32] {
+            let draw = GpuDraw::new(
+                902 + u64::from(rule),
+                rule,
+                Affine::IDENTITY,
+                path.clone(),
+                (128, 128),
+            );
+            let mut frame = uncapped(&device);
+            frame.begin_frame(Instant::now());
+            frame.draw(&draw, true).expect("rect fits");
+            let limit = frame.limit.bytes;
+            let (images, _) =
+                coverage_blocks(&mut frame, (&device, &queue, delivery), &[draw], limit);
+            let image = &images[0];
+            let sample = |x: usize, y: usize| image.pixels[y * image.width as usize + x][0];
+            // Outer-only empty tiles (winding == 1): covered under both rules.
+            for (x, y) in [(52, 8), (52, 12), (52, 52), (52, 58)] {
+                assert_eq!(
+                    sample(x, y),
+                    1.0,
+                    "rule={rule}: outer empty-tile interior ({x},{y}) must be covered"
+                );
+            }
+            // Inner doubly-wound empty tiles (winding == 2): 1.0 for NonZero, 0.0 for EvenOdd.
+            let expected_inner = if rule == 0 { 1.0 } else { 0.0 };
+            for (x, y) in [(36, 24), (52, 32), (68, 40)] {
+                assert_eq!(
+                    sample(x, y),
+                    expected_inner,
+                    "rule={rule}: inner empty-tile interior ({x},{y}) mismatch"
+                );
+            }
+            // Outside the outer rectangle: uncovered under both rules.
+            assert_eq!(sample(2, 2), 0.0, "rule={rule}: outside must be empty");
+            assert_eq!(
+                sample(52, 63),
+                0.0,
+                "rule={rule}: below bottom must be empty"
+            );
+        }
+    }
 }
