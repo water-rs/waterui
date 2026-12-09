@@ -535,6 +535,7 @@ impl HydrolysisRenderer<crate::text::ParleyEngine> {
         >,
     ) -> Result<(), FrameError> {
         let _render_span = tracing::debug_span!("hydrolysis_render_scene").entered();
+        let first_dom_frame = window_slot.is_none();
         if !window_slot
             .as_ref()
             .is_some_and(|window| window.renders_on(target))
@@ -565,6 +566,13 @@ impl HydrolysisRenderer<crate::text::ParleyEngine> {
             .take()
             .expect("hydrolysis renderer: the window was just ensured");
         let _frame = self.commit_window_frame(&mut window, target, 1.0);
+
+        if first_dom_frame {
+            // Yield a macrotask between initial surface creation/commit and the
+            // first engine render so cold WebGPU pipeline setup and lowering do
+            // not stack onto the commit microtask.
+            crate::runner::yield_browser_macrotask().await;
+        }
 
         self.applied_filter_metrics.reset();
         let rendered = window.surface.render(self.frame_time()).await;

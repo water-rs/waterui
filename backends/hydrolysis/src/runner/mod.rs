@@ -134,6 +134,8 @@ mod web_accessibility;
 mod web_deadline;
 #[cfg(all(target_arch = "wasm32", feature = "web"))]
 mod web_runner;
+#[cfg(all(target_arch = "wasm32", feature = "web"))]
+pub use web_runner::yield_browser_macrotask;
 // Bare wasm compiles the module for its profile types (the semantic runtime
 // uses them everywhere) but has no window pump to call the rest.
 // `pub` within the private `runner` module: the platform surfaces name
