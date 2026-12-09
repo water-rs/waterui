@@ -2323,7 +2323,7 @@ fn sha256_hex(s: &str) -> String {
 }
 
 pub use unified::{
-    build_manifest as plan_library_resources, write_android_library_resources,
+    build_manifest as plan_library_resources, project_icon, write_android_library_resources,
     write_library_resources,
 };
 

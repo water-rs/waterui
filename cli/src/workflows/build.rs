@@ -97,6 +97,35 @@ pub(crate) enum CargoTarget<'a> {
     Binary(&'a str),
 }
 
+/// What a single `cargo` invocation selects: either one target of the crate
+/// at `self.path` or multiple workspace member packages built together in one
+/// `cargo build -p ...` run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CargoInvocation<'a> {
+    Target(CargoTarget<'a>),
+    Packages(&'a [&'a str]),
+}
+
+impl CargoInvocation<'_> {
+    fn cargo_args(self, crate_type_override: Option<&str>) -> Vec<String> {
+        match self {
+            Self::Target(target) => target.cargo_args(crate_type_override),
+            Self::Packages(packages) => packages
+                .iter()
+                .flat_map(|package| ["-p".to_owned(), (*package).to_owned()])
+                .collect(),
+        }
+    }
+
+    const fn accepts_crate_type_override(self) -> bool {
+        matches!(self, Self::Target(target) if target.accepts_crate_type_override())
+    }
+
+    const fn uses_cargo_rustc(self) -> bool {
+        matches!(self, Self::Target(CargoTarget::Binary(_)))
+    }
+}
+
 impl CargoTarget<'_> {
     /// The cargo-level args selecting this target, plus the `--crate-type`
     /// unit selector when a lib override is set. The flag must reach cargo
@@ -140,6 +169,23 @@ impl CargoTarget<'_> {
             }),
         }
     }
+}
+
+/// The outcome of building the two-member (or three-member, when the app crate
+/// directly depends on `waterui-apple`) Apple preview workspace in one Cargo
+/// invocation.
+#[derive(Debug)]
+pub struct BuiltApplePreview {
+    /// The built `runner` binary target, carrying the shared runtime and
+    /// application library metadata for the invocation.
+    pub runner: BuiltTarget,
+    /// The built `payload` `cdylib` artifact containing the user crate and
+    /// preview target thunks.
+    pub payload: PathBuf,
+    /// Optional `apple-runtime` `dylib` artifact sharing `waterui-apple` across
+    /// `runner` and `payload` when the application crate depends on
+    /// `waterui-apple`.
+    pub apple_runtime: Option<PathBuf>,
 }
 
 /// The outcome of one Cargo invocation: the profile directory everything
@@ -966,6 +1012,19 @@ async fn needed_libraries_of(artifact: &Path) -> Result<Vec<String>, RustBuildEr
         })
 }
 
+async fn collect_needed_libraries(
+    runner: &Path,
+    payload: &Path,
+    apple_runtime: Option<&Path>,
+) -> Result<Vec<String>, RustBuildError> {
+    let mut needed = needed_libraries_of(runner).await?;
+    needed.extend(needed_libraries_of(payload).await?);
+    if let Some(runtime_path) = apple_runtime {
+        needed.extend(needed_libraries_of(runtime_path).await?);
+    }
+    Ok(needed)
+}
+
 /// The shared libraries an artifact's dynamic section records.
 ///
 /// `DT_NEEDED` on ELF, the import descriptors on PE, the `LC_*_DYLIB` load
@@ -980,23 +1039,31 @@ async fn needed_libraries_of(artifact: &Path) -> Result<Vec<String>, RustBuildEr
 /// Returns an error when `path` cannot be read or its dynamic records are
 /// malformed.
 pub fn needed_shared_libraries(path: &Path) -> std::io::Result<Vec<String>> {
-    let data = std::fs::read(path)?;
     let invalid =
         |error: object::read::Error| io::Error::new(io::ErrorKind::InvalidData, error.to_string());
-    match object::FileKind::parse(&*data).map_err(invalid)? {
+    let cache = object::ReadCache::new(std::fs::File::open(path)?);
+    match object::FileKind::parse(&cache).map_err(invalid)? {
+        object::FileKind::MachO32 => {
+            macho_needed_libraries::<object::macho::MachHeader32<object::Endianness>>(&cache)
+        }
+        object::FileKind::MachO64 => {
+            macho_needed_libraries::<object::macho::MachHeader64<object::Endianness>>(&cache)
+        }
         object::FileKind::Elf32 => {
+            let data = std::fs::read(path)?;
             elf_needed_libraries::<object::elf::FileHeader32<object::Endianness>>(&data)
         }
         object::FileKind::Elf64 => {
+            let data = std::fs::read(path)?;
             elf_needed_libraries::<object::elf::FileHeader64<object::Endianness>>(&data)
         }
-        object::FileKind::Pe32 => pe_needed_libraries::<object::pe::ImageNtHeaders32>(&data),
-        object::FileKind::Pe64 => pe_needed_libraries::<object::pe::ImageNtHeaders64>(&data),
-        object::FileKind::MachO32 => {
-            macho_needed_libraries::<object::macho::MachHeader32<object::Endianness>>(&data)
+        object::FileKind::Pe32 => {
+            let data = std::fs::read(path)?;
+            pe_needed_libraries::<object::pe::ImageNtHeaders32>(&data)
         }
-        object::FileKind::MachO64 => {
-            macho_needed_libraries::<object::macho::MachHeader64<object::Endianness>>(&data)
+        object::FileKind::Pe64 => {
+            let data = std::fs::read(path)?;
+            pe_needed_libraries::<object::pe::ImageNtHeaders64>(&data)
         }
         // A static archive or any other artifact records no dynamic
         // dependencies; the caller resolves libraries as before.
@@ -1054,17 +1121,21 @@ where
     Ok(names)
 }
 
-/// The names a Mach-O image's `LC_*_DYLIB` load commands record — its own
-/// `LC_ID_DYLIB` identity is a separate load command and never included.
-fn macho_needed_libraries<Mach>(data: &[u8]) -> std::io::Result<Vec<String>>
+/// The names a Mach-O image's `LC_*_DYLIB` load commands record — read from
+/// its header and load commands alone so multi-megabyte images are never loaded
+/// into memory. Its own `LC_ID_DYLIB` identity is a separate load command and
+/// never included.
+fn macho_needed_libraries<Mach>(
+    cache: &object::ReadCache<std::fs::File>,
+) -> std::io::Result<Vec<String>>
 where
     Mach: object::read::macho::MachHeader,
 {
     let invalid =
         |error: object::read::Error| io::Error::new(io::ErrorKind::InvalidData, error.to_string());
-    let file = object::read::macho::MachOFile::<Mach>::parse(data).map_err(invalid)?;
-    let endian = file.endian();
-    let mut commands = file.macho_load_commands().map_err(invalid)?;
+    let header = Mach::parse(cache, 0).map_err(invalid)?;
+    let endian = header.endian().map_err(invalid)?;
+    let mut commands = header.load_commands(endian, cache, 0).map_err(invalid)?;
     let mut names = Vec::new();
     while let Some(command) = commands.next().map_err(invalid)? {
         if let Some(dylib) = command.dylib().map_err(invalid)? {
@@ -2041,6 +2112,207 @@ impl RustBuild {
         Box::pin(self.build_inner(release, CargoTarget::Binary(binary_name), None)).await
     }
 
+    /// Build the Apple preview workspace's `runner` binary and `payload`
+    /// `cdylib` (plus optional `apple-runtime` `dylib`) in one Cargo
+    /// invocation so Cargo runs a single unified feature resolution and
+    /// guarantees identical `-C metadata` and `TypeId` hashes across every
+    /// dynamically loaded image.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when Cargo fails or an expected member artifact is
+    /// missing.
+    pub async fn build_apple_preview_workspace(
+        &self,
+        runner_package: &str,
+        payload_package: &str,
+        apple_runtime_package: Option<&str>,
+        release: bool,
+    ) -> Result<BuiltApplePreview, RustBuildError> {
+        let _target_lease = self.shared_target_lease().await?;
+        let profile_dir = self.lib_output_dir(release).await?;
+        let artifact_lock = binary_artifact_lock(&profile_dir, runner_package).await?;
+        let user_rustflags = self
+            .user_rustflags(&self.project_cargo_config_files()?)
+            .await?;
+
+        let mut packages = vec![runner_package, payload_package];
+        if let Some(runtime_package) = apple_runtime_package {
+            packages.push(runtime_package);
+        }
+        let has_apple_runtime = apple_runtime_package.is_some();
+        let invocation = CargoInvocation::Packages(&packages);
+        let output = self
+            .execute_cargo_build_with_retries(release, invocation, &user_rustflags)
+            .await?;
+
+        let mut reported = compiler_artifacts(&output.stdout)?;
+        let (mut runner_artifact, mut payload_artifact, mut apple_runtime_artifact) =
+            self.extract_apple_preview_artifacts(&reported, runner_package, has_apple_runtime)?;
+
+        let needed = collect_needed_libraries(
+            &runner_artifact,
+            &payload_artifact,
+            apple_runtime_artifact.as_deref(),
+        )
+        .await?;
+        let stale = stale_shared_dylib_packages(&reported, &needed).await?;
+        if !stale.is_empty() {
+            let target_dir = self.target_directory().await?;
+            for unit in &stale {
+                warn!(
+                    package = unit.package,
+                    artifact = %unit.artifact.display(),
+                    "discarding a shared dylib unit and rebuilding it: {}",
+                    unit.reason
+                );
+                clean_cargo_package(&self.host, &self.path, &unit.package, &target_dir).await?;
+            }
+            let rebuilt = self
+                .cargo_build_output(release, invocation, &user_rustflags)
+                .await?;
+            if !rebuilt.status.success() {
+                let combined = combined_build_output(&rebuilt);
+                return Err(RustBuildError::FailToBuildRustLibrary(
+                    std::io::Error::other(format!(
+                        "Cargo build failed:\n{}",
+                        self.failure_report(&combined)
+                    )),
+                ));
+            }
+            reported = compiler_artifacts(&rebuilt.stdout)?;
+            (runner_artifact, payload_artifact, apple_runtime_artifact) =
+                self.extract_apple_preview_artifacts(&reported, runner_package, has_apple_runtime)?;
+            let rebuilt_needed = collect_needed_libraries(
+                &runner_artifact,
+                &payload_artifact,
+                apple_runtime_artifact.as_deref(),
+            )
+            .await?;
+            let unrecovered = stale_shared_dylib_packages(&reported, &rebuilt_needed).await?;
+            if !unrecovered.is_empty() {
+                return Err(unrecoverable_shared_dylib_error(&unrecovered, &target_dir));
+            }
+        }
+
+        let artifact_lock = self.artifact_lock_scope.retain(Some(artifact_lock));
+        let shared_runtime = reported_shared_runtime(&reported)?;
+        let app_library = match self.project.as_ref() {
+            Some(project) => app_library_artifact(&reported, &project.root().join("Cargo.toml"))?,
+            None => None,
+        };
+        let runner = BuiltTarget {
+            build_scripts: cargo_messages(&output.stdout, "build-script-executed")?,
+            features: self.features.clone(),
+            profile_dir,
+            artifact: runner_artifact.clone(),
+            executable: Some(SharedExecutable {
+                path: runner_artifact,
+                _lock: artifact_lock,
+            }),
+            entry_binary: None,
+            shared_runtime,
+            app_library,
+            library_rlibs: Vec::new(),
+            cef_helper: None,
+            services: Vec::new(),
+        };
+        Ok(BuiltApplePreview {
+            runner,
+            payload: payload_artifact,
+            apple_runtime: apple_runtime_artifact,
+        })
+    }
+
+    fn extract_apple_preview_artifacts(
+        &self,
+        reported: &[cargo_metadata::Artifact],
+        runner_package: &str,
+        has_apple_runtime: bool,
+    ) -> Result<(PathBuf, PathBuf, Option<PathBuf>), RustBuildError> {
+        let dylib_ext = Some(lib_extension_for_triple(&self.triple));
+        let runner = reported_artifact(
+            reported,
+            &self.path.join("runner"),
+            CargoTarget::Binary(runner_package),
+            None,
+        )?;
+        let payload = reported_artifact(
+            reported,
+            &self.path.join("payload"),
+            CargoTarget::Lib,
+            dylib_ext,
+        )?;
+        let apple_runtime = has_apple_runtime
+            .then(|| {
+                reported_artifact(
+                    reported,
+                    &self.path.join("apple-runtime"),
+                    CargoTarget::Lib,
+                    dylib_ext,
+                )
+            })
+            .transpose()?;
+        Ok((runner, payload, apple_runtime))
+    }
+
+    async fn execute_cargo_build_with_retries(
+        &self,
+        release: bool,
+        invocation: CargoInvocation<'_>,
+        user_rustflags: &[String],
+    ) -> Result<std::process::Output, RustBuildError> {
+        let mut output = self
+            .cargo_build_output(release, invocation, user_rustflags)
+            .await?;
+
+        if !output.status.success() {
+            let mut combined = combined_build_output(&output);
+
+            // Handle stale CMake generator caches (e.g. Unix Makefiles vs Ninja)
+            // by cleaning crate-local CMake build dirs and retrying once.
+            if should_retry_after_cmake_generator_mismatch(&combined)
+                && self.clean_stale_cmake_build_dirs().await?
+            {
+                output = self
+                    .cargo_build_output(release, invocation, user_rustflags)
+                    .await?;
+                combined = combined_build_output(&output);
+            }
+
+            if !output.status.success() && should_auto_install_meson(&combined) {
+                match ensure_meson_installed_for_build(&self.host).await {
+                    Ok(()) => {
+                        output = self
+                            .cargo_build_output(release, invocation, user_rustflags)
+                            .await?;
+                    }
+                    Err(install_err) => {
+                        return Err(RustBuildError::FailToBuildRustLibrary(
+                            std::io::Error::other(format!(
+                                "Cargo build failed and meson appears missing.\n\
+Automatic meson installation failed: {install_err}\n\n{}",
+                                self.failure_report(&combined)
+                            )),
+                        ));
+                    }
+                }
+            }
+        }
+
+        if !output.status.success() {
+            let combined = combined_build_output(&output);
+            return Err(RustBuildError::FailToBuildRustLibrary(
+                std::io::Error::other(format!(
+                    "Cargo build failed:\n{}",
+                    self.failure_report(&combined)
+                )),
+            ));
+        }
+
+        Ok(output)
+    }
+
     /// Compute the expected dylib output path without building.
     ///
     /// This uses `cargo metadata` to resolve the target directory to avoid assuming
@@ -2085,53 +2357,13 @@ impl RustBuild {
         let user_rustflags = self
             .user_rustflags(&self.project_cargo_config_files()?)
             .await?;
-        let mut output = self
-            .cargo_build_output(release, cargo_target, &user_rustflags)
+        let output = self
+            .execute_cargo_build_with_retries(
+                release,
+                CargoInvocation::Target(cargo_target),
+                &user_rustflags,
+            )
             .await?;
-
-        if !output.status.success() {
-            let mut combined = combined_build_output(&output);
-
-            // Handle stale CMake generator caches (e.g. Unix Makefiles vs Ninja)
-            // by cleaning crate-local CMake build dirs and retrying once.
-            if should_retry_after_cmake_generator_mismatch(&combined)
-                && self.clean_stale_cmake_build_dirs().await?
-            {
-                output = self
-                    .cargo_build_output(release, cargo_target, &user_rustflags)
-                    .await?;
-                combined = combined_build_output(&output);
-            }
-
-            if !output.status.success() && should_auto_install_meson(&combined) {
-                match ensure_meson_installed_for_build(&self.host).await {
-                    Ok(()) => {
-                        output = self
-                            .cargo_build_output(release, cargo_target, &user_rustflags)
-                            .await?;
-                    }
-                    Err(install_err) => {
-                        return Err(RustBuildError::FailToBuildRustLibrary(
-                            std::io::Error::other(format!(
-                                "Cargo build failed and meson appears missing.\n\
-Automatic meson installation failed: {install_err}\n\n{}",
-                                self.failure_report(&combined)
-                            )),
-                        ));
-                    }
-                }
-            }
-        }
-
-        if !output.status.success() {
-            let combined = combined_build_output(&output);
-            return Err(RustBuildError::FailToBuildRustLibrary(
-                std::io::Error::other(format!(
-                    "Cargo build failed:\n{}",
-                    self.failure_report(&combined)
-                )),
-            ));
-        }
 
         let mut reported = compiler_artifacts(&output.stdout)?;
         let mut artifact =
@@ -2234,7 +2466,11 @@ Automatic meson installation failed: {install_err}\n\n{}",
             clean_cargo_package(&self.host, &self.path, &unit.package, &target_dir).await?;
         }
         let output = self
-            .cargo_build_output(release, cargo_target, user_rustflags)
+            .cargo_build_output(
+                release,
+                CargoInvocation::Target(cargo_target),
+                user_rustflags,
+            )
             .await?;
         if !output.status.success() {
             let combined = combined_build_output(&output);
@@ -2529,11 +2765,11 @@ Automatic meson installation failed: {install_err}\n\n{}",
     async fn cargo_build_output(
         &self,
         release: bool,
-        cargo_target: CargoTarget<'_>,
+        invocation: CargoInvocation<'_>,
         user_rustflags: &[String],
     ) -> Result<std::process::Output, RustBuildError> {
         let framework = self.prepare_framework_build().await?;
-        let crate_type_override = if cargo_target.accepts_crate_type_override() {
+        let crate_type_override = if invocation.accepts_crate_type_override() {
             self.crate_type_override.as_deref()
         } else {
             None
@@ -2548,7 +2784,7 @@ Automatic meson installation failed: {install_err}\n\n{}",
         // dependency fingerprints identical across link variants.
         let cargo_subcommand = if crate_type_override.is_some()
             || !self.final_rustc_args.is_empty()
-            || matches!(cargo_target, CargoTarget::Binary(_))
+            || invocation.uses_cargo_rustc()
         {
             "rustc"
         } else {
@@ -2557,7 +2793,7 @@ Automatic meson installation failed: {install_err}\n\n{}",
         let cmd = cmd.arg(cargo_subcommand);
         let mut cmd = cmd
             .arg("--message-format=json-render-diagnostics")
-            .args(cargo_target.cargo_args(crate_type_override))
+            .args(invocation.cargo_args(crate_type_override))
             .args(["--target", self.triple.to_string().as_str()])
             .args(framework.then_some("--locked"))
             .args(cargo_timings_requested(&self.host).then_some("--timings"))
@@ -2629,7 +2865,12 @@ Automatic meson installation failed: {install_err}\n\n{}",
             cmd = cmd.args(["--features", &self.features.join(",")]);
         }
 
-        let trailing_args = self.trailing_rustc_args(release, cargo_target, user_rustflags);
+        let trailing_args = match invocation {
+            CargoInvocation::Target(cargo_target) => {
+                self.trailing_rustc_args(release, cargo_target, user_rustflags)
+            }
+            CargoInvocation::Packages(_) => Vec::new(),
+        };
         if !trailing_args.is_empty() {
             cmd = cmd.arg("--").args(trailing_args);
         }
@@ -5881,7 +6122,11 @@ mod tests {
             .await
             .expect("rustflags resolve");
         build
-            .cargo_build_output(false, CargoTarget::Lib, &user_rustflags)
+            .cargo_build_output(
+                false,
+                super::CargoInvocation::Target(CargoTarget::Lib),
+                &user_rustflags,
+            )
             .await
             .expect("the probe crate builds")
     }
@@ -6412,5 +6657,55 @@ mod tests {
         )
         .unwrap();
         assert_eq!(resolved_hashed, hashed_deps);
+    }
+
+    #[test]
+    fn needed_shared_libraries_reads_macho_load_commands_only() {
+        let dir = tempdir().expect("tempdir");
+        let image = dir.path().join("runner");
+        let dylib_cmd = |cmd: u32, name: &str| {
+            let mut bytes = Vec::new();
+            let name_bytes = name.as_bytes();
+            let cmdsize = (24 + name_bytes.len() + 1 + 7) & !7;
+            bytes.extend_from_slice(&cmd.to_le_bytes());
+            bytes.extend_from_slice(&(u32::try_from(cmdsize).unwrap()).to_le_bytes());
+            bytes.extend_from_slice(&24u32.to_le_bytes());
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+            bytes.extend_from_slice(name_bytes);
+            bytes.resize(cmdsize, 0);
+            bytes
+        };
+        let commands = [
+            dylib_cmd(object::macho::LC_ID_DYLIB.0, "@rpath/librunner.dylib"),
+            dylib_cmd(
+                object::macho::LC_LOAD_DYLIB.0,
+                "@rpath/libwaterui_dylib-abc123.dylib",
+            ),
+            dylib_cmd(object::macho::LC_LOAD_DYLIB.0, "/usr/lib/libSystem.B.dylib"),
+        ];
+        let sizeofcmds: usize = commands.iter().map(Vec::len).sum();
+        let mut bytes = Vec::with_capacity(32 + sizeofcmds);
+        bytes.extend_from_slice(&object::macho::MH_MAGIC_64.to_le_bytes());
+        bytes.extend_from_slice(&object::macho::CPU_TYPE_ARM64.0.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&object::macho::MH_DYLIB.0.to_le_bytes());
+        bytes.extend_from_slice(&(u32::try_from(commands.len()).unwrap()).to_le_bytes());
+        bytes.extend_from_slice(&(u32::try_from(sizeofcmds).unwrap()).to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        for command in &commands {
+            bytes.extend_from_slice(command);
+        }
+        std::fs::write(&image, bytes).unwrap();
+
+        assert_eq!(
+            super::needed_shared_libraries(&image).unwrap(),
+            vec![
+                "@rpath/libwaterui_dylib-abc123.dylib".to_string(),
+                "/usr/lib/libSystem.B.dylib".to_string(),
+            ]
+        );
     }
 }

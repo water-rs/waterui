@@ -648,6 +648,7 @@ mod platform {
                     slot.as_ref()
                         .expect("the window toolbar slot is filled just above")
                         .clear_content(owner);
+                    host_weak.set_needs_layout();
                     return;
                 }
                 slot.as_ref()

@@ -410,6 +410,7 @@ web-sys = { version = "0.3", optional = true, features = [
     "IntersectionObserverEntry",
     "KeyboardEvent",
     "MediaQueryList",
+    "MouseEvent",
     "Navigator",
     "Node",
     "PointerEvent",

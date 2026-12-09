@@ -208,6 +208,13 @@ fn navigation_trials() -> Vec<Trial> {
                 Ok(())
             },
         ),
+        Trial::test(
+            "navigation::navigation_bar_visibility_hides_window_toolbar",
+            || {
+                navigation::navigation_bar_visibility_hides_window_toolbar();
+                Ok(())
+            },
+        ),
     ];
     trials.extend(toolbar_reach_trials());
     trials
@@ -3719,6 +3726,68 @@ mod navigation {
                 nav.navigation_toolbar(NavigationToolbar::default().item(primary)),
             ),
         }
+    }
+
+    /// Setting `.navigation_bar_visibility(false)` on a `NavigationView` with no
+    /// other window toolbar contributors must hide the window's `NSToolbar`
+    /// (`isVisible == false`), and setting it back to `true` must restore it.
+    pub fn navigation_bar_visibility_hides_window_toolbar() {
+        const TRAILING: &str = "dev.cocoaui.navigation.trailing";
+
+        let visible = binding(true);
+        let leaf = resolve::render(
+            NavigationView::new("Viewer", text("content"))
+                .navigation_bar_visibility(visible.clone())
+                .navigation_toolbar(NavigationToolbar::default().item(
+                    NavigationToolbarItem::action(
+                        NavigationToolbarPlacement::PrimaryAction,
+                        "Disconnect",
+                        || {},
+                    ),
+                )),
+        );
+        let window = leaf::attach(mtm(), leaf.view());
+        let has_trailing = || {
+            window.native().toolbar().is_some_and(|toolbar| {
+                toolbar
+                    .items()
+                    .iter()
+                    .any(|item| item.itemIdentifier().to_string() == TRAILING)
+            })
+        };
+        let toolbar_visible = || {
+            window
+                .native()
+                .toolbar()
+                .is_some_and(|toolbar| toolbar.isVisible())
+        };
+        assert!(
+            pump_main_until(MAIN_QUEUE_DEADLINE, || {
+                toolbar_visible() && has_trailing()
+            }),
+            "the visible navigation bar shows the window toolbar and its trailing item"
+        );
+
+        visible.set(false);
+        assert!(
+            pump_main_until(MAIN_QUEUE_DEADLINE, || !toolbar_visible()),
+            "hiding the navigation bar hides the window's NSToolbar"
+        );
+        assert!(
+            window
+                .native()
+                .toolbar()
+                .is_some_and(|toolbar| toolbar.items().is_empty()),
+            "a hidden toolbar holds no leftover spacer items"
+        );
+
+        visible.set(true);
+        assert!(
+            pump_main_until(MAIN_QUEUE_DEADLINE, || {
+                toolbar_visible() && has_trailing()
+            }),
+            "restoring navigation bar visibility shows the NSToolbar and its items again"
+        );
     }
 
     /// The segmented control the window toolbar is hosting, when it has one.

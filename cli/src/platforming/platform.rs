@@ -747,6 +747,9 @@ pub struct PackageOptions {
 
     /// The package format a Linux package is written as.
     linux_format: LinuxPackageFormat,
+
+    /// The package format a Windows package is written as.
+    windows_format: WindowsPackageFormat,
 }
 
 /// The package format `water package --platform linux` writes.
@@ -760,6 +763,17 @@ pub enum LinuxPackageFormat {
     Deb,
     /// An RPM package.
     Rpm,
+}
+
+/// The package format `water package --platform windows` writes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WindowsPackageFormat {
+    /// The staged app directory, unpackaged.
+    #[default]
+    Dir,
+    /// An MSIX package.
+    Msix,
 }
 
 /// How a build for a physical device is code-signed.
@@ -805,6 +819,7 @@ impl PackageOptions {
             web_frontend: WebFrontendMode::Stage,
             progress: None,
             linux_format: LinuxPackageFormat::Dir,
+            windows_format: WindowsPackageFormat::Dir,
         }
     }
 
@@ -820,6 +835,7 @@ impl PackageOptions {
             web_frontend: WebFrontendMode::Stage,
             progress: None,
             linux_format: LinuxPackageFormat::Dir,
+            windows_format: WindowsPackageFormat::Msix,
         }
     }
 
@@ -856,6 +872,12 @@ impl PackageOptions {
     #[must_use]
     pub const fn linux_format(&self) -> LinuxPackageFormat {
         self.linux_format
+    }
+
+    /// The format a Windows package is written as.
+    #[must_use]
+    pub(crate) const fn windows_format(&self) -> WindowsPackageFormat {
+        self.windows_format
     }
 
     /// The hardware UDID of the device the package targets, if any.
@@ -1035,7 +1057,12 @@ mod package_options_tests {
             PackageOptions::packaging(super::PackageAudience::Distribution, false),
         ] {
             assert!(!options.uses_shared_rust_runtime(&shared_runtime_triple));
+            assert_eq!(options.windows_format(), super::WindowsPackageFormat::Msix);
         }
+        assert_eq!(
+            development.windows_format(),
+            super::WindowsPackageFormat::Dir
+        );
     }
 }
 

@@ -876,18 +876,22 @@ impl Renderer for RasterRenderer {
             .values()
             .map(|surface| surface.backdrop_capture_peak)
             .sum();
+        #[cfg(feature = "shaders")]
+        let filter_targets = self.filters.frozen_bytes();
+        #[cfg(not(feature = "shaders"))]
+        let filter_targets = 0;
         MemoryUsage {
             gpu: cherenkov::Bytes(0),
-            cpu: cherenkov::Bytes(categories.total()),
+            cpu: cherenkov::Bytes(categories.total() + filter_targets),
             glyph_cache: cherenkov::Bytes(categories.glyphs + categories.colr + categories.bitmaps),
             // The CPU backend has no tile memory to compose in.
             tile_reserved: cherenkov::Bytes(0),
             tile_committed: None,
             backdrop_captures: cherenkov::Bytes(backdrop_captures),
             backdrop_capture_format: (backdrop_captures > 0).then_some("linear-f32"),
-            // CPU filters run on the band's transient windows, accounted
-            // under `cpu`; no chain retains a target of its own.
-            filter_targets: cherenkov::Bytes(0),
+            // Live CPU filters run on transient band windows; only effects
+            // configured with `freeze_first_input` retain a captured snapshot.
+            filter_targets: cherenkov::Bytes(filter_targets),
             // CPU-side auxiliary image data is already in the chain and
             // accounted under `cpu`; no filter uploads an image here.
             filter_images: cherenkov::Bytes(0),

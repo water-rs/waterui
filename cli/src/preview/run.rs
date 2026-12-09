@@ -37,6 +37,10 @@ pub async fn write_run_config(dir: &Path, config: &PreviewRunConfig) -> Result<P
     Ok(path)
 }
 
+/// Environment variable carrying the staged Apple preview payload dynamic
+/// library path loaded by the Apple preview runner via `dlopen`.
+pub const PREVIEW_PAYLOAD_LIB_ENV: &str = "WATERUI_PREVIEW_PAYLOAD_LIB";
+
 /// Spawns the preview binary in `working_dir` with
 /// `WATERUI_PREVIEW_RUN_CONFIG` pointing at `run_config_path` and returns
 /// its [`Output`].
@@ -54,10 +58,30 @@ pub async fn run_preview_binary(
     run_config_path: &Path,
     label: &str,
 ) -> Result<Output> {
+    run_preview_binary_with_env(host, working_dir, binary_path, run_config_path, &[], label).await
+}
+
+/// Spawns the preview binary in `working_dir` with `WATERUI_PREVIEW_RUN_CONFIG`
+/// plus any additional environment entries and returns its [`Output`].
+///
+/// # Errors
+/// Returns an error when the binary cannot be spawned or exits non-zero —
+/// the error carries its stderr, else its stdout, else the exit status.
+pub async fn run_preview_binary_with_env(
+    host: &crate::toolchain::Host,
+    working_dir: &Path,
+    binary_path: &Path,
+    run_config_path: &Path,
+    extra_env: &[(&str, &Path)],
+    label: &str,
+) -> Result<Output> {
     let mut child = host.command(binary_path)?;
     let child = command(&mut child, host.std_output());
     child.current_dir(working_dir);
     child.env(PREVIEW_RUN_CONFIG_ENV, run_config_path);
+    for (key, value) in extra_env {
+        child.env(key, value);
+    }
 
     let output = child
         .output()
