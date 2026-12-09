@@ -122,6 +122,16 @@ pub(super) const fn engine0_metallib() -> &'static [u8] {
 }
 
 #[cfg(target_vendor = "apple")]
+pub(super) const fn engine1_metallib() -> &'static [u8] {
+    ENGINE_METALLIB[1]
+}
+
+#[cfg(target_vendor = "apple")]
+pub(super) const fn engine12_metallib() -> &'static [u8] {
+    ENGINE_METALLIB[12]
+}
+
+#[cfg(target_vendor = "apple")]
 pub(super) const fn glyph_fast_metallib() -> &'static [u8] {
     GLYPH_FAST_METALLIB
 }
@@ -129,6 +139,16 @@ pub(super) const fn glyph_fast_metallib() -> &'static [u8] {
 #[cfg(cherenkov_spirv)]
 pub(super) const fn engine0_spirv() -> &'static [u8] {
     spirv::ENGINE[0]
+}
+
+#[cfg(cherenkov_spirv)]
+pub(super) const fn engine1_spirv() -> &'static [u8] {
+    spirv::ENGINE[1]
+}
+
+#[cfg(cherenkov_spirv)]
+pub(super) const fn engine12_spirv() -> &'static [u8] {
+    spirv::ENGINE[12]
 }
 
 #[cfg(cherenkov_spirv)]
@@ -169,6 +189,8 @@ const ENGINE_WGSL8: &str = include_str!(concat!(env!("OUT_DIR"), "/engine8.wgsl"
 const ENGINE_WGSL9: &str = include_str!(concat!(env!("OUT_DIR"), "/engine9.wgsl"));
 const ENGINE_WGSL10: &str = include_str!(concat!(env!("OUT_DIR"), "/engine10.wgsl"));
 const ENGINE_WGSL11: &str = include_str!(concat!(env!("OUT_DIR"), "/engine11.wgsl"));
+/// Plain unclipped short-gradient specialization (`shader_gradient.wgsl`).
+const ENGINE_WGSL12: &str = include_str!(concat!(env!("OUT_DIR"), "/engine12.wgsl"));
 
 /// Specialized WGSL templates emitted by `build.rs` for runtime user effect
 /// shaders (`backdrop_effect_text` and `content_effect_text`).
@@ -408,9 +430,9 @@ pub fn validate_wgsl(text: &str) -> Result<naga::Module, ResourceError> {
 /// condition lives in one place (issue #241).
 #[cfg(cherenkov_spirv)]
 pub mod spirv {
-    /// naga SPIR-V for the nine `VARIANT` specializations of
+    /// naga SPIR-V for the thirteen `VARIANT` specializations of
     /// `shader.wgsl`.
-    pub const ENGINE: [&[u8]; 12] = [
+    pub const ENGINE: [&[u8]; 13] = [
         include_bytes!(concat!(env!("OUT_DIR"), "/engine0.spv")),
         include_bytes!(concat!(env!("OUT_DIR"), "/engine1.spv")),
         include_bytes!(concat!(env!("OUT_DIR"), "/engine2.spv")),
@@ -423,6 +445,7 @@ pub mod spirv {
         include_bytes!(concat!(env!("OUT_DIR"), "/engine9.spv")),
         include_bytes!(concat!(env!("OUT_DIR"), "/engine10.spv")),
         include_bytes!(concat!(env!("OUT_DIR"), "/engine11.spv")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/engine12.spv")),
     ];
     /// `present.wgsl`.
     pub const PRESENT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/present.spv"));
@@ -519,7 +542,7 @@ pub mod spirv {
 // produce them otherwise, and a Metal backend cannot appear on a
 // non-Apple build), so the empty slices are unreachable.
 #[cfg(target_vendor = "apple")]
-const ENGINE_METALLIB: [&[u8]; 12] = [
+const ENGINE_METALLIB: [&[u8]; 13] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/engine0.metallib")),
     include_bytes!(concat!(env!("OUT_DIR"), "/engine1.metallib")),
     include_bytes!(concat!(env!("OUT_DIR"), "/engine2.metallib")),
@@ -532,9 +555,10 @@ const ENGINE_METALLIB: [&[u8]; 12] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/engine9.metallib")),
     include_bytes!(concat!(env!("OUT_DIR"), "/engine10.metallib")),
     include_bytes!(concat!(env!("OUT_DIR"), "/engine11.metallib")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/engine12.metallib")),
 ];
 #[cfg(not(target_vendor = "apple"))]
-const ENGINE_METALLIB: [&[u8]; 12] = [&[]; 12];
+const ENGINE_METALLIB: [&[u8]; 13] = [&[]; 13];
 #[cfg(target_vendor = "apple")]
 const PRESENT_METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/present.metallib"));
 #[cfg(not(target_vendor = "apple"))]
@@ -605,7 +629,7 @@ macro_rules! precise_engine {
 }
 
 /// The full-precision colour variants of `ENGINE`, for `Rgba32Float` targets.
-const ENGINE_F32: [Fixed; 12] = [
+const ENGINE_F32: [Fixed; 13] = [
     precise_engine!("engine0_f32", ENGINE0_F32),
     precise_engine!("engine1_f32", ENGINE1_F32),
     precise_engine!("engine2_f32", ENGINE2_F32),
@@ -618,11 +642,12 @@ const ENGINE_F32: [Fixed; 12] = [
     precise_engine!("engine9_f32", ENGINE9_F32),
     precise_engine!("engine10_f32", ENGINE10_F32),
     precise_engine!("engine11_f32", ENGINE11_F32),
+    precise_engine!("engine12_f32", ENGINE12_F32),
 ];
 
 /// The paint/coverage specializations of `shader.wgsl`, indexed by
 /// `variant_index`.
-const ENGINE: [Fixed; 12] = [
+const ENGINE: [Fixed; 13] = [
     Fixed {
         wgsl: ENGINE_WGSL0,
         #[cfg(cherenkov_spirv)]
@@ -742,6 +767,16 @@ const ENGINE: [Fixed; 12] = [
         dxil: dxil::ENGINE11,
         programs: programs::ENGINE,
         entries: entries::ENGINE11,
+    },
+    Fixed {
+        wgsl: ENGINE_WGSL12,
+        #[cfg(cherenkov_spirv)]
+        spirv: spirv::ENGINE[12],
+        metallib: ENGINE_METALLIB[12],
+        #[cfg(cherenkov_dxil)]
+        dxil: dxil::ENGINE12,
+        programs: programs::ENGINE,
+        entries: entries::ENGINE12,
     },
 ];
 

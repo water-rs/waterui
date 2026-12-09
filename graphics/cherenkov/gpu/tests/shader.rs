@@ -8,10 +8,10 @@ use naga::back::{hlsl, msl, spv};
 use naga::valid::{Capabilities, ValidationFlags, Validator};
 use naga::{Module, front::wgsl};
 
-/// Both colour precisions of the twelve engine modules exactly as `build.rs` composed, validated
+/// Both colour precisions of the thirteen engine modules exactly as `build.rs` composed, validated
 /// and emitted them — read from `OUT_DIR` so the test exercises the
 /// shipped source rather than a copy of its composition logic.
-const ENGINE_SOURCES: [&str; 24] = [
+const ENGINE_SOURCES: [&str; 26] = [
     include_str!(concat!(env!("OUT_DIR"), "/engine0.wgsl")),
     include_str!(concat!(env!("OUT_DIR"), "/engine1.wgsl")),
     include_str!(concat!(env!("OUT_DIR"), "/engine2.wgsl")),
@@ -24,6 +24,7 @@ const ENGINE_SOURCES: [&str; 24] = [
     include_str!(concat!(env!("OUT_DIR"), "/engine9.wgsl")),
     include_str!(concat!(env!("OUT_DIR"), "/engine10.wgsl")),
     include_str!(concat!(env!("OUT_DIR"), "/engine11.wgsl")),
+    include_str!(concat!(env!("OUT_DIR"), "/engine12.wgsl")),
     include_str!(concat!(env!("OUT_DIR"), "/engine0_f32.wgsl")),
     include_str!(concat!(env!("OUT_DIR"), "/engine1_f32.wgsl")),
     include_str!(concat!(env!("OUT_DIR"), "/engine2_f32.wgsl")),
@@ -36,6 +37,7 @@ const ENGINE_SOURCES: [&str; 24] = [
     include_str!(concat!(env!("OUT_DIR"), "/engine9_f32.wgsl")),
     include_str!(concat!(env!("OUT_DIR"), "/engine10_f32.wgsl")),
     include_str!(concat!(env!("OUT_DIR"), "/engine11_f32.wgsl")),
+    include_str!(concat!(env!("OUT_DIR"), "/engine12_f32.wgsl")),
 ];
 const SHARED: &str = include_str!(concat!(env!("OUT_DIR"), "/shared.wgsl"));
 const BLEND: &str = include_str!("../src/render/blend.wgsl");

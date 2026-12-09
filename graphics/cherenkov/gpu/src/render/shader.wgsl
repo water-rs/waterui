@@ -1048,6 +1048,7 @@ fn paint_backdrop(i: u32, pixel: vec2<f32>) -> vec4<f32> {
         return backdrop_sample_level(pixel, p0.z + (p0.y - p0.z) * t);
     }
     // builtin-effects
+    // custom-effect-dispatch
     var params = array<vec4<f32>, 16>();
     let count = (inst.meta_.w >> 8u) & 0xffu;
     for (var j = 0u; j < count; j = j + 1u) {
@@ -1071,6 +1072,10 @@ fn paint_backdrop(i: u32, pixel: vec2<f32>) -> vec4<f32> {
         params,
     );
     // backdrop-effect-branch
+    // custom-effect-dispatch
+    // non-custom-effect-fallback
+    return backdrop_sample(pixel);
+    // non-custom-effect-fallback
 }
 
 // non-effect

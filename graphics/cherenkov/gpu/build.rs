@@ -354,11 +354,7 @@ fn main() {
     // like every other, and the runtime's WGSL delivery reads that file.
     let coverage = format!("{}\n{coverage}\n{stroke}", stroke_prelude());
     let stripped = Stripped::new(&shader, &shared);
-    let specialized = drop_marked(&stripped.shader_plain, "full-fragment");
-    let glyph = format!("{specialized}\n{}", read("shader_glyph"));
-    let cell_specialized = drop_marked(&stripped.shader_cell_plain, "full-fragment");
-    let cell_glyph = format!("{cell_specialized}\n{}", read("shader_glyph"));
-    let composite = format!("{specialized}\n{}", read("shader_composite"));
+    let [glyph, cell_glyph, composite, gradient] = build_specialized(&stripped, &manifest);
     let modules = Modules {
         simple_entry: &read("entry_simple"),
         shadow_entry: &read("entry_shadow"),
@@ -374,6 +370,7 @@ fn main() {
         shader_plain: &stripped.shader_plain,
         glyph: &glyph,
         composite: &composite,
+        gradient: &gradient,
         union: &union,
         union_max: &union_max,
         blend: &blend,
@@ -395,6 +392,32 @@ fn main() {
     compile_specs(&out_dir, &module_specs(&modules));
 }
 
+fn build_specialized(stripped: &Stripped, manifest: &Path) -> [String; 4] {
+    let specialized = drop_marked(&stripped.shader_plain, "full-fragment");
+    let cell_specialized = drop_marked(&stripped.shader_cell_plain, "full-fragment");
+    let [glyph_src, composite_src, gradient_src] =
+        ["shader_glyph", "shader_composite", "shader_gradient"]
+            .map(|name| read_shader(manifest, name));
+    let glyph = format!("{specialized}\n{glyph_src}");
+    let cell_glyph = format!("{cell_specialized}\n{glyph_src}");
+    let composite = format!("{specialized}\n{composite_src}");
+    let gradient = format!(
+        "{}\n{gradient_src}",
+        strip_markers(
+            stripped.shader_long.clone(),
+            &["long-gradient-stub", "full-fragment"],
+        )
+    );
+    [glyph, cell_glyph, composite, gradient]
+}
+
+fn strip_markers(mut text: String, markers: &[&str]) -> String {
+    for marker in markers {
+        text = drop_marked(&text, marker);
+    }
+    text
+}
+
 /// Writes the three specialized WGSL templates for runtime user effect
 /// shaders (`backdrop_effect_text` and `content_effect_text`): plain
 /// backdrop, union backdrop, and content effect. Each strips every
@@ -403,12 +426,6 @@ fn main() {
 /// `PAINT_BACKDROP` shader surface.
 fn write_effect_templates(out_dir: &Path, manifest: &Path, m: &Modules<'_>) {
     let shader_effect = read_shader(manifest, "shader_effect");
-    let strip_markers = |mut text: String, markers: &[&str]| {
-        for marker in markers {
-            text = drop_marked(&text, marker);
-        }
-        text
-    };
     let effect_plain_fs = drop_marked(&shader_effect, "union-stub");
 
     let backdrop_body = strip_markers(
@@ -416,6 +433,7 @@ fn write_effect_templates(out_dir: &Path, manifest: &Path, m: &Modules<'_>) {
         &[
             "non-effect",
             "builtin-effects",
+            "non-custom-effect-fallback",
             "full-fragment",
             "backdrop-effect-stub",
             "content-effect-only",
@@ -438,6 +456,7 @@ fn write_effect_templates(out_dir: &Path, manifest: &Path, m: &Modules<'_>) {
             "image-source",
             "non-effect",
             "builtin-effects",
+            "non-custom-effect-fallback",
             "full-fragment",
             "backdrop-effect-stub",
             "content-effect-only",
@@ -469,6 +488,7 @@ fn write_effect_templates(out_dir: &Path, manifest: &Path, m: &Modules<'_>) {
         &[
             "non-effect",
             "builtin-effects",
+            "non-custom-effect-fallback",
             "full-fragment",
             "backdrop-only",
             "backdrop-effect-stub",
@@ -611,6 +631,7 @@ struct Modules<'a> {
     shader_plain: &'a str,
     glyph: &'a str,
     composite: &'a str,
+    gradient: &'a str,
     union: &'a str,
     /// The `UNION_MAX_MEMBERS` const fragment.
     union_max: &'a str,
@@ -646,7 +667,7 @@ const TILE_FAMILIES: [(&str, usize); 5] = [
     ("engine_tile_composite", 8),
 ];
 
-/// The fixed module set `render` creates: twelve paint/coverage specializations
+/// The fixed module set `render` creates: thirteen paint/coverage specializations
 /// of `shader.wgsl` plus `present`, `external`, `external_native`,
 /// `projective`, `mip`, `resolve`, `reduce`, `shadow`, `coverage` and
 /// `space_convert`.
@@ -657,15 +678,18 @@ const TILE_FAMILIES: [(&str, usize); 5] = [
 /// `union.wgsl` over `shader_no_long`; variant 4 (`LongGradient`) keeps the
 /// `// long-gradient-stub` spans and variant 6 (`Image`) the
 /// `// image-source` spans, the per-tap source texel conversion, each
-/// without union; the plain variants drop every marker family, so their
-/// modules carry neither the union fold and member-cap arrays, the binary
-/// stop search nor the source conversion. Variant 5 (`Cell`), which only
-/// GPU-routed rich paints use, keeps every span but the union's. GPU
-/// ordinary paints retain the same cell-buffer reads with their simple,
-/// glyph or full paint specialization, without source conversion or long
-/// gradient code. Other variants drop the cell-buffer spans.
-fn module_specs(m: &Modules<'_>) -> Vec<Spec> {
-    let mut specs: Vec<Spec> = (0..12u32)
+/// without union; variant 12 (`Gradient`) serves unclipped/unmasked short
+/// gradient fills without `JointPlanes`, backdrop, or blend modes. The plain
+/// variants drop every marker family, so their modules carry neither the
+/// union fold and member-cap arrays, the binary stop search nor the source
+/// conversion. Non-effect engine modules also drop the custom-effect
+/// `params: array<vec4<f32>, 16>` dispatch and stub functions. Variant 5
+/// (`Cell`), which only GPU-routed rich paints use, keeps every span but the
+/// union's. GPU ordinary paints retain the same cell-buffer reads with their
+/// simple, glyph or full paint specialization, without source conversion or
+/// long gradient code. Other variants drop the cell-buffer spans.
+fn engine_specs(m: &Modules<'_>) -> Vec<Spec> {
+    (0..13u32)
         .map(|variant| {
             let (cap, shared, shader, union) = match variant {
                 3 => (m.union_max, m.shared, m.shader_no_long, m.union),
@@ -676,8 +700,17 @@ fn module_specs(m: &Modules<'_>) -> Vec<Spec> {
                 8 => ("", m.shared_plain, m.composite, ""),
                 9 | 11 => ("", m.shared, m.shader_cell_plain, ""),
                 10 => ("", m.shared, m.cell_glyph, ""),
+                12 => ("", m.shared_plain, m.gradient, ""),
                 _ => ("", m.shared_plain, m.shader_plain, ""),
             };
+            let shader = strip_markers(
+                shader.to_owned(),
+                &[
+                    "custom-effect-dispatch",
+                    "content-effect-only",
+                    "backdrop-effect-stub",
+                ],
+            );
             let paint_variant = match variant {
                 9 => 0,
                 10 => 7,
@@ -702,7 +735,11 @@ fn module_specs(m: &Modules<'_>) -> Vec<Spec> {
                 attachment: false,
             }
         })
-        .collect();
+        .collect()
+}
+
+fn module_specs(m: &Modules<'_>) -> Vec<Spec> {
+    let mut specs = engine_specs(m);
     specs.push(Spec {
         name: "present".into(),
         source: m.present.into(),
@@ -782,10 +819,10 @@ fn half_colour(source: &str) -> String {
         .replace("alias ColorScalar = f32;", "alias ColorScalar = f16;")
 }
 
-/// The full-precision colour twin of each of the twelve engine specs, for
+/// The full-precision colour twin of each of the thirteen engine specs, for
 /// `Rgba32Float` targets.
 fn precise_engine_specs(specs: &[Spec]) -> Vec<Spec> {
-    (0..12)
+    (0..13)
         .map(|index| Spec {
             name: format!("engine{index}_f32"),
             source: specs[index]

@@ -18,7 +18,7 @@ use rustc_hash::FxHashMap;
 
 use super::bindings::{ENGINE_GROUP0, ENGINE_GROUP1, GLYPH_FAST_GROUP0, Kind, vulkan_slot};
 use super::glyph::InlineAtlasCopy;
-use super::shaders;
+use super::{FastDraw, FastVariant, shaders};
 
 const FAST_TS_SLOTS: u32 = 64;
 const MAX_CACHED_SETS: usize = 32;
@@ -49,6 +49,14 @@ pub(super) struct VulkanFastPass {
     simple: [[Option<vk::Pipeline>; 4]; 2],
     /// `[rect_only][format_i]` for `vs_painter_analytic` + `fs_partial_analytic[_rect]`.
     analytic: [[Option<vk::Pipeline>; 4]; 2],
+    /// `[format_i]` for `engine0` `vs_main` + `fs_main` with `Replace` blend (`inline_clear`).
+    simple_replace: [Option<vk::Pipeline>; 4],
+    /// Lazily created `engine1` (`Shadow`) SPIR-V module and pipelines.
+    shadow_module: Option<vk::ShaderModule>,
+    shadow_pipes: [Option<vk::Pipeline>; 4],
+    /// Lazily created `engine12` (`Gradient`) SPIR-V module and pipelines.
+    gradient_module: Option<vk::ShaderModule>,
+    gradient_pipes: [Option<vk::Pipeline>; 4],
     desc_pool: vk::DescriptorPool,
     recent_sets: [Option<(SetKey, [vk::DescriptorSet; 2])>; 2],
     cached_sets: FxHashMap<SetKey, [vk::DescriptorSet; 2]>,
@@ -251,6 +259,11 @@ impl VulkanFastPass {
                 sampler,
                 simple: [const { [None, None, None, None] }; 2],
                 analytic: [const { [None, None, None, None] }; 2],
+                simple_replace: [None, None, None, None],
+                shadow_module: None,
+                shadow_pipes: [None, None, None, None],
+                gradient_module: None,
+                gradient_pipes: [None, None, None, None],
                 desc_pool,
                 recent_sets: [None, None],
                 cached_sets: FxHashMap::default(),
@@ -356,6 +369,152 @@ impl VulkanFastPass {
         }
         self.glyph_init_failed = true;
         false
+    }
+
+    fn build_standard_pipeline(
+        &mut self,
+        module: vk::ShaderModule,
+        format: wgpu::TextureFormat,
+        replace: bool,
+    ) -> Option<vk::Pipeline> {
+        let cache = self.ensure_pipeline_cache();
+        let color_format = [vk_format(format)?];
+        let stages = [
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::VERTEX)
+                .module(module)
+                .name(c"vs_main"),
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .module(module)
+                .name(c"fs_main"),
+        ];
+        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+        let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+            .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+        let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+            .viewport_count(1)
+            .scissor_count(1);
+        let raster = vk::PipelineRasterizationStateCreateInfo::default()
+            .polygon_mode(vk::PolygonMode::FILL)
+            .cull_mode(vk::CullModeFlags::NONE)
+            .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+            .line_width(1.0);
+        let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let blend_att = [if replace {
+            vk::PipelineColorBlendAttachmentState::default()
+                .blend_enable(false)
+                .color_write_mask(vk::ColorComponentFlags::RGBA)
+        } else {
+            vk::PipelineColorBlendAttachmentState::default()
+                .blend_enable(true)
+                .src_color_blend_factor(vk::BlendFactor::ONE)
+                .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+                .color_blend_op(vk::BlendOp::ADD)
+                .src_alpha_blend_factor(vk::BlendFactor::ONE)
+                .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+                .alpha_blend_op(vk::BlendOp::ADD)
+                .color_write_mask(vk::ColorComponentFlags::RGBA)
+        }];
+        let color_blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_att);
+        let dyn_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        let dynamic_state =
+            vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
+        let mut rendering =
+            vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&color_format);
+        let info = vk::GraphicsPipelineCreateInfo::default()
+            .push_next(&mut rendering)
+            .stages(&stages)
+            .vertex_input_state(&vertex_input)
+            .input_assembly_state(&input_assembly)
+            .viewport_state(&viewport_state)
+            .rasterization_state(&raster)
+            .multisample_state(&multisample)
+            .color_blend_state(&color_blend)
+            .dynamic_state(&dynamic_state)
+            .layout(self.layout);
+        // SAFETY: `self.device`, `module`, and `self.layout` are live.
+        unsafe { self.device.create_graphics_pipelines(cache, &[info], None) }
+            .ok()
+            .map(|pipes| pipes[0])
+    }
+
+    #[cfg(cherenkov_spirv)]
+    fn ensure_spirv_module(
+        device: &ash::Device,
+        slot: &mut Option<vk::ShaderModule>,
+        spirv_bytes: &[u8],
+    ) -> Option<vk::ShaderModule> {
+        if let Some(m) = *slot {
+            return Some(m);
+        }
+        if spirv_bytes.is_empty() || !spirv_bytes.len().is_multiple_of(4) {
+            return None;
+        }
+        let words: Vec<u32> = spirv_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| u32::from_le_bytes(c))
+            .collect();
+        let info = vk::ShaderModuleCreateInfo::default().code(&words);
+        // SAFETY: `device` is live and `words` is valid SPIR-V emitted by build.rs.
+        let module = unsafe { device.create_shader_module(&info, None) }.ok()?;
+        *slot = Some(module);
+        Some(module)
+    }
+
+    fn variant_pipeline(
+        &mut self,
+        format: wgpu::TextureFormat,
+        format_i: usize,
+        variant: FastVariant,
+    ) -> Option<vk::Pipeline> {
+        match variant {
+            FastVariant::Simple => self.pipeline(format, format_i, false, false),
+            FastVariant::SimpleReplace => {
+                if let Some(p) = self.simple_replace[format_i] {
+                    return Some(p);
+                }
+                let module = self.ensure_engine0_module()?;
+                let p = self.build_standard_pipeline(module, format, true)?;
+                self.simple_replace[format_i] = Some(p);
+                Some(p)
+            }
+            FastVariant::Shadow => {
+                if let Some(p) = self.shadow_pipes[format_i] {
+                    return Some(p);
+                }
+                #[cfg(cherenkov_spirv)]
+                let module = Self::ensure_spirv_module(
+                    &self.device,
+                    &mut self.shadow_module,
+                    shaders::engine1_spirv(),
+                )?;
+                #[cfg(not(cherenkov_spirv))]
+                let module: vk::ShaderModule = return None;
+                let p = self.build_standard_pipeline(module, format, false)?;
+                self.shadow_pipes[format_i] = Some(p);
+                Some(p)
+            }
+            FastVariant::Gradient => {
+                if let Some(p) = self.gradient_pipes[format_i] {
+                    return Some(p);
+                }
+                #[cfg(cherenkov_spirv)]
+                let module = Self::ensure_spirv_module(
+                    &self.device,
+                    &mut self.gradient_module,
+                    shaders::engine12_spirv(),
+                )?;
+                #[cfg(not(cherenkov_spirv))]
+                let module: vk::ShaderModule = return None;
+                let p = self.build_standard_pipeline(module, format, false)?;
+                self.gradient_pipes[format_i] = Some(p);
+                Some(p)
+            }
+        }
     }
 
     fn pipeline(
@@ -1329,6 +1488,257 @@ impl VulkanFastPass {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        clippy::cast_precision_loss,
+        reason = "single-pass multi-range Vulkan draw descriptor fields and command encoding"
+    )]
+    pub fn encode_multi(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        surface_id: SurfaceId,
+        target_view: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+        format_i: usize,
+        clear: Option<[f32; 4]>,
+        scissor: [u32; 4],
+        globals: vk::Buffer,
+        globals_offset: u32,
+        instances: vk::Buffer,
+        stops: vk::Buffer,
+        arena: &wgpu::Buffer,
+        image_decode: &wgpu::Buffer,
+        atlas_texture: &wgpu::Texture,
+        atlas_view: &wgpu::TextureView,
+        dummy_view: &wgpu::TextureView,
+        atlas_gen: u64,
+        arena_gen: u64,
+        atlas_copies: &[InlineAtlasCopy],
+        draws: &[FastDraw],
+        timestamps: bool,
+    ) -> super::FastEncode {
+        if timestamps && (self.query_pool.is_none() || self.pending.len() >= FAST_TS_SLOTS as usize)
+        {
+            return super::FastEncode::Skipped;
+        }
+        let mut pipes = [vk::Pipeline::null(); 8];
+        if draws.len() > pipes.len() {
+            return super::FastEncode::Skipped;
+        }
+        for (dst, draw) in pipes.iter_mut().zip(draws.iter()) {
+            let Some(pipe) = self.variant_pipeline(format, format_i, draw.variant) else {
+                return super::FastEncode::Skipped;
+            };
+            *dst = pipe;
+        }
+        let target_vk = match self.cached_target {
+            Some((s, v)) if s == surface_id => v,
+            _ => {
+                // SAFETY: `target_view` is a live Vulkan texture view.
+                let Some(v) = (unsafe {
+                    target_view
+                        .as_hal::<wgpu::hal::vulkan::Api>()
+                        .map(|h| h.raw_handle())
+                }) else {
+                    return super::FastEncode::Skipped;
+                };
+                self.cached_target = Some((surface_id, v));
+                v
+            }
+        };
+        let atlas_vk = match self.cached_atlas {
+            Some((g, v)) if g == atlas_gen => v,
+            _ => {
+                // SAFETY: `atlas_view` is a live Vulkan texture view.
+                let Some(v) = (unsafe {
+                    atlas_view
+                        .as_hal::<wgpu::hal::vulkan::Api>()
+                        .map(|h| h.raw_handle())
+                }) else {
+                    return super::FastEncode::Skipped;
+                };
+                self.cached_atlas = Some((atlas_gen, v));
+                v
+            }
+        };
+        let dummy_vk = if let Some(v) = self.cached_dummy {
+            v
+        } else {
+            // SAFETY: `dummy_view` lives for the renderer's entire lifetime.
+            let Some(v) = (unsafe {
+                dummy_view
+                    .as_hal::<wgpu::hal::vulkan::Api>()
+                    .map(|h| h.raw_handle())
+            }) else {
+                return super::FastEncode::Skipped;
+            };
+            self.cached_dummy = Some(v);
+            v
+        };
+        let arena_vk = match self.cached_arena {
+            Some((g, b)) if g == arena_gen => b,
+            _ => {
+                // SAFETY: `arena` is a live Vulkan buffer.
+                let Some(b) = (unsafe {
+                    arena
+                        .as_hal::<wgpu::hal::vulkan::Api>()
+                        .map(|h| h.raw_handle())
+                }) else {
+                    return super::FastEncode::Skipped;
+                };
+                self.cached_arena = Some((arena_gen, b));
+                b
+            }
+        };
+        let decode_vk = if let Some(b) = self.cached_decode {
+            b
+        } else {
+            // SAFETY: `image_decode` lives for the renderer's entire lifetime.
+            let Some(b) = (unsafe {
+                image_decode
+                    .as_hal::<wgpu::hal::vulkan::Api>()
+                    .map(|h| h.raw_handle())
+            }) else {
+                return super::FastEncode::Skipped;
+            };
+            self.cached_decode = Some(b);
+            b
+        };
+        let atlas_img = if atlas_copies.is_empty() {
+            None
+        } else {
+            let Some(img) = self.resolve_atlas_image(atlas_texture, atlas_gen) else {
+                return super::FastEncode::Skipped;
+            };
+            Some(img)
+        };
+        let Some(sets) = self.descriptor_sets(
+            globals, instances, stops, arena_vk, decode_vk, atlas_vk, dummy_vk, atlas_gen,
+            arena_gen,
+        ) else {
+            return super::FastEncode::Skipped;
+        };
+        let (ts_slot, reset_range) = self.alloc_ts_slot(timestamps);
+        let qp = self.query_pool;
+        let layout = self.layout;
+        let device = &self.device;
+        let render_area = vk::Rect2D {
+            offset: vk::Offset2D {
+                x: i32::try_from(scissor[0]).unwrap_or(0),
+                y: i32::try_from(scissor[1]).unwrap_or(0),
+            },
+            extent: vk::Extent2D {
+                width: scissor[2],
+                height: scissor[3],
+            },
+        };
+        // SAFETY: `encoder` is a live Vulkan encoder; target is in
+        // `COLOR_ATTACHMENT_OPTIMAL` and atlas/dummy are in `SHADER_READ_ONLY_OPTIMAL`.
+        let fast_ok = unsafe {
+            encoder.as_hal_mut::<wgpu::hal::vulkan::Api, _, _>(|hal| {
+                let hal = hal?;
+                let cb = hal.raw_handle();
+                let dst_access = if clear.is_some() {
+                    vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                } else {
+                    vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                };
+                let mem_barrier = [vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                    .dst_access_mask(dst_access)];
+                device.cmd_pipeline_barrier(
+                    cb,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    vk::DependencyFlags::empty(),
+                    &mem_barrier,
+                    &[],
+                    &[],
+                );
+                if let (Some(slot), Some(pool)) = (ts_slot, qp) {
+                    if let Some((first_q, count_q)) = reset_range {
+                        device.cmd_reset_query_pool(cb, pool, first_q, count_q);
+                    }
+                    device.cmd_write_timestamp(
+                        cb,
+                        vk::PipelineStageFlags::TOP_OF_PIPE,
+                        pool,
+                        slot * 2,
+                    );
+                }
+                if let Some(img) = atlas_img {
+                    Self::record_atlas_copies(device, cb, instances, img, atlas_copies);
+                }
+                let mut color_att_info = vk::RenderingAttachmentInfo::default()
+                    .image_view(target_vk)
+                    .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .store_op(vk::AttachmentStoreOp::STORE);
+                if let Some(c) = clear {
+                    color_att_info = color_att_info
+                        .load_op(vk::AttachmentLoadOp::CLEAR)
+                        .clear_value(vk::ClearValue {
+                            color: vk::ClearColorValue { float32: c },
+                        });
+                } else {
+                    color_att_info = color_att_info.load_op(vk::AttachmentLoadOp::LOAD);
+                }
+                let color_att = [color_att_info];
+                let rendering = vk::RenderingInfo::default()
+                    .render_area(render_area)
+                    .layer_count(1)
+                    .color_attachments(&color_att);
+                device.cmd_begin_rendering(cb, &rendering);
+                let viewport = [vk::Viewport {
+                    x: 0.0,
+                    y: 0.0,
+                    width: width as f32,
+                    height: height as f32,
+                    min_depth: 0.0,
+                    max_depth: 1.0,
+                }];
+                device.cmd_set_viewport(cb, 0, &viewport);
+                device.cmd_set_scissor(cb, 0, &[render_area]);
+                device.cmd_bind_descriptor_sets(
+                    cb,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    layout,
+                    0,
+                    &sets,
+                    &[globals_offset],
+                );
+                let mut bound: Option<vk::Pipeline> = None;
+                for (draw, &pipe) in draws.iter().zip(pipes.iter()) {
+                    if draw.instance_count == 0 {
+                        continue;
+                    }
+                    if bound != Some(pipe) {
+                        device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, pipe);
+                        bound = Some(pipe);
+                    }
+                    device.cmd_draw(cb, 6, draw.instance_count, 0, draw.first_instance);
+                }
+                device.cmd_end_rendering(cb);
+                if let (Some(slot), Some(pool)) = (ts_slot, qp) {
+                    device.cmd_write_timestamp(
+                        cb,
+                        vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                        pool,
+                        slot * 2 + 1,
+                    );
+                }
+                Some(())
+            })
+        };
+        match (fast_ok, ts_slot) {
+            (Some(()), Some(slot)) => super::FastEncode::Timed(slot),
+            (Some(()), None) => super::FastEncode::Untimed,
+            (None, _) => super::FastEncode::Skipped,
+        }
+    }
+
     pub fn last_submission(&self) -> Option<wgpu::SubmissionIndex> {
         self.pending.back().map(|p| p.submission.clone())
     }
@@ -1437,6 +1847,9 @@ impl Drop for VulkanFastPass {
                 .into_iter()
                 .chain(self.analytic)
                 .flatten()
+                .chain(self.simple_replace)
+                .chain(self.shadow_pipes)
+                .chain(self.gradient_pipes)
                 .flatten()
             {
                 self.device.destroy_pipeline(pipe, None);
@@ -1448,6 +1861,12 @@ impl Drop for VulkanFastPass {
             }
             if let Some(cache) = self.pipeline_cache {
                 self.device.destroy_pipeline_cache(cache, None);
+            }
+            if let Some(module) = self.gradient_module {
+                self.device.destroy_shader_module(module, None);
+            }
+            if let Some(module) = self.shadow_module {
+                self.device.destroy_shader_module(module, None);
             }
             if let Some(module) = self.module {
                 self.device.destroy_shader_module(module, None);
