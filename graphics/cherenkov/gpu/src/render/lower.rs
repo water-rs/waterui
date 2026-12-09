@@ -334,6 +334,9 @@ pub struct InstanceBuf {
     vec: Vec<Instance>,
     direct: bool,
     direct_read: std::cell::Cell<bool>,
+    /// Minimum slot count that caused an attached direct GPU buffer to overflow
+    /// during this frame (0 if no direct overflow occurred).
+    direct_overflow_need: usize,
     capture_first: bool,
     captured_first: Option<Instance>,
     captured_first_sig: Option<std::num::NonZeroU64>,
@@ -356,6 +359,7 @@ impl Default for InstanceBuf {
             vec: Vec::new(),
             direct: false,
             direct_read: std::cell::Cell::new(false),
+            direct_overflow_need: 0,
             capture_first: false,
             captured_first: None,
             captured_first_sig: None,
@@ -379,6 +383,7 @@ impl InstanceBuf {
             vec,
             direct: false,
             direct_read: std::cell::Cell::new(false),
+            direct_overflow_need: 0,
             capture_first: false,
             captured_first: None,
             captured_first_sig: None,
@@ -411,6 +416,7 @@ impl InstanceBuf {
         self.real_cap = cap;
         self.direct = true;
         self.direct_read.set(false);
+        self.direct_overflow_need = 0;
         self.capture_first = false;
         self.captured_first = None;
         self.captured_first_sig = None;
@@ -420,6 +426,7 @@ impl InstanceBuf {
     pub fn detach_direct(&mut self) {
         self.direct = false;
         self.len = 0;
+        self.direct_overflow_need = 0;
         self.capture_first = false;
         self.captured_first = None;
         self.captured_first_sig = None;
@@ -536,12 +543,27 @@ impl InstanceBuf {
         self.vec.capacity()
     }
 
+    /// Remaining writable slots in the active buffer (direct GPU slot or CPU
+    /// `Vec`) before a [`Self::reserve`] call must grow/materialize.
+    #[inline]
+    pub const fn remaining_capacity(&self) -> usize {
+        self.real_cap - self.len
+    }
+
+    /// Minimum slot count required when an attached direct GPU slot overflowed
+    /// during this frame (`0` if the frame stayed direct or was never attached).
+    #[inline]
+    pub const fn direct_overflow_need(&self) -> usize {
+        self.direct_overflow_need
+    }
+
     /// Clears the logical length while keeping any attached direct slot ready
     /// for this frame's emission.
     #[inline]
     pub fn clear(&mut self) {
         self.len = 0;
         self.direct_read.set(false);
+        self.direct_overflow_need = 0;
     }
 
     #[inline]
@@ -557,10 +579,12 @@ impl InstanceBuf {
         const {
             assert!(!std::mem::needs_drop::<Instance>());
         }
+        let need = self.len.saturating_add(additional);
         if self.direct {
             let len = self.len;
+            self.direct_overflow_need = self.direct_overflow_need.max(need);
             self.vec.clear();
-            self.vec.reserve(len.saturating_add(additional));
+            self.vec.reserve(need);
             if len > 0 {
                 // SAFETY: `ptr[..len]` was initialized before materializing.
                 let slice = unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), len) };
@@ -568,6 +592,9 @@ impl InstanceBuf {
             }
             self.direct = false;
         } else {
+            if self.direct_overflow_need > 0 {
+                self.direct_overflow_need = self.direct_overflow_need.max(need);
+            }
             // SAFETY: `ptr[..len]` is `self.vec`'s own buffer and initialized.
             unsafe {
                 self.vec.set_len(self.len);
@@ -606,6 +633,16 @@ impl InstanceBuf {
     pub fn reserve(&mut self, additional: usize) {
         if self.real_cap - self.len < additional {
             self.grow(additional);
+        }
+    }
+
+    /// Pre-reserves heap capacity when writing into the CPU `Vec` fallback,
+    /// without forcing an attached fixed-size direct GPU slot to overflow and
+    /// read back from write-combined memory on an unculled estimate.
+    #[inline]
+    pub fn reserve_hint(&mut self, additional: usize) {
+        if !self.direct {
+            self.reserve(additional);
         }
     }
 
@@ -846,6 +883,7 @@ impl From<Vec<Instance>> for InstanceBuf {
             vec,
             direct: false,
             direct_read: std::cell::Cell::new(false),
+            direct_overflow_need: 0,
             capture_first: false,
             captured_first: None,
             captured_first_sig: None,
@@ -10515,7 +10553,7 @@ impl<'a> Lowering<'a> {
             }
             return Ok(range);
         }
-        self.frame.instances.reserve(commands.len());
+        self.frame.instances.reserve_hint(commands.len());
         self.frame.commands.reserve(commands.len());
         let mut layer_range = super::present::ColorRange::Standard;
         let mut transform_stack = [Affine::IDENTITY; 8];
@@ -12819,7 +12857,7 @@ impl<'a> Lowering<'a> {
             }
             any_poly
         } else {
-            self.frame.instances.reserve(est_total);
+            self.frame.instances.reserve_hint(est_total);
             emit_opaque_convex_polyline_slice(
                 segs,
                 0..num_segs,
@@ -12836,7 +12874,7 @@ impl<'a> Lowering<'a> {
         };
         #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
         let has_opaque_polygon = {
-            self.frame.instances.reserve(est_total);
+            self.frame.instances.reserve_hint(est_total);
             emit_opaque_convex_polyline_slice(
                 segs,
                 0..num_segs,
@@ -19326,7 +19364,7 @@ fn emit_streaming_opaque_polyline_into(
     let mut emitted_start_cap = !start_round;
     let mut emitted_end_cap = !end_round;
     if max_segs >= 4 {
-        instances.reserve(max_segs + (max_segs >> 2) + 4);
+        instances.reserve_hint(max_segs + (max_segs >> 2) + 4);
     }
     let last_el_idx = elements.len() - 1;
     for (el_offset, &el) in elements[1..].iter().enumerate() {
@@ -19686,6 +19724,37 @@ fn build_cached_stream_polyline(
     })
 }
 
+#[inline]
+fn quad_culled(v: &[f32; 8], [cx0, cy0, cx1, cy1]: [f32; 4]) -> bool {
+    (v[0] < cx0 && v[2] < cx0 && v[4] < cx0 && v[6] < cx0)
+        || (v[0] > cx1 && v[2] > cx1 && v[4] > cx1 && v[6] > cx1)
+        || (v[1] < cy0 && v[3] < cy0 && v[5] < cy0 && v[7] < cy0)
+        || (v[1] > cy1 && v[3] > cy1 && v[5] > cy1 && v[7] > cy1)
+}
+
+#[inline]
+fn ob_culled(ob: &[f32; 4], [cx0, cy0, cx1, cy1]: [f32; 4]) -> bool {
+    ob[2] < cx0 || ob[0] > cx1 || ob[3] < cy0 || ob[1] > cy1
+}
+
+#[inline]
+fn count_surviving_cached_pieces(
+    pieces: &[CachedPolylinePiece],
+    positive_bbox: bool,
+    cull: [f32; 4],
+) -> usize {
+    let mut surviving = 0_usize;
+    for p in pieces {
+        let culled = match p.kind {
+            CACHED_ORIENTED_QUAD if p.has_extra == 0 => quad_culled(&p.v, cull),
+            CACHED_BBOX_TRI | CACHED_BBOX_QUAD if positive_bbox => ob_culled(&p.ob, cull),
+            _ => false,
+        };
+        surviving += usize::from(!culled);
+    }
+    surviving
+}
+
 /// Similarity-invariant cached emission for streaming opaque miter polylines.
 #[expect(
     clippy::too_many_arguments,
@@ -19807,16 +19876,57 @@ fn emit_cached_stream_polyline(
     let n_pieces = entry.pieces.len();
     let first = instances.len();
     let want_first = instances.is_capturing_first();
-    instances.reserve(n_pieces);
-    let spare = &mut instances.spare_capacity_mut()[..n_pieces];
+    let recip_x = 1.0 / entry.built_sx;
+    let recip_y = 1.0 / entry.built_sy;
+    let rsf = sf / entry.built_sf;
+    let exact_scale = axis_aligned
+        && m0f.to_bits() == entry.built_sx.to_bits()
+        && m3f.to_bits() == entry.built_sy.to_bits()
+        && sf.to_bits() == entry.built_sf.to_bits();
+    let scaled_axis_aligned =
+        !exact_scale && axis_aligned && (cull_rect.is_none() || (m0f != 0.0 && m3f != 0.0));
+    let shifted_cull = exact_scale
+        .then_some(cull_rect)
+        .flatten()
+        .map(|[cx0, cy0, cx1, cy1]| [cx0 - m4f, cy0 - m5f, cx1 - m4f, cy1 - m5f]);
+    let (rx, ry, positive_scale, scaled_cull) = if scaled_axis_aligned {
+        let rx = m0f * recip_x;
+        let ry = m3f * recip_y;
+        let positive_scale = rx > 0.0 && ry > 0.0;
+        let scaled_cull = cull_rect.map(|[cx0, cy0, cx1, cy1]| {
+            let irx = 1.0 / rx;
+            let iry = 1.0 / ry;
+            let lx0 = (cx0 - m4f) * irx;
+            let lx1 = (cx1 - m4f) * irx;
+            let ly0 = (cy0 - m5f) * iry;
+            let ly1 = (cy1 - m5f) * iry;
+            [lx0.min(lx1), ly0.min(ly1), lx0.max(lx1), ly0.max(ly1)]
+        });
+        (rx, ry, positive_scale, scaled_cull)
+    } else {
+        (0.0, 0.0, false, None)
+    };
+    let reserve_count = if instances.remaining_capacity() < n_pieces {
+        match (shifted_cull, scaled_cull) {
+            (Some(cull), _) => count_surviving_cached_pieces(&entry.pieces, true, cull),
+            (None, Some(cull)) => {
+                count_surviving_cached_pieces(&entry.pieces, positive_scale, cull)
+            }
+            (None, None) => n_pieces,
+        }
+    } else {
+        n_pieces
+    };
+    if reserve_count == 0 {
+        return Some(bounds);
+    }
+    instances.reserve(reserve_count);
+    let spare = &mut instances.spare_capacity_mut()[..reserve_count];
     let mut work = *template;
     let base_inner = template.inner;
     let mut out_n = 0_usize;
     let mut first_written: Option<Instance> = None;
 
-    let recip_x = 1.0 / entry.built_sx;
-    let recip_y = 1.0 / entry.built_sy;
-    let rsf = sf / entry.built_sf;
     let map_local = |x: f32, y: f32| -> [f32; 2] {
         if axis_aligned {
             [x * m0f + m4f, y * m3f + m5f]
@@ -19826,15 +19936,9 @@ fn emit_cached_stream_polyline(
     };
     let map_scaled = |sx: f32, sy: f32| -> [f32; 2] { map_local(sx * recip_x, sy * recip_y) };
 
-    if axis_aligned
-        && m0f.to_bits() == entry.built_sx.to_bits()
-        && m3f.to_bits() == entry.built_sy.to_bits()
-        && sf.to_bits() == entry.built_sf.to_bits()
-    {
+    if exact_scale {
         // Zero-multiply translation fast path: vertices and bounds are already
         // pre-scaled at `(built_sx, built_sy, built_sf)`.
-        let shifted_cull =
-            cull_rect.map(|[cx0, cy0, cx1, cy1]| [cx0 - m4f, cy0 - m5f, cx1 - m4f, cy1 - m5f]);
         #[cfg(target_arch = "aarch64")]
         let simd_done = if shifted_cull.is_none() {
             use std::arch::aarch64::{
@@ -19991,21 +20095,7 @@ fn emit_cached_stream_polyline(
             for p in &entry.pieces {
                 match p.kind {
                     CACHED_ORIENTED_QUAD if p.has_extra == 0 => {
-                        if let Some([scx0, scy0, scx1, scy1]) = shifted_cull
-                            && ((p.v[0] < scx0 && p.v[2] < scx0 && p.v[4] < scx0 && p.v[6] < scx0)
-                                || (p.v[0] > scx1
-                                    && p.v[2] > scx1
-                                    && p.v[4] > scx1
-                                    && p.v[6] > scx1)
-                                || (p.v[1] < scy0
-                                    && p.v[3] < scy0
-                                    && p.v[5] < scy0
-                                    && p.v[7] < scy0)
-                                || (p.v[1] > scy1
-                                    && p.v[3] > scy1
-                                    && p.v[5] > scy1
-                                    && p.v[7] > scy1))
-                        {
+                        if shifted_cull.is_some_and(|cull| quad_culled(&p.v, cull)) {
                             continue;
                         }
                         work.shape = Shape {
@@ -20024,12 +20114,7 @@ fn emit_cached_stream_polyline(
                         out_n += 1;
                     }
                     CACHED_BBOX_TRI => {
-                        if let Some([scx0, scy0, scx1, scy1]) = shifted_cull
-                            && (p.ob[2] < scx0
-                                || p.ob[0] > scx1
-                                || p.ob[3] < scy0
-                                || p.ob[1] > scy1)
-                        {
+                        if shifted_cull.is_some_and(|cull| ob_culled(&p.ob, cull)) {
                             continue;
                         }
                         work.shape = Shape {
@@ -20053,12 +20138,7 @@ fn emit_cached_stream_polyline(
                         out_n += 1;
                     }
                     CACHED_BBOX_QUAD => {
-                        if let Some([scx0, scy0, scx1, scy1]) = shifted_cull
-                            && (p.ob[2] < scx0
-                                || p.ob[0] > scx1
-                                || p.ob[3] < scy0
-                                || p.ob[1] > scy1)
-                        {
+                        if shifted_cull.is_some_and(|cull| ob_culled(&p.ob, cull)) {
                             continue;
                         }
                         work.shape = Shape {
@@ -20103,25 +20183,13 @@ fn emit_cached_stream_polyline(
                 }
             }
         }
-    } else if axis_aligned && (cull_rect.is_none() || (m0f != 0.0 && m3f != 0.0)) {
-        let rx = m0f * recip_x;
-        let ry = m3f * recip_y;
+    } else if scaled_axis_aligned {
         let rsf_lo = 1.5 * rsf - 1.5;
         let rsf_hi = -1.5 * rsf + 1.5;
         let bias_x_lo = 1.5 * rx - 1.5 + m4f;
         let bias_x_hi = -1.5 * rx + 1.5 + m4f;
         let offset_y_lo = 1.5 * ry - 1.5 + m5f;
         let offset_y_hi = -1.5 * ry + 1.5 + m5f;
-        let positive_scale = rx > 0.0 && ry > 0.0;
-        let scaled_cull = cull_rect.map(|[cx0, cy0, cx1, cy1]| {
-            let irx = 1.0 / rx;
-            let iry = 1.0 / ry;
-            let lx0 = (cx0 - m4f) * irx;
-            let lx1 = (cx1 - m4f) * irx;
-            let ly0 = (cy0 - m5f) * iry;
-            let ly1 = (cy1 - m5f) * iry;
-            [lx0.min(lx1), ly0.min(ly1), lx0.max(lx1), ly0.max(ly1)]
-        });
         #[cfg(target_arch = "aarch64")]
         let simd_done = if scaled_cull.is_none() && positive_scale {
             use std::arch::aarch64::{
@@ -20310,21 +20378,7 @@ fn emit_cached_stream_polyline(
             for p in &entry.pieces {
                 match p.kind {
                     CACHED_ORIENTED_QUAD if p.has_extra == 0 => {
-                        if let Some([lcx0, lcy0, lcx1, lcy1]) = scaled_cull
-                            && ((p.v[0] < lcx0 && p.v[2] < lcx0 && p.v[4] < lcx0 && p.v[6] < lcx0)
-                                || (p.v[0] > lcx1
-                                    && p.v[2] > lcx1
-                                    && p.v[4] > lcx1
-                                    && p.v[6] > lcx1)
-                                || (p.v[1] < lcy0
-                                    && p.v[3] < lcy0
-                                    && p.v[5] < lcy0
-                                    && p.v[7] < lcy0)
-                                || (p.v[1] > lcy1
-                                    && p.v[3] > lcy1
-                                    && p.v[5] > lcy1
-                                    && p.v[7] > lcy1))
-                        {
+                        if scaled_cull.is_some_and(|cull| quad_culled(&p.v, cull)) {
                             continue;
                         }
                         work.shape = Shape {
@@ -20353,12 +20407,7 @@ fn emit_cached_stream_polyline(
                         out_n += 1;
                     }
                     CACHED_BBOX_TRI if positive_scale => {
-                        if let Some([lcx0, lcy0, lcx1, lcy1]) = scaled_cull
-                            && (p.ob[2] < lcx0
-                                || p.ob[0] > lcx1
-                                || p.ob[3] < lcy0
-                                || p.ob[1] > lcy1)
-                        {
+                        if scaled_cull.is_some_and(|cull| ob_culled(&p.ob, cull)) {
                             continue;
                         }
                         work.shape = Shape {
@@ -20382,12 +20431,7 @@ fn emit_cached_stream_polyline(
                         out_n += 1;
                     }
                     CACHED_BBOX_QUAD if positive_scale => {
-                        if let Some([lcx0, lcy0, lcx1, lcy1]) = scaled_cull
-                            && (p.ob[2] < lcx0
-                                || p.ob[0] > lcx1
-                                || p.ob[3] < lcy0
-                                || p.ob[1] > lcy1)
-                        {
+                        if scaled_cull.is_some_and(|cull| ob_culled(&p.ob, cull)) {
                             continue;
                         }
                         work.shape = Shape {
@@ -20458,7 +20502,8 @@ fn emit_cached_stream_polyline(
             }
         }
     }
-    // SAFETY: `spare[..out_n]` was initialized in-bounds after `reserve(n_pieces)`.
+    debug_assert!(out_n <= reserve_count);
+    // SAFETY: `spare[..out_n]` was initialized in-bounds after `reserve(reserve_count)`.
     unsafe {
         instances.set_len(first + out_n);
     }
@@ -24198,5 +24243,157 @@ mod tests {
         assert!(lowering.is_surface_pass());
         lowering.close_isolation();
         assert!(lowering.is_surface_pass());
+    }
+
+    #[test]
+    fn instance_buf_reserve_hint_preserves_direct_slot_and_overflow_records_need() {
+        let mut backing = vec![Instance::new(0); 8];
+        let mut buf = InstanceBuf::default();
+        // SAFETY: `backing` outlives the attached window and is exclusively borrowed.
+        unsafe {
+            buf.attach_direct(
+                std::ptr::NonNull::new(backing.as_mut_ptr()).expect("non-null vec"),
+                backing.len(),
+            );
+        }
+        buf.push(Instance::new(0));
+        assert!(buf.is_direct());
+        assert_eq!(buf.remaining_capacity(), 7);
+        assert_eq!(buf.direct_overflow_need(), 0);
+
+        // Over-estimating via `reserve_hint` must not overflow or read back a
+        // fixed-size direct slot.
+        buf.reserve_hint(64);
+        assert!(buf.is_direct());
+        assert_eq!(buf.remaining_capacity(), 7);
+        assert_eq!(buf.direct_overflow_need(), 0);
+
+        // An exact `reserve` past direct capacity materializes into `Vec` and
+        // preserves the peak needed slot count even if `len` later shrinks.
+        buf.reserve(16);
+        assert!(!buf.is_direct());
+        assert_eq!(buf.direct_overflow_need(), 17);
+        buf.truncate(1);
+        assert_eq!(buf.len(), 1);
+        assert_eq!(buf.direct_overflow_need(), 17);
+
+        buf.detach_direct();
+        assert_eq!(buf.direct_overflow_need(), 0);
+        // Detached `reserve_hint` pre-allocates the CPU `Vec`.
+        buf.reserve_hint(32);
+        assert!(buf.capacity() >= 32);
+    }
+
+    #[test]
+    fn emit_cached_stream_polyline_culls_before_overflowing_direct_slot() {
+        let mut els = Vec::with_capacity(201);
+        els.push(PathEl::MoveTo(Point::new(0.0, 50.0)));
+        for i in 1..=200 {
+            let x = f64::from(i) * 10.0;
+            let y = if i % 2 == 0 { 40.0 } else { 60.0 };
+            els.push(PathEl::LineTo(Point::new(x, y)));
+        }
+        let elements: Arc<[PathEl]> = els.into();
+        let stroke = kurbo::Stroke::new(2.0).with_join(kurbo::Join::Miter);
+        let template = Instance::new(KIND_CONVEX);
+        let mut cache = Vec::new();
+        let visible = Rect::new(0.0, 0.0, 200.0, 100.0);
+
+        // Build cache entry and measure exact visible vs total piece count.
+        let mut ref_buf = InstanceBuf::default();
+        let _ = emit_cached_stream_polyline(
+            &elements,
+            &stroke,
+            [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            true,
+            1.0,
+            Some(visible),
+            &template,
+            &mut ref_buf,
+            &mut cache,
+        )
+        .expect("cached stream polyline");
+        let total_pieces = cache[0].pieces.len();
+        let visible_exact = ref_buf.len();
+        assert!(
+            visible_exact > 0 && visible_exact * 3 < total_pieces,
+            "expected viewport culling to drop most pieces: visible={visible_exact}, total={total_pieces}"
+        );
+
+        // Exact-scale translation path with direct slot smaller than
+        // `total_pieces` but large enough for `visible_exact`.
+        let mut backing = vec![Instance::new(0); visible_exact + 4];
+        let mut direct_buf = InstanceBuf::default();
+        // SAFETY: `backing` outlives the attached window.
+        unsafe {
+            direct_buf.attach_direct(
+                std::ptr::NonNull::new(backing.as_mut_ptr()).expect("non-null vec"),
+                backing.len(),
+            );
+        }
+        let _ = emit_cached_stream_polyline(
+            &elements,
+            &stroke,
+            [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            true,
+            1.0,
+            Some(visible),
+            &template,
+            &mut direct_buf,
+            &mut cache,
+        )
+        .expect("exact-scale cached stream polyline");
+        assert!(
+            direct_buf.is_direct(),
+            "exact-scale culled polyline must stay direct without overflowing"
+        );
+        assert_eq!(direct_buf.len(), visible_exact);
+        assert_eq!(direct_buf.direct_overflow_need(), 0);
+        direct_buf.detach_direct();
+
+        // Scaled axis-aligned path with direct slot smaller than `total_pieces`.
+        let mut ref_scaled = InstanceBuf::default();
+        let _ = emit_cached_stream_polyline(
+            &elements,
+            &stroke,
+            [2.0, 0.0, 0.0, 2.0, 0.0, 0.0],
+            true,
+            2.0,
+            Some(visible),
+            &template,
+            &mut ref_scaled,
+            &mut cache,
+        )
+        .expect("scaled reference");
+        let visible_scaled = ref_scaled.len();
+        assert!(visible_scaled > 0 && visible_scaled < total_pieces);
+
+        let mut backing_scaled = vec![Instance::new(0); visible_scaled + 4];
+        // SAFETY: `backing_scaled` outlives the attached window.
+        unsafe {
+            direct_buf.attach_direct(
+                std::ptr::NonNull::new(backing_scaled.as_mut_ptr()).expect("non-null vec"),
+                backing_scaled.len(),
+            );
+        }
+        let _ = emit_cached_stream_polyline(
+            &elements,
+            &stroke,
+            [2.0, 0.0, 0.0, 2.0, 0.0, 0.0],
+            true,
+            2.0,
+            Some(visible),
+            &template,
+            &mut direct_buf,
+            &mut cache,
+        )
+        .expect("scaled direct cached stream polyline");
+        assert!(
+            direct_buf.is_direct(),
+            "scaled culled polyline must stay direct without overflowing"
+        );
+        assert_eq!(direct_buf.len(), visible_scaled);
+        assert_eq!(direct_buf.direct_overflow_need(), 0);
+        direct_buf.detach_direct();
     }
 }

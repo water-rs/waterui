@@ -1137,6 +1137,10 @@ struct SurfaceState {
     /// `Vec<Instance>`); `> 0` is the previous frame's instance count that
     /// completed without reading back from `frame.instances`.
     direct_instance_hint: usize,
+    /// Minimum instance capacity required after a direct GPU slot overflowed on
+    /// an earlier frame's `reserve(...)`; keeps remaining ring slots unattached
+    /// until grown to fit, then clears once a direct frame completes cleanly.
+    direct_reserve_floor: usize,
     /// Eligibility for compact 32-byte solid-glyph emission (`glyph_fast.wgsl`)
     /// on the next frame: `0` means use full 176-byte `Instance`; `> 0` is the
     /// previous frame's pure-glyph count.
@@ -1319,6 +1323,7 @@ impl SurfaceState {
             globals_base: 0,
             uploaded_instances: 0,
             direct_instance_hint: 0,
+            direct_reserve_floor: 0,
             #[cfg(not(target_arch = "wasm32"))]
             compact_glyph_hint: 0,
             direct_read_cooldown: 0,
@@ -6070,6 +6075,7 @@ impl Renderer for GpuRenderer {
             surf.plan = planes::Plan::default();
             surf.plan_dirty = surf.promotes;
             surf.frame.instances.shrink_to_fit();
+            surf.direct_reserve_floor = 0;
             surf.frame.compact_glyphs.shrink_to_fit();
             surf.frame.stops.shrink_to_fit();
             surf.frame.passes.shrink_to_fit();
@@ -7549,7 +7555,19 @@ impl GpuCore {
                     || !surf.frame.shadows.is_empty()
                     || self.config.damage_diag.is_some()
                     || surf.direct_read_cooldown > 0;
-                surf.direct_instance_hint = if read_back { 0 } else { len };
+                let overflow_need = surf.frame.instances.direct_overflow_need();
+                if read_back {
+                    surf.direct_reserve_floor = 0;
+                } else if overflow_need > 0 {
+                    surf.direct_reserve_floor = surf.direct_reserve_floor.max(overflow_need);
+                } else if surf.frame.instances.is_direct() {
+                    surf.direct_reserve_floor = 0;
+                }
+                surf.direct_instance_hint = if read_back {
+                    0
+                } else {
+                    len.max(surf.direct_reserve_floor)
+                };
                 let compact_eligible = self.instances.is_storage()
                     && !surf.promotes
                     && surf.format != wgpu::TextureFormat::Rgba32Float
@@ -12604,14 +12622,23 @@ impl GpuCore {
         dirty: &[&SurfaceFrame<'_>],
         stats: &mut FrameStats,
     ) -> Result<(), RenderError> {
-        let (mut instance_bytes, mut stops, mut passes) = (0u64, 0u64, 0u64);
+        let (mut instance_bytes, mut instance_reserve_bytes, mut stops, mut passes) =
+            (0u64, 0u64, 0u64, 0u64);
         for surf in dirty.iter().filter_map(|sf| self.surfaces.get(&sf.id)) {
-            instance_bytes += if surf.frame.compact_glyphs.is_active() {
-                surf.frame.compact_glyphs.len() as u64
-                    * std::mem::size_of::<instance::CompactGlyph>() as u64
+            if surf.frame.compact_glyphs.is_active() {
+                let bytes = surf.frame.compact_glyphs.len() as u64
+                    * std::mem::size_of::<instance::CompactGlyph>() as u64;
+                instance_bytes += bytes;
+                instance_reserve_bytes += bytes;
             } else {
-                surf.frame.instances.len() as u64 * std::mem::size_of::<instance::Instance>() as u64
-            };
+                let len = surf.frame.instances.len();
+                let inst_size = std::mem::size_of::<instance::Instance>() as u64;
+                instance_bytes += len as u64 * inst_size;
+                let reserve_len = len
+                    .max(surf.frame.instances.direct_overflow_need())
+                    .max(surf.direct_reserve_floor);
+                instance_reserve_bytes += reserve_len as u64 * inst_size;
+            }
             stops += surf.frame.stops.len() as u64;
             passes += surf.frame.passes.len() as u64 + u64::from(surf.frame.reduce_slots());
         }
@@ -12691,8 +12718,11 @@ impl GpuCore {
             });
         let uploaded = direct.write(
             &self.device,
-            instance_bytes,
-            instances_prewritten,
+            upload::DirectInstanceWrite {
+                size: instance_bytes,
+                reserve_size: instance_reserve_bytes,
+                prewritten: instances_prewritten,
+            },
             stop_bytes,
             |inst_bytes| {
                 let mut at = 0;
@@ -15948,6 +15978,7 @@ impl GpuCore {
         };
         if surf.frame.instances.is_direct() && surf.frame.instances.was_direct_read() {
             surf.direct_instance_hint = 0;
+            surf.direct_reserve_floor = 0;
             surf.direct_read_backoff = if surf.direct_read_backoff == 0 {
                 16
             } else {
