@@ -11688,6 +11688,20 @@ impl GpuCore {
             },
             tile_limits,
         );
+        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+        surf.command_damage
+            .update_resources_parallel(&surf.frame, &self.preparation, |range| {
+                match &range.image {
+                    Some(lower::ImageSource::Content(id)) => self
+                        .producers
+                        .get(id)
+                        .and_then(gpu_content::Producer::current)
+                        .map_or(0, |slot| slot.generation),
+                    Some(lower::ImageSource::Registered(id)) => self.images[id].revision,
+                    _ => 0,
+                }
+            });
+        #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
         surf.command_damage
             .update_resources(&surf.frame, |range| match &range.image {
                 Some(lower::ImageSource::Content(id)) => self

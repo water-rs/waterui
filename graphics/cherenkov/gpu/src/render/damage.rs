@@ -89,6 +89,8 @@ pub struct Commands {
     previous_single_stream: bool,
     prepared_single_stream: bool,
     correspondence: Correspondence,
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    parallel_scratch: Vec<Vec<Entry>>,
 }
 
 /// Pass indices are frame-local. Independent single-write attachments retain
@@ -191,6 +193,15 @@ impl Commands {
     }
 
     pub fn bytes(&self) -> u64 {
+        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+        let scratch_bytes: usize = self
+            .parallel_scratch
+            .iter()
+            .map(|v| v.capacity() * size_of::<Entry>())
+            .sum::<usize>()
+            + self.parallel_scratch.capacity() * size_of::<Vec<Entry>>();
+        #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
+        let scratch_bytes = 0usize;
         ((self.previous.capacity() + self.prepared.capacity()) * size_of::<Entry>()
             + (self.previous_map.capacity() + self.prepared_map.capacity())
                 * size_of::<((Key, usize), usize)>()
@@ -201,6 +212,7 @@ impl Commands {
             + self.spans.capacity() * size_of::<(Range<usize>, usize, u64)>()
             + self.regions.capacity() * size_of::<Region>()
             + self.last_order.capacity() * size_of::<usize>()
+            + scratch_bytes
             + self.correspondence.bytes()) as u64
             + self
                 .regions
@@ -224,12 +236,36 @@ impl Commands {
 
     #[cfg(test)]
     pub fn update(&mut self, frame: &Frame) {
-        self.update_resources_inner(frame, |_| 0, false);
+        self.update_resources_inner(
+            frame,
+            |_| 0,
+            false,
+            #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+            None,
+        );
     }
 
+    #[cfg(any(test, not(all(feature = "parallel", not(target_arch = "wasm32")))))]
     pub fn update_resources(&mut self, frame: &Frame, version: impl Fn(&DrawRange) -> u64) {
         let single_clear = frame.passes.len() == 1 && frame.passes[0].clear.is_some();
-        self.update_resources_inner(frame, version, single_clear);
+        self.update_resources_inner(
+            frame,
+            version,
+            single_clear,
+            #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+            None,
+        );
+    }
+
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    pub fn update_resources_parallel(
+        &mut self,
+        frame: &Frame,
+        preparation: &super::PreparationPool,
+        version: impl Fn(&DrawRange) -> u64,
+    ) {
+        let single_clear = frame.passes.len() == 1 && frame.passes[0].clear.is_some();
+        self.update_resources_inner(frame, version, single_clear, Some(preparation));
     }
 
     fn update_resources_inner(
@@ -237,6 +273,9 @@ impl Commands {
         frame: &Frame,
         version: impl Fn(&DrawRange) -> u64,
         single_clear_quarter: bool,
+        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))] preparation: Option<
+            &super::PreparationPool,
+        >,
     ) {
         self.begin(frame, &version);
         for (index, now) in self.states.iter().enumerate() {
@@ -255,7 +294,12 @@ impl Commands {
                 .zip(&frame.passes)
                 .map(|(region, pass)| region_covers(region, pass.region)),
         );
-        self.collect_and_diff(frame, single_clear_quarter);
+        self.collect_and_diff(
+            frame,
+            single_clear_quarter,
+            #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+            preparation,
+        );
     }
 
     fn begin(&mut self, frame: &Frame, version: &impl Fn(&DrawRange) -> u64) {
@@ -309,7 +353,14 @@ impl Commands {
         clippy::too_many_lines,
         reason = "streaming aligned/merge-join fast path with exact lazy-map fallback for structural edits"
     )]
-    fn collect_and_diff(&mut self, frame: &Frame, single_clear_quarter: bool) {
+    fn collect_and_diff(
+        &mut self,
+        frame: &Frame,
+        single_clear_quarter: bool,
+        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))] preparation: Option<
+            &super::PreparationPool,
+        >,
+    ) {
         let quarter_area = if single_clear_quarter {
             let r = frame.passes[0].region;
             u64::from(r[2]).saturating_mul(u64::from(r[3]))
@@ -340,12 +391,29 @@ impl Commands {
         let unique_sources = sources_are_disjoint(&frame.command_sources);
         let first_frame_unique = self.previous.is_empty() && unique_sources;
         let mut partial_passes = self.pass_full.iter().filter(|&&full| !full).count();
-        let mut skip_maps = false;
+        let mut skip_maps = partial_passes == 0 && unique_sources;
         let mut all_sources_single_pass = unique_sources;
 
+        let large_frame = frame.commands.len() >= 256;
         let mut prev_cursor = 0_usize;
         let mut aligned = true;
-        for source in &frame.command_sources {
+        for source_idx in 0..frame.command_sources.len() {
+            let source = &frame.command_sources[source_idx];
+            #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+            if large_frame && skip_maps && self.spans.len() == 1 && preparation.is_some() {
+                let remaining = &frame.command_sources[source_idx..];
+                let remaining_cmds: usize = remaining.iter().map(|s| s.commands.len()).sum();
+                let (ref span, pass, binding) = self.spans[0];
+                if remaining_cmds >= 4096
+                    && remaining
+                        .iter()
+                        .all(|s| s.instances.start >= span.start && s.instances.end <= span.end)
+                    && let Some(pool) = preparation.and_then(super::PreparationPool::get)
+                    && self.collect_skip_maps_parallel(frame, remaining, pass, binding, pool)
+                {
+                    break;
+                }
+            }
             let source_op_end = source.first_op + source.commands.len();
             let mut first_instance = source.instances.start;
             let mut span_cursor = self
@@ -368,6 +436,15 @@ impl Commands {
             }
             if !src_single_pass {
                 all_sources_single_pass = false;
+            }
+            if large_frame
+                && skip_maps
+                && let Some((span, pass, binding)) = self.spans.get(span_cursor)
+                && span.start <= source.instances.start
+                && span.end >= source.instances.end
+            {
+                self.collect_source_skip_maps(frame, source, *pass, *binding);
+                continue;
             }
             let merge_stream = if aligned
                 && !first_frame_unique
@@ -506,6 +583,9 @@ impl Commands {
                                 ) {
                                     self.pass_full[pass] = true;
                                     partial_passes -= 1;
+                                    if partial_passes == 0 && unique_sources {
+                                        skip_maps = true;
+                                    }
                                 }
                             }
                             self.prepared.push(Entry {
@@ -533,6 +613,9 @@ impl Commands {
                                     ) {
                                         self.pass_full[pass] = true;
                                         partial_passes -= 1;
+                                        if partial_passes == 0 && unique_sources {
+                                            skip_maps = true;
+                                        }
                                     }
                                 }
                                 prev_cursor += 1;
@@ -564,6 +647,9 @@ impl Commands {
                                     ) {
                                         self.pass_full[pass] = true;
                                         partial_passes -= 1;
+                                        if partial_passes == 0 && unique_sources {
+                                            skip_maps = true;
+                                        }
                                     }
                                 }
                                 prev_cursor += 1;
@@ -578,6 +664,9 @@ impl Commands {
                                 ) {
                                     self.pass_full[pass] = true;
                                     partial_passes -= 1;
+                                    if partial_passes == 0 && unique_sources {
+                                        skip_maps = true;
+                                    }
                                 }
                             }
                             self.prepared.push(Entry {
@@ -598,6 +687,9 @@ impl Commands {
                                 if !self.pass_full[pass] {
                                     self.pass_full[pass] = true;
                                     partial_passes -= 1;
+                                    if partial_passes == 0 && unique_sources {
+                                        skip_maps = true;
+                                    }
                                 }
                             }
                             self.last_order[pass] = self.last_order[pass].max(before.order + 1);
@@ -620,6 +712,9 @@ impl Commands {
                                 ) {
                                     self.pass_full[pass] = true;
                                     partial_passes -= 1;
+                                    if partial_passes == 0 && unique_sources {
+                                        skip_maps = true;
+                                    }
                                 }
                             }
                             self.prepared.push(Entry {
@@ -761,6 +856,211 @@ impl Commands {
                 }
             }
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn collect_source_skip_maps(
+        &mut self,
+        frame: &Frame,
+        source: &CommandSource,
+        pass: usize,
+        binding: u64,
+    ) {
+        let extent = self.regions[pass].extent();
+        let mut first_instance = source.instances.start;
+        for (offset, command) in frame.commands[source.commands.clone()].iter().enumerate() {
+            let command_instances = first_instance..command.instances_end;
+            first_instance = command.instances_end;
+            if command_instances.is_empty() {
+                continue;
+            }
+            let (bounds, first_signature) = if let Some(inst_sig) = command.first_sig
+                && command.bounds[0] < command.bounds[2]
+                && command.bounds[1] < command.bounds[3]
+            {
+                (
+                    bounds_to_u32_rect(command.bounds, extent.0, extent.1),
+                    combine_signature(command, source, inst_sig, binding),
+                )
+            } else {
+                let instances = &frame.instances[command_instances];
+                let bounds = if command.bounds[0] < command.bounds[2]
+                    && command.bounds[1] < command.bounds[3]
+                    && instances[0].meta[3] & (FLAG_HAS_CLIP << 24) == 0
+                {
+                    bounds_to_u32_rect(command.bounds, extent.0, extent.1)
+                } else {
+                    super::lower::union_region(
+                        instances
+                            .iter()
+                            .map(|inst| clipped_bounds(inst, &frame.stops))
+                            .filter(|bounds| bounds[0] < bounds[2] && bounds[1] < bounds[3]),
+                        extent.0,
+                        extent.1,
+                    )
+                };
+                (
+                    bounds,
+                    signature(command, source, &instances[0], &frame.stops, binding),
+                )
+            };
+            self.prepared.push(Entry {
+                key: Key {
+                    root: source.root,
+                    layer: source.layer,
+                    op: source.first_op + offset,
+                },
+                pass,
+                footprint: Footprint {
+                    order: source.commands.start + offset,
+                    bounds,
+                    signature: first_signature,
+                },
+            });
+        }
+    }
+
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    #[cold]
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "parallel skip_maps collection and disjoint-slice copy merge"
+    )]
+    fn collect_skip_maps_parallel(
+        &mut self,
+        frame: &Frame,
+        remaining: &[CommandSource],
+        pass: usize,
+        binding: u64,
+        pool: &rayon::ThreadPool,
+    ) -> bool {
+        use rayon::prelude::*;
+
+        let extent = self.regions[pass].extent();
+        let commands = &frame.commands;
+        let stops = &frame.stops;
+        let instances = (!frame.instances.is_direct()).then(|| &frame.instances[..]);
+        let append_source = |source: &CommandSource, out: &mut Vec<Entry>| -> bool {
+            let mut first_instance = source.instances.start;
+            for (offset, command) in commands[source.commands.clone()].iter().enumerate() {
+                let command_instances = first_instance..command.instances_end;
+                first_instance = command.instances_end;
+                if command_instances.is_empty() {
+                    continue;
+                }
+                let (bounds, first_signature) = if let Some(inst_sig) = command.first_sig
+                    && command.bounds[0] < command.bounds[2]
+                    && command.bounds[1] < command.bounds[3]
+                {
+                    (
+                        bounds_to_u32_rect(command.bounds, extent.0, extent.1),
+                        combine_signature(command, source, inst_sig, binding),
+                    )
+                } else if let Some(inst_buf) = instances {
+                    let slice = &inst_buf[command_instances];
+                    let bounds = if command.bounds[0] < command.bounds[2]
+                        && command.bounds[1] < command.bounds[3]
+                        && slice[0].meta[3] & (FLAG_HAS_CLIP << 24) == 0
+                    {
+                        bounds_to_u32_rect(command.bounds, extent.0, extent.1)
+                    } else {
+                        super::lower::union_region(
+                            slice
+                                .iter()
+                                .map(|inst| clipped_bounds(inst, stops))
+                                .filter(|b| b[0] < b[2] && b[1] < b[3]),
+                            extent.0,
+                            extent.1,
+                        )
+                    };
+                    (
+                        bounds,
+                        signature(command, source, &slice[0], stops, binding),
+                    )
+                } else {
+                    return false;
+                };
+                out.push(Entry {
+                    key: Key {
+                        root: source.root,
+                        layer: source.layer,
+                        op: source.first_op + offset,
+                    },
+                    pass,
+                    footprint: Footprint {
+                        order: source.commands.start + offset,
+                        bounds,
+                        signature: first_signature,
+                    },
+                });
+            }
+            true
+        };
+
+        if remaining.len() >= 4 {
+            let num_chunks = (pool.current_num_threads() * 4).min(remaining.len()).max(1);
+            let chunk_size = remaining.len().div_ceil(num_chunks);
+            let active_chunks = remaining.len().div_ceil(chunk_size);
+            if self.parallel_scratch.len() < active_chunks {
+                self.parallel_scratch.resize_with(active_chunks, Vec::new);
+            }
+            let ok = pool.install(|| {
+                self.parallel_scratch[..active_chunks]
+                    .par_iter_mut()
+                    .zip(remaining.par_chunks(chunk_size))
+                    .all(|(out, slice)| {
+                        out.clear();
+                        let est: usize = slice.iter().map(|s| s.commands.len()).sum();
+                        out.reserve(est);
+                        for source in slice {
+                            if !append_source(source, out) {
+                                return false;
+                            }
+                        }
+                        true
+                    })
+            });
+            if !ok {
+                return false;
+            }
+            let total: usize = self.parallel_scratch[..active_chunks]
+                .iter()
+                .map(Vec::len)
+                .sum();
+            let base = self.prepared.len();
+            self.prepared.reserve(total);
+            let mut spare = &mut self.prepared.spare_capacity_mut()[..total];
+            let mut dsts = Vec::with_capacity(active_chunks);
+            for chunk in &self.parallel_scratch[..active_chunks] {
+                let (dst, rest) = spare.split_at_mut(chunk.len());
+                spare = rest;
+                dsts.push(dst);
+            }
+            pool.install(|| {
+                dsts.into_par_iter()
+                    .zip(self.parallel_scratch[..active_chunks].par_iter())
+                    .for_each(|(dst, src)| {
+                        if !src.is_empty() {
+                            // SAFETY: `dst.len() == src.len()`, disjoint slices of `Copy` `Entry`.
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    src.as_ptr(),
+                                    dst.as_mut_ptr().cast::<Entry>(),
+                                    src.len(),
+                                );
+                            }
+                        }
+                    });
+            });
+            // SAFETY: every slot in `base..base + total` was initialized above.
+            unsafe {
+                self.prepared.set_len(base + total);
+            }
+            return true;
+        }
+        false
     }
 
     pub fn invalidate_pass(&mut self, frame: &Frame, index: usize) {

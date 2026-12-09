@@ -74,6 +74,7 @@ pub enum FillRule {
 }
 
 impl<T: kurbo::Shape + 'static> Shape for T {
+    #[inline]
     fn semantic(&self) -> Semantic<'_> {
         if let Some(ellipse) = (self as &dyn Any).downcast_ref::<Ellipse>() {
             return Semantic::Ellipse(*ellipse);
@@ -100,6 +101,7 @@ impl<T: kurbo::Shape + 'static> Shape for T {
         })
     }
 
+    #[inline]
     fn into_data(mut self) -> ShapeData {
         let path = (&mut self as &mut dyn Any)
             .downcast_mut::<BezPath>()
@@ -311,6 +313,7 @@ pub enum ShapeData {
 
 impl ShapeData {
     /// Records a shape.
+    #[inline]
     #[must_use]
     pub fn of(shape: &(impl Shape + ?Sized)) -> Self {
         shape.semantic().into()
@@ -486,6 +489,7 @@ impl crate::animation::AnimLanes for ShapeData {
 }
 
 impl Shape for ShapeData {
+    #[inline]
     fn semantic(&self) -> Semantic<'_> {
         match self {
             Self::Rect(rect) => Semantic::Rect(*rect),
@@ -501,12 +505,14 @@ impl Shape for ShapeData {
         }
     }
 
+    #[inline]
     fn into_data(self) -> ShapeData {
         self
     }
 }
 
 impl From<Semantic<'_>> for ShapeData {
+    #[inline]
     fn from(semantic: Semantic<'_>) -> Self {
         match semantic {
             Semantic::Rect(rect) => Self::Rect(rect),

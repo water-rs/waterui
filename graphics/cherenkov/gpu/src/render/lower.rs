@@ -680,6 +680,15 @@ impl InstanceBuf {
     }
 
     #[inline]
+    pub const fn capture_first_from(&mut self, first: &Instance) {
+        if self.capture_first {
+            self.captured_first = Some(*first);
+            self.capture_first = false;
+            self.cap = self.real_cap;
+        }
+    }
+
+    #[inline]
     pub fn extend_from_slice(&mut self, other: &[Instance]) {
         if self.capture_first
             && let Some(&first) = other.first()
@@ -3584,6 +3593,56 @@ struct CachedShadowMaskHit {
     pending: Option<u32>,
 }
 
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+struct StreamedMeta {
+    layer: LayerId,
+    cmd_range: Range<usize>,
+    inst_range: Range<usize>,
+    tier_range: Range<usize>,
+    color_range: super::present::ColorRange,
+    vertex_flags: u8,
+    has_analytic_path: bool,
+    has_opaque_interior: bool,
+    opaque_area: f32,
+    transform: Affine,
+    stream_rev: u64,
+    was_replaced: bool,
+}
+
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+enum StreamChunkEntry {
+    Streamed(StreamedMeta),
+    Fallback(LayerId),
+}
+
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+#[derive(Default)]
+struct StreamWorkerChunk {
+    instances: InstanceBuf,
+    commands: Vec<super::damage::Command>,
+    tier_scratch: Vec<TierPromotion>,
+    entries: Vec<StreamChunkEntry>,
+    acc: Option<ParallelLayerAcc>,
+}
+
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+impl StreamWorkerChunk {
+    fn clear(&mut self) {
+        self.instances.clear();
+        self.commands.clear();
+        self.tier_scratch.clear();
+        self.entries.clear();
+        self.acc = None;
+    }
+
+    const fn heap_bytes(&self) -> u64 {
+        (self.instances.capacity() * size_of::<Instance>()
+            + self.commands.capacity() * size_of::<super::damage::Command>()
+            + self.tier_scratch.capacity() * size_of::<TierPromotion>()
+            + self.entries.capacity() * size_of::<StreamChunkEntry>()) as u64
+    }
+}
+
 #[derive(Default)]
 pub(super) struct AnchorScratch {
     /// The layers the surface's groups anchor at.
@@ -3612,6 +3671,10 @@ pub(super) struct AnchorScratch {
     /// CPU path emission in [`prepare_geometry_batch`].
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
     emit_workers: Vec<EmitWorker>,
+    /// Reusable per-worker chunk buffers for parallel sibling streaming in
+    /// [`Lowering::try_stream_children_parallel`].
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    stream_chunks: Vec<StreamWorkerChunk>,
 }
 
 impl AnchorScratch {
@@ -3641,7 +3704,13 @@ impl AnchorScratch {
             .iter()
             .map(EmitWorker::heap_bytes)
             .sum::<u64>()
-            + (self.emit_workers.capacity() * size_of::<EmitWorker>()) as u64;
+            + (self.emit_workers.capacity() * size_of::<EmitWorker>()) as u64
+            + self
+                .stream_chunks
+                .iter()
+                .map(StreamWorkerChunk::heap_bytes)
+                .sum::<u64>()
+            + (self.stream_chunks.capacity() * size_of::<StreamWorkerChunk>()) as u64;
         #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
         let emit_worker_bytes = 0u64;
         (self.refs.capacity() * size_of::<LayerId>()
@@ -4467,6 +4536,55 @@ impl<'a> Lowering<'a> {
         Ok(())
     }
 
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    #[cold]
+    #[inline(never)]
+    fn prepare_stream_parallel(
+        &self,
+        caches: &mut FxHashMap<LayerId, ContentData>,
+        fonts_gen: u64,
+    ) {
+        let mut unverified_cmds = 0_usize;
+        for content in caches.values() {
+            if content.stream_verified != Some(fonts_gen)
+                && let Some(pic) = content.stream.as_ref()
+            {
+                unverified_cmds += pic.display_list().len();
+            }
+        }
+        if unverified_cmds >= 4096
+            && let Some(pool) = self.preparation.and_then(super::PreparationPool::get)
+        {
+            use rayon::prelude::*;
+            let targets: Vec<LayerId> = caches
+                .iter()
+                .filter_map(|(&id, content)| {
+                    (content.stream_verified != Some(fonts_gen) && content.stream.is_some())
+                        .then_some(id)
+                })
+                .collect();
+            let verified: Vec<bool> = pool.install(|| {
+                targets
+                    .par_iter()
+                    .map(|id| {
+                        let cmds = caches[id]
+                            .stream
+                            .as_ref()
+                            .expect("filtered to Some")
+                            .display_list()
+                            .commands();
+                        can_stream_no_glyphs(cmds)
+                    })
+                    .collect()
+            });
+            for (id, ok) in targets.into_iter().zip(verified) {
+                if ok && let Some(content) = caches.get_mut(&id) {
+                    content.stream_verified = Some(fonts_gen);
+                }
+            }
+        }
+    }
+
     /// Prepares every layer's retained content once for the frame's walks.
     ///
     /// # Errors
@@ -4480,6 +4598,10 @@ impl<'a> Lowering<'a> {
     ) -> Result<bool, RenderError> {
         let mut pictures = false;
         let auto_route = self.coverage_route == path::CoverageRoute::Automatic;
+        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+        if auto_route && caches.len() >= 4 && self.preparation.is_some() {
+            self.prepare_stream_parallel(caches, fonts_gen);
+        }
         for content in caches.values_mut() {
             if let Some(pic) = content.stream.as_ref() {
                 let list = pic.display_list();
@@ -7729,6 +7851,12 @@ impl<'a> Lowering<'a> {
                 }
             }
         }
+        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+        if node.children.len() >= 4
+            && self.try_stream_children_parallel(&node.children, tree, caches, glyphs)?
+        {
+            return Ok(());
+        }
         for child in &node.children {
             self.layer(*child, tree, caches, glyphs)?;
         }
@@ -10270,6 +10398,26 @@ impl<'a> Lowering<'a> {
             None
         };
         self.set_image(None);
+        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+        if commands.len() >= 4096
+            && self.clip.is_none()
+            && self.mask_pending.is_none()
+            && self.opens.is_empty()
+            && storage.stream_polylines.is_empty()
+            && let Some(range) = self.try_stream_commands_parallel(
+                layer,
+                commands,
+                command_revision,
+                saved_clip
+                    .and_then(|clip| clip.mask)
+                    .map(|_| glyphs.live_stamp),
+            )
+        {
+            if saved_clip.is_some() {
+                self.clip = saved_clip;
+            }
+            return Ok(range);
+        }
         self.frame.instances.reserve(commands.len());
         self.frame.commands.reserve(commands.len());
         let mut layer_range = super::present::ColorRange::Standard;
@@ -11434,6 +11582,733 @@ impl<'a> Lowering<'a> {
         inst.uv[1] = f32::from(flags);
         self.push_instance(&inst);
         true
+    }
+
+    /// Lowers large runs of simple flat streaming leaf children in parallel on
+    /// `PreparationPool`, merging results back in exact paint order.
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    #[cold]
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "parallel single-layer streaming coordinates chunking, rayon fan-out, and parallel merge"
+    )]
+    fn try_stream_commands_parallel(
+        &mut self,
+        layer: LayerId,
+        commands: &[cherenkov::Command],
+        command_revision: u64,
+        mask_epoch: Option<u64>,
+    ) -> Option<super::present::ColorRange> {
+        use rayon::prelude::*;
+
+        const MIN_COMMANDS: usize = 4096;
+        const MIN_CHUNK_COMMANDS: usize = 512;
+
+        if commands.len() < MIN_COMMANDS {
+            return None;
+        }
+        let mut initial_transform = self.transform;
+        let mut slice_cmds = commands;
+        while let Some(cherenkov::Command::BeginTransform { transform, end }) = slice_cmds.first()
+            && (*end as usize) + 1 == slice_cmds.len()
+            && matches!(slice_cmds.last(), Some(cherenkov::Command::End))
+        {
+            initial_transform *= *transform;
+            slice_cmds = &slice_cmds[1..slice_cmds.len() - 1];
+        }
+        if slice_cmds.len() < MIN_COMMANDS {
+            return None;
+        }
+        // Quick spot-check so unsupported command streams (e.g. text/rect/clip)
+        // bail in O(1) without dispatching worker tasks.
+        let is_fast_cmd = |cmd: &cherenkov::Command| {
+            matches!(
+                cmd,
+                cherenkov::Command::Fill {
+                    shape: ShapeData::Path { .. } | ShapeData::Ellipse(_),
+                    paint: cherenkov::Paint::Solid(_),
+                } | cherenkov::Command::Stroke {
+                    shape: ShapeData::Line(_) | ShapeData::Path { .. },
+                    paint: cherenkov::Paint::Solid(_),
+                    ..
+                }
+            )
+        };
+        if !is_fast_cmd(&slice_cmds[0]) || !is_fast_cmd(&slice_cmds[slice_cmds.len() >> 1]) {
+            return None;
+        }
+        let pool = self.preparation.and_then(super::PreparationPool::get)?;
+        let open = self.frame.open.as_ref()?;
+        if open.pipeline != PipelineKind::SrcOver
+            || open.image.is_some()
+            || open.mask.is_some()
+            || open.source.is_some()
+        {
+            return None;
+        }
+        let maybe_coverage = open.maybe_coverage;
+        let need_area = (open.vertex_flags & (OPEN_HAS_GPU_PATH | OPEN_HAS_OPAQUE_SPAN)) == 0;
+        if self.frame.compact_glyphs.is_active() {
+            self.frame.materialize_compact_glyphs();
+        }
+        let vis = self.is_surface_pass().then(|| self.visible_rect());
+        let compute_first_sig = self.frame.instances.is_direct();
+
+        // Oversubscribe 4x relative to hardware threads so Rayon work-stealing
+        // balances heterogeneous P+E cores (e.g. Apple M4 4P+6E).
+        let target_chunks = (pool.current_num_threads() * 4)
+            .min(slice_cmds.len() / MIN_CHUNK_COMMANDS)
+            .max(1);
+        let chunk_size = slice_cmds.len().div_ceil(target_chunks);
+        let active_chunks = slice_cmds.len().div_ceil(chunk_size);
+        let mut chunks = std::mem::take(&mut self.anchor_scratch.stream_chunks);
+        if chunks.len() < active_chunks {
+            chunks.resize_with(active_chunks, StreamWorkerChunk::default);
+        }
+        pool.install(|| {
+            chunks[..active_chunks]
+                .par_iter_mut()
+                .zip(slice_cmds.par_chunks(chunk_size))
+                .for_each(|(chunk, slice)| {
+                    chunk.clear();
+                    chunk.instances.reserve(slice.len());
+                    chunk.commands.reserve(slice.len());
+                    chunk.acc = stream_layer_parallel_into(
+                        slice,
+                        initial_transform,
+                        command_revision,
+                        vis,
+                        maybe_coverage,
+                        need_area,
+                        compute_first_sig,
+                        &mut chunk.instances,
+                        &mut chunk.commands,
+                        &mut chunk.tier_scratch,
+                    );
+                });
+        });
+
+        if chunks[..active_chunks].iter().any(|c| c.acc.is_none()) {
+            self.anchor_scratch.stream_chunks = chunks;
+            return None;
+        }
+
+        let active = &chunks[..active_chunks];
+        let total_insts: usize = active.iter().map(|c| c.instances.len()).sum();
+        let total_cmds: usize = active.iter().map(|c| c.commands.len()).sum();
+        check_instance_bound(self.frame.instances.len() + total_insts);
+        if total_insts > 0 {
+            if let Some(open) = self.frame.open.as_ref()
+                && open.variant != ShaderVariant::Simple
+            {
+                self.end_segment();
+                if let Some(open) = &mut self.frame.open {
+                    open.variant = ShaderVariant::Simple;
+                }
+            }
+            if let Some(first) = active.iter().find_map(|chunk| chunk.instances.first()) {
+                self.frame.instances.capture_first_from(first);
+            }
+        }
+        let base_inst = self.frame.instances.len();
+        let base_cmd = self.frame.commands.len();
+        self.frame.instances.reserve(total_insts);
+        self.frame.commands.reserve(total_cmds);
+        let mut inst_spare = &mut self.frame.instances.spare_capacity_mut()[..total_insts];
+        let mut cmd_spare = &mut self.frame.commands.spare_capacity_mut()[..total_cmds];
+        let mut merge_jobs = Vec::with_capacity(active_chunks);
+        let mut inst_cursor = base_inst;
+        for chunk in active {
+            let (dst_inst, rest_inst) = inst_spare.split_at_mut(chunk.instances.len());
+            inst_spare = rest_inst;
+            let (dst_cmd, rest_cmd) = cmd_spare.split_at_mut(chunk.commands.len());
+            cmd_spare = rest_cmd;
+            merge_jobs.push((dst_inst, dst_cmd, inst_cursor));
+            inst_cursor += chunk.instances.len();
+        }
+        pool.install(|| {
+            merge_jobs
+                .into_par_iter()
+                .zip(chunks[..active_chunks].par_iter_mut())
+                .for_each(|((dst_inst, dst_cmd, inst_shift), chunk)| {
+                    let src_inst: &[Instance] = &chunk.instances;
+                    if !src_inst.is_empty() {
+                        // SAFETY: `dst_inst.len() == src_inst.len()` and chunks own disjoint slices.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                src_inst.as_ptr(),
+                                dst_inst.as_mut_ptr().cast::<Instance>(),
+                                src_inst.len(),
+                            );
+                        }
+                    }
+                    for (dst, cmd) in dst_cmd.iter_mut().zip(&chunk.commands) {
+                        dst.write(super::damage::Command {
+                            instances_end: cmd.instances_end + inst_shift,
+                            revision: cmd.revision,
+                            bounds: cmd.bounds,
+                            first_sig: cmd.first_sig,
+                        });
+                    }
+                });
+        });
+        // SAFETY: every slot in the reserved tail was initialized above.
+        unsafe {
+            self.frame.instances.set_len(base_inst + total_insts);
+            self.frame.commands.set_len(base_cmd + total_cmds);
+        }
+
+        let mut layer_range = super::present::ColorRange::Standard;
+        let mut run_flags = 0_u8;
+        let mut run_analytic = false;
+        let mut run_opaque = false;
+        let mut run_area = 0.0_f32;
+        let mut chunk_inst_base = base_inst;
+        for chunk in &chunks[..active_chunks] {
+            let acc = chunk
+                .acc
+                .as_ref()
+                .expect("checked every chunk succeeded above");
+            layer_range = layer_range.max(acc.color_range);
+            run_flags |= acc.vertex_flags;
+            run_analytic |= acc.has_analytic_path;
+            run_opaque |= acc.has_opaque_interior;
+            run_area += acc.opaque_area;
+            if maybe_coverage {
+                for promo in &chunk.tier_scratch {
+                    self.frame.tier_scratch.push(TierPromotion {
+                        src_index: instance_index(promo.src_index as usize + chunk_inst_base),
+                        ..*promo
+                    });
+                }
+            }
+            chunk_inst_base += chunk.instances.len();
+        }
+        if let Some(open) = &mut self.frame.open {
+            if open.color_range != super::present::ColorRange::HighDynamicRange {
+                open.color_range = open.color_range.max(layer_range);
+            }
+            open.vertex_flags |= run_flags;
+            open.has_analytic_path |= run_analytic;
+            open.has_opaque_interior |= run_opaque;
+            if (open.vertex_flags & (OPEN_HAS_GPU_PATH | OPEN_HAS_OPAQUE_SPAN)) == 0 {
+                open.opaque_area += run_area;
+            }
+        }
+        self.frame
+            .command_sources
+            .push(super::damage::CommandSource {
+                commands: base_cmd..(base_cmd + total_cmds),
+                instances: base_inst..(base_inst + total_insts),
+                first_op: 0,
+                root: self.root_target,
+                layer,
+                mask_epoch,
+            });
+        self.anchor_scratch.stream_chunks = chunks;
+        Some(layer_range)
+    }
+
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    #[cold]
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_lines,
+        clippy::float_cmp,
+        reason = "parallel sibling streaming coordinates eligibility, rayon fan-out, and ordered merge"
+    )]
+    fn try_stream_children_parallel(
+        &mut self,
+        children: &[LayerId],
+        tree: &SurfaceTree,
+        caches: &mut FxHashMap<LayerId, ContentData>,
+        glyphs: &GlyphContext<'_>,
+    ) -> Result<bool, RenderError> {
+        use rayon::prelude::*;
+
+        const MIN_CHILDREN: usize = 4;
+        const MIN_COMMANDS: usize = 4096;
+
+        enum ChildPlan<'a> {
+            Parallel {
+                layer: LayerId,
+                commands: &'a [cherenkov::Command],
+                transform: Affine,
+                stream_rev: u64,
+                was_replaced: bool,
+            },
+            Serial(LayerId),
+        }
+
+        if children.len() < MIN_CHILDREN
+            || self.preparation.is_none()
+            || self.mask_pending.is_some()
+            || !self.anchor_scratch.links.is_empty()
+            || !self.promoted.is_empty()
+            || !self.opens.is_empty()
+            || !glyphs.content.is_empty()
+            || (self.clip.is_some() && !self.clip_covers_viewport())
+        {
+            return Ok(false);
+        }
+        let Some(open) = self.frame.open.as_ref() else {
+            return Ok(false);
+        };
+        if open.pipeline != PipelineKind::SrcOver
+            || open.image.is_some()
+            || open.mask.is_some()
+            || open.source.is_some()
+        {
+            return Ok(false);
+        }
+        let open_space = open.space;
+        let maybe_coverage = open.maybe_coverage;
+        let need_area = (open.vertex_flags & (OPEN_HAS_GPU_PATH | OPEN_HAS_OPAQUE_SPAN)) == 0;
+
+        // Zero-allocation pre-scan so small scenes (`k=1`, callgrind IR) take
+        // the serial path without allocating job vectors or initializing the pool.
+        let mut eligible_count = 0_usize;
+        let mut total_commands = 0_usize;
+        let mut has_non_glyph = !self.frame.compact_glyphs.is_active();
+        for &child in children {
+            if self.anchor_scratch.hidden.skips(child)
+                || self.projects(child, tree)
+                || self.local.is_some_and(|(root, _)| root == child)
+            {
+                continue;
+            }
+            let node = tree.layer(child);
+            if node.clip.is_some()
+                || node.filter.is_some()
+                || node.opacity != 1.0
+                || node.blend != cherenkov::BlendMode::Normal
+                || node.blend_space.is_some_and(|s| s != open_space)
+                || node.blends_within()
+                || node.backdrop.is_some()
+                || !node.children.is_empty()
+            {
+                continue;
+            }
+            if let Some(content) = caches.get(&child)
+                && let Some(pic) = content.stream.as_ref()
+                && content.storage.stream_polylines.is_empty()
+            {
+                eligible_count += 1;
+                let cmds = pic.display_list().commands();
+                total_commands += cmds.len();
+                if !has_non_glyph {
+                    has_non_glyph = cmds.iter().any(|cmd| {
+                        !matches!(
+                            cmd,
+                            cherenkov::Command::Glyphs { .. }
+                                | cherenkov::Command::BeginTransform { .. }
+                                | cherenkov::Command::End
+                        )
+                    });
+                }
+            }
+        }
+        if eligible_count < MIN_CHILDREN || total_commands < MIN_COMMANDS || !has_non_glyph {
+            return Ok(false);
+        }
+        let Some(pool) = self.preparation.and_then(super::PreparationPool::get) else {
+            return Ok(false);
+        };
+        if self.frame.compact_glyphs.is_active() {
+            self.frame.materialize_compact_glyphs();
+        }
+
+        let vis = self.is_surface_pass().then(|| self.visible_rect());
+        let compute_first_sig = self.frame.instances.is_direct();
+        let saved_exact = self.exact_transform;
+        let saved_animating = self.animating;
+        let frame_revision = self.frame.revision;
+        let mut plans = Vec::with_capacity(children.len());
+        for &child in children {
+            if self.anchor_scratch.hidden.skips(child) {
+                continue;
+            }
+            let node = tree.layer(child);
+            let eligible = !self.projects(child, tree)
+                && self.local.is_none_or(|(root, _)| root != child)
+                && node.clip.is_none()
+                && node.filter.is_none()
+                && node.opacity == 1.0
+                && node.blend == cherenkov::BlendMode::Normal
+                && node.blend_space.is_none_or(|s| s == open_space)
+                && !node.blends_within()
+                && node.backdrop.is_none()
+                && node.children.is_empty();
+            if eligible
+                && let Some(content) = caches.get(&child)
+                && let Some(pic) = content.stream.as_ref()
+                && content.storage.stream_polylines.is_empty()
+            {
+                let (_, exact_content_space) = self.placement(child, node, saved_exact);
+                let animating = saved_animating || node.animating();
+                let content_space = if animating {
+                    cherenkov::snap_animating(exact_content_space)
+                } else {
+                    exact_content_space
+                };
+                let stream_rev = match content.stream_revision {
+                    Some((rev, tf)) if !content.replaced_this_frame && tf == content_space => rev,
+                    _ => frame_revision,
+                };
+                plans.push(ChildPlan::Parallel {
+                    layer: child,
+                    commands: pic.display_list().commands(),
+                    transform: content_space,
+                    stream_rev,
+                    was_replaced: content.replaced_this_frame,
+                });
+            } else {
+                plans.push(ChildPlan::Serial(child));
+            }
+        }
+
+        // Oversubscribe 4x relative to hardware threads so Rayon work-stealing
+        // balances heterogeneous P+E cores (e.g. Apple M4 4P+6E).
+        let num_chunks = (pool.current_num_threads() * 4).min(plans.len()).max(1);
+        let chunk_size = plans.len().div_ceil(num_chunks);
+        let active_chunks = plans.len().div_ceil(chunk_size);
+        let mut chunks = std::mem::take(&mut self.anchor_scratch.stream_chunks);
+        if chunks.len() < active_chunks {
+            chunks.resize_with(active_chunks, StreamWorkerChunk::default);
+        }
+        pool.install(|| {
+            chunks[..active_chunks]
+                .par_iter_mut()
+                .zip(plans.par_chunks(chunk_size))
+                .for_each(|(chunk, slice)| {
+                    chunk.clear();
+                    let est_cmds: usize = slice
+                        .iter()
+                        .map(|p| match p {
+                            ChildPlan::Parallel { commands, .. } => commands.len(),
+                            ChildPlan::Serial(_) => 0,
+                        })
+                        .sum();
+                    chunk.instances.reserve(est_cmds);
+                    chunk.commands.reserve(est_cmds);
+                    chunk.entries.reserve(slice.len());
+                    for plan in slice {
+                        match *plan {
+                            ChildPlan::Serial(layer) => {
+                                chunk.entries.push(StreamChunkEntry::Fallback(layer));
+                            }
+                            ChildPlan::Parallel {
+                                layer,
+                                commands,
+                                transform,
+                                stream_rev,
+                                was_replaced,
+                            } => {
+                                let inst_start = chunk.instances.len();
+                                let cmd_start = chunk.commands.len();
+                                let tier_start = chunk.tier_scratch.len();
+                                if let Some(acc) = stream_layer_parallel_into(
+                                    commands,
+                                    transform,
+                                    stream_rev,
+                                    vis,
+                                    maybe_coverage,
+                                    need_area,
+                                    compute_first_sig,
+                                    &mut chunk.instances,
+                                    &mut chunk.commands,
+                                    &mut chunk.tier_scratch,
+                                ) {
+                                    chunk.entries.push(StreamChunkEntry::Streamed(StreamedMeta {
+                                        layer,
+                                        cmd_range: cmd_start..chunk.commands.len(),
+                                        inst_range: inst_start..chunk.instances.len(),
+                                        tier_range: tier_start..chunk.tier_scratch.len(),
+                                        color_range: acc.color_range,
+                                        vertex_flags: acc.vertex_flags,
+                                        has_analytic_path: acc.has_analytic_path,
+                                        has_opaque_interior: acc.has_opaque_interior,
+                                        opaque_area: acc.opaque_area,
+                                        transform,
+                                        stream_rev,
+                                        was_replaced,
+                                    }));
+                                } else {
+                                    chunk.instances.truncate(inst_start);
+                                    chunk.commands.truncate(cmd_start);
+                                    chunk.tier_scratch.truncate(tier_start);
+                                    chunk.entries.push(StreamChunkEntry::Fallback(layer));
+                                }
+                            }
+                        }
+                    }
+                });
+        });
+
+        let active = &chunks[..active_chunks];
+        let total_insts: usize = active.iter().map(|c| c.instances.len()).sum();
+        let total_cmds: usize = active.iter().map(|c| c.commands.len()).sum();
+        check_instance_bound(self.frame.instances.len() + total_insts);
+        self.frame.instances.reserve(total_insts);
+        self.frame.commands.reserve(total_cmds);
+
+        let all_streamed = active.iter().all(|chunk| {
+            chunk
+                .entries
+                .iter()
+                .all(|e| matches!(e, StreamChunkEntry::Streamed(_)))
+        });
+
+        if all_streamed {
+            if total_insts > 0 {
+                if let Some(open) = self.frame.open.as_ref()
+                    && open.variant != ShaderVariant::Simple
+                {
+                    self.end_segment();
+                    if let Some(open) = &mut self.frame.open {
+                        open.variant = ShaderVariant::Simple;
+                    }
+                }
+                if let Some(first) = active.iter().find_map(|chunk| chunk.instances.first()) {
+                    self.frame.instances.capture_first_from(first);
+                }
+            }
+            let base_inst = self.frame.instances.len();
+            let base_cmd = self.frame.commands.len();
+            let mut inst_spare = &mut self.frame.instances.spare_capacity_mut()[..total_insts];
+            let mut cmd_spare = &mut self.frame.commands.spare_capacity_mut()[..total_cmds];
+            let mut merge_jobs = Vec::with_capacity(active_chunks);
+            let mut inst_cursor = base_inst;
+            for chunk in active {
+                let (dst_inst, rest_inst) = inst_spare.split_at_mut(chunk.instances.len());
+                inst_spare = rest_inst;
+                let (dst_cmd, rest_cmd) = cmd_spare.split_at_mut(chunk.commands.len());
+                cmd_spare = rest_cmd;
+                merge_jobs.push((dst_inst, dst_cmd, inst_cursor));
+                inst_cursor += chunk.instances.len();
+            }
+            pool.install(|| {
+                merge_jobs
+                    .into_par_iter()
+                    .zip(chunks[..active_chunks].par_iter_mut())
+                    .for_each(|((dst_inst, dst_cmd, inst_shift), chunk)| {
+                        let src_inst: &[Instance] = &chunk.instances;
+                        if !src_inst.is_empty() {
+                            // SAFETY: `dst_inst.len() == src_inst.len()` and chunks own disjoint slices.
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    src_inst.as_ptr(),
+                                    dst_inst.as_mut_ptr().cast::<Instance>(),
+                                    src_inst.len(),
+                                );
+                            }
+                        }
+                        for (dst, cmd) in dst_cmd.iter_mut().zip(&chunk.commands) {
+                            dst.write(super::damage::Command {
+                                instances_end: cmd.instances_end + inst_shift,
+                                revision: cmd.revision,
+                                bounds: cmd.bounds,
+                                first_sig: cmd.first_sig,
+                            });
+                        }
+                    });
+            });
+            // SAFETY: every element in the reserved tail was initialized by the parallel copy above.
+            unsafe {
+                self.frame.instances.set_len(base_inst + total_insts);
+                self.frame.commands.set_len(base_cmd + total_cmds);
+            }
+
+            let mut run_color = super::present::ColorRange::Standard;
+            let mut run_flags = 0_u8;
+            let mut run_analytic = false;
+            let mut run_opaque = false;
+            let mut run_area = 0.0_f32;
+            let mut chunk_inst_base = base_inst;
+            let mut chunk_cmd_base = base_cmd;
+            for chunk in &chunks[..active_chunks] {
+                if maybe_coverage {
+                    for promo in &chunk.tier_scratch {
+                        self.frame.tier_scratch.push(TierPromotion {
+                            src_index: instance_index(promo.src_index as usize + chunk_inst_base),
+                            ..*promo
+                        });
+                    }
+                }
+                for entry in &chunk.entries {
+                    let StreamChunkEntry::Streamed(meta) = entry else {
+                        unreachable!()
+                    };
+                    run_color = run_color.max(meta.color_range);
+                    run_flags |= meta.vertex_flags;
+                    run_analytic |= meta.has_analytic_path;
+                    run_opaque |= meta.has_opaque_interior;
+                    run_area += meta.opaque_area;
+                    self.frame
+                        .command_sources
+                        .push(super::damage::CommandSource {
+                            commands: (chunk_cmd_base + meta.cmd_range.start)
+                                ..(chunk_cmd_base + meta.cmd_range.end),
+                            instances: (chunk_inst_base + meta.inst_range.start)
+                                ..(chunk_inst_base + meta.inst_range.end),
+                            first_op: 0,
+                            root: self.root_target,
+                            layer: meta.layer,
+                            mask_epoch: None,
+                        });
+                    if let Some(content) = caches.get_mut(&meta.layer) {
+                        content.replaced_this_frame = false;
+                        if meta.was_replaced {
+                            content.replace_streak = content.replace_streak.saturating_add(1);
+                        } else {
+                            content.replace_streak = 0;
+                        }
+                        content.last_transform = Some(meta.transform);
+                        content.stream_revision = Some((meta.stream_rev, meta.transform));
+                        content.range = Some(meta.color_range);
+                    }
+                    self.layers_composed += 1;
+                }
+                chunk_inst_base += chunk.instances.len();
+                chunk_cmd_base += chunk.commands.len();
+            }
+            if let Some(open) = &mut self.frame.open {
+                if open.color_range != super::present::ColorRange::HighDynamicRange {
+                    open.color_range = open.color_range.max(run_color);
+                }
+                open.vertex_flags |= run_flags;
+                open.has_analytic_path |= run_analytic;
+                open.has_opaque_interior |= run_opaque;
+                if (open.vertex_flags & (OPEN_HAS_GPU_PATH | OPEN_HAS_OPAQUE_SPAN)) == 0 {
+                    open.opaque_area += run_area;
+                }
+            }
+        } else {
+            for chunk in &chunks[..active_chunks] {
+                let mut idx = 0;
+                while idx < chunk.entries.len() {
+                    match &chunk.entries[idx] {
+                        StreamChunkEntry::Fallback(layer) => {
+                            self.layer(*layer, tree, caches, glyphs)?;
+                            idx += 1;
+                        }
+                        StreamChunkEntry::Streamed(_) => {
+                            let run_start = idx;
+                            while idx < chunk.entries.len()
+                                && matches!(chunk.entries[idx], StreamChunkEntry::Streamed(_))
+                            {
+                                idx += 1;
+                            }
+                            let StreamChunkEntry::Streamed(first_meta) = &chunk.entries[run_start]
+                            else {
+                                unreachable!()
+                            };
+                            let StreamChunkEntry::Streamed(last_meta) = &chunk.entries[idx - 1]
+                            else {
+                                unreachable!()
+                            };
+                            let local_inst_start = first_meta.inst_range.start;
+                            let local_inst_end = last_meta.inst_range.end;
+                            let local_cmd_start = first_meta.cmd_range.start;
+                            let local_cmd_end = last_meta.cmd_range.end;
+                            let local_tier_start = first_meta.tier_range.start;
+                            let local_tier_end = last_meta.tier_range.end;
+                            let inst_slice = &chunk.instances[local_inst_start..local_inst_end];
+                            if !inst_slice.is_empty()
+                                && let Some(open) = self.frame.open.as_ref()
+                                && open.variant != ShaderVariant::Simple
+                            {
+                                self.end_segment();
+                                if let Some(open) = &mut self.frame.open {
+                                    open.variant = ShaderVariant::Simple;
+                                }
+                            }
+                            let base_inst = self.frame.instances.len();
+                            let base_cmd = self.frame.commands.len();
+                            self.frame.instances.extend_from_slice(inst_slice);
+                            let inst_shift = base_inst - local_inst_start;
+                            for cmd in &chunk.commands[local_cmd_start..local_cmd_end] {
+                                self.frame.commands.push(super::damage::Command {
+                                    instances_end: cmd.instances_end + inst_shift,
+                                    revision: cmd.revision,
+                                    bounds: cmd.bounds,
+                                    first_sig: cmd.first_sig,
+                                });
+                            }
+                            if self.frame.open.as_ref().is_some_and(|o| o.maybe_coverage) {
+                                for promo in &chunk.tier_scratch[local_tier_start..local_tier_end] {
+                                    self.frame.tier_scratch.push(TierPromotion {
+                                        src_index: instance_index(
+                                            promo.src_index as usize + inst_shift,
+                                        ),
+                                        ..*promo
+                                    });
+                                }
+                            }
+                            let mut run_color = super::present::ColorRange::Standard;
+                            let mut run_flags = 0_u8;
+                            let mut run_analytic = false;
+                            let mut run_opaque = false;
+                            let mut run_area = 0.0_f32;
+                            for entry in &chunk.entries[run_start..idx] {
+                                let StreamChunkEntry::Streamed(meta) = entry else {
+                                    unreachable!()
+                                };
+                                run_color = run_color.max(meta.color_range);
+                                run_flags |= meta.vertex_flags;
+                                run_analytic |= meta.has_analytic_path;
+                                run_opaque |= meta.has_opaque_interior;
+                                run_area += meta.opaque_area;
+                                self.frame
+                                    .command_sources
+                                    .push(super::damage::CommandSource {
+                                        commands: (base_cmd
+                                            + (meta.cmd_range.start - local_cmd_start))
+                                            ..(base_cmd + (meta.cmd_range.end - local_cmd_start)),
+                                        instances: (meta.inst_range.start + inst_shift)
+                                            ..(meta.inst_range.end + inst_shift),
+                                        first_op: 0,
+                                        root: self.root_target,
+                                        layer: meta.layer,
+                                        mask_epoch: None,
+                                    });
+                                if let Some(content) = caches.get_mut(&meta.layer) {
+                                    content.replaced_this_frame = false;
+                                    if meta.was_replaced {
+                                        content.replace_streak =
+                                            content.replace_streak.saturating_add(1);
+                                    } else {
+                                        content.replace_streak = 0;
+                                    }
+                                    content.last_transform = Some(meta.transform);
+                                    content.stream_revision =
+                                        Some((meta.stream_rev, meta.transform));
+                                    content.range = Some(meta.color_range);
+                                }
+                                self.layers_composed += 1;
+                            }
+                            if let Some(open) = &mut self.frame.open {
+                                if open.color_range != super::present::ColorRange::HighDynamicRange
+                                {
+                                    open.color_range = open.color_range.max(run_color);
+                                }
+                                open.vertex_flags |= run_flags;
+                                open.has_analytic_path |= run_analytic;
+                                open.has_opaque_interior |= run_opaque;
+                                if (open.vertex_flags & (OPEN_HAS_GPU_PATH | OPEN_HAS_OPAQUE_SPAN))
+                                    == 0
+                                {
+                                    open.opaque_area += run_area;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.anchor_scratch.stream_chunks = chunks;
+        Ok(true)
     }
 
     /// Single-pass `f32` streaming decomposition of an open opaque solid
@@ -16448,6 +17323,565 @@ struct StreamTransform {
     margin: f64,
 }
 
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+impl StreamTransform {
+    #[inline]
+    fn from_affine(transform: Affine) -> Self {
+        let coeffs = transform.as_coeffs();
+        let [t0, t1, t2, t3, _, _] = coeffs;
+        Self {
+            coeffs,
+            axis_aligned: t1 == 0.0 && t2 == 0.0,
+            det: t0.mul_add(t3, -(t1 * t2)),
+            iso_scale: isotropic_scale(transform),
+            margin: aa_margin(transform),
+        }
+    }
+}
+
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+enum StreamConvex {
+    Unsupported,
+    Culled,
+    Emit(Instance),
+}
+
+/// Single-pass `f32` streaming fast path for unclipped strictly convex
+/// solid-paint `3..=8`-vertex polygons.
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+#[inline]
+#[expect(
+    clippy::too_many_lines,
+    clippy::float_cmp,
+    reason = "single-pass f32 convex polygon streaming fast path with exact unit-opacity check"
+)]
+fn streaming_convex_path_instance(
+    elements: &[PathEl],
+    color: [f32; 4],
+    st: &StreamTransform,
+    vis: Option<Rect>,
+) -> StreamConvex {
+    if !st.det.is_finite() || st.det.abs() <= 1e-12 || elements.len() < 3 || elements.len() > 11 {
+        return StreamConvex::Unsupported;
+    }
+    let mut iter = elements.iter();
+    let Some(&PathEl::MoveTo(first)) = iter.next() else {
+        return StreamConvex::Unsupported;
+    };
+    let [t0, t1, t2, t3, t4, t5] = st.coeffs;
+    let map_pt = |p: Point| -> [f32; 2] {
+        if st.axis_aligned {
+            [f32_f64(t0.mul_add(p.x, t4)), f32_f64(t3.mul_add(p.y, t5))]
+        } else {
+            [
+                f32_f64(t0.mul_add(p.x, t2.mul_add(p.y, t4))),
+                f32_f64(t1.mul_add(p.x, t3.mul_add(p.y, t5))),
+            ]
+        }
+    };
+    let p0 = map_pt(first);
+    if !p0[0].is_finite() || !p0[1].is_finite() {
+        return StreamConvex::Unsupported;
+    }
+    let mut dev = [[0.0_f32; 2]; 8];
+    dev[0] = p0;
+    let mut n = 1_usize;
+    let mut closed = false;
+    let mut min_x = p0[0];
+    let mut min_y = p0[1];
+    let mut max_x = p0[0];
+    let mut max_y = p0[1];
+    for &el in iter {
+        if closed {
+            return StreamConvex::Unsupported;
+        }
+        match el {
+            PathEl::LineTo(p) => {
+                let dp = map_pt(p);
+                if !dp[0].is_finite() || !dp[1].is_finite() {
+                    return StreamConvex::Unsupported;
+                }
+                let prev = dev[n - 1];
+                let dx = dp[0] - prev[0];
+                let dy = dp[1] - prev[1];
+                if dx.mul_add(dx, dy * dy) <= 1e-10 {
+                    continue;
+                }
+                if n >= 2 {
+                    let fx = dp[0] - dev[0][0];
+                    let fy = dp[1] - dev[0][1];
+                    if fx.mul_add(fx, fy * fy) <= 1e-10 {
+                        continue;
+                    }
+                }
+                if n == 8 {
+                    return StreamConvex::Unsupported;
+                }
+                dev[n] = dp;
+                n += 1;
+                min_x = min_x.min(dp[0]);
+                min_y = min_y.min(dp[1]);
+                max_x = max_x.max(dp[0]);
+                max_y = max_y.max(dp[1]);
+            }
+            PathEl::ClosePath => closed = true,
+            PathEl::MoveTo(_) | PathEl::QuadTo(..) | PathEl::CurveTo(..) => {
+                return StreamConvex::Unsupported;
+            }
+        }
+    }
+    if n >= 2 {
+        let fx = dev[n - 1][0] - dev[0][0];
+        let fy = dev[n - 1][1] - dev[0][1];
+        if fx.mul_add(fx, fy * fy) <= 1e-10 {
+            n -= 1;
+        }
+    }
+    if !(3..=8).contains(&n) {
+        return StreamConvex::Unsupported;
+    }
+    let x0 = (min_x - 1.0).floor();
+    let y0 = (min_y - 1.0).floor();
+    let x1 = (max_x + 1.0).ceil();
+    let y1 = (max_y + 1.0).ceil();
+    if let Some(v) = vis
+        && (f64::from(x1) <= v.x0
+            || f64::from(x0) >= v.x1
+            || f64::from(y1) <= v.y0
+            || f64::from(y0) >= v.y1)
+    {
+        return StreamConvex::Culled;
+    }
+    let mut area2 = 0.0_f32;
+    let mut pos_count = 0_usize;
+    let mut neg_count = 0_usize;
+    let mut wraps = 0_u32;
+    let mut e1x = dev[1][0] - dev[0][0];
+    let mut e1y = dev[1][1] - dev[0][1];
+    let mut e1_len2 = e1x.mul_add(e1x, e1y * e1y);
+    let mut prev_upper = e1y > 0.0 || (e1y == 0.0 && e1x > 0.0);
+    for k in 0..n {
+        let a = dev[k];
+        let b_idx = if k + 1 == n { 0 } else { k + 1 };
+        let b = dev[b_idx];
+        let c_idx = if b_idx + 1 == n { 0 } else { b_idx + 1 };
+        let c = dev[c_idx];
+        area2 += a[0].mul_add(b[1], -(b[0] * a[1]));
+        let e2x = c[0] - b[0];
+        let e2y = c[1] - b[1];
+        let e2_len2 = e2x.mul_add(e2x, e2y * e2y);
+        let cross = e1x.mul_add(e2y, -(e1y * e2x));
+        let scale = e1_len2 * e2_len2;
+        if scale <= 1e-12 || cross * cross <= 1e-10 * scale {
+            return StreamConvex::Unsupported;
+        }
+        if cross > 0.0 {
+            pos_count += 1;
+        } else {
+            neg_count += 1;
+        }
+        let next_upper = e2y > 0.0 || (e2y == 0.0 && e2x > 0.0);
+        if next_upper != prev_upper {
+            wraps += 1;
+            prev_upper = next_upper;
+        }
+        e1x = e2x;
+        e1y = e2y;
+        e1_len2 = e2_len2;
+    }
+    if area2.abs() <= 1e-4 || wraps != 2 || (pos_count != n && neg_count != n) {
+        return StreamConvex::Unsupported;
+    }
+    if neg_count == n {
+        dev[..n].reverse();
+    }
+    let mut inst = Instance::new(KIND_CONVEX);
+    inst.bounds = [x0, y0, x1, y1];
+    pack_device_vertices32(&mut inst, &dev[..n]);
+    inst.color = color;
+    inst.meta[1] = PAINT_SOLID;
+    #[expect(clippy::cast_precision_loss, reason = "n is in 3..=8")]
+    {
+        inst.uv[0] = n as f32;
+    }
+    let opaque_solid =
+        color[3] * inst.params[1] == 1.0 && (max_x - min_x) >= 6.0 && (max_y - min_y) >= 6.0;
+    let (inset_ok, outset_ok) = convex_hull_flags32(&dev[..n], opaque_solid);
+    let flags: u16 = u16::from(inset_ok) | (u16::from(outset_ok) << 10);
+    inst.uv[1] = f32::from(flags);
+    StreamConvex::Emit(inst)
+}
+
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+struct ParallelLayerAcc {
+    color_range: super::present::ColorRange,
+    vertex_flags: u8,
+    has_analytic_path: bool,
+    has_opaque_interior: bool,
+    opaque_area: f32,
+}
+
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+#[expect(
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    clippy::float_cmp,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::suboptimal_flops,
+    reason = "self-contained parallel streaming leaf lowerer matching serial stream_commands"
+)]
+fn stream_layer_parallel_into(
+    commands: &[cherenkov::Command],
+    initial_transform: Affine,
+    command_revision: u64,
+    vis: Option<Rect>,
+    maybe_coverage: bool,
+    need_area: bool,
+    compute_first_sig: bool,
+    instances: &mut InstanceBuf,
+    out_commands: &mut Vec<super::damage::Command>,
+    tier_scratch: &mut Vec<TierPromotion>,
+) -> Option<ParallelLayerAcc> {
+    let mut acc = ParallelLayerAcc {
+        color_range: super::present::ColorRange::Standard,
+        vertex_flags: 0,
+        has_analytic_path: false,
+        has_opaque_interior: false,
+        opaque_area: 0.0,
+    };
+    let mut transform = initial_transform;
+    let mut transform_stack = [Affine::IDENTITY; 8];
+    let mut transform_depth = 0_usize;
+    let mut st = StreamTransform::from_affine(transform);
+    let record_fill = |inst: &Instance,
+                       inst_idx: usize,
+                       acc: &mut ParallelLayerAcc,
+                       tier_scratch: &mut Vec<TierPromotion>| {
+        if (acc.vertex_flags & PASS_GENERAL_SHAPE) == 0
+            && ((inst.shape.radii[0].to_bits()
+                | inst.shape.radii[1].to_bits()
+                | inst.shape.radii[2].to_bits()
+                | inst.shape.radii[3].to_bits()
+                | inst.affine[1].to_bits()
+                | inst.affine[2].to_bits())
+                & 0x7fff_ffff)
+                != 0
+        {
+            acc.vertex_flags |= PASS_GENERAL_SHAPE;
+        }
+        if maybe_coverage {
+            if inst.color[3] * inst.params[1] == 1.0 {
+                acc.has_opaque_interior = true;
+                if need_area {
+                    let bw = (inst.bounds[2] - inst.bounds[0]).max(0.0);
+                    let bh = (inst.bounds[3] - inst.bounds[1]).max(0.0);
+                    let det =
+                        (inst.affine[0] * inst.affine[3] - inst.affine[1] * inst.affine[2]).abs();
+                    acc.opaque_area += bw * bh * det;
+                }
+            }
+            if inst.shape.exponent == 2.0 && inst.shape.radii == [inst.shape.half[0]; 4] {
+                acc.vertex_flags |= PASS_OUTSET_HULL | PASS_OPAQUE_POLYGON;
+            }
+            let tier = interior_tier(inst);
+            if tier != 0 {
+                tier_scratch.push(TierPromotion {
+                    src_index: instance_index(inst_idx),
+                    tier,
+                    orig_meta3: inst.meta[3],
+                    affine: inst.affine,
+                    bounds: inst.bounds,
+                    shape: inst.shape,
+                    color: inst.color,
+                    params: inst.params,
+                });
+            }
+        }
+    };
+    let record_convex = |inst: &Instance, acc: &mut ParallelLayerAcc| {
+        acc.has_analytic_path = true;
+        let flags = inst.uv[1] as u32;
+        if inst.uv[0] > 4.0 && (flags & 1024) != 0 {
+            acc.vertex_flags |= PASS_OUTSET_HULL;
+        }
+        if inst.uv[0] > 4.0 && (flags & 1) != 0 {
+            acc.vertex_flags |= PASS_OPAQUE_POLYGON;
+        }
+        if maybe_coverage && inst.color[3] * inst.params[1] == 1.0 && (flags & 1) != 0 {
+            acc.has_opaque_interior = true;
+            if need_area {
+                let bw = (inst.bounds[2] - inst.bounds[0]).max(0.0);
+                let bh = (inst.bounds[3] - inst.bounds[1]).max(0.0);
+                acc.opaque_area += bw * bh;
+            }
+        }
+    };
+
+    for cmd in commands {
+        match cmd {
+            cherenkov::Command::BeginTransform {
+                transform: local, ..
+            } => {
+                if transform_depth >= transform_stack.len() {
+                    return None;
+                }
+                transform_stack[transform_depth] = transform;
+                transform_depth += 1;
+                transform *= *local;
+                st = StreamTransform::from_affine(transform);
+                continue;
+            }
+            cherenkov::Command::End => {
+                if transform_depth == 0 {
+                    return None;
+                }
+                transform_depth -= 1;
+                transform = transform_stack[transform_depth];
+                st = StreamTransform::from_affine(transform);
+                continue;
+            }
+            _ => {}
+        }
+        let cmd_inst_start = instances.len();
+        let mut command_bounds = super::damage::UNSET_BOUNDS;
+        match cmd {
+            cherenkov::Command::Fill {
+                shape,
+                paint: cherenkov::Paint::Solid(color),
+            } => {
+                let c = color.components;
+                acc.color_range = acc.color_range.max(super::content_range::working(c, 1.0));
+                match shape {
+                    ShapeData::Path { elements, .. } => {
+                        match streaming_convex_path_instance(elements, c, &st, vis) {
+                            StreamConvex::Unsupported => return None,
+                            StreamConvex::Culled => {}
+                            StreamConvex::Emit(inst) => {
+                                command_bounds = inst.bounds;
+                                record_convex(&inst, &mut acc);
+                                instances.push_ref(&inst);
+                            }
+                        }
+                    }
+                    ShapeData::Ellipse(ellipse) => {
+                        let (radii, rot) = ellipse.radii_and_rotation();
+                        let (rad_x, rad_y) = (radii.x, radii.y);
+                        if rad_x > 0.0 && rad_y > 0.0 {
+                            let center = ellipse.center();
+                            let (ee, ef) = (center.x, center.y);
+                            let [t0, t1, t2, t3, t4, t5] = st.coeffs;
+                            let (center_x, center_y) = if st.axis_aligned {
+                                (t0.mul_add(ee, t4), t3.mul_add(ef, t5))
+                            } else {
+                                (
+                                    t0.mul_add(ee, t2.mul_add(ef, t4)),
+                                    t1.mul_add(ee, t3.mul_add(ef, t5)),
+                                )
+                            };
+                            let (a0, a1, a2, a3, axis_aligned) = if rot == 0.0 {
+                                (t0, t1, t2, t3, st.axis_aligned)
+                            } else {
+                                let (sin_r, cos_r) = rot.sin_cos();
+                                (
+                                    t0.mul_add(cos_r, t2 * sin_r),
+                                    t1.mul_add(cos_r, t3 * sin_r),
+                                    t2.mul_add(cos_r, -(t0 * sin_r)),
+                                    t3.mul_add(cos_r, -(t1 * sin_r)),
+                                    false,
+                                )
+                            };
+                            let bx = rad_x + st.margin;
+                            let by = rad_y + st.margin;
+                            let (rx, ry) = if axis_aligned {
+                                (a0.abs() * bx, a3.abs() * by)
+                            } else {
+                                (
+                                    a0.abs().mul_add(bx, a2.abs() * by),
+                                    a1.abs().mul_add(bx, a3.abs() * by),
+                                )
+                            };
+                            let dx0 = center_x - rx;
+                            let dy0 = center_y - ry;
+                            let dx1 = center_x + rx;
+                            let dy1 = center_y + ry;
+                            if vis.is_none_or(|v| {
+                                dx1 > v.x0 && dx0 < v.x1 && dy1 > v.y0 && dy0 < v.y1
+                            }) {
+                                command_bounds =
+                                    [f32_f64(dx0), f32_f64(dy0), f32_f64(dx1), f32_f64(dy1)];
+                                let mut inst = Instance::new(KIND_FILL);
+                                inst.affine = [
+                                    f32_f64(a0),
+                                    f32_f64(a1),
+                                    f32_f64(a2),
+                                    f32_f64(a3),
+                                    f32_f64(center_x),
+                                    f32_f64(center_y),
+                                    0.0,
+                                    0.0,
+                                ];
+                                let bxf = f32_f64(bx);
+                                let byf = f32_f64(by);
+                                let af = f32_f64(rad_x);
+                                inst.bounds = [-bxf, -byf, bxf, byf];
+                                inst.shape = Shape {
+                                    half: [af, f32_f64(rad_y)],
+                                    aspect: f32_f64(rad_y / rad_x),
+                                    exponent: 2.0,
+                                    radii: [af; 4],
+                                };
+                                inst.color = c;
+                                inst.meta[1] = PAINT_SOLID;
+                                let idx = instances.len();
+                                record_fill(&inst, idx, &mut acc, tier_scratch);
+                                instances.push_ref(&inst);
+                            }
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            cherenkov::Command::Stroke {
+                shape,
+                stroke,
+                paint: cherenkov::Paint::Solid(color),
+            } => {
+                if cherenkov::lowering::check_dashes(stroke).is_err() {
+                    return None;
+                }
+                let c = color.components;
+                acc.color_range = acc.color_range.max(super::content_range::working(c, 1.0));
+                let hw = stroke.width * 0.5;
+                match shape {
+                    ShapeData::Line(line)
+                        if stroke.dash_pattern.is_empty() && stroke.start_cap == stroke.end_cap =>
+                    {
+                        let span = line.p1 - line.p0;
+                        let len = span.hypot();
+                        if len > 0.0 && hw > 0.0 {
+                            let mid_x = f64::midpoint(line.p0.x, line.p1.x);
+                            let mid_y = f64::midpoint(line.p0.y, line.p1.y);
+                            let inv = len.recip();
+                            let dx = span.x * inv;
+                            let dy = span.y * inv;
+                            let half_x = match stroke.start_cap {
+                                kurbo::Cap::Butt => len * 0.5,
+                                _ => len.mul_add(0.5, hw),
+                            };
+                            let [t0, t1, t2, t3, t4, t5] = st.coeffs;
+                            let (a0, a1, a2, a3, a4, a5) = if st.axis_aligned {
+                                (
+                                    t0 * dx,
+                                    t3 * dy,
+                                    -(t0 * dy),
+                                    t3 * dx,
+                                    t0.mul_add(mid_x, t4),
+                                    t3.mul_add(mid_y, t5),
+                                )
+                            } else {
+                                (
+                                    t0.mul_add(dx, t2 * dy),
+                                    t1.mul_add(dx, t3 * dy),
+                                    t2.mul_add(dx, -(t0 * dy)),
+                                    t3.mul_add(dx, -(t1 * dy)),
+                                    t0.mul_add(mid_x, t2.mul_add(mid_y, t4)),
+                                    t1.mul_add(mid_x, t3.mul_add(mid_y, t5)),
+                                )
+                            };
+                            let bx = half_x + st.margin;
+                            let by = hw + st.margin;
+                            let rx = a0.abs().mul_add(bx, a2.abs() * by);
+                            let ry = a1.abs().mul_add(bx, a3.abs() * by);
+                            let dx0 = a4 - rx;
+                            let dy0 = a5 - ry;
+                            let dx1 = a4 + rx;
+                            let dy1 = a5 + ry;
+                            if vis.is_none_or(|v| {
+                                dx1 > v.x0 && dx0 < v.x1 && dy1 > v.y0 && dy0 < v.y1
+                            }) {
+                                if a1 == 0.0 && a2 == 0.0 && (rx * ry * 4.0) >= 4096.0 {
+                                    return None;
+                                }
+                                command_bounds =
+                                    [f32_f64(dx0), f32_f64(dy0), f32_f64(dx1), f32_f64(dy1)];
+                                let hwf = f32_f64(hw);
+                                let half = [f32_f64(half_x), hwf];
+                                let radii = if stroke.start_cap == kurbo::Cap::Round {
+                                    [hwf; 4]
+                                } else {
+                                    [0.0; 4]
+                                };
+                                let mut inst = Instance::new(KIND_FILL);
+                                inst.affine = [
+                                    f32_f64(a0),
+                                    f32_f64(a1),
+                                    f32_f64(a2),
+                                    f32_f64(a3),
+                                    f32_f64(a4),
+                                    f32_f64(a5),
+                                    0.0,
+                                    0.0,
+                                ];
+                                let bxf = f32_f64(bx);
+                                let byf = f32_f64(by);
+                                inst.bounds = [-bxf, -byf, bxf, byf];
+                                inst.shape = Shape {
+                                    half,
+                                    aspect: 1.0,
+                                    exponent: 2.0,
+                                    radii,
+                                };
+                                inst.color = c;
+                                inst.meta[1] = PAINT_SOLID;
+                                let idx = instances.len();
+                                record_fill(&inst, idx, &mut acc, tier_scratch);
+                                instances.push_ref(&inst);
+                            }
+                        }
+                    }
+                    ShapeData::Path { elements, .. }
+                        if c[3] == 1.0 && elements.len() < STREAM_POLYLINE_CACHE_MIN_ELEMENTS =>
+                    {
+                        let scale = st.iso_scale?;
+                        let mut work_inst = Instance::new(KIND_CONVEX);
+                        work_inst.color = c;
+                        work_inst.meta[1] = PAINT_SOLID;
+                        let bounds = emit_streaming_opaque_polyline_into(
+                            elements,
+                            stroke,
+                            st.coeffs,
+                            st.axis_aligned,
+                            scale,
+                            vis,
+                            &work_inst,
+                            instances,
+                        )?;
+                        if instances.len() > cmd_inst_start {
+                            command_bounds = bounds;
+                            record_convex(&work_inst, &mut acc);
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        }
+        let first_sig = (compute_first_sig && instances.len() > cmd_inst_start)
+            .then(|| super::damage::instance_signature(&instances[cmd_inst_start], &[]));
+        out_commands.push(super::damage::Command {
+            instances_end: instances.len(),
+            revision: command_revision,
+            bounds: command_bounds,
+            first_sig,
+        });
+    }
+    if transform_depth != 0 {
+        return None;
+    }
+    Some(acc)
+}
+
 #[inline]
 fn pack_device_vertices32(inst: &mut Instance, verts: &[[f32; 2]]) {
     let v = |i: usize| -> [f32; 2] { verts.get(i).copied().unwrap_or([0.0, 0.0]) };
@@ -16781,6 +18215,74 @@ enum PolylineJoin {
 /// Whether `commands` is a flat list of solid-paint leaf operations that can
 /// stream directly into instances without building `prepared::Op` or
 /// `Realization<Emission>` tables.
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+fn can_stream_no_glyphs(commands: &[cherenkov::Command]) -> bool {
+    if commands.len() <= 1 {
+        return false;
+    }
+    let mut depth = 0_usize;
+    let mut leaves = 0_usize;
+    for cmd in commands {
+        match cmd {
+            cherenkov::Command::BeginTransform { .. } => {
+                if depth >= 8 {
+                    return false;
+                }
+                depth += 1;
+            }
+            cherenkov::Command::End => {
+                let Some(prev) = depth.checked_sub(1) else {
+                    return false;
+                };
+                depth = prev;
+            }
+            cherenkov::Command::Fill {
+                shape,
+                paint: cherenkov::Paint::Solid(_),
+            } => {
+                if let ShapeData::Path { elements, .. } = shape
+                    && elements.len() > 10
+                {
+                    return false;
+                }
+                leaves += 1;
+            }
+            cherenkov::Command::Stroke {
+                shape,
+                stroke,
+                paint: cherenkov::Paint::Solid(_),
+            } => {
+                if let ShapeData::Path { elements, .. } = shape
+                    && elements.len() > 10
+                    && !(stroke.dash_pattern.is_empty()
+                        && matches!(stroke.join, kurbo::Join::Miter)
+                        && matches!(elements.first(), Some(PathEl::MoveTo(_)))
+                        && !matches!(elements.last(), Some(PathEl::ClosePath)))
+                {
+                    return false;
+                }
+                leaves += 1;
+            }
+            cherenkov::Command::Shadow {
+                shape: ShapeData::Rect(_) | ShapeData::RoundedRect(_) | ShapeData::Circle(_),
+                shadow,
+            } => {
+                if !(shadow.sigma.is_finite()
+                    && shadow.sigma >= 0.0
+                    && shadow.offset.x.is_finite()
+                    && shadow.offset.y.is_finite()
+                    && shadow.spread.is_finite())
+                {
+                    return false;
+                }
+                leaves += 1;
+            }
+            _ => return false,
+        }
+    }
+    depth == 0 && leaves > 0
+}
+
 fn can_stream_directly(commands: &[cherenkov::Command], fonts: &FxHashMap<u64, FontData>) -> bool {
     if commands.len() <= 1 {
         return false;
