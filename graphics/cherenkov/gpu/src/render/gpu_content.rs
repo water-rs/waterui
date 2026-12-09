@@ -81,11 +81,19 @@ pub struct Binding {
     producer: cherenkov::GpuProducer<crate::Gpu>,
     /// The output size this binding requests.
     pub size: (u32, u32),
+    /// Whether the bound producer is a rendered `WORKING_FORMAT` ring buffer
+    /// whose current frame matches `size` and can be composited directly
+    /// without copying through an isolation scratch target.
+    pub direct: bool,
 }
 
 impl Binding {
     pub const fn new(producer: cherenkov::GpuProducer<crate::Gpu>, size: (u32, u32)) -> Self {
-        Self { producer, size }
+        Self {
+            producer,
+            size,
+            direct: false,
+        }
     }
 
     /// The producer this binding samples.
@@ -95,6 +103,15 @@ impl Binding {
 }
 
 impl Producer {
+    /// Whether this producer renders into a `WORKING_FORMAT` ring buffer.
+    pub const fn is_rendered(&self) -> bool {
+        self.content.is_some()
+    }
+
+    /// Identity of the ring buffer currently installed on this producer.
+    pub const fn buffer_id(&self) -> u64 {
+        self.buffer
+    }
     /// A rendered producer: draws into its frame ring, one render per
     /// frame at most.
     pub const fn rendered(content: GpuContentBox) -> Self {

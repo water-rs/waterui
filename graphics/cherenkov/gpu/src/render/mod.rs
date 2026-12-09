@@ -109,8 +109,8 @@ enum Bound {
     /// A register-light `Simple` `SrcOver` pass with no general shapes (`PASS_GENERAL_SHAPE == 0`).
     PainterRect,
     External,
-    /// The projective composite, source-over or replace.
-    Projective(bool),
+    /// The projective composite: `(replace, affine)`.
+    Projective(bool, bool),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -731,6 +731,9 @@ struct SurfaceState {
     /// Backdrop copies for blend composites, by the [`format_slot`] of the
     /// target they copy.
     backdrop: [Option<ScratchTarget>; RENDER_FORMATS.len()],
+    /// Clear colour currently stored across every texel of `backdrop[slot]`,
+    /// when a freshly-cleared target populated it without a texture copy.
+    backdrop_cleared: [Option<[f32; 4]>; RENDER_FORMATS.len()],
     /// The staged resolves' shared 1:1 device copies: every reduced
     /// capture with looked-through composites to apply first copies its
     /// device rect into the slot of its format, draws the composites
@@ -809,7 +812,7 @@ struct SurfaceState {
     /// un-textured pass fast path.
     default_bind1: Option<wgpu::BindGroup>,
     /// Cached render bundles for replayable painter passes; keeps up to
-    /// `upload::SLOTS` entries per pass so 2-slot direct-upload `bind0`
+    /// `upload::DIRECT_SLOTS` entries per pass so direct-upload `bind0`
     /// ping-ponging hits instead of rebuilding a bundle every frame.
     painter_replays: FxHashMap<usize, Vec<PainterReplay>>,
     /// The `(bind_gen, images_gen, mask_texture_gen)` triple `binds1` was
@@ -943,6 +946,7 @@ impl SurfaceState {
             scratch: FxHashMap::default(),
             coverage_depth: None,
             backdrop: Default::default(),
+            backdrop_cleared: Default::default(),
             staging: Default::default(),
             staging_bind: Default::default(),
             backdrop_groups: FxHashMap::default(),
@@ -5159,6 +5163,7 @@ impl Renderer for GpuRenderer {
         #[cfg(target_vendor = "apple")]
         state.tile_targets.clear();
         state.backdrop = Default::default();
+        state.backdrop_cleared = Default::default();
         state.staging = Default::default();
         state.staging_bind = Default::default();
         state.retire_binds(&core.device);
@@ -5603,6 +5608,7 @@ impl Renderer for GpuRenderer {
             surf.tile_targets.clear();
             surf.coverage_depth = None;
             surf.backdrop = Default::default();
+            surf.backdrop_cleared = Default::default();
             surf.staging = Default::default();
             surf.staging_bind = Default::default();
             for state in surf.backdrop_groups.values_mut() {
@@ -7918,18 +7924,43 @@ impl GpuCore {
                 *wanted_scale = wanted_scale.max(sf.display.scale as f32);
             }
         }
+        let mut changed_buffers = Vec::new();
         for (id, (size, scale)) in wanted {
-            self.producers
-                .get_mut(&id)
-                .expect("composed GPU producer")
-                .render(
-                    &self.instance,
-                    &self.adapter,
+            let producer = self.producers.get_mut(&id).expect("composed GPU producer");
+            let prev_buffer = producer.buffer_id();
+            producer.render(
+                &self.instance,
+                &self.adapter,
+                &self.device,
+                &self.queue,
+                time,
+                (size, scale),
+            )?;
+            if producer.buffer_id() != prev_buffer {
+                changed_buffers.push(id);
+            }
+        }
+        for id in changed_buffers {
+            for surface in self.surfaces.values_mut() {
+                retire_binds1(
+                    surface,
                     &self.device,
-                    &self.queue,
-                    time,
-                    (size, scale),
-                )?;
+                    self.images_gen,
+                    self.atlas.mask_texture_generation(),
+                    "producer ring swap",
+                    |key| key.0 == Some(Source::Producer(id)),
+                );
+            }
+        }
+        for sf in dirty {
+            let surface = self.surfaces.get_mut(&sf.id).expect("registered surface");
+            for binding in surface.bindings.values_mut() {
+                binding.direct = self.producers.get(&binding.producer()).is_some_and(|p| {
+                    p.is_rendered()
+                        && p.current()
+                            .is_some_and(|s| s.rgb_view().is_some() && s.size == binding.size)
+                });
+            }
         }
         Ok(())
     }
@@ -7968,10 +7999,11 @@ impl GpuCore {
                 *wanted_scale = wanted_scale.max(sf.display.scale as f32);
             }
         }
+        let mut changed_buffers = Vec::new();
         for (id, (size, scale)) in wanted {
-            self.producers
-                .get_mut(&id)
-                .expect("composed GPU producer")
+            let producer = self.producers.get_mut(&id).expect("composed GPU producer");
+            let prev_buffer = producer.buffer_id();
+            producer
                 .render(
                     &self.instance,
                     &self.adapter,
@@ -7981,6 +8013,31 @@ impl GpuCore {
                     (size, scale),
                 )
                 .await?;
+            if producer.buffer_id() != prev_buffer {
+                changed_buffers.push(id);
+            }
+        }
+        for id in changed_buffers {
+            for surface in self.surfaces.values_mut() {
+                retire_binds1(
+                    surface,
+                    &self.device,
+                    self.images_gen,
+                    self.atlas.mask_texture_generation(),
+                    "producer ring swap",
+                    |key| key.0 == Some(Source::Producer(id)),
+                );
+            }
+        }
+        for sf in dirty {
+            let surface = self.surfaces.get_mut(&sf.id).expect("registered surface");
+            for binding in surface.bindings.values_mut() {
+                binding.direct = self.producers.get(&binding.producer()).is_some_and(|p| {
+                    p.is_rendered()
+                        && p.current()
+                            .is_some_and(|s| s.rgb_view().is_some() && s.size == binding.size)
+                });
+            }
         }
         Ok(())
     }
@@ -8110,6 +8167,16 @@ impl GpuCore {
     pub fn retire_gpu_producer(&mut self, id: ProducerId) {
         if self.producers.remove(&id).is_none() {
             self.pending_retire.insert(id);
+        }
+        for surface in self.surfaces.values_mut() {
+            retire_binds1(
+                surface,
+                &self.device,
+                self.images_gen,
+                self.atlas.mask_texture_generation(),
+                "producer retired",
+                |key| key.0 == Some(Source::Producer(id)),
+            );
         }
     }
 
@@ -10199,11 +10266,14 @@ impl GpuCore {
         // The frame's GPU coverage context restarts with its lowers
         // (issue #2543).
         self.gpu_cov.begin_frame(cherenkov::Instant::now());
+        // Evaluate shrink pacing once per commit so non-streaming frames
+        // (which fall past the early-out) do not tick the cooldown twice.
+        let check_shrink = self.atlas.should_check_shrink();
         if results.iter().all(|r| {
             r.as_ref().is_ok_and(|l| {
                 l.pending.is_empty() && l.cell_patches.is_empty() && l.mask_patches.is_empty()
             })
-        }) && !self.atlas.should_check_shrink()
+        }) && !check_shrink
             && pending
                 .iter()
                 .all(|surf| surf.layers.values().all(lower::ContentData::is_streaming))
@@ -10243,8 +10313,7 @@ impl GpuCore {
         // `plan` also decides whether a paged atlas may release pages (#211);
         // pace those shrink probes so steady-state paged frames still take the
         // strict fast path without scanning retained emissions every frame.
-        let plan_dbg = if !self.atlas.should_check_shrink()
-            && (rasters.is_empty() || self.atlas.fits_strict(&rasters))
+        let plan_dbg = if !check_shrink && (rasters.is_empty() || self.atlas.fits_strict(&rasters))
         {
             self.atlas.begin_commit(&[]);
             "fits"
@@ -11647,6 +11716,7 @@ impl GpuCore {
                 width: nw,
                 height: nh,
             });
+            surf.backdrop_cleared[slot] = None;
             diag::grow(
                 &self.device,
                 "blend backdrop",
@@ -11698,6 +11768,11 @@ impl GpuCore {
         // absolutely; shift every live stop index by this surface's stop base.
         if stop_base != 0 {
             for inst in &mut surf.frame.instances {
+                // Inline-affine projective instances pack their rows into the
+                // instance fields and reference no stop records.
+                if inst.meta[1] == instance::PAINT_PROJECTIVE && inst.meta[2] == u32::MAX {
+                    continue;
+                }
                 let kind = inst.meta[0];
                 if kind != instance::KIND_POLYGON && kind != instance::KIND_REGION {
                     inst.meta[2] += stop_base;
@@ -13515,40 +13590,73 @@ impl GpuCore {
                     },
                 );
             }
-            // A blend pass reads the target's prior contents from a copy;
-            // the copy must complete before the pass starts.
-            if let Some([bx, by, bw, bh]) = pass.backdrop_copy {
-                let slot = blend_backdrop_slot(pass.target, surf, i)?;
-                let backdrop = surf.backdrop[slot].as_ref().expect("grown above");
-                // The copy region is recorded in device space; a scratch
-                // target stores its contents offset by its pass region.
-                encoder.copy_texture_to_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d {
-                            x: bx.saturating_sub(pass.region[0]),
-                            y: by.saturating_sub(pass.region[1]),
-                            z: 0,
-                        },
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &backdrop.texture,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::Extent3d {
-                        width: bw,
-                        height: bh,
-                        depth_or_array_layers: 1,
-                    },
-                );
-            }
             let texture = texture.clone();
             let view = view.clone();
             let (texture, view) = (&texture, &view);
+            // A blend pass reads the target's prior contents from a copy;
+            // the copy must complete before the pass starts. When this pass
+            // also clears an untouched target to a uniform colour, clearing
+            // the backdrop texture once to that colour produces identical
+            // texels without copying out of the target every frame.
+            if let Some([bx, by, bw, bh]) = pass.backdrop_copy {
+                let slot = blend_backdrop_slot(pass.target, surf, i)?;
+                let backdrop = surf.backdrop[slot].as_ref().expect("grown above");
+                if let Some(clear) = pass.clear {
+                    if surf.backdrop_cleared[slot].map(|c| c.map(f32::to_bits))
+                        != Some(clear.map(f32::to_bits))
+                    {
+                        let _clear_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("blend backdrop clear"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &backdrop.view,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                                        r: f64::from(clear[0]),
+                                        g: f64::from(clear[1]),
+                                        b: f64::from(clear[2]),
+                                        a: f64::from(clear[3]),
+                                    }),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: None,
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                            multiview_mask: None,
+                        });
+                        surf.backdrop_cleared[slot] = Some(clear);
+                    }
+                } else {
+                    surf.backdrop_cleared[slot] = None;
+                    // The copy region is recorded in device space; a scratch
+                    // target stores its contents offset by its pass region.
+                    encoder.copy_texture_to_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d {
+                                x: bx.saturating_sub(pass.region[0]),
+                                y: by.saturating_sub(pass.region[1]),
+                                z: 0,
+                            },
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &backdrop.texture,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::Extent3d {
+                            width: bw,
+                            height: bh,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                }
+            }
             let partial_clear = surf.repaint_clears.instance(i);
             let separate_clear = partial_clear.filter(|_| coverage_order);
             let inline_clear = partial_clear.filter(|_| !coverage_order);
@@ -14117,7 +14225,7 @@ impl GpuCore {
                         slot
                     } else {
                         #[cfg(not(target_arch = "wasm32"))]
-                        let max_slots = upload::SLOTS;
+                        let max_slots = upload::DIRECT_SLOTS;
                         #[cfg(target_arch = "wasm32")]
                         let max_slots = 1;
                         if replays.len() >= max_slots {
@@ -14203,15 +14311,15 @@ impl GpuCore {
             while ri < pass.ranges.len() {
                 let range = &pass.ranges[ri];
                 stats.draws += raster_draws;
-                if let PipelineKind::Projective { replace } = range.pipeline {
+                if let PipelineKind::Projective { replace, affine } = range.pipeline {
                     let pipes = self
                         .projective
                         .as_ref()
                         .expect("projective pipelines are built before encoding");
-                    if pipeline != Bound::Projective(replace) {
-                        pipeline = Bound::Projective(replace);
+                    if pipeline != Bound::Projective(replace, affine) {
+                        pipeline = Bound::Projective(replace, affine);
                         stats.pipeline_switches += 1;
-                        render_pass.set_pipeline(pipes.composite(format_i, replace));
+                        render_pass.set_pipeline(pipes.composite(format_i, replace, affine));
                     }
                     let Some(Source::Projected(key)) = range.source else {
                         unreachable!("a projective range samples a local image")
@@ -14511,7 +14619,7 @@ impl GpuCore {
                             &factory,
                             target_format,
                         )?,
-                        Bound::External | Bound::Projective(_) => {
+                        Bound::External | Bound::Projective(_, _) => {
                             unreachable!("a range here wants an engine or coverage pipeline")
                         }
                         Bound::Engine(kind, variant) => match kind {
@@ -14668,6 +14776,10 @@ impl GpuCore {
                                                 "local images draw with the projective pipeline"
                                             )
                                         }
+                                        Source::Producer(pid) => self.producers[&pid]
+                                            .current()
+                                            .and_then(external::Slot::rgb_view)
+                                            .expect("direct producer has an RGB ring view"),
                                     }),
                                     backdrop,
                                     range.image.as_ref().map(|image| {

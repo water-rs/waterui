@@ -143,6 +143,33 @@ impl Placement {
             records[1].offset = tile.origin.x as f32;
             records[1].pad[0] = tile.origin.y as f32;
         }
+        // When the inverse homography is a 2D affine transform (constant `w > 0`),
+        // its Jacobian is uniform across the entire quad. Precomputing the
+        // isotropic 1-tap case here lets `projective.wgsl` skip the per-pixel
+        // SVD, `atan2`/`cos`/`sin`, `log2`, and tap loop.
+        if records[2].color[0] == 0.0 && records[2].color[1] == 0.0 && records[2].color[2] > 0.0 {
+            const MAX_TAPS: f32 = 16.0;
+            const TAP_SLACK: f32 = 1.0 / 256.0;
+            let inv_z = 1.0_f32 / records[2].color[2];
+            let jx = records[0].color[0] * inv_z;
+            let jy = records[0].color[1] * inv_z;
+            let jz = records[1].color[0] * inv_z;
+            let jw = records[1].color[1] * inv_z;
+            let xx = jy.mul_add(jy, jx * jx);
+            let xy = jy.mul_add(jw, jx * jz);
+            let yy = jw.mul_add(jw, jz * jz);
+            let root = (0.5 * (xx - yy)).hypot(xy);
+            let mean = f32::midpoint(xx, yy);
+            let a = (mean + root).sqrt();
+            let b = (mean - root).max(0.0).sqrt();
+            let b_eff = b.max(1.0).max(a / MAX_TAPS);
+            let taps = (a / b_eff - TAP_SLACK).ceil().clamp(1.0, MAX_TAPS);
+            if taps <= 1.0 && inv_z.is_finite() && b_eff.is_finite() {
+                records[2].offset = b_eff.log2();
+                records[2].pad[0] = 1.0;
+                records[2].pad[1] = inv_z;
+            }
+        }
         records
     }
 }
@@ -553,10 +580,11 @@ pub struct Pipelines {
     /// The composite's pipeline layout and module, kept for the formats
     /// a later surface draws into.
     composite_layout: wgpu::PipelineLayout,
-    program: super::shaders::RenderProgram,
-    /// `[format slot][replace]` composite pipelines, source-over or
-    /// replace, built for each format a projective composite lands in.
-    composite: super::FormatCells<Option<[wgpu::RenderPipeline; 2]>>,
+    programs: [super::shaders::RenderProgram; 2],
+    /// `[format slot][variant]` composite pipelines (`0` source-over,
+    /// `1` replace, `2` unclipped isotropic 2D-affine source-over), built
+    /// for each format a projective composite lands in.
+    composite: super::FormatCells<Option<[wgpu::RenderPipeline; 3]>>,
     /// Linear/linear/linear clamp-to-edge sampling without hardware
     /// anisotropy: the shader integrates the anisotropic footprint.
     pub sampler: wgpu::Sampler,
@@ -587,7 +615,7 @@ impl Pipelines {
             bind_group_layouts: &[Some(layout0), Some(&layout)],
             immediate_size: 0,
         });
-        let program = delivery.projective_program(device);
+        let programs = delivery.projective_programs(device);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("projective image"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -613,7 +641,7 @@ impl Pipelines {
             cache,
             layout,
             composite_layout: pipeline_layout,
-            program,
+            programs,
             composite: Default::default(),
             sampler,
             mip_layout,
@@ -645,38 +673,53 @@ impl Pipelines {
         if cell.is_some() {
             return;
         }
-        *cell = Some([false, true].map(|replace| {
-            let component = wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: if replace {
-                    wgpu::BlendFactor::Zero
-                } else {
-                    wgpu::BlendFactor::OneMinusSrcAlpha
-                },
-                operation: wgpu::BlendOperation::Add,
-            };
-            quad_pipeline(
-                device,
-                &self.composite_layout,
-                &self.program,
-                format,
-                Some(wgpu::BlendState {
-                    color: component,
-                    alpha: component,
-                }),
-                &self.cache,
-            )
-        }));
+        *cell = Some(
+            [(false, 0usize), (true, 0), (false, 1)].map(|(replace, prog)| {
+                let component = wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::One,
+                    dst_factor: if replace {
+                        wgpu::BlendFactor::Zero
+                    } else {
+                        wgpu::BlendFactor::OneMinusSrcAlpha
+                    },
+                    operation: wgpu::BlendOperation::Add,
+                };
+                quad_pipeline(
+                    device,
+                    &self.composite_layout,
+                    &self.programs[prog],
+                    format,
+                    Some(wgpu::BlendState {
+                        color: component,
+                        alpha: component,
+                    }),
+                    &self.cache,
+                )
+            }),
+        );
     }
 
-    /// The composite into format slot `slot`, source-over or `replace`.
+    /// The composite into format slot `slot`: general source-over, `replace`,
+    /// or the unclipped isotropic 2D-affine specialization (`affine && !replace`).
     ///
     /// # Panics
     /// When [`Self::prepare`] has not built that format's composite.
-    pub fn composite(&self, slot: usize, replace: bool) -> &wgpu::RenderPipeline {
+    pub const fn composite(
+        &self,
+        slot: usize,
+        replace: bool,
+        affine: bool,
+    ) -> &wgpu::RenderPipeline {
+        let index = if replace {
+            1
+        } else if affine {
+            2
+        } else {
+            0
+        };
         &self.composite[slot]
             .as_ref()
-            .expect("projective composite prepared for the target format")[usize::from(replace)]
+            .expect("projective composite prepared for the target format")[index]
     }
 }
 
@@ -804,5 +847,41 @@ mod tests {
             .flat_map(|r| &r.color[..3])
             .fold(0.0_f32, |m, v| m.max(v.abs()));
         assert!((0.5..1.0).contains(&max), "{max}");
+        assert_eq!(
+            rows[2].pad[0], 0.0,
+            "perspective homography must not use the isotropic affine fast path"
+        );
+    }
+
+    #[test]
+    fn isotropic_affine_sets_fast_path_record_fields_and_anisotropic_does_not() {
+        let mk = |inverse: Homography| Placement {
+            key: LocalKey {
+                layer: LayerId::new(1),
+                picture: None,
+                bucket: 0,
+            },
+            inverse,
+            to_parent: Homography::affine(Affine::IDENTITY),
+            bounds: [0, 0, 128, 128],
+            density: 1.0,
+            tile: None,
+        };
+        let translated = mk(Homography::affine(Affine::translate((12.5, -7.25)))).record();
+        assert_eq!(translated[2].pad[0], 1.0);
+        assert!(
+            translated[2].pad[1]
+                .mul_add(translated[2].color[2], -1.0)
+                .abs()
+                < 1e-6
+        );
+        assert!(translated[2].offset <= 0.0);
+
+        let minified = mk(Homography::affine(Affine::scale(2.0))).record();
+        assert_eq!(minified[2].pad[0], 1.0);
+        assert!((minified[2].offset - 1.0).abs() < 1e-5);
+
+        let anisotropic = mk(Homography::affine(Affine::scale_non_uniform(4.0, 1.0))).record();
+        assert_eq!(anisotropic[2].pad[0], 0.0);
     }
 }

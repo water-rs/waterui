@@ -1094,10 +1094,13 @@ impl ShaderDelivery {
         self.render_program(device, "cherenkov external", &EXTERNAL)
     }
 
-    /// The projective composite program.
+    /// The projective composite programs: general projective, then unclipped
+    /// isotropic 2D-affine fast path.
     #[must_use]
-    pub fn projective_program(self, device: &wgpu::Device) -> RenderProgram {
-        self.render_program(device, "cherenkov projective", &PROJECTIVE)
+    pub fn projective_programs(self, device: &wgpu::Device) -> [RenderProgram; 2] {
+        self.render_programs(device, "cherenkov projective", &PROJECTIVE)
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("programs::PROJECTIVE has two programs"))
     }
 
     /// The projective mip level program.

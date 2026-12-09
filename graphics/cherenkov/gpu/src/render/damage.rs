@@ -878,7 +878,7 @@ fn synthetic_state(frame: &Frame, instances: Range<usize>, hash: &mut FxHasher) 
         let mut template = *instance;
         let count = match instance.meta[1] {
             PAINT_BACKDROP => ((instance.meta[3] >> 8) & 0xff) as usize,
-            PAINT_PROJECTIVE => 3,
+            PAINT_PROJECTIVE if instance.meta[2] != u32::MAX => 3,
             _ => 0,
         };
         if count != 0 {

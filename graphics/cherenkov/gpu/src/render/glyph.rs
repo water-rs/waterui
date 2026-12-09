@@ -2856,113 +2856,199 @@ impl Atlas {
                 });
             }
         }
-        // Continuing the old counter keeps every migrated band's
-        // epoch above any stale `(slot, epoch)` reference, so old
-        // references can never alias the new layout (#3302).
-        let mut layout = Layout::new(pages as usize, self.layout.next_epoch);
-        // Preflight: place every surviving cached cell into the new
-        // layout, in `live_cells`'s probe order so the accepted plan
-        // and these placements agree. A failure leaves `self`
-        // untouched.
-        let mut moves: Vec<CellMove> = Vec::new();
-        let mut fits = true;
-        self.each_surviving_cell(|owner, src, w, h| {
-            if !fits {
-                return;
-            }
-            let Some((x, y, slot)) = alloc_on(&mut layout, size, tick, w, h) else {
-                fits = false;
-                return;
-            };
-            moves.push(CellMove {
-                owner,
-                src,
-                dst: (x, y),
-                dst_slot: u32::try_from(slot).expect("shelf count fits u32"),
-                w,
-                h,
-            });
-        });
-        if !fits {
-            return None;
-        }
-        debug_assert!(
-            self.texture.is_some() || moves.is_empty(),
-            "cached cells imply committed uploads and thus atlas storage"
-        );
-        let old_bytes = self.gpu_bytes();
-        self.size = size;
-        self.pages = pages;
-        let mut copied = false;
-        if let Some(old_texture) = self.texture.take() {
-            let (texture, view) = Self::allocate(device, size, pages);
-            // Coalesce horizontally adjacent moves on the same source and
-            // destination rows to cut Metal/Vulkan per-cell blit overhead.
-            let mut mi = 0;
-            while mi < moves.len() {
-                let first = &moves[mi];
-                let mut run_w = first.w;
-                let mut mj = mi + 1;
-                while mj < moves.len() {
-                    let next = &moves[mj];
-                    if next.src.1 == first.src.1
-                        && next.dst.1 == first.dst.1
-                        && next.h == first.h
-                        && next.src.0 == first.src.0 + run_w
-                        && next.dst.0 == first.dst.0 + run_w
-                    {
-                        run_w += next.w;
-                        mj += 1;
-                    } else {
-                        break;
+        // Whole-shelf compaction fast path for pure page-shrinks when no
+        // pending cells need placement: copy surviving shelves intact in
+        // vertically coalesced band blits instead of issuing one texture blit
+        // per glyph/path cell.
+        let (layout, moves, copied) = if size == self.size
+            && pages < self.pages
+            && self.texture.is_some()
+            && self.plan_cells.is_empty()
+            && self.dedupe_glyphs.is_empty()
+            && self.dedupe_paths.is_empty()
+            && self.dedupe_masks.is_empty()
+            && let Some(compacted) = self.try_compact_shelves(size, pages, tick)
+        {
+            let (layout, shelf_blits, moves) = compacted;
+            let old_bytes = self.gpu_bytes();
+            self.size = size;
+            self.pages = pages;
+            let mut copied = false;
+            if let Some(old_texture) = self.texture.take() {
+                let (texture, view) = Self::allocate(device, size, pages);
+                let mut bi = 0;
+                let mut copied_texels = 0u64;
+                while bi < shelf_blits.len() {
+                    let [src_y, dst_y, mut run_w, mut run_h] = shelf_blits[bi];
+                    let mut bj = bi + 1;
+                    while bj < shelf_blits.len() {
+                        let [ns, nd, nw, nh] = shelf_blits[bj];
+                        if ns == src_y + run_h && nd == dst_y + run_h {
+                            run_w = run_w.max(nw);
+                            run_h += nh;
+                            bj += 1;
+                        } else {
+                            break;
+                        }
                     }
+                    encoder.copy_texture_to_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &old_texture,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d {
+                                x: 0,
+                                y: src_y,
+                                z: 0,
+                            },
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &texture,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d {
+                                x: 0,
+                                y: dst_y,
+                                z: 0,
+                            },
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::Extent3d {
+                            width: run_w,
+                            height: run_h,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                    copied_texels += u64::from(run_w) * u64::from(run_h);
+                    copied = true;
+                    bi = bj;
                 }
-                encoder.copy_texture_to_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &old_texture,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d {
-                            x: first.src.0,
-                            y: first.src.1,
-                            z: 0,
-                        },
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &texture,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d {
-                            x: first.dst.0,
-                            y: first.dst.1,
-                            z: 0,
-                        },
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::Extent3d {
-                        width: run_w,
-                        height: first.h,
-                        depth_or_array_layers: 1,
-                    },
+                self.texture = Some(texture);
+                self.view = view;
+                self.generation = self
+                    .generation
+                    .checked_add(1)
+                    .expect("atlas generation overflow");
+                crate::diag::grow(
+                    device,
+                    "glyph atlas",
+                    crate::diag::Class::Atlas,
+                    old_bytes,
+                    self.gpu_bytes(),
+                    copied_texels,
+                    true,
                 );
-                copied = true;
-                mi = mj;
             }
-            self.texture = Some(texture);
-            self.view = view;
-            self.generation = self
-                .generation
-                .checked_add(1)
-                .expect("atlas generation overflow");
-            crate::diag::grow(
-                device,
-                "glyph atlas",
-                crate::diag::Class::Atlas,
-                old_bytes,
-                self.gpu_bytes(),
-                moves.iter().map(|m| u64::from(m.w) * u64::from(m.h)).sum(),
-                true,
+            (layout, moves, copied)
+        } else {
+            // Continuing the old counter keeps every migrated band's
+            // epoch above any stale `(slot, epoch)` reference, so old
+            // references can never alias the new layout (#3302).
+            let mut layout = Layout::new(pages as usize, self.layout.next_epoch);
+            // Preflight: place every surviving cached cell into the new
+            // layout, in `live_cells`'s probe order so the accepted plan
+            // and these placements agree. A failure leaves `self`
+            // untouched.
+            let mut moves: Vec<CellMove> = Vec::new();
+            let mut fits = true;
+            self.each_surviving_cell(|owner, src, w, h| {
+                if !fits {
+                    return;
+                }
+                let Some((x, y, slot)) = alloc_on(&mut layout, size, tick, w, h) else {
+                    fits = false;
+                    return;
+                };
+                moves.push(CellMove {
+                    owner,
+                    src,
+                    dst: (x, y),
+                    dst_slot: u32::try_from(slot).expect("shelf count fits u32"),
+                    w,
+                    h,
+                });
+            });
+            if !fits {
+                return None;
+            }
+            debug_assert!(
+                self.texture.is_some() || moves.is_empty(),
+                "cached cells imply committed uploads and thus atlas storage"
             );
-        }
+            let old_bytes = self.gpu_bytes();
+            self.size = size;
+            self.pages = pages;
+            let mut copied = false;
+            if let Some(old_texture) = self.texture.take() {
+                let (texture, view) = Self::allocate(device, size, pages);
+                // Coalesce horizontally adjacent moves on the same source and
+                // destination rows to cut Metal/Vulkan per-cell blit overhead.
+                let mut mi = 0;
+                while mi < moves.len() {
+                    let first = &moves[mi];
+                    let mut run_w = first.w;
+                    let mut mj = mi + 1;
+                    while mj < moves.len() {
+                        let next = &moves[mj];
+                        if next.src.1 == first.src.1
+                            && next.dst.1 == first.dst.1
+                            && next.h == first.h
+                            && next.src.0 == first.src.0 + run_w
+                            && next.dst.0 == first.dst.0 + run_w
+                        {
+                            run_w += next.w;
+                            mj += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    encoder.copy_texture_to_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &old_texture,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d {
+                                x: first.src.0,
+                                y: first.src.1,
+                                z: 0,
+                            },
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &texture,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d {
+                                x: first.dst.0,
+                                y: first.dst.1,
+                                z: 0,
+                            },
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::Extent3d {
+                            width: run_w,
+                            height: first.h,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                    copied = true;
+                    mi = mj;
+                }
+                self.texture = Some(texture);
+                self.view = view;
+                self.generation = self
+                    .generation
+                    .checked_add(1)
+                    .expect("atlas generation overflow");
+                crate::diag::grow(
+                    device,
+                    "glyph atlas",
+                    crate::diag::Class::Atlas,
+                    old_bytes,
+                    self.gpu_bytes(),
+                    moves.iter().map(|m| u64::from(m.w) * u64::from(m.h)).sum(),
+                    true,
+                );
+            }
+            (layout, moves, copied)
+        };
         let old = std::mem::replace(&mut self.layout, layout);
         // `size`/`pages` moved above; rebuild the row index against the
         // new layout's live bands.
@@ -3119,6 +3205,128 @@ impl Atlas {
             identity: false,
             copied,
         })
+    }
+
+    /// Compacts surviving shelves intact onto `pages` pages of edge `size`,
+    /// preserving each cell's horizontal position so the GPU copies whole
+    /// vertically coalesced shelf bands instead of individual cells. Returns
+    /// `None` if the surviving shelves do not fit without per-cell repacking.
+    fn try_compact_shelves(
+        &self,
+        size: u32,
+        pages: u32,
+        tick: u64,
+    ) -> Option<(Layout, Vec<[u32; 4]>, Vec<CellMove>)> {
+        let mut live_shelves: Vec<(usize, u32, u32, u32, u32)> = self
+            .layout
+            .shelves
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.live && s.last_used == tick && s.x > 0)
+            .map(|(slot, s)| (slot, s.y, s.h, s.x, s.hits))
+            .collect();
+        live_shelves.sort_unstable_by_key(|&(_, y, _, _, _)| y);
+
+        let mut layout = Layout::new(pages as usize, self.layout.next_epoch);
+        let mut slot_remap: Vec<Option<[u32; 3]>> = vec![None; self.layout.shelves.len()];
+        let mut shelf_blits = Vec::with_capacity(live_shelves.len());
+        for (old_slot, old_y, h, x, hits) in live_shelves {
+            let page = (0..pages as usize).find(|&p| layout.tops[p] + h <= size)?;
+            let base = u32::try_from(page).expect("pages fit u32") * size;
+            let dst_y = base + layout.tops[page];
+            layout.tops[page] += h;
+            let epoch = layout.next_epoch;
+            layout.next_epoch += 1;
+            let new_slot = layout.alloc_slot(Shelf {
+                y: dst_y,
+                h,
+                x,
+                base: x,
+                last_used: tick,
+                hits,
+                live: true,
+                epoch,
+                open_prev: OPEN_NONE,
+                open_next: OPEN_NONE,
+                open_bucket: NO_BUCKET,
+            });
+            let new_slot_u32 = u32::try_from(new_slot).expect("shelf count fits u32");
+            if layout.track_evict {
+                let entry = Reverse((tick, epoch, new_slot_u32));
+                if hits > 0 {
+                    layout.prot_heap.push(entry);
+                } else {
+                    layout.prob_heap.push(entry);
+                }
+            }
+            layout.link_open(new_slot, size);
+            slot_remap[old_slot] = Some([new_slot_u32, old_y, dst_y]);
+            shelf_blits.push([old_y, dst_y, x, h]);
+        }
+
+        let moves = self.collect_compacted_moves(&slot_remap)?;
+        Some((layout, shelf_blits, moves))
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "cell rects and mask sizes are small positive floats"
+    )]
+    fn collect_compacted_moves(&self, slot_remap: &[Option<[u32; 3]>]) -> Option<Vec<CellMove>> {
+        let mut moves = Vec::new();
+        for (key, cached) in &self.map {
+            let Some(old_slot) = cached.shelf else {
+                continue;
+            };
+            if !self.shelf_touched(old_slot) {
+                continue;
+            }
+            let [dst_slot, old_y, dst_y] = slot_remap[usize::try_from(old_slot).expect("slot")]?;
+            let src = (u32::from(cached.entry.x), u32::from(cached.entry.y));
+            moves.push(CellMove {
+                owner: CellOwner::Glyph(*key),
+                src,
+                dst: (src.0, dst_y + (src.1 - old_y)),
+                dst_slot,
+                w: u32::from(cached.entry.w),
+                h: u32::from(cached.entry.h),
+            });
+        }
+        for (&key, emit) in &self.paths {
+            if !emit.cells.iter().all(|c| self.shelf_touched(c.slot)) {
+                continue;
+            }
+            for (i, cell) in emit.cells.iter().enumerate() {
+                let [dst_slot, old_y, dst_y] =
+                    slot_remap[usize::try_from(cell.slot).expect("slot")]?;
+                let src = (u32::from(cell.x), u32::from(cell.y));
+                moves.push(CellMove {
+                    owner: CellOwner::Path(key, i),
+                    src,
+                    dst: (src.0, dst_y + (src.1 - old_y)),
+                    dst_slot,
+                    w: (cell.rect[2] - cell.rect[0]).round().max(0.0) as u32,
+                    h: (cell.rect[3] - cell.rect[1]).round().max(0.0) as u32,
+                });
+            }
+        }
+        for (&key, mask) in &self.masks {
+            if !self.shelf_touched(mask.slot) {
+                continue;
+            }
+            let [dst_slot, old_y, dst_y] = slot_remap[usize::try_from(mask.slot).expect("slot")]?;
+            let src = (mask.atlas[0] as u32, mask.atlas[1] as u32);
+            moves.push(CellMove {
+                owner: CellOwner::Mask(key),
+                src,
+                dst: (src.0, dst_y + (src.1 - old_y)),
+                dst_slot,
+                w: mask.size[0].ceil().max(0.0) as u32,
+                h: mask.size[1].ceil().max(0.0) as u32,
+            });
+        }
+        Some(moves)
     }
 
     /// Whether `slot` currently holds a live band at `epoch` — the
@@ -6139,5 +6347,106 @@ mod tests {
         let after = atlas.mask(42).expect("mask survives page append");
         assert_eq!(after.atlas, before_atlas);
         assert_eq!(after.rect, before_rect);
+    }
+
+    #[test]
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "atlas texel origins are nonnegative integer coordinates"
+    )]
+    fn page_shrink_compacts_surviving_shelves_intact() {
+        let Some((device, _queue)) = device_and_queue() else {
+            return;
+        };
+        let mut atlas = Atlas::new(&device, 16 * 1024 * 1024);
+        atlas.ensure_storage(&device);
+        let old_size = atlas.size;
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        assert!(atlas.relocate(&device, &mut encoder, old_size, 2).is_some());
+        assert_eq!(atlas.pages, 2);
+
+        let mut writes = CellWrites::default();
+        let make_mask = |w: f32, h: f32| MaskCell {
+            device: [0.0, 0.0],
+            atlas: [0.0, 0.0],
+            size: [w, h],
+            rect: [0.0, 0.0, w, h],
+            slot: 0,
+        };
+        atlas.begin_commit(&[]);
+        assert!(
+            atlas
+                .place_mask(
+                    1,
+                    make_mask(20.0, 16.0),
+                    20,
+                    16,
+                    vec![1; 20 * 16],
+                    &mut writes
+                )
+                .is_some()
+        );
+        assert!(
+            atlas
+                .place_mask(
+                    2,
+                    make_mask(24.0, 24.0),
+                    24,
+                    24,
+                    vec![2; 24 * 24],
+                    &mut writes
+                )
+                .is_some()
+        );
+        assert!(
+            atlas
+                .place_mask(
+                    3,
+                    make_mask(18.0, 24.0),
+                    18,
+                    24,
+                    vec![3; 18 * 24],
+                    &mut writes
+                )
+                .is_some()
+        );
+        let keep2 = atlas.mask(2).expect("mask 2");
+        let keep3 = atlas.mask(3).expect("mask 3");
+        let keep_slot = keep2.slot;
+        assert_eq!(keep3.slot, keep_slot, "same height class shares one shelf");
+        let before2 = keep2.atlas;
+        let before3 = keep3.atlas;
+
+        // Touch only the second shelf so the first shelf drops during page shrink.
+        atlas.begin_commit(&[keep_slot]);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        let relocation = atlas
+            .relocate(&device, &mut encoder, old_size, 1)
+            .expect("page shrink relocate");
+        assert!(!relocation.is_identity());
+        assert!(relocation.has_copies());
+        assert_eq!(atlas.pages, 1);
+        assert!(atlas.mask(1).is_none(), "cold shelf must drop on shrink");
+        let after2 = atlas.mask(2).expect("mask 2 survives");
+        let after3 = atlas.mask(3).expect("mask 3 survives");
+        // Whole-shelf compaction keeps each surviving cell's x position intact.
+        assert_eq!(after2.atlas[0], before2[0]);
+        assert_eq!(after3.atlas[0], before3[0]);
+        assert_eq!(after2.atlas[1], after3.atlas[1]);
+        let loc2 = relocation
+            .cell(before2[0] as u32, before2[1] as u32)
+            .expect("relocation maps mask 2");
+        assert_eq!(
+            (loc2.x, loc2.y),
+            (after2.atlas[0] as u32, after2.atlas[1] as u32)
+        );
+        let loc3 = relocation
+            .cell(before3[0] as u32, before3[1] as u32)
+            .expect("relocation maps mask 3");
+        assert_eq!(
+            (loc3.x, loc3.y),
+            (after3.atlas[0] as u32, after3.atlas[1] as u32)
+        );
     }
 }
