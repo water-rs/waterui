@@ -18,7 +18,7 @@ use waterui_core::{Environment, Native, Str, View};
 use super::leaf::GpuContentLeaf;
 use super::{Context, Frame, RedrawHandle, SurfaceHooks, measure_by_intrinsic_size};
 use crate::draw::kurbo;
-use crate::input::SurfaceInputEvent;
+use crate::input::{SurfaceInputEvent, SurfaceInputHandling};
 
 /// GPU work the engine composites as a layer.
 ///
@@ -351,9 +351,17 @@ impl<T: GpuContent> GpuView<T> {
 
     /// Receives pointer, keyboard and gesture events the backend routes to
     /// this view.
+    ///
+    /// Return [`SurfaceInputHandling::Handled`] to consume platform menu
+    /// shortcuts (such as `Cmd+W` on macOS) instead of letting the host menu
+    /// handle them, or `()` / [`SurfaceInputHandling::Ignored`] to keep
+    /// default platform dispatch.
     #[must_use]
-    pub fn on_input(mut self, handler: impl Fn(&SurfaceInputEvent) + 'static) -> Self {
-        self.hooks.input = Some(Rc::new(handler));
+    pub fn on_input<R: Into<SurfaceInputHandling>>(
+        mut self,
+        handler: impl Fn(&SurfaceInputEvent) -> R + 'static,
+    ) -> Self {
+        self.hooks.input = Some(Rc::new(move |event| handler(event).into()));
         self
     }
 

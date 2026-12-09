@@ -249,7 +249,7 @@ impl Host {
         );
         let logical = KurboSize::new(f64::from(width), f64::from(height));
         if self.wants_input_events && self.delivered_resize.record(logical, scale_f32) {
-            self.scene.borrow().input(&SurfaceInputEvent::Resize {
+            let _ = self.scene.borrow().input(&SurfaceInputEvent::Resize {
                 size: logical,
                 scale: scale_f32,
             });
@@ -695,15 +695,28 @@ fn install_input(
     }
     let input = platform_input_view(mtm);
     let translator = crate::gpu_input::Translator::default();
-    let deliver: Rc<dyn Fn(cocoa_ui::input::SurfaceEvent)> = {
+    let deliver: Rc<dyn Fn(cocoa_ui::input::SurfaceEvent) -> bool> = {
         let host = Rc::clone(host);
         Rc::new(move |event| {
+            let mut handled = false;
             for event in translator.translate(&event) {
-                host.scene.borrow().input(&event);
+                handled |= host.scene.borrow().input(&event).is_handled();
             }
+            handled
+        })
+    };
+    let deliver_void: Rc<dyn Fn(cocoa_ui::input::SurfaceEvent)> = {
+        let deliver = Rc::clone(&deliver);
+        Rc::new(move |event| {
+            let _ = deliver(event);
         })
     };
     input.set_event_handler({
+        let deliver = Rc::clone(&deliver_void);
+        move |event| deliver(event)
+    });
+    #[cfg(target_os = "macos")]
+    input.set_key_equivalent_handler({
         let deliver = Rc::clone(&deliver);
         move |event| deliver(event)
     });
@@ -721,7 +734,9 @@ fn install_input(
         }
     };
     input.set_text_input_client(Rc::new(cocoa_ui::text_input::StreamTextInputClient::new(
-        deliver, caret, &input,
+        deliver_void,
+        caret,
+        &input,
     )));
     let platform: &PlatformView = view;
     cocoa_ui::view::add_subview(platform, input.as_ref());

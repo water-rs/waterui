@@ -125,6 +125,10 @@ pub fn trials() -> Vec<Trial> {
         case!("appkit::input_view", command_v_is_a_paste_and_never_a_key),
         case!(
             "appkit::input_view",
+            key_equivalent_handler_claims_shortcuts_and_avoids_duplicate_key_down
+        ),
+        case!(
+            "appkit::input_view",
             flags_changed_emits_modifier_press_and_release_without_throwing
         ),
         case!(
@@ -1299,6 +1303,117 @@ fn command_v_is_a_paste_and_never_a_key() {
         ));
         assert_eq!(summary(), Vec::<String>::new());
     });
+    window.close();
+}
+
+/// A focused `InputView` queries its key-equivalent handler before `AppKit`'s
+/// paste fallback and main menu: returning `true` consumes `Cmd+W` and `Cmd+V`
+/// as `SurfaceEvent::Key` events, while returning `false` lets `performKeyEquivalent:`
+/// fall through without emitting a duplicate `Key` event on a following `keyDown:`.
+fn key_equivalent_handler_claims_shortcuts_and_avoids_duplicate_key_down() {
+    use cocoa_ui::input::{Code, Modifiers};
+
+    const W: u16 = 0x0D;
+    const K: u16 = 0x28;
+    const V: u16 = 0x09;
+
+    let mtm = marker();
+    let view = InputView::new(mtm);
+    let window = Window::new(mtm, Rect::new(0.0, 0.0, 200.0, 200.0), WindowStyle::empty());
+    let content: &NSView = &view;
+    window.native().setContentView(Some(content));
+    assert!(window.native().makeFirstResponder(Some(&view)));
+
+    let recorded = Rc::new(RefCell::new(Vec::<SurfaceEvent>::new()));
+    let record_event = Rc::clone(&recorded);
+    view.set_event_handler(move |event| record_event.borrow_mut().push(event));
+    let record_equiv = Rc::clone(&recorded);
+    view.set_key_equivalent_handler(move |event| {
+        let claim = matches!(
+            &event,
+            SurfaceEvent::Key {
+                code: Code::KeyW | Code::KeyV,
+                modifiers,
+                ..
+            } if modifiers.contains(Modifiers::META)
+        );
+        record_equiv.borrow_mut().push(event);
+        claim
+    });
+    recorded.borrow_mut().clear();
+
+    let key = |kind, flags, characters: &str, code, timestamp| {
+        NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+            kind,
+            NSPoint::ZERO,
+            flags,
+            timestamp,
+            window.native().windowNumber(),
+            None,
+            &NSString::from_str(characters),
+            &NSString::from_str(characters),
+            false,
+            code,
+        )
+        .expect("a key event constructs")
+    };
+
+    // Claimed Cmd+W returns true from performKeyEquivalent: and delivers KeyW.
+    assert!(view.performKeyEquivalent(&key(
+        NSEventType::KeyDown,
+        NSEventModifierFlags::Command,
+        "w",
+        W,
+        1.0,
+    )));
+    assert!(matches!(
+        recorded.borrow().as_slice(),
+        [SurfaceEvent::Key {
+            pressed: true,
+            code: Code::KeyW,
+            modifiers,
+            ..
+        }] if modifiers.contains(Modifiers::META)
+    ));
+    recorded.borrow_mut().clear();
+
+    // Claimed Cmd+V is delivered as KeyV rather than converted to local Paste.
+    with_pasteboard(Some("local"), || {
+        assert!(view.performKeyEquivalent(&key(
+            NSEventType::KeyDown,
+            NSEventModifierFlags::Command,
+            "v",
+            V,
+            2.0,
+        )));
+    });
+    assert!(matches!(
+        recorded.borrow().as_slice(),
+        [SurfaceEvent::Key {
+            pressed: true,
+            code: Code::KeyV,
+            modifiers,
+            ..
+        }] if modifiers.contains(Modifiers::META)
+    ));
+    recorded.borrow_mut().clear();
+
+    // Ignored Cmd+K returns false and suppresses a duplicate KeyK if keyDown: follows.
+    let cmd_k = key(
+        NSEventType::KeyDown,
+        NSEventModifierFlags::Command,
+        "k",
+        K,
+        3.0,
+    );
+    assert!(!view.performKeyEquivalent(&cmd_k));
+    view.keyDown(&cmd_k);
+    assert_eq!(
+        recorded.borrow().len(),
+        1,
+        "ignored key equivalent must not deliver a duplicate keyDown event"
+    );
+
     window.close();
 }
 

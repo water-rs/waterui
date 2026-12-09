@@ -43,7 +43,7 @@ use wgpu::{Device, Queue};
 
 use super::{RedrawHandle, Shared, SurfaceHooks, measure_by_intrinsic_size};
 use crate::draw::kurbo;
-use crate::input::SurfaceInputEvent;
+use crate::input::{SurfaceInputEvent, SurfaceInputHandling};
 use crate::offscreen::OffscreenSize;
 
 /// A producer of [`ExternalFrame`]s: a video decoder, a camera, a web view.
@@ -422,9 +422,17 @@ impl ExternalFrameView {
 
     /// Receives pointer, keyboard and gesture events the backend routes to
     /// this view.
+    ///
+    /// Return [`SurfaceInputHandling::Handled`] to consume platform menu
+    /// shortcuts (such as `Cmd+W` on macOS) instead of letting the host menu
+    /// handle them, or `()` / [`SurfaceInputHandling::Ignored`] to keep
+    /// default platform dispatch.
     #[must_use]
-    pub fn on_input(mut self, handler: impl Fn(&SurfaceInputEvent) + 'static) -> Self {
-        self.hooks.input = Some(Rc::new(handler));
+    pub fn on_input<R: Into<SurfaceInputHandling>>(
+        mut self,
+        handler: impl Fn(&SurfaceInputEvent) -> R + 'static,
+    ) -> Self {
+        self.hooks.input = Some(Rc::new(move |event| handler(event).into()));
         self
     }
 
@@ -450,8 +458,8 @@ impl ExternalFrameView {
     }
 
     /// Routes an input event to the view's handler.
-    pub fn input(&self, event: &SurfaceInputEvent) {
-        self.hooks.input(event);
+    pub fn input(&self, event: &SurfaceInputEvent) -> SurfaceInputHandling {
+        self.hooks.input(event)
     }
 
     /// The source's text caret, if it has one right now.
@@ -646,5 +654,36 @@ mod tests {
         assert_eq!(wakes.load(Ordering::Relaxed), 2);
         assert_eq!(receiver.source_rate(), None);
         assert_eq!(receiver.take_source_rate(), Some(SourceRateUpdate::Clear));
+    }
+
+    #[test]
+    fn on_input_defaults_unit_return_to_ignored_and_propagates_handled() {
+        use crate::input::{Code, Key, Modifiers};
+
+        struct DummySource;
+        impl ExternalFrameSource for DummySource {
+            fn start(&mut self, _output: FrameOutput) {}
+        }
+
+        let cmd_w = SurfaceInputEvent::Key {
+            pressed: true,
+            key: Key::Character("w".into()),
+            code: Code::KeyW,
+            modifiers: Modifiers::META,
+            repeat: false,
+        };
+
+        let unit_view = ExternalFrameView::new(DummySource).on_input(|_| {});
+        assert_eq!(unit_view.input(&cmd_w), SurfaceInputHandling::Ignored);
+
+        let handled_view = ExternalFrameView::new(DummySource).on_input(|event| match event {
+            SurfaceInputEvent::Key {
+                code: Code::KeyW,
+                modifiers,
+                ..
+            } if modifiers.contains(Modifiers::META) => SurfaceInputHandling::Handled,
+            _ => SurfaceInputHandling::Ignored,
+        });
+        assert_eq!(handled_view.input(&cmd_w), SurfaceInputHandling::Handled);
     }
 }

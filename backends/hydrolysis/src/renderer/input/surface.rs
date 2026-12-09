@@ -224,7 +224,7 @@ pub trait SurfaceInputReceiver {
 #[cfg(hydrolysis_gpu)]
 impl SurfaceInputReceiver for GpuContentRuntime {
     fn input(&mut self, event: &SurfaceInputEvent) {
-        self.view.input(event);
+        let _ = self.view.input(event);
     }
 
     fn ime_caret(&self) -> Option<kurbo::Rect> {
@@ -235,7 +235,7 @@ impl SurfaceInputReceiver for GpuContentRuntime {
 #[cfg(hydrolysis_gpu)]
 impl SurfaceInputReceiver for ExternalFrameRuntime {
     fn input(&mut self, event: &SurfaceInputEvent) {
-        self.view.input(event);
+        let _ = self.view.input(event);
     }
 
     fn ime_caret(&self) -> Option<kurbo::Rect> {
@@ -248,7 +248,7 @@ impl SurfaceInputReceiver for ExternalFrameRuntime {
 #[cfg(hydrolysis_canvas)]
 impl SurfaceInputReceiver for crate::renderer::tree::CanvasRuntime {
     fn input(&mut self, event: &SurfaceInputEvent) {
-        self.view.input(event);
+        let _ = self.view.input(event);
     }
 
     fn ime_caret(&self) -> Option<kurbo::Rect> {

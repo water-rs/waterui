@@ -1756,7 +1756,7 @@ fn mount_canvas<T: LayerTarget<E>, E: crate::text::TextEngine>(
         if rt.view.wants_input_events() {
             let CanvasRuntime { view, resize, .. } = &mut *rt;
             announce_surface_size(resize, source.bounds, cx.display_scale, |event| {
-                view.input(event);
+                let _ = view.input(event);
             });
         }
     }
