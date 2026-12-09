@@ -92,6 +92,7 @@ async fn write_apple_preview_target(
         "Apple",
         *source,
         crate_name_ident.as_str(),
+        project.has_app_entry(),
         automation_body,
     )
     .render()
@@ -307,6 +308,7 @@ impl ApplePreviewBinary {
                         height,
                         scale,
                         fps,
+                        preview_symbol: None,
                     },
                 )
                 .await
@@ -339,13 +341,13 @@ pub async fn build_preview_with_apple(
 ) -> Result<ApplePreviewBinary> {
     build_preview_with_apple_mode(request, None)
         .await
-        .map(|(binary, _)| binary)
+        .map(|(binary, _, _)| binary)
 }
 
 async fn build_preview_with_apple_mode(
     request: ApplePreviewRequest<'_>,
     automation_body: Option<&str>,
-) -> Result<(ApplePreviewBinary, ArtifactSymbols)> {
+) -> Result<(ApplePreviewBinary, ArtifactSymbols, ArtifactSymbols)> {
     let project = Project::open_for_preview_build(request.host, request.project_path).await?;
     let framework = project.resolved_framework().await?;
     let backends = framework.preview_backends()?;
@@ -410,9 +412,12 @@ async fn build_preview_with_apple_mode(
     );
     let staging_started = Instant::now();
 
-    let (staged, (effective_frame, symbols)) =
+    let (staged, (effective_frame, symbols, catalog_symbols)) =
         futures_util::try_join!(staging::prepare_runtime(&project, &built, &triple), async {
-            let symbols = built.runner.app_symbols().await?;
+            let (symbols, catalog_symbols) = futures_util::try_join!(
+                built.runner.app_symbols(),
+                built.runner.catalog_symbols()
+            )?;
             let frame = effective_preview_frame(
                 &symbols,
                 request.source,
@@ -421,7 +426,7 @@ async fn build_preview_with_apple_mode(
                 request.height,
             )?;
             stage_apple_preview_resources(&project, request.platform, &symbols).await?;
-            eyre::Ok((frame, symbols))
+            eyre::Ok((frame, symbols, catalog_symbols))
         },)?;
     tracing::info!(
         phase = "staging",
@@ -437,6 +442,7 @@ async fn build_preview_with_apple_mode(
             effective_frame,
         },
         symbols,
+        catalog_symbols,
     ))
 }
 
@@ -467,7 +473,7 @@ pub async fn discover_apple_previews(
         stow_path,
         progress,
     };
-    let (_binary, symbols) = build_preview_with_apple_mode(request, None).await?;
+    let (_binary, symbols, _catalog_symbols) = build_preview_with_apple_mode(request, None).await?;
     symbols.preview_records()
 }
 
@@ -486,7 +492,8 @@ pub async fn test_preview_with_apple(
         request.scale,
         request.hdr,
     );
-    let (binary, _symbols) = build_preview_with_apple_mode(request, Some(automation_body)).await?;
+    let (binary, _symbols, _catalog_symbols) =
+        build_preview_with_apple_mode(request, Some(automation_body)).await?;
     let (width, height) = binary.effective_frame;
     let host = binary.project.host();
     let crate_dir = binary.project.apple_preview_crate_path();
@@ -534,6 +541,81 @@ pub async fn test_preview_with_apple(
         expect_nonempty_output(&video_output, "preview test video").await?;
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// Discover all `#[preview]` records and build a single Apple preview binary
+/// linking every discovered symbol for batch gallery rendering.
+///
+/// # Errors
+/// Returns an error if discovery or the single batch binary build fails.
+pub async fn prepare_apple_batch_preview(
+    host: &Host,
+    project_path: &Path,
+    platform: TargetPlatform,
+    stow_path: Option<PathBuf>,
+    progress: Option<BuildProgress>,
+) -> Result<crate::preview::gallery::PreparedBatchPreview> {
+    let probe = ApplePreviewRequest {
+        host,
+        project_path,
+        platform,
+        source: PreviewSource::Expression("text(\"\")"),
+        width: 0.0,
+        height: 0.0,
+        explicit_frame: false,
+        content_deadline: DEFAULT_CONTENT_DEADLINE,
+        color_scheme: None,
+        scale: DEFAULT_PREVIEW_SCALE,
+        hdr: false,
+        stow_path: stow_path.clone(),
+        progress: progress.clone(),
+    };
+    let (probe_binary, probe_symbols, catalog_symbols) =
+        build_preview_with_apple_mode(probe, None).await?;
+    let crate_name = probe_binary.project.crate_name().to_string();
+    drop(probe_binary);
+    let (previews, catalog) =
+        crate::preview::gallery::merge_batch_symbols(&probe_symbols, &catalog_symbols)?;
+    let symbols: Vec<String> = previews
+        .iter()
+        .map(|meta| meta.symbol().to_string())
+        .collect();
+    if symbols.is_empty() {
+        return Ok(crate::preview::gallery::PreparedBatchPreview::empty(
+            crate_name,
+            "apple".to_string(),
+            platform,
+            catalog,
+        ));
+    }
+    let batch_request = ApplePreviewRequest {
+        host,
+        project_path,
+        platform,
+        source: PreviewSource::Batch(&symbols),
+        width: 0.0,
+        height: 0.0,
+        explicit_frame: false,
+        content_deadline: DEFAULT_CONTENT_DEADLINE,
+        color_scheme: None,
+        scale: DEFAULT_PREVIEW_SCALE,
+        hdr: false,
+        stow_path,
+        progress,
+    };
+    let (binary, _symbols, _catalog_symbols) =
+        build_preview_with_apple_mode(batch_request, None).await?;
+    let working_dir = binary.project.apple_preview_crate_path();
+    Ok(crate::preview::gallery::PreparedBatchPreview::new(
+        crate_name,
+        "apple".to_string(),
+        platform,
+        working_dir,
+        binary.executable,
+        previews,
+        catalog,
+    )
+    .with_payload_path(binary.payload))
 }
 
 /// Render a preview with the Apple backend in-process: build the binary,

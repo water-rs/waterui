@@ -34,6 +34,8 @@ pub struct IosSimPreviewLaunch<'a> {
     pub scale: f32,
     /// Requested capture frame rate in Hz (defaults to `60`).
     pub fps: Option<u32>,
+    /// Optional `WATERUI_PREVIEW_SYMBOL` value for batch preview runs.
+    pub preview_symbol: Option<&'a str>,
 }
 
 /// Spawn and run an `aarch64-apple-ios-sim` preview binary headlessly through
@@ -100,6 +102,9 @@ pub async fn run_ios_sim_preview(host: &Host, launch: IosSimPreviewLaunch<'_>) -
         crate::preview::run::PREVIEW_PAYLOAD_LIB_ENV,
         launch.payload_path,
     );
+    if let Some(symbol) = launch.preview_symbol {
+        child.env(crate::preview::PREVIEW_SYMBOL_ENV, symbol);
+    }
     child.env("WATERUI_SIMHOST_RUNTIME_ROOT", &runtime.runtime_root);
     child.env("WATERUI_SIMHOST_CONTAINER", container.path());
     child.env("SIMULATOR_ARCHS", "arm64");
@@ -152,6 +157,7 @@ pub async fn run_ios_sim_preview(_host: &Host, launch: IosSimPreviewLaunch<'_>) 
         height,
         scale,
         fps,
+        preview_symbol,
     } = launch;
     let _ = (
         working_dir,
@@ -161,6 +167,7 @@ pub async fn run_ios_sim_preview(_host: &Host, launch: IosSimPreviewLaunch<'_>) 
         height,
         scale,
         fps,
+        preview_symbol,
     );
     bail!(
         "`water preview --platform ios` (for {}) requires a macOS host with an iOS Simulator runtime",

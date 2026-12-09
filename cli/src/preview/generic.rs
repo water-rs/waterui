@@ -78,6 +78,7 @@ async fn write_generic_preview_target(
         backend_label,
         *source,
         crate_name_ident.as_str(),
+        project.has_app_entry(),
         automation_body,
     )
     .render()
@@ -192,6 +193,87 @@ pub async fn discover_generic_previews(
     };
     let (_project, _dir, _built, symbols, _frame) = build_generic_preview(&request, None).await?;
     symbols.preview_records()
+}
+
+/// Discover all `#[preview]` records and build a single standalone preview
+/// binary linking every discovered symbol for batch gallery rendering.
+///
+/// # Errors
+/// Returns an error if discovery or the single batch binary build fails.
+pub async fn prepare_generic_batch_preview(
+    host: &Host,
+    project_path: &Path,
+    coordinates: &PreviewBackendCoordinates,
+    platform: TargetPlatform,
+    stow_path: Option<PathBuf>,
+    progress: Option<BuildProgress>,
+) -> Result<crate::preview::gallery::PreparedBatchPreview> {
+    let probe = GenericPreviewRequest {
+        host,
+        project_path,
+        coordinates,
+        platform,
+        source: PreviewSource::Expression("text(\"\")"),
+        width: 0.0,
+        height: 0.0,
+        explicit_frame: false,
+        content_deadline: DEFAULT_CONTENT_DEADLINE,
+        color_scheme: None,
+        scale: DEFAULT_PREVIEW_SCALE,
+        hdr: false,
+        stow_path: stow_path.clone(),
+        progress: progress.clone(),
+    };
+    let (probe_project, _crate_dir, probe_built, probe_symbols, _) =
+        build_generic_preview(&probe, None).await?;
+    let crate_name = probe_project.crate_name().to_string();
+    let catalog_symbols = probe_built.catalog_symbols().await?;
+    // Release the binary artifact lock held by `probe_built` before rebuilding
+    // the same preview binary in batch mode.
+    drop(probe_built);
+    drop(probe_project);
+    let (previews, catalog) =
+        crate::preview::gallery::merge_batch_symbols(&probe_symbols, &catalog_symbols)?;
+    let symbols: Vec<String> = previews
+        .iter()
+        .map(|meta| meta.symbol().to_string())
+        .collect();
+    if symbols.is_empty() {
+        return Ok(crate::preview::gallery::PreparedBatchPreview::empty(
+            crate_name,
+            coordinates.name.clone(),
+            platform,
+            catalog,
+        ));
+    }
+    let batch_request = GenericPreviewRequest {
+        host,
+        project_path,
+        coordinates,
+        platform,
+        source: PreviewSource::Batch(&symbols),
+        width: 0.0,
+        height: 0.0,
+        explicit_frame: false,
+        content_deadline: DEFAULT_CONTENT_DEADLINE,
+        color_scheme: None,
+        scale: DEFAULT_PREVIEW_SCALE,
+        hdr: false,
+        stow_path,
+        progress,
+    };
+    let (_project, crate_dir, built, _symbols, _) =
+        build_generic_preview(&batch_request, None).await?;
+    let binary_path = built.executable()?.to_path_buf();
+    Ok(crate::preview::gallery::PreparedBatchPreview::new(
+        crate_name,
+        coordinates.name.clone(),
+        platform,
+        crate_dir,
+        binary_path,
+        previews,
+        catalog,
+    ))
 }
 
 /// Render a preview using a metadata-declared preview backend.

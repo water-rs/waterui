@@ -187,6 +187,24 @@ entry = "hydrolysis::preview::run"
 session-entry = "hydrolysis::preview::run_session"
 platforms = ["macos", "linux", "windows", "android"]
 
+[package.metadata.waterui.preview-backends.gtk4]
+crate = "waterui-gtk"
+feature = "preview"
+entry = "waterui_gtk::preview::run"
+platforms = ["linux"]
+
+[package.metadata.waterui.preview-backends.winui]
+crate = "waterui-winui"
+feature = "preview"
+entry = "waterui_winui::preview::run"
+platforms = ["windows"]
+
+[package.metadata.waterui.preview-backends.tui]
+crate = "waterui-tui"
+feature = "preview"
+entry = "waterui_tui::preview::run"
+platforms = ["macos", "linux", "windows"]
+
 [lib]
 path = "facade.rs"
 

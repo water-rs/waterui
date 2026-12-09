@@ -215,6 +215,11 @@ pub struct BuiltTarget {
     /// exports `crate::artifact_symbols::ArtifactSymbols` reads. `None` when
     /// no project is attached or Cargo reported no library unit for it.
     pub app_library: Option<PathBuf>,
+    /// The library artifact Cargo produced for `waterui-catalog` when this
+    /// build linked it as a dependency (so theme packages and standalone
+    /// backends can render `waterui-catalog` directly without re-declaring
+    /// every preview symbol).
+    pub catalog_library: Option<PathBuf>,
     /// The `.rlib` artifacts Cargo reported writing for this build's own
     /// library target — the paths `compiler-artifact` named for this crate's
     /// manifest (empty for `--bin` or non-rlib builds).
@@ -297,6 +302,21 @@ impl BuiltTarget {
         let Some(library) = self.app_library.clone() else {
             return Ok(crate::artifact_symbols::ArtifactSymbols::empty());
         };
+        smol::unblock(move || crate::artifact_symbols::ArtifactSymbols::read(&library)).await
+    }
+
+    /// Symbols of this build's `waterui-catalog` dependency library artifact,
+    /// when linked and distinct from [`Self::app_library`].
+    ///
+    /// # Errors
+    /// Returns an error when the reported artifact cannot be read or parsed.
+    pub async fn catalog_symbols(&self) -> eyre::Result<crate::artifact_symbols::ArtifactSymbols> {
+        let Some(library) = self.catalog_library.clone() else {
+            return Ok(crate::artifact_symbols::ArtifactSymbols::empty());
+        };
+        if self.app_library.as_ref() == Some(&library) {
+            return Ok(crate::artifact_symbols::ArtifactSymbols::empty());
+        }
         smol::unblock(move || crate::artifact_symbols::ArtifactSymbols::read(&library)).await
     }
 }
@@ -2201,6 +2221,7 @@ impl RustBuild {
             Some(project) => app_library_artifact(&reported, &project.root().join("Cargo.toml"))?,
             None => None,
         };
+        let catalog_library = catalog_library_artifact(&reported);
         let runner = BuiltTarget {
             build_scripts: cargo_messages(&output.stdout, "build-script-executed")?,
             features: self.features.clone(),
@@ -2213,6 +2234,7 @@ impl RustBuild {
             entry_binary: None,
             shared_runtime,
             app_library,
+            catalog_library,
             library_rlibs: Vec::new(),
             cef_helper: None,
             services: Vec::new(),
@@ -2412,6 +2434,7 @@ Automatic meson installation failed: {install_err}\n\n{}",
             Some(project) => app_library_artifact(&reported, &project.root().join("Cargo.toml"))?,
             None => None,
         };
+        let catalog_library = catalog_library_artifact(&reported);
         Ok(BuiltTarget {
             build_scripts: cargo_messages(&output.stdout, "build-script-executed")?,
             features: self.features.clone(),
@@ -2424,6 +2447,7 @@ Automatic meson installation failed: {install_err}\n\n{}",
             entry_binary: None,
             shared_runtime,
             app_library,
+            catalog_library,
             library_rlibs,
             cef_helper: None,
             services: Vec::new(),
@@ -3505,6 +3529,45 @@ pub(crate) fn app_library_artifact(
     )))
 }
 
+fn catalog_library_artifact(artifacts: &[cargo_metadata::Artifact]) -> Option<PathBuf> {
+    let mut candidates: BTreeMap<u8, BTreeSet<PathBuf>> = BTreeMap::new();
+    for artifact in artifacts {
+        let is_catalog = matches!(
+            artifact.target.name.as_str(),
+            "waterui-catalog" | "waterui_catalog"
+        );
+        if !is_catalog
+            || !artifact.target.kind.iter().any(|kind| {
+                matches!(
+                    kind,
+                    cargo_metadata::TargetKind::Lib
+                        | cargo_metadata::TargetKind::RLib
+                        | cargo_metadata::TargetKind::DyLib
+                        | cargo_metadata::TargetKind::CDyLib
+                        | cargo_metadata::TargetKind::StaticLib
+                )
+            })
+        {
+            continue;
+        }
+        for filename in &artifact.filenames {
+            let path = filename.as_std_path();
+            if let Some(rank) = app_library_extension_rank(path) {
+                candidates
+                    .entry(rank)
+                    .or_default()
+                    .insert(path.to_path_buf());
+            }
+        }
+    }
+    let (_, mut best) = candidates.into_iter().next()?;
+    if best.len() == 1 {
+        best.pop_first()
+    } else {
+        None
+    }
+}
+
 fn target_rlib_artifacts(
     artifacts: &[cargo_metadata::Artifact],
     crate_dir: &Path,
@@ -4402,6 +4465,7 @@ mod tests {
             entry_binary: None,
             shared_runtime: None,
             app_library: None,
+            catalog_library: None,
             library_rlibs: Vec::new(),
             cef_helper: None,
             services: Vec::new(),

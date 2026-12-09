@@ -17,12 +17,14 @@ use waterui_cli::preview::request::{
     PreviewTarget, ResolvedPreviewBackend,
 };
 use waterui_cli::preview::{
-    ApplePreviewRequest, DEFAULT_VIDEO_FPS, GenericPreviewRequest, HydrolysisPreviewRequest,
-    HydrolysisPreviewTheme, PreviewEventKind, PreviewPointerButton, PreviewScenario,
-    PreviewScenarioEvent, PreviewVideoOptions, discover_apple_previews, discover_generic_previews,
-    discover_hydrolysis_previews, render_preview_with_apple, render_preview_with_generic,
-    render_preview_with_hydrolysis, test_preview_with_apple, test_preview_with_generic,
-    test_preview_with_hydrolysis,
+    ApplePreviewRequest, BatchGalleryOptions, DEFAULT_BATCH_CASE_TIMEOUT, DEFAULT_VIDEO_FPS,
+    GenericPreviewRequest, HydrolysisPreviewRequest, HydrolysisPreviewTheme, PreparedBatchPreview,
+    PreviewEventKind, PreviewPointerButton, PreviewScenario, PreviewScenarioEvent,
+    PreviewVideoOptions, ReferenceFlipLimits, discover_apple_previews, discover_generic_previews,
+    discover_hydrolysis_previews, prepare_apple_batch_preview, prepare_generic_batch_preview,
+    prepare_hydrolysis_batch_preview, render_gallery_batch, render_preview_with_apple,
+    render_preview_with_generic, render_preview_with_hydrolysis, test_preview_with_apple,
+    test_preview_with_generic, test_preview_with_hydrolysis,
 };
 use waterui_cli::project::{Project, read_project_crate_name};
 
@@ -174,6 +176,10 @@ async fn run_preview_test(shell: &Shell, args: PreviewTestArgs) -> Result<()> {
 /// Arguments for the preview command.
 #[derive(ClapArgs, Debug)]
 #[command(args_conflicts_with_subcommands = true)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "clap CLI flags map directly to independent boolean options"
+)]
 pub struct Args {
     /// Preview operation. Omit this to render a preview image.
     #[command(subcommand)]
@@ -181,6 +187,12 @@ pub struct Args {
 
     /// Preview target: a `#[preview]` function path or a `WaterUI` expression.
     target: Option<String>,
+
+    /// Discover and render every `#[preview]` function in light and dark
+    /// appearance, writing `<suite>/<case>/<appearance>.png`, `report.json`,
+    /// and `index.html` into `--output-dir`.
+    #[arg(long)]
+    all: bool,
 
     /// Treat the target as a `WaterUI` expression returning `impl View`.
     #[arg(long)]
@@ -228,9 +240,37 @@ pub struct Args {
     #[arg(long)]
     scenario: Option<PathBuf>,
 
-    /// Output directory for scenario PNG frames.
+    /// Output directory for `--all` gallery artifacts or `--scenario` PNG frames.
     #[arg(long)]
     output_dir: Option<PathBuf>,
+
+    /// Reference backend for FLIP comparison (requires `--all`).
+    #[arg(long)]
+    reference: Option<CliPreviewBackend>,
+
+    /// Target platform for the `--reference` backend (defaults to `--platform`).
+    #[arg(long, value_enum)]
+    reference_platform: Option<CliPreviewPlatform>,
+
+    /// Theme package when `--reference` selects Hydrolysis.
+    #[arg(long, value_enum)]
+    reference_theme: Option<CliHydrolysisPreviewTheme>,
+
+    /// Maximum allowed FLIP mean error for `--reference` comparisons.
+    #[arg(long)]
+    flip_mean_max: Option<f64>,
+
+    /// Maximum allowed FLIP 95th-percentile error for `--reference` comparisons.
+    #[arg(long)]
+    flip_p95_max: Option<f64>,
+
+    /// Per-case timeout in seconds when rendering with `--all` (default: 60).
+    #[arg(
+        long,
+        value_name = "SECONDS",
+        default_value_t = DEFAULT_BATCH_CASE_TIMEOUT.as_secs_f64()
+    )]
+    case_timeout: f64,
 
     /// Hardware-encoded MP4 video output path (requires `--scenario`).
     #[arg(long, value_name = "PATH")]
@@ -388,9 +428,19 @@ pub async fn run(shell: &Shell, args: Args) -> Result<()> {
         None => {}
     }
 
+    if args.all {
+        return Box::pin(run_preview_all(shell, args)).await;
+    }
+    if args.reference.is_some() {
+        bail!("`--reference` requires `--all`.");
+    }
+    if args.flip_mean_max.is_some() || args.flip_p95_max.is_some() {
+        bail!("`--flip-mean-max` and `--flip-p95-max` require `--all --reference <backend>`.");
+    }
+
     let Some(target) = args.target.as_deref() else {
         bail!(
-            "`water preview` requires a target. Use `water preview <target>` or `water preview test`."
+            "`water preview` requires a target or `--all`. Use `water preview <target>`, `water preview --all --output-dir <dir>`, or `water preview test`."
         );
     };
 
@@ -539,6 +589,251 @@ pub async fn run(shell: &Shell, args: Args) -> Result<()> {
         s.finish_and_clear();
     }
     report_preview_outputs(shell, &args.output, scenario.as_ref());
+    Ok(())
+}
+
+async fn prepare_batch_for_backend(
+    shell: &Shell,
+    host: &waterui_cli::toolchain::Host,
+    project_path: &Path,
+    backend: &ResolvedPreviewBackend,
+    hydrolysis_theme: Option<HydrolysisPreviewTheme>,
+    stow_path: Option<PathBuf>,
+) -> Result<PreparedBatchPreview> {
+    if backend.is_hydrolysis() {
+        let platform = backend.platform();
+        if platform == waterui_cli::platform::TargetPlatform::Android {
+            bail!("`water preview --all` does not yet support `--platform android`.");
+        }
+        let spinner = shell.spinner("Building Hydrolysis batch preview binary...");
+        let prepared = Box::pin(prepare_hydrolysis_batch_preview(
+            host,
+            project_path,
+            hydrolysis_theme.expect("hydrolysis preview theme must be resolved"),
+            platform,
+            stow_path,
+            Some(shell.build_progress()),
+        ))
+        .await;
+        if let Some(pb) = spinner {
+            pb.finish_and_clear();
+        }
+        return prepared;
+    }
+
+    if backend.is_apple() {
+        let spinner = shell.spinner("Building Apple batch preview binary...");
+        let prepared = Box::pin(prepare_apple_batch_preview(
+            host,
+            project_path,
+            backend.platform(),
+            stow_path,
+            Some(shell.build_progress()),
+        ))
+        .await;
+        if let Some(pb) = spinner {
+            pb.finish_and_clear();
+        }
+        return prepared;
+    }
+
+    let spinner = shell.spinner(format!(
+        "Building {} batch preview binary...",
+        backend.name()
+    ));
+    let prepared = Box::pin(prepare_generic_batch_preview(
+        host,
+        project_path,
+        backend.coordinates(),
+        backend.platform(),
+        stow_path,
+        Some(shell.build_progress()),
+    ))
+    .await;
+    if let Some(pb) = spinner {
+        pb.finish_and_clear();
+    }
+    prepared
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "validates flags, builds primary and optional reference batch binaries, and emits the gallery summary"
+)]
+async fn run_preview_all(shell: &Shell, args: Args) -> Result<()> {
+    if args.target.is_some() {
+        bail!("`--all` cannot be combined with a positional preview target.");
+    }
+    if args.expr {
+        bail!("`--all` cannot be combined with `--expr`.");
+    }
+    if args.scenario.is_some() || args.video.is_some() || args.fps.is_some() {
+        bail!("`--all` cannot be combined with `--scenario`, `--video`, or `--fps`.");
+    }
+    if args.color_scheme.is_some() {
+        bail!(
+            "`--all` renders every case in both light and dark appearance; omit `--color-scheme`."
+        );
+    }
+    if (args.flip_mean_max.is_some() || args.flip_p95_max.is_some()) && args.reference.is_none() {
+        bail!("`--flip-mean-max` and `--flip-p95-max` require `--reference <backend>`.");
+    }
+    let Some(output_dir) = args.output_dir.as_deref() else {
+        bail!("`water preview --all` requires `--output-dir <dir>`.");
+    };
+    if !args.case_timeout.is_finite() || args.case_timeout <= 0.0 {
+        bail!("`--case-timeout` must be a finite positive number of seconds.");
+    }
+
+    let host = waterui_cli::toolchain::Host::current().with_offline(args.offline);
+    let project_path = crate::project_path::canonicalize(&args.path)?;
+    let crate_name = read_project_crate_name(&project_path).await?;
+    let project = Project::open_for_preview_build(&host, &project_path).await?;
+    let backends = project.resolved_framework().await?.preview_backends()?;
+
+    let primary_request = PreviewArgs {
+        target: "all".to_string(),
+        expr: true,
+        frame: args.frame.clone(),
+        backend: args.backend.clone(),
+        theme: args.theme,
+        color_scheme: None,
+        scale: args.scale,
+        platform: args.platform,
+        device: args.device.clone(),
+        content_timeout: Some(args.content_timeout),
+        hdr: args.hdr,
+    }
+    .resolve_with_backends(project.manifest(), &crate_name, &backends)?;
+
+    let reference_request = match &args.reference {
+        Some(reference_backend) => Some(
+            PreviewArgs {
+                target: "all".to_string(),
+                expr: true,
+                frame: args.frame.clone(),
+                backend: Some(reference_backend.clone()),
+                theme: args.reference_theme.or(args.theme),
+                color_scheme: None,
+                scale: args.scale,
+                platform: args.reference_platform.or(args.platform),
+                device: None,
+                content_timeout: Some(args.content_timeout),
+                hdr: args.hdr,
+            }
+            .resolve_with_backends(project.manifest(), &crate_name, &backends)?,
+        ),
+        None => None,
+    };
+
+    header!(
+        shell,
+        "Preview gallery: {} ({})",
+        crate_name,
+        primary_request.backend().name()
+    );
+
+    let _ = request::check_toolchain_for_backend(&host, &project_path, primary_request.backend())
+        .await?;
+    if let Some(ref_req) = &reference_request {
+        let _ =
+            request::check_toolchain_for_backend(&host, &project_path, ref_req.backend()).await?;
+    }
+
+    let stow_path = super::detect_stow_path(shell, &host).await;
+    let primary_batch = prepare_batch_for_backend(
+        shell,
+        &host,
+        &project_path,
+        primary_request.backend(),
+        primary_request.hydrolysis_theme(),
+        stow_path.clone(),
+    )
+    .await?;
+
+    let reference_batch = match &reference_request {
+        Some(ref_req) => Some(
+            prepare_batch_for_backend(
+                shell,
+                &host,
+                &project_path,
+                ref_req.backend(),
+                ref_req.hydrolysis_theme(),
+                stow_path,
+            )
+            .await?,
+        ),
+        None => None,
+    };
+
+    let options = BatchGalleryOptions {
+        output_dir,
+        default_width: primary_request.width(),
+        default_height: primary_request.height(),
+        explicit_frame: primary_request.explicit_frame(),
+        scale: primary_request.scale(),
+        hdr: primary_request.hdr(),
+        content_deadline: primary_request.content_deadline(),
+        case_timeout: std::time::Duration::from_secs_f64(args.case_timeout),
+        flip_limits: ReferenceFlipLimits {
+            flip_mean_max: args.flip_mean_max,
+            flip_p95_max: args.flip_p95_max,
+        },
+    };
+
+    let spinner = shell.spinner(format!(
+        "Rendering {} preview case(s) (light + dark)...",
+        primary_batch.previews().len()
+    ));
+    let outcome = Box::pin(render_gallery_batch(
+        &host,
+        &primary_batch,
+        reference_batch.as_ref(),
+        &options,
+    ))
+    .await?;
+    if let Some(pb) = spinner {
+        pb.finish_and_clear();
+    }
+
+    let summary = &outcome.report.summary;
+    note!(
+        shell,
+        "Gallery report: {} ({} suites, {} cases, {}/{} stages passed)",
+        outcome.paths.report_json.display(),
+        summary.total_suites,
+        summary.total_cases,
+        summary.passed_stages,
+        summary.total_stages
+    );
+    note!(
+        shell,
+        "HTML gallery: {}",
+        outcome.paths.index_html.display()
+    );
+    if let Some(coverage) = &outcome.report.coverage {
+        note!(
+            shell,
+            "Catalog coverage: {}/{} rendered, {} failed, {} no_case, {} feature_disabled",
+            coverage.summary.rendered,
+            coverage.summary.total,
+            coverage.summary.failed,
+            coverage.summary.no_case,
+            coverage.summary.feature_disabled
+        );
+    }
+    if !outcome.report.passed() {
+        bail!(
+            "preview gallery had {} failed stage(s); inspect {}",
+            summary.failed_stages,
+            outcome.paths.report_json.display()
+        );
+    }
+    success!(
+        shell,
+        "Preview gallery saved to {}",
+        outcome.paths.root.display()
+    );
     Ok(())
 }
 

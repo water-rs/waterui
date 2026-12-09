@@ -560,10 +560,11 @@ building with one. `[hydrolysis] theme` picks the widget theme (`material3` by d
 or `glass`); `water run --theme` overrides it for that run. On Android,
 `[hydrolysis] painter` (or `--painter`) picks `gpu` or `hwui`.
 
-Previews support only `apple` on iOS/macOS and `hydrolysis` on macOS/Linux/Windows/Android.
+Previews and `water preview test` support any backend declared in
+`[package.metadata.waterui.preview-backends]` (`apple`, `hydrolysis`, `gtk4`, `winui`, `tui`).
 A resolved backend without preview support is an error, not a fallback. For Linux
-previews, declare `hydrolysis` or pass `--backend hydrolysis` on an undeclared project.
-`water preview test` requires Hydrolysis and rejects a conflicting declaration too.
+previews without a declared backend, pass `--backend hydrolysis` (or another supported
+preview backend).
 
 Native backends bridge to real platform widgets. `hydrolysis` is WaterUI's own
 renderer: it is GPU-required and targets high-refresh modern hardware. Choosing a

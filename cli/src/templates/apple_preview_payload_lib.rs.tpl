@@ -19,9 +19,13 @@ mod preview_target;
 pub unsafe extern "C" fn waterui_preview_compose_env(env: *mut ()) -> *mut () {
     // SAFETY: Caller transfers ownership of `Box<waterui::env::Environment>`.
     let env: Box<waterui::env::Environment> = unsafe { Box::from_raw(env.cast()) };
+{% if has_app %}
     let composed = {{ crate_name_ident }}::app(waterui::configure_environment!(*env))
         .into_parts()
         .into_env();
+{% else %}
+    let composed = waterui::configure_environment!(*env);
+{% endif %}
     Box::into_raw(Box::new(composed)).cast()
 }
 

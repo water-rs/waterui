@@ -199,8 +199,10 @@ pub use query::RenderedQueryMode;
 pub use query::{Query, QueryMode, Queued, Settled};
 #[cfg(feature = "gallery")]
 pub use report::{
-    CaseReport, GalleryArtifactPaths, GalleryReport, GallerySummary, REPORT_SCHEMA_VERSION,
-    StageComparison, StageReport, SuiteReport, sanitize_artifact_segment, write_gallery_artifacts,
+    CaseReport, CatalogCoverageEntry, CatalogCoverageReport, CatalogCoverageStatus,
+    CatalogCoverageSummary, GalleryArtifactPaths, GalleryReport, GallerySummary,
+    REPORT_SCHEMA_VERSION, StageComparison, StageReport, SuiteReport, sanitize_artifact_segment,
+    write_gallery_artifacts,
 };
 #[cfg(feature = "session")]
 pub use selector::{ElementAnchor, ElementRef, ElementSet, Selector};

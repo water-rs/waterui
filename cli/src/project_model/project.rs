@@ -228,6 +228,11 @@ pub struct Project {
     /// checkout supplies, resolved before any template or backend
     /// generation ran — a malformed slot already failed the open.
     local_sources: crate::templates::LocalBackendSources,
+    /// Whether this project was opened from an on-disk `Water.toml` manifest
+    /// (`false` for library crates opened directly for preview builds).
+    has_water_manifest: bool,
+    /// Whether the crate exposes a top-level `app(env)` composition root.
+    has_app_entry: bool,
 }
 
 impl Project {
@@ -941,10 +946,15 @@ impl Project {
         .await
     }
 
-    /// The feature names the application's `cargo tree --edges features
-    /// --target <triple>` evaluation reports.
+    /// The feature names enabled across the application's normal-edge
+    /// dependency graph for `target`.
+    ///
+    /// Resolved from `cargo tree --edges normal --format "{p}\t{f}"` rather
+    /// than `--edges features`: Cargo's forward `--edges features` traversal
+    /// starts at the root package node and omits features activated only
+    /// through the root package's own `[features] default = [...]`.
     async fn enabled_features(&self, target: &Triple) -> eyre::Result<BTreeSet<String>> {
-        self.cached_tree_answer("features", slice::from_ref(target), |tree| {
+        self.cached_tree_answer("normal", slice::from_ref(target), |tree| {
             Ok(enabled_features_from_tree(tree))
         })
         .await
@@ -1217,7 +1227,7 @@ impl Project {
     /// Returns an error when Cargo cannot resolve the application graph or
     /// omits a package referenced by that graph.
     pub async fn uses_map(&self, target: &Triple) -> eyre::Result<bool> {
-        self.cached_tree_answer("features", slice::from_ref(target), |tree| {
+        self.cached_tree_answer("normal", slice::from_ref(target), |tree| {
             Ok(package_enables_feature_in_tree(tree, "waterui", "map"))
         })
         .await
@@ -2334,6 +2344,7 @@ impl Project {
             &self.apple_preview_payload_crate_name(),
             runtime_name.as_deref(),
             coordinates,
+            self.has_app_entry(),
             semantic_test,
         )
         .await
@@ -2393,6 +2404,7 @@ impl Project {
             &ctx,
             &self.generic_preview_crate_name(&coordinates.name),
             coordinates,
+            self.has_app_entry(),
             semantic_test,
         )
         .await
@@ -2613,6 +2625,8 @@ impl Project {
             managed_backends_root,
             backends: Backends::default(),
             local_sources,
+            has_water_manifest: true,
+            has_app_entry: true,
         })
     }
 
@@ -2762,6 +2776,32 @@ impl Project {
         Self::open_with_mode(host, path, OpenMode::PreviewBuild, ManagedBackends::NONE).await
     }
 
+    /// Open a project or library crate for preview builds with explicit managed
+    /// backends enabled (such as Hydrolysis).
+    ///
+    /// # Errors
+    /// Returns [`FailToOpenProject`] if `Cargo.toml` cannot be read or the
+    /// framework checkout cannot be resolved.
+    pub async fn open_for_preview_build_with_backends(
+        host: &Host,
+        path: impl AsRef<Path>,
+        backends: ManagedBackends,
+    ) -> Result<Self, FailToOpenProject> {
+        Self::open_with_mode(host, path, OpenMode::PreviewBuild, backends).await
+    }
+
+    /// Whether this project has an on-disk `Water.toml` manifest.
+    #[must_use]
+    pub const fn has_water_manifest(&self) -> bool {
+        self.has_water_manifest
+    }
+
+    /// Whether the target crate exposes a top-level `app(env)` composition root.
+    #[must_use]
+    pub const fn has_app_entry(&self) -> bool {
+        self.has_app_entry
+    }
+
     /// Keep the checkout's entries in a local-checkout project's `[patch]`
     /// tables current, beside the project's own.
     ///
@@ -2873,9 +2913,47 @@ impl Project {
         let path = path.as_ref().to_path_buf();
 
         let manifest_start = std::time::Instant::now();
-        let manifest = Manifest::open(path.join("Water.toml"))
-            .await
-            .map_err(FailToOpenProject::Manifest)?;
+        let water_toml_path = path.join("Water.toml");
+        let (manifest, has_water_manifest, auto_detected_waterui_path, preloaded_crate_name) =
+            if open_mode == OpenMode::PreviewBuild && !water_toml_path.exists() {
+                let cargo_path = path.join("Cargo.toml");
+                let cargo_manifest = unblock(move || CargoManifest::from_path(cargo_path))
+                    .await
+                    .map_err(FailToOpenProject::CargoManifest)?;
+                let crate_name = cargo_manifest
+                    .package
+                    .map(|p| p.name)
+                    .ok_or(FailToOpenProject::MissingCrateName)
+                    .and_then(|value| {
+                        CrateName::try_from(value).map_err(FailToOpenProject::InvalidCrateName)
+                    })?;
+                let waterui_path = detect_library_waterui_path(host, &path)
+                    .await
+                    .map_err(FailToOpenProject::Framework)?;
+                (
+                    synthetic_preview_manifest(&crate_name, waterui_path),
+                    false,
+                    true,
+                    Some(crate_name),
+                )
+            } else {
+                let mut manifest = Manifest::open(water_toml_path)
+                    .await
+                    .map_err(FailToOpenProject::Manifest)?;
+                let auto_detected = if open_mode == OpenMode::PreviewBuild
+                    && manifest.waterui_path.is_none()
+                    && manifest.framework.is_none()
+                {
+                    let waterui_path = detect_library_waterui_path(host, &path)
+                        .await
+                        .map_err(FailToOpenProject::Framework)?;
+                    manifest.waterui_path = Some(waterui_path);
+                    true
+                } else {
+                    false
+                };
+                (manifest, true, auto_detected, None)
+            };
         if open_mode == OpenMode::Build {
             crate::assets::validate_manifest_fonts(host, &manifest, &path)
                 .await
@@ -2889,8 +2967,9 @@ impl Project {
         info!(
             path = %path.display(),
             open_mode = ?open_mode,
+            has_water_manifest,
             elapsed_ms = manifest_start.elapsed().as_millis(),
-            "Project::open loaded Water.toml"
+            "Project::open loaded manifest"
         );
 
         let build_cache_start = std::time::Instant::now();
@@ -2919,7 +2998,10 @@ impl Project {
         )
         .await
         .map_err(FailToOpenProject::LocalSources)?;
-        if let Some(local) = &manifest.waterui_path {
+        if has_water_manifest
+            && !auto_detected_waterui_path
+            && let Some(local) = &manifest.waterui_path
+        {
             Self::refresh_local_patches(
                 &path,
                 Path::new(local),
@@ -2930,25 +3012,35 @@ impl Project {
             .map_err(FailToOpenProject::LocalPatches)?;
         }
 
-        let cargo_path = path.join("Cargo.toml");
+        let crate_name = if let Some(crate_name) = preloaded_crate_name {
+            crate_name
+        } else {
+            let cargo_path = path.join("Cargo.toml");
+            let cargo_manifest_start = std::time::Instant::now();
+            let cargo_manifest = unblock(move || CargoManifest::from_path(cargo_path))
+                .await
+                .map_err(FailToOpenProject::CargoManifest)?;
+            info!(
+                path = %path.display(),
+                open_mode = ?open_mode,
+                elapsed_ms = cargo_manifest_start.elapsed().as_millis(),
+                "Project::open loaded Cargo.toml"
+            );
+            cargo_manifest
+                .package
+                .map(|p| p.name)
+                .ok_or(FailToOpenProject::MissingCrateName)
+                .and_then(|value| {
+                    CrateName::try_from(value).map_err(FailToOpenProject::InvalidCrateName)
+                })?
+        };
 
-        let cargo_manifest_start = std::time::Instant::now();
-        let cargo_manifest = unblock(move || CargoManifest::from_path(cargo_path))
-            .await
-            .map_err(FailToOpenProject::CargoManifest)?;
-        info!(
-            path = %path.display(),
-            open_mode = ?open_mode,
-            elapsed_ms = cargo_manifest_start.elapsed().as_millis(),
-            "Project::open loaded Cargo.toml"
-        );
-        let crate_name = cargo_manifest
-            .package
-            .map(|p| p.name)
-            .ok_or(FailToOpenProject::MissingCrateName)
-            .and_then(|value| {
-                CrateName::try_from(value).map_err(FailToOpenProject::InvalidCrateName)
-            })?;
+        let has_app_entry = if open_mode == OpenMode::PreviewBuild {
+            let root = path.clone();
+            unblock(move || detect_crate_has_app_entry(&root)).await
+        } else {
+            true
+        };
 
         let cargo_layout = spawn_cargo_layout_resolution(
             &facts,
@@ -2975,6 +3067,8 @@ impl Project {
             managed_backends_root,
             backends: Backends::default(),
             local_sources,
+            has_water_manifest,
+            has_app_entry,
         };
 
         // Initialize the managed backends the caller selected.
@@ -3021,6 +3115,113 @@ impl Project {
 
         Ok(project)
     }
+}
+
+fn synthetic_preview_manifest(crate_name: &CrateName, waterui_path: String) -> Manifest {
+    let sanitized: String = crate_name
+        .as_str()
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' {
+                ch.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let bundle_identifier = BundleIdentifier::try_from(format!("dev.waterui.preview.{sanitized}"))
+        .unwrap_or_else(|_| {
+            BundleIdentifier::try_from("dev.waterui.preview.crate".to_string())
+                .expect("fallback bundle identifier is valid")
+        });
+    Manifest {
+        package: Package {
+            name: crate_name.as_str().to_string(),
+            bundle_identifier,
+            assets_path: "assets".to_string(),
+            accessory: false,
+            embedded: false,
+        },
+        platforms: BTreeMap::new(),
+        hydrolysis: None,
+        waterui_path: Some(waterui_path),
+        waterui_patches: cargo_toml::PatchSet::new(),
+        framework: None,
+        permissions: BTreeMap::default(),
+        app: None,
+        theme: None,
+        launch: None,
+        web: None,
+        apple: AppleConfig::default(),
+        network: crate::network::NetworkConfig::default(),
+        signing: SigningConfig::default(),
+        assets: None,
+        app_values: crate::assets::AppValuesConfig::default(),
+        links: crate::links::LinksConfig::default(),
+    }
+}
+
+fn is_waterui_workspace_root(dir: &Path) -> bool {
+    let cargo_toml = dir.join("Cargo.toml");
+    let Ok(manifest) = CargoManifest::from_path(&cargo_toml) else {
+        return false;
+    };
+    manifest.workspace.is_some()
+        && manifest
+            .package
+            .as_ref()
+            .is_some_and(|pkg| pkg.name == "waterui")
+}
+
+async fn detect_library_waterui_path(host: &Host, crate_dir: &Path) -> eyre::Result<String> {
+    let canonical = canonicalize_dir(crate_dir).await?;
+    for ancestor in canonical.ancestors() {
+        if is_waterui_workspace_root(ancestor) {
+            if let Some(rel) = pathdiff::diff_paths(ancestor, &canonical) {
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                return Ok(if rel_str.is_empty() {
+                    ".".to_string()
+                } else {
+                    rel_str
+                });
+            }
+            return Ok(ancestor.display().to_string());
+        }
+    }
+
+    let mut command = cargo_metadata::MetadataCommand::new();
+    command.current_dir(&canonical);
+    let metadata = host.cargo_metadata(&command).await?;
+    for package in &metadata.packages {
+        if package.name.as_str() == "waterui"
+            && let Some(dir) = package.manifest_path.as_std_path().parent()
+            && is_waterui_workspace_root(dir)
+        {
+            return Ok(dir.display().to_string());
+        }
+    }
+
+    eyre::bail!(
+        "{} has no `Water.toml` and no local or git `waterui` workspace checkout in its Cargo graph",
+        canonical.display()
+    )
+}
+
+fn detect_crate_has_app_entry(crate_dir: &Path) -> bool {
+    let lib_path = crate_dir.join("src/lib.rs");
+    let Ok(source) = std::fs::read_to_string(&lib_path) else {
+        return false;
+    };
+    source.lines().any(|line| {
+        let trimmed = line.trim_start();
+        trimmed.starts_with("pub fn app(")
+            || trimmed.starts_with("pub fn app<")
+            || trimmed.starts_with("pub fn app ")
+            || (trimmed.starts_with("pub use ")
+                && (trimmed.contains("::app;")
+                    || trimmed.contains("::app,")
+                    || trimmed.contains(" as app;")))
+    })
 }
 
 struct ChannelWorkspace {
@@ -3448,7 +3649,7 @@ async fn cargo_tree(
         .arg("--prefix")
         .arg("none")
         .arg("--format")
-        .arg("{p}")
+        .arg("{p}\t{f}")
         .current_dir(project_root);
     for target in targets {
         tree.arg("--target").arg(target.to_string());
@@ -3484,10 +3685,10 @@ struct CargoTree {
 }
 
 impl Fact for CargoTree {
-    const KIND: &'static str = "cargo-tree";
+    const KIND: &'static str = "cargo-tree-v2";
     /// The project root, package spec, edge kinds and target set.
     type Question = (PathBuf, String, String, Vec<String>);
-    /// The `{p}` lines Cargo printed.
+    /// The `{p}\t{f}` lines Cargo printed.
     type Value = String;
 
     fn question(&self) -> Self::Question {
@@ -3908,7 +4109,9 @@ async fn resolve_linked_runtime_packages(
 /// blocks; the union across blocks is the union across targets.
 fn linked_packages_from_tree(tree: &str) -> LinkedPackages {
     let mut linked: LinkedPackages = BTreeMap::new();
-    for package in tree.lines() {
+    for line in tree.lines() {
+        let stripped = line.strip_suffix(" (*)").unwrap_or(line);
+        let package = stripped.split('\t').next().unwrap_or(stripped);
         let Some(name) = package.split_ascii_whitespace().next() else {
             continue;
         };
@@ -3925,10 +4128,8 @@ fn linked_packages_from_tree(tree: &str) -> LinkedPackages {
     linked
 }
 
-/// Feature names turned on inside the application's subtree. With `--edges
-/// features`, `cargo tree` reports each enabled feature as a
-/// `<package> feature "<name>"` node; only the names are kept, since the
-/// question asked of this set is always "is a feature named X enabled".
+/// Feature names turned on inside the application's normal-edge subtree,
+/// resolved from `cargo tree --edges normal --format "{p}\t{f}"`.
 #[cfg(test)]
 async fn resolve_enabled_features(
     host: &Host,
@@ -3941,7 +4142,7 @@ async fn resolve_enabled_features(
         host,
         &project_root,
         &package_spec,
-        "features",
+        "normal",
         std::slice::from_ref(target),
         locked,
     )
@@ -3949,11 +4150,17 @@ async fn resolve_enabled_features(
     Ok(enabled_features_from_tree(&tree))
 }
 
-/// The feature names a `cargo tree --edges features` evaluation reported.
+/// The feature names reported by `cargo tree --edges normal --format "{p}\t{f}"`
+/// (and legacy `--edges features` fixtures of the form `<pkg> feature "<name>"`).
 fn enabled_features_from_tree(tree: &str) -> BTreeSet<String> {
     let mut features = BTreeSet::new();
-    for node in tree.lines() {
-        if let Some(feature) = node
+    for raw in tree.lines() {
+        let node = raw.strip_suffix(" (*)").unwrap_or(raw);
+        if let Some((_, feature_list)) = node.split_once('\t') {
+            for feature in feature_list.split(',').filter(|entry| !entry.is_empty()) {
+                features.insert(feature.to_string());
+            }
+        } else if let Some(feature) = node
             .split_once(" feature \"")
             .and_then(|(_, rest)| rest.strip_suffix('"'))
         {
@@ -3965,11 +4172,18 @@ fn enabled_features_from_tree(tree: &str) -> BTreeSet<String> {
 
 fn package_enables_feature_in_tree(tree: &str, package: &str, feature: &str) -> bool {
     let expected = format!("{package} feature \"{feature}\"");
-    tree.lines()
-        .any(|line| line == expected || line.strip_suffix(" (*)") == Some(expected.as_str()))
+    tree.lines().any(|raw| {
+        let line = raw.strip_suffix(" (*)").unwrap_or(raw);
+        if let Some((pkg_part, feature_list)) = line.split_once('\t') {
+            pkg_part.split_ascii_whitespace().next() == Some(package)
+                && feature_list.split(',').any(|entry| entry == feature)
+        } else {
+            line == expected
+        }
+    })
 }
 
-/// The package directory a `cargo tree --format {p}` line's annotation
+/// The package directory a `cargo tree --format {p}` (or `{p}\t{f}`) line's annotation
 /// carries, when it names a path package. The `{p}` grammar on Cargo 1.99 is
 /// `name vX [annotations] [*]`: a path package annotates its directory as a
 /// bare absolute path — `mymacro v0.1.0 (proc-macro) (/checkouts/mymacro)` —
@@ -3977,6 +4191,8 @@ fn package_enables_feature_in_tree(tree: &str, package: &str, feature: &str) -> 
 /// repeated package ends in ` (*)`, and a directory is printed unescaped,
 /// parentheses included.
 fn tree_package_directory(entry: &str) -> Option<PathBuf> {
+    let entry = entry.strip_suffix(" (*)").unwrap_or(entry);
+    let entry = entry.split('\t').next().unwrap_or(entry);
     let mut line = entry.strip_suffix(" (*)").unwrap_or(entry);
     // `(proc-macro)` sits ahead of the path annotation on Cargo 1.99, but a
     // version that prints it last is handled the same way: strip it as a
@@ -5926,6 +6142,26 @@ mod webview_backend_tests {
             "waterui",
             "map"
         ));
+
+        let tree_tabular = "waterui-catalog v0.5.1 (/repo/catalog)\tdefault,full,media\nwaterui v0.5.2 (/repo)\tassets,map,map-gpu,video-gpu (*)\n";
+        assert!(package_enables_feature_in_tree(
+            tree_tabular,
+            "waterui",
+            "map"
+        ));
+        assert!(package_enables_feature_in_tree(
+            tree_tabular,
+            "waterui",
+            "map-gpu"
+        ));
+        assert!(!package_enables_feature_in_tree(
+            tree_tabular,
+            "waterui-catalog",
+            "map"
+        ));
+        let features = super::enabled_features_from_tree(tree_tabular);
+        assert!(features.contains("map-gpu"));
+        assert!(features.contains("video-gpu"));
     }
 
     #[test]
