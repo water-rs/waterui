@@ -920,7 +920,7 @@ impl CaptureDrive {
     /// # Errors
     ///
     /// Same failure modes as [`Self::capture_rgba`].
-    #[cfg(target_os = "macos")]
+    #[cfg(macos_drive_capture)]
     #[expect(
         clippy::future_not_send,
         reason = "a readback awaits main-thread signals shared through `Rc`"
