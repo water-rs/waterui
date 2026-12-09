@@ -269,6 +269,19 @@ pub const GLYPH_FAST_GROUP0: &[Entry] = &[
     Entry::sampler(3),
 ];
 
+/// The compact solid GPU-coverage pipeline's single group (`cell_fast.wgsl`):
+/// per-pass globals, anchor instance storage, and the GPU coverage arena.
+#[allow(dead_code)]
+pub const CELL_FAST_GROUP0: &[Entry] = &[
+    Entry::uniform(0, VERTEX | FRAGMENT, true, 32),
+    Entry::storage_read(1, VERTEX | FRAGMENT),
+    Entry::storage_read(2, VERTEX | FRAGMENT),
+];
+
+/// The compact solid GPU-coverage pipeline's group list.
+#[allow(dead_code)]
+pub const CELL_FAST_GROUPS: &[&[Entry]] = &[CELL_FAST_GROUP0];
+
 /// The engine pipelines' two groups, in declaration order.
 ///
 /// Used by `build.rs`; the crate addresses the groups directly.

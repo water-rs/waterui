@@ -23,7 +23,7 @@ use kurbo::{
 
 use super::{
     DashCost, GpuBound, GpuPath, InputCounts, InputUnit, RowCharge, RowProfile, StraightChords,
-    encodable, shape_path,
+    TileBitset, encodable, shape_path,
 };
 use crate::render::stroke_abi::{
     CAP_BUTT, CAP_END, CAP_ROUND, CAP_SQUARE, CAP_START, CLOSE, JOIN_BEVEL, JOIN_MASK, JOIN_MITER,
@@ -206,6 +206,7 @@ fn empty(origin: Vec2, surface: (f64, f64)) -> GpuPath {
         bound: GpuBound::default(),
         profile: Arc::default(),
         subpaths: Arc::from([]),
+        tight_active: None,
     }
     .placed(origin, surface)
 }
@@ -782,9 +783,6 @@ struct Encoder<'a> {
     s: f64,
     /// `s * tol`: device-space tolerance margin for `group()`.
     s_tol: f64,
-    /// Precomputed `(bins, fragments)` for the inner side of a miter join
-    /// (constant `2 * s * hw` variation, 2 chords).
-    miter_inner_group: (usize, usize),
     /// `1.0 / (2.0 * acos(clamp(1.0 - (tol / 2) / hw, -1, 1)))`, loop-invariant
     /// inverse step angle for round joins and caps.
     inv_arc_step: f64,
@@ -843,11 +841,6 @@ impl<'a> Encoder<'a> {
         let hw = stroke.width / 2.0;
         let s = raster.spectral_norm();
         let s_tol = s * tol;
-        let inner_v = (2.0 * s * hw).mul_add(1.0 + VARIATION_MARGIN, s_tol);
-        let miter_inner_group = (
-            3 + ceil_count(inner_v * 0.25),
-            5 + ceil_count(inner_v + inner_v),
-        );
         let join_thresh = 2.0 * tol / stroke.width;
         let arc_step = 2.0 * (1.0 - (tol * 0.5) / hw).clamp(-1.0, 1.0).acos();
         let dashed = dash.is_some();
@@ -858,7 +851,6 @@ impl<'a> Encoder<'a> {
             hw,
             s,
             s_tol,
-            miter_inner_group,
             inv_arc_step: 1.0 / arc_step,
             join_thresh,
             join_thresh_sq: join_thresh * join_thresh,
@@ -1305,7 +1297,7 @@ impl<'a> Encoder<'a> {
         let (kind, n_off, n_len, c) = body_fields(&piece.body);
         let join_total_chords = match code {
             JOIN_BEVEL => 2,
-            JOIN_MITER => 4,
+            JOIN_MITER => 3,
             JOIN_ROUND => k_join as usize + 1,
             _ => 0,
         };
@@ -1479,10 +1471,20 @@ impl<'a> Encoder<'a> {
                     self.add_group(2, 1, v, v);
                 }
                 JOIN_MITER => {
-                    self.bins += self.miter_inner_group.0;
-                    self.fragments += self.miter_inner_group.1;
+                    // Inner side emits 1 straight bevel chord of Euclidean length
+                    // 2*sh*sin(|turn|/2) <= 2*sh*min(tan(|turn|/2), 1).
+                    let inner = (2.0 * sh) * join.miter_reach.min(1.0);
+                    let inner_y = inner.mul_add(1.0 + VARIATION_MARGIN, self.s_tol);
+                    let inner_l1 =
+                        (SQRT_2 * inner).mul_add(1.0 + VARIATION_MARGIN, 2.0 * self.s_tol);
+                    self.bins += 1 + ceil_count(inner_y * 0.25);
+                    self.fragments += 2 + ceil_count(inner_l1);
                     let outer = (2.0 * sh) * join.miter_reach;
-                    self.add_group(1, 2, outer, outer);
+                    let outer_y = outer.mul_add(1.0 + VARIATION_MARGIN, self.s_tol);
+                    let outer_l1 =
+                        (SQRT_2 * outer).mul_add(1.0 + VARIATION_MARGIN, 2.0 * self.s_tol);
+                    self.bins += 3 + ceil_count(outer_y * 0.25);
+                    self.fragments += 5 + ceil_count(outer_l1);
                 }
                 JOIN_ROUND => {
                     let v = sh * join.phi.abs();
@@ -1851,6 +1853,22 @@ impl<'a> Encoder<'a> {
         } else {
             Arc::default()
         };
+        let tight_active = if dash.is_none() {
+            dedup_stroke_tiles(
+                &self.records,
+                self.raster,
+                self.hw,
+                self.s,
+                self.tol,
+                self.stroke.miter_limit,
+                self.cap_reach(),
+                reach,
+                hull,
+                bound.active_tiles,
+            )
+        } else {
+            None
+        };
         let path = GpuPath {
             elements: Arc::from([]),
             strokes: self.records.into(),
@@ -1861,6 +1879,7 @@ impl<'a> Encoder<'a> {
             bound,
             profile,
             subpaths: self.subpaths.into(),
+            tight_active,
         };
         if self.track_profile {
             debug_assert_eq!(
@@ -1874,6 +1893,93 @@ impl<'a> Encoder<'a> {
         }
         path.placed(origin, surface)
     }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "stroke geometry parameters for tile bitset deduplication"
+)]
+fn dedup_stroke_tiles(
+    records: &[GpuStrokeRecord],
+    raster: Affine,
+    hw: f64,
+    s: f64,
+    tol: f64,
+    miter_limit: f64,
+    cap_reach: f64,
+    outline_reach: f64,
+    hull: Rect,
+    additive_active: usize,
+) -> Option<(usize, usize)> {
+    let mut set = TileBitset::new(hull, additive_active)?;
+    let [xx, yx, xy, yy, _, _] = raster.as_coeffs();
+    let tol_dev = s * tol;
+    let sh = s * hw;
+    let mut prev_tan = Vec2::ZERO;
+    for rec in records {
+        let flags = rec.head[0];
+        let kind = flags & PIECE_MASK;
+        let join_code = (flags >> JOIN_SHIFT) & JOIN_MASK;
+        let p0 = Point::new(f64::from(rec.p[0]), f64::from(rec.p[1]));
+        let p1 = Point::new(f64::from(rec.q[0]), f64::from(rec.q[1]));
+        let dp0 = raster * p0;
+        let dp1 = raster * p1;
+        let cur_tan = Vec2::new(f64::from(rec.p[2]), f64::from(rec.p[3]));
+        let end_tan = Vec2::new(f64::from(rec.q[2]), f64::from(rec.q[3]));
+        if kind == PIECE_LINE {
+            let n_loc = Vec2::new(-cur_tan.y * hw, cur_tan.x * hw);
+            let off = Vec2::new(
+                xx.mul_add(n_loc.x, xy * n_loc.y),
+                yx.mul_add(n_loc.x, yy * n_loc.y),
+            );
+            set.mark_segment(dp0 + off, dp1 + off, tol_dev);
+            set.mark_segment(dp0 - off, dp1 - off, tol_dev);
+            if join_code != JOIN_START && join_code != JOIN_SHARED {
+                let join_r = if join_code == JOIN_MITER {
+                    let cos_half = ((1.0 + prev_tan.dot(cur_tan)).max(0.0) * 0.5).sqrt();
+                    let mult = if cos_half > 1e-6 {
+                        (1.0 / cos_half).min(miter_limit)
+                    } else {
+                        miter_limit
+                    };
+                    sh.mul_add(mult, tol_dev)
+                } else {
+                    sh + tol_dev
+                };
+                set.mark_rect(
+                    dp0.x - join_r,
+                    dp0.y - join_r,
+                    dp0.x + join_r,
+                    dp0.y + join_r,
+                );
+            }
+            if (flags & CAP_START) != 0 {
+                let r = cap_reach + tol_dev;
+                set.mark_rect(dp0.x - r, dp0.y - r, dp0.x + r, dp0.y + r);
+            }
+            if (flags & CAP_END) != 0 {
+                let r = cap_reach + tol_dev;
+                set.mark_rect(dp1.x - r, dp1.y - r, dp1.x + r, dp1.y + r);
+            }
+        } else {
+            let mut x0 = dp0.x.min(dp1.x);
+            let mut y0 = dp0.y.min(dp1.y);
+            let mut x1 = dp0.x.max(dp1.x);
+            let mut y1 = dp0.y.max(dp1.y);
+            if kind == PIECE_CURVE || kind == PIECE_POINT_ARC {
+                let dc0 = raster * Point::new(f64::from(rec.c[0]), f64::from(rec.c[1]));
+                let dc1 = raster * Point::new(f64::from(rec.c[2]), f64::from(rec.c[3]));
+                x0 = x0.min(dc0.x).min(dc1.x);
+                y0 = y0.min(dc0.y).min(dc1.y);
+                x1 = x1.max(dc0.x).max(dc1.x);
+                y1 = y1.max(dc0.y).max(dc1.y);
+            }
+            let r = outline_reach + tol_dev;
+            set.mark_rect(x0 - r, y0 - r, x1 + r, y1 + r);
+        }
+        prev_tan = end_tan;
+    }
+    Some(set.finish())
 }
 
 const fn cap_code(cap: Cap) -> u32 {
@@ -2075,7 +2181,7 @@ mod tests {
     fn join_total_chords(r: &GpuStrokeRecord) -> usize {
         match join_code(r) {
             2 => 2,
-            3 => 4,
+            3 => 3,
             4 => (r.aux[0] & 0xFFFF) as usize + 1,
             _ => 0,
         }

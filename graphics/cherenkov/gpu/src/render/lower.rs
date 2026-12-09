@@ -2380,13 +2380,66 @@ impl<'a> StreamGlyphCacheTable<'a> {
     }
 }
 
+/// Proportional scale-bucket density for [`PreparedGpu`] reuse: 512 steps per
+/// octave (`2^(1/512) ≈ 0.135%`), covering >1,400 consecutive `2^-20` drift
+/// frames while keeping ceiling-scale drift within a couple of pixels on
+/// high-resolution surfaces so tile-bitset arena bounds remain sound.
+const PREPARED_SCALE_STEPS_PER_OCTAVE: f64 = 512.0;
+
+/// Quantizes `scale` up to the next `1/512`-octave ceiling (`>= scale`).
+/// Exact powers of two stay exact (`ratio == 1.0`).
+#[inline]
+fn prepared_scale_ceiling(scale: f64) -> f64 {
+    if !scale.is_finite() || scale <= 0.0 {
+        return scale;
+    }
+    let step = (scale.log2() * PREPARED_SCALE_STEPS_PER_OCTAVE).ceil();
+    (step / PREPARED_SCALE_STEPS_PER_OCTAVE).exp2().max(scale)
+}
+
 struct PreparedGpu {
     content: u64,
-    linear: [u64; 4],
+    prep_linear: [f64; 4],
+    prep_scale: f64,
     /// The outline's local bounding box, which a shader paint's frame
     /// reads. `None` when prepared for a non-shader paint.
     local_bounds: Option<Rect>,
     path: path::GpuPath,
+}
+
+impl PreparedGpu {
+    /// Returns `Some(alpha)` in `(0.95, 1.0]` when `linear` is a positive
+    /// scalar multiple `alpha * self.prep_linear` so the cached local-space
+    /// elements/strokes and conservative R2 bounds remain sound for `linear`.
+    #[inline]
+    fn scale_match(
+        &self,
+        content: u64,
+        linear: [f64; 4],
+        scale: f64,
+        needs_bounds: bool,
+    ) -> Option<f64> {
+        if self.content != content || (needs_bounds && self.local_bounds.is_none()) {
+            return None;
+        }
+        if linear.map(f64::to_bits) == self.prep_linear.map(f64::to_bits) {
+            return Some(1.0);
+        }
+        if !(self.prep_scale > 0.0 && scale > 0.0) {
+            return None;
+        }
+        let alpha = scale / self.prep_scale;
+        if !(0.95..=1.0).contains(&alpha) {
+            return None;
+        }
+        let eps = 1e-11 * self.prep_scale;
+        for i in 0..4 {
+            if alpha.mul_add(-self.prep_linear[i], linear[i]).abs() > eps {
+                return None;
+            }
+        }
+        Some(alpha)
+    }
 }
 
 /// A retained geometry entry's identity: the draw's semantic content
@@ -9130,44 +9183,66 @@ impl<'a> Lowering<'a> {
         outline: OutlineRef<'_>,
         paint: &ResolvedPaint,
         content: u64,
-        linear: [f64; 4],
+        prep_linear: [f64; 4],
+        prep_scale: f64,
         tolerance: f64,
         surface: (f64, f64),
     ) -> Result<PreparedGpu, RenderError> {
-        let linear_bits = linear.map(f64::to_bits);
-        let linear_affine = Affine::new([linear[0], linear[1], linear[2], linear[3], 0.0, 0.0]);
+        let linear_affine = Affine::new([
+            prep_linear[0],
+            prep_linear[1],
+            prep_linear[2],
+            prep_linear[3],
+            0.0,
+            0.0,
+        ]);
+        // On high-resolution surfaces (>= 2M pixels), build the row-slicing
+        // profile so `GpuCoverage::draw_miss` can slice large misses into
+        // bounded scratch bands instead of baking tens of MiB into peak memory.
+        let need_profile = surface.0 * surface.1 >= 2_000_000.0;
         match outline {
             OutlineRef::Stroke { shape, stroke } if !matches!(paint, ResolvedPaint::Shader(_)) => {
                 Ok(PreparedGpu {
                     content,
-                    linear: linear_bits,
+                    prep_linear,
+                    prep_scale,
                     local_bounds: None,
-                    path: path::stroke::prepare_automatic(
-                        shape,
-                        stroke,
-                        linear_affine,
-                        tolerance,
-                        surface,
-                    )?,
+                    path: if need_profile {
+                        path::stroke::prepare(shape, stroke, linear_affine, tolerance, surface)?
+                    } else {
+                        path::stroke::prepare_automatic(
+                            shape,
+                            stroke,
+                            linear_affine,
+                            tolerance,
+                            surface,
+                        )?
+                    },
                 })
             }
             OutlineRef::Fill { elements, .. } => Ok(PreparedGpu {
                 content,
-                linear: linear_bits,
+                prep_linear,
+                prep_scale,
                 local_bounds: matches!(paint, ResolvedPaint::Shader(_)).then(|| outline.bounds()),
-                path: path::prepare_gpu_automatic(elements, linear_affine, surface),
+                path: if need_profile {
+                    path::prepare_gpu(elements, linear_affine, surface)
+                } else {
+                    path::prepare_gpu_automatic(elements, linear_affine, surface)
+                },
             }),
             OutlineRef::Stroke { .. } => {
                 let local_path = outline.build(tolerance);
                 Ok(PreparedGpu {
                     content,
-                    linear: linear_bits,
+                    prep_linear,
+                    prep_scale,
                     local_bounds: Some(kurbo::Shape::bounding_box(&local_path)),
-                    path: path::prepare_gpu_automatic(
-                        local_path.elements(),
-                        linear_affine,
-                        surface,
-                    ),
+                    path: if need_profile {
+                        path::prepare_gpu(local_path.elements(), linear_affine, surface)
+                    } else {
+                        path::prepare_gpu_automatic(local_path.elements(), linear_affine, surface)
+                    },
                 })
             }
         }
@@ -9203,30 +9278,47 @@ impl<'a> Lowering<'a> {
         if !outline.gpu_candidate(*complexity, raster) {
             return Ok(false);
         }
-        let tolerance = path::FLATTEN / raster.spectral_norm().max(1e-12);
         let content = outline.gpu_content();
         let [a, b, c, d, tx, ty] = raster.as_coeffs();
         let linear = [a, b, c, d];
-        let linear_bits = linear.map(f64::to_bits);
+        let scale = raster.spectral_norm();
         let needs_bounds = matches!(paint, ResolvedPaint::Shader(_));
-        if cached.get(&index).is_none_or(|entry| {
-            entry.content != content
-                || entry.linear != linear_bits
-                || (needs_bounds && entry.local_bounds.is_none())
-        }) {
+        let alpha = if let Some(alpha) = cached
+            .get(&index)
+            .and_then(|entry| entry.scale_match(content, linear, scale, needs_bounds))
+        {
+            alpha
+        } else {
             if !self.path_visible(outline.bounds(), raster) {
                 return Ok(true);
             }
+            let prep_scale = prepared_scale_ceiling(scale);
+            let (prep_linear, alpha) = if scale > 0.0 && prep_scale > scale {
+                let ratio = prep_scale / scale;
+                (linear.map(|v| v * ratio), scale / prep_scale)
+            } else {
+                (linear, 1.0)
+            };
+            let tolerance = path::FLATTEN / prep_scale.max(1e-12);
             let surface = (f64::from(self.width), f64::from(self.height));
-            let prepared =
-                Self::prepare_automatic_gpu(outline, paint, content, linear, tolerance, surface)?;
+            let prepared = Self::prepare_automatic_gpu(
+                outline,
+                paint,
+                content,
+                prep_linear,
+                prep_scale,
+                tolerance,
+                surface,
+            )?;
             cached.insert(index, prepared);
-        }
+            alpha
+        };
         let geometry = &cached.get(&index).expect("prepared GPU geometry").path;
         if geometry.bound.segments < path::GPU_ROUTE_MIN_ELEMENTS {
             return Ok(false);
         }
-        let prepared = geometry.placed(
+        let prepared = geometry.placed_scaled(
+            alpha,
             Vec2::new(tx, ty),
             (f64::from(self.width), f64::from(self.height)),
         );
@@ -22475,6 +22567,87 @@ mod tests {
                     (va - vb).abs() <= 1e-3,
                     "instance {idx} bounds[{c}] mismatch: retained={va} streamed={vb}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn prepared_gpu_reuses_local_geometry_across_small_scale_drift() {
+        let mut path = kurbo::BezPath::new();
+        for i in 0..500 {
+            let y = f64::from(i) * 0.5;
+            path.move_to((0.0, y));
+            path.line_to((40.0, y));
+            path.line_to((40.0, y + 0.25));
+            path.line_to((0.0, y + 0.25));
+            path.close_path();
+        }
+        let stroke = kurbo::Stroke::new(2.5);
+        let shape = cherenkov::ShapeData::Path {
+            elements: path.elements().to_vec().into(),
+            rule: FillRule::NonZero,
+        };
+        let op = Op::Path {
+            local: Affine::IDENTITY,
+            rule: FillRule::NonZero,
+            outline: super::super::prepared::Outline::Stroke {
+                shape: shape.clone(),
+                stroke,
+            },
+            paint: ResolvedPaint::Solid([1.0; 4]),
+            complexity: path::Complexity::of_shape(&shape),
+        };
+        let (device, _queue) = device_and_queue().expect("device");
+        let atlas = Atlas::new(&device, u64::MAX);
+        let fonts = FxHashMap::default();
+        let images = FxHashMap::default();
+        let bitmaps = FxHashMap::default();
+        let content = FxHashMap::default();
+        let glyphs = GlyphContext {
+            atlas: &atlas,
+            fonts: &fonts,
+            images: &images,
+            bitmaps: &bitmaps,
+            content: &content,
+            live_stamp: 0,
+        };
+        let mut storage = EmissionStorage::default();
+        let mut first_ptr = None;
+        let drift_step = 1.0 / 1_048_576.0;
+        for frame_i in [0_u32, 1, 30, 149] {
+            storage.retain_gpu_paths(std::slice::from_ref(&op));
+            let mut frame = Frame::default();
+            let mut anchors = AnchorScratch::default();
+            let mut raster = path::EmitScratch::new();
+            let mut lowering = Lowering::new(
+                &mut frame,
+                (2752, 2064),
+                &mut anchors,
+                &mut raster,
+                Some(test_limit()),
+            );
+            lowering.begin_pass(Target::Part(0), None);
+            let s = 5.375 * (f64::from(frame_i) + 1.0).mul_add(drift_step, 1.0);
+            lowering.transform = Affine::scale(s);
+            let mut cache = Realization::default();
+            lowering
+                .leaf(
+                    (0, &op),
+                    None,
+                    &mut cache,
+                    &mut storage,
+                    &glyphs,
+                    &cherenkov::DisplayList::default(),
+                )
+                .expect("lower gpu stroke");
+            let ptr = Arc::as_ptr(&storage.gpu_paths[&0].path.strokes);
+            if let Some(prev) = first_ptr {
+                assert_eq!(
+                    ptr, prev,
+                    "frame {frame_i}: PreparedGpu must reuse local stroke records across 2^-20 drift"
+                );
+            } else {
+                first_ptr = Some(ptr);
             }
         }
     }

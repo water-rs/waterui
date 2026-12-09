@@ -76,8 +76,8 @@ struct GpuPath {
     dash_phase: vec2<u32>,
     stage_base: u32,
     continues: u32,
-    _pad3b: u32,
-    _pad3c: u32,
+    origin_x: f32,
+    origin_y: f32,
 }
 
 // 28 u32 words (112 bytes), matching `bindings::COVERAGE_GROUP0` binding 0.
@@ -660,13 +660,16 @@ fn prepare_complex(@builtin(local_invocation_index) lane: u32) {
 // ---- geometry emission helpers ---------------------------------------------
 
 fn emit_geometry(pi: u32, slot: u32, bounds: vec4<f32>, texel: u32, interior: u32) {
-    let dst = paths[pi].inst_base + slot * 6u;
-    atomicStore(&arena[dst], bitcast<u32>(bounds.x));
-    atomicStore(&arena[dst + 1u], bitcast<u32>(bounds.y));
-    atomicStore(&arena[dst + 2u], bitcast<u32>(bounds.z));
-    atomicStore(&arena[dst + 3u], bitcast<u32>(bounds.w));
-    atomicStore(&arena[dst + 4u], texel);
-    atomicStore(&arena[dst + 5u], interior);
+    let dst = paths[pi].inst_base + slot * 3u;
+    let x0 = u32(bounds.x - paths[pi].origin_x);
+    let x1 = u32(bounds.z - paths[pi].origin_x);
+    let y0 = u32(bounds.y - paths[pi].origin_y);
+    let sh = u32(bounds.w - bounds.y) - 1u;
+    let int_s = interior & 31u;
+    let int_e = (interior >> 16u) & 31u;
+    atomicStore(&arena[dst], x0 | (x1 << 16u));
+    atomicStore(&arena[dst + 1u], y0 | (sh << 16u) | (int_s << 18u) | (int_e << 23u));
+    atomicStore(&arena[dst + 2u], texel);
 }
 
 fn inside(winding: i32, rule: u32) -> f32 {
@@ -1726,7 +1729,7 @@ fn finalize_headers(@builtin(global_invocation_id) gid: vec3<u32>) {
     let pi = invocation(gid);
     if pi >= params.path_count { return; }
     let count = atomicLoad(&paths[pi].atom[4]);
-    let header = paths[pi].inst_base - 4u;
+    let header = paths[pi].inst_base - 3u;
     atomicStore(&arena[header], count);
     atomicStore(&arena[header + 1u], count);
     atomicStore(&arena[header + 2u], atomicLoad(&paths[pi].atom[6]));
