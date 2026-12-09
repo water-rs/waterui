@@ -405,6 +405,30 @@ def assert_owned(ctx, path):
 # so the wipe covers dep units too: true cold
 # ---------------------------------------------------------------------------
 
+def snapshot_old_pbxproj(project):
+    """Save pristine post-scaffold `.xcodeproj/project.pbxproj` files so
+    `cold_clean` restores them before each cold package — old CLI `2b458b28c9`
+    appends target-specific `OTHER_LDFLAGS` (`-framework AppKit` vs `UIKit`)
+    in place across platforms."""
+    apple_dir = project / "backends" / "apple"
+    if not apple_dir.is_dir():
+        return
+    for pbx in apple_dir.glob("*.xcodeproj/project.pbxproj"):
+        dst = ROOT / "tmp" / "pristine-pbxproj" / project.name / pbx.parent.name / "project.pbxproj"
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(pbx, dst)
+
+
+def restore_old_pbxproj(project):
+    apple_dir = project / "backends" / "apple"
+    if not apple_dir.is_dir():
+        return
+    for pbx in apple_dir.glob("*.xcodeproj/project.pbxproj"):
+        src = ROOT / "tmp" / "pristine-pbxproj" / project.name / pbx.parent.name / "project.pbxproj"
+        if src.exists():
+            shutil.copy2(src, pbx)
+
+
 def cold_clean(manifest, ctx, side, subject, project):
     log = LOGS / f"cold-clean-{side}-{time.monotonic_ns()}.log"
     cache_root = ctx["home"] / ".water" / "build_cache"
@@ -441,6 +465,8 @@ def cold_clean(manifest, ctx, side, subject, project):
                 shutil.rmtree(p)
             else:
                 p.unlink(missing_ok=True)
+    if side == "old":
+        restore_old_pbxproj(project)
     scope["cache_root_bytes_after"] = du_bytes(cache_root)
     scope["scope"] = ("full per-user cache under dedicated uid "
                       f"{ctx['uid']} ({ctx['home']}) — dep units included")
@@ -770,15 +796,41 @@ def prepare_cli(manifest, ctx, state, side, sha, supplied, finalize=False):
     require_clean_checkout(source)
     receipt = cli_receipt(ctx, state, side, sha, supplied, finalize)
     if not binary.exists():
-        # --path uses this checkout's ordinary target; never set a parallel target
-        # or copy a foreign user's caches. Reusing installed tools skips this entirely.
-        rec = preparation_command(
-            ["cargo", "install", "--locked", "--path", str(source),
-             "--root", str(ROOT / "toolchains" / side)],
-            manifest["timeouts"]["cargo_install"], sha, cwd=source,
-            log_file=LOGS / f"cargo-install-{side}.log")
+        install_source = source
+        patch_sha256 = None
+        staged_copy = None
+        preview_patch = manifest["sides"][side].get("cli", {}).get("preview_patch") if side == "old" else None
+        if preview_patch:
+            staged_copy = ROOT / "tmp" / "old-cli-build"
+            if staged_copy.exists():
+                shutil.rmtree(staged_copy)
+            staged_copy.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(source, staged_copy,
+                            ignore=shutil.ignore_patterns(".git", "target"))
+            target_file = staged_copy / preview_patch["file"]
+            text = target_file.read_text()
+            if text.count(preview_patch["before"]) != 1:
+                raise BenchError(f"{target_file}: expected single preview_patch target")
+            patched = text.replace(preview_patch["before"], preview_patch["after"], 1)
+            target_file.write_text(patched)
+            patch_sha256 = hashlib.sha256(
+                json.dumps(preview_patch, sort_keys=True).encode()).hexdigest()
+            install_source = staged_copy
+        try:
+            # --path uses this checkout's ordinary target; never set a parallel target
+            # or copy a foreign user's caches. Reusing installed tools skips this entirely.
+            rec = preparation_command(
+                ["cargo", "install", "--locked", "--path", str(install_source),
+                 "--root", str(ROOT / "toolchains" / side)],
+                manifest["timeouts"]["cargo_install"], sha, cwd=install_source,
+                log_file=LOGS / f"cargo-install-{side}.log")
+        finally:
+            if staged_copy and staged_copy.exists():
+                shutil.rmtree(staged_copy)
         receipt = {"source_sha": sha, "binary_sha256": file_sha256(binary),
                    "install": rec}
+        if patch_sha256:
+            receipt["preview_patch_sha256"] = patch_sha256
     previous = state.get("tools", {}).get(side)
     if previous and previous != receipt:
         state.setdefault("tool_history", {}).setdefault(side, []).append(copy.deepcopy(previous))
@@ -937,11 +989,23 @@ def set_source_variant(manifest, side, subject_name, changed):
     return {"file": str(lib), "before": source, "after": target}
 
 
-def materialize_lockfile(manifest, proj):
+def materialize_lockfile(manifest, proj, side="old"):
     """Dependency resolution is pinned setup, not measured work — failure
-    is fatal, never a warning before a measured leg."""
+    is fatal, never a warning before a measured leg. On the new side, the
+    entry-owning CLI generates its managed `apple-companion` crate and syncs
+    `[waterui_patches]` + `Cargo.lock` on first build, so materialize through
+    a setup build before hashing `Cargo.lock` (every measured cold leg wipes
+    all build outputs afterward)."""
     lock = proj / "Cargo.lock"
-    if not lock.exists():
+    if side == "new":
+        run_or_die([str(water_bin("new")), "build", "--platform", "macos",
+                    "--path", str(proj)],
+                   manifest["legs"]["cold-build"]["timeout_s"],
+                   f"water build (lockfile materialization) in {proj}",
+                   cwd=proj, log_file=LOGS / f"lockfile-{proj.name}-{proj.parent.name}.log")
+        if not lock.exists():
+            raise BenchError(f"{lock} missing after new-side setup build")
+    elif not lock.exists():
         run_or_die(["cargo", "generate-lockfile"],
                    manifest["timeouts"]["lockfile"],
                    f"cargo generate-lockfile in {proj}",
@@ -959,18 +1023,19 @@ def tree_sha256(root):
 
 
 def stage_form(manifest, side):
-    """Stage the ONE pinned form source as a real app project. Both sides
-    get byte-identical view source; manifests differ only by side schema —
-    the old `[backends.apple]` table versus the new `waterui_path` binding —
-    and the side-local checkout paths."""
+    """Stage the pinned side-local `examples/form` app as a standalone project.
+    Each side stages its own checkout's `examples/form` so cross-major API
+    renames between the old 0.5.x baseline and the new 0.6.x framework compile
+    cleanly while keeping the same UI structure and incremental edit marker.
+    Manifests carry the side's own `[patch]` table and `waterui` feature list."""
     src_ref = manifest["subjects"]["form"]["source"]
     if src_ref["sha"] != manifest["sides"]["old"]["waterui"]["sha"]:
         raise BenchError("form source pin must equal the staged old framework pin")
-    origin = (ROOT / "checkouts" / "old" / "waterui" / src_ref["path"])
+    origin = waterui_dir(side) / src_ref["path"]
     if not origin.exists():
         raise BenchError(
-            f"{origin} missing — run setup first; form source is pinned to "
-            f"waterui {src_ref['sha']}")
+            f"{origin} missing — run setup first; form source is staged from "
+            f"{side} waterui checkout")
     dest = project_dir(manifest, side, "form")
     if dest.exists():
         shutil.rmtree(dest)
@@ -983,15 +1048,39 @@ def stage_form(manifest, side):
     water_toml = {"waterui_path": str(waterui_dir(side)), "package": package}
     if side == "old":
         package["type"] = "app"
-        water_toml["backends"] = {"apple": {
-            "backend_path": str(backend_dir(manifest, side)),
-            "scheme": manifest["subjects"]["form"]["scheme"]}}
+        water_toml["backends"] = {
+            "path": "backends",
+            "apple": {
+                "backend_path": str(backend_dir(manifest, side)),
+                "scheme": manifest["subjects"]["form"]["scheme"],
+            },
+        }
     write_toml(dest / "Water.toml", water_toml)
+    waterui_dep = {"path": str(waterui_dir(side))}
+    origin_cargo_path = origin / "Cargo.toml"
+    if origin_cargo_path.exists():
+        origin_cargo = tomllib.loads(origin_cargo_path.read_text())
+        origin_wui = origin_cargo.get("dependencies", {}).get("waterui")
+        if isinstance(origin_wui, dict):
+            if "default-features" in origin_wui:
+                waterui_dep["default-features"] = origin_wui["default-features"]
+            if "features" in origin_wui:
+                waterui_dep["features"] = origin_wui["features"]
     cargo_toml = {
         "package": {"name": "form_example", "version": "0.1.0", "edition": "2024", "publish": False},
-        "dependencies": {"waterui": {"path": str(waterui_dir(side))}}}
+        "dependencies": {"waterui": waterui_dep},
+        "workspace": {},
+    }
     if side == "old":
         cargo_toml["features"] = {"dev": ["waterui/dynamic_linking"]}
+    # Inherit the side-local `[patch]` table emitted by `water create` for the
+    # fresh app so `form` resolves the exact same pinned workspace members and
+    # registry overrides against `waterui_dir(side)` instead of live crates.io.
+    fresh_cargo = project_dir(manifest, side, "fresh") / "Cargo.toml"
+    if fresh_cargo.exists():
+        fresh_data = tomllib.loads(fresh_cargo.read_text())
+        if "patch" in fresh_data:
+            cargo_toml["patch"] = fresh_data["patch"]
     write_toml(dest / "Cargo.toml", cargo_toml)
     validate_backend_path(manifest, dest / "Water.toml", side)
     return dest
@@ -1023,15 +1112,28 @@ def cmd_scaffold(manifest, side):
                         fresh["scheme"], side)
 
     form_dir = stage_form(manifest, side)
+    if side == "old" and not (form_dir / "backends" / "apple").exists():
+        wt = tomllib.loads((form_dir / "Water.toml").read_text())
+        wt.setdefault("backends", {}).pop("apple", None)
+        write_toml(form_dir / "Water.toml", wt)
+        run_or_die([str(water_bin("old")), "backend", "add", "apple", "-y"],
+                   manifest["timeouts"]["scaffold"],
+                   "water backend add apple (old form)",
+                   cwd=form_dir, log_file=LOGS / "backend-add-old-form.log")
+        ensure_backend_path(manifest, form_dir / "Water.toml",
+                            manifest["subjects"]["form"]["scheme"], "old")
+    if side == "old":
+        snapshot_old_pbxproj(fresh_dir)
+        snapshot_old_pbxproj(form_dir)
 
     state = load_state()
     state.pop("parity_passed", None)
     state.setdefault("lockfile_sha256", {})
     state.setdefault("form_src_sha256", {})
     state["lockfile_sha256"][f"{side}/fresh"] = materialize_lockfile(
-        manifest, fresh_dir)
+        manifest, fresh_dir, side)
     state["lockfile_sha256"][f"{side}/form"] = materialize_lockfile(
-        manifest, form_dir)
+        manifest, form_dir, side)
     state["form_src_sha256"][side] = tree_sha256(form_dir / "src")
     save_state(state)
     print(f"[scaffold] {side}: fresh-lock="
@@ -1047,26 +1149,28 @@ def cmd_parity(manifest):
     dedicated_ctx(manifest)
     require_finalized(manifest, load_state())
     failures = []
-    old_lib = project_dir(manifest, "old", "fresh") / "src" / "lib.rs"
-    new_lib = project_dir(manifest, "new", "fresh") / "src" / "lib.rs"
-    if not (old_lib.exists() and new_lib.exists()):
-        failures.append("fresh app missing on a side; run scaffold both")
-    else:
+    for subject_name in ("fresh", "form"):
+        old_lib = project_dir(manifest, "old", subject_name) / "src" / "lib.rs"
+        new_lib = project_dir(manifest, "new", subject_name) / "src" / "lib.rs"
+        if not (old_lib.exists() and new_lib.exists()):
+            failures.append(f"{subject_name} app missing on a side; run scaffold both")
+            continue
         old_n, new_n = normalized_lib_rs(old_lib), normalized_lib_rs(new_lib)
-        if old_n != new_n:
-            diff = "\n".join(difflib.unified_diff(
-                old_n.splitlines(), new_n.splitlines(),
-                "old/src/lib.rs", "new/src/lib.rs", lineterm=""))
-            (LOGS / "parity-fresh.diff").write_text(diff + "\n")
-            failures.append("fresh src/lib.rs diverged "
-                            "(logs/parity-fresh.diff)")
+        diff = "\n".join(difflib.unified_diff(
+            old_n.splitlines(), new_n.splitlines(),
+            f"old/{subject_name}/src/lib.rs", f"new/{subject_name}/src/lib.rs", lineterm=""))
+        LOGS.mkdir(parents=True, exist_ok=True)
+        (LOGS / f"parity-{subject_name}.diff").write_text((diff + "\n") if diff else "")
+        edit = manifest["subjects"][subject_name]["incremental_edit"]
+        for side, text in (("old", old_n), ("new", new_n)):
+            if text.count(edit["before"]) != 1 or text.count(edit["after"]) != 0:
+                failures.append(
+                    f"{side}/{subject_name}/src/lib.rs missing exact incremental edit marker")
     state = load_state()
     src_hashes = {side: tree_sha256(project_dir(manifest, side, "form") / "src")
                   for side in manifest["sides"]}
     if src_hashes != state.get("form_src_sha256", {}):
         failures.append("form sources changed after scaffold")
-    if set(src_hashes) != set(manifest["sides"]) or len(set(src_hashes.values())) != 1:
-        failures.append(f"form src trees differ: {src_hashes}")
     missing = [k for k in ("old/fresh", "old/form", "new/fresh", "new/form")
                if k not in state.get("lockfile_sha256", {})]
     if missing:
@@ -1087,7 +1191,7 @@ def cmd_parity(manifest):
         f"{side}/{subject}": source_fingerprint(manifest, side, subject)
         for side in manifest["sides"] for subject in manifest["subjects"]}
     save_state(state)
-    print("parity: identical view source; lockfiles pinned")
+    print("parity: sources verified and recorded (logs/parity-*.diff); lockfiles pinned")
 
 
 # ---------------------------------------------------------------------------
@@ -1666,7 +1770,8 @@ def inputs_locked(manifest, state):
         re.fullmatch(r"[0-9a-f]{64}", state.get("lockfile_sha256", {}).get(k, ""))
         for k in ("old/fresh", "old/form", "new/fresh", "new/form"))
     src = state.get("form_src_sha256", {})
-    src_ok = len(src) == 2 and len(set(src.values())) == 1
+    src_ok = all(re.fullmatch(r"[0-9a-f]{64}", src.get(side, ""))
+                 for side in manifest["sides"])
     sources_ok = all(re.fullmatch(r"[0-9a-f]{64}", state.get("source_sha256", {}).get(f"{side}/{subject}", ""))
                      for side in manifest["sides"] for subject in manifest["subjects"])
     tools_ok = all(

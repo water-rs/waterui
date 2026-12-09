@@ -23,9 +23,20 @@ use smol::fs;
 use crate::project_types::{BundleIdentifier, CrateName, RustIdent};
 
 /// Normalize a path to use forward slashes for config files (Cargo.toml, package manifests, etc.)
-/// This is necessary because Windows uses backslashes but these config files expect forward slashes.
+/// This is necessary because Windows uses backslashes and extended-length verbatim prefixes
+/// (`\\?\`), whereas Cargo manifests expect plain forward-slash paths.
 fn normalize_path_for_config(path: &Path) -> String {
-    path.to_string_lossy().replace('\\', "/")
+    let normalized = dunce::simplified(path).to_string_lossy().replace('\\', "/");
+    if let Some(unc) = normalized
+        .strip_prefix("//?/UNC/")
+        .or_else(|| normalized.strip_prefix("//?/unc/"))
+    {
+        return format!("//{unc}");
+    }
+    if let Some(stripped) = normalized.strip_prefix("//?/") {
+        return stripped.to_string();
+    }
+    normalized
 }
 
 /// Canonicalize a path before computing a relative diff, tolerating trailing
@@ -9224,10 +9235,10 @@ fn generated_crate_patches(ctx: &TemplateContext) -> io::Result<cargo_toml::Patc
     if let Some(project_root) = ctx.project_root_path.as_deref() {
         for crate_name in ["hydrolysis-m3", "hydrolysis-glass"] {
             if let Some(local_path) = local_project_crate_path(project_root, crate_name)? {
-                let resolved = std::fs::canonicalize(&local_path).unwrap_or(local_path);
+                let resolved = dunce::canonicalize(&local_path).unwrap_or(local_path);
                 let crates_io = patches.entry("crates-io".to_string()).or_default();
                 let detail = cargo_toml::DependencyDetail {
-                    path: Some(resolved.to_string_lossy().into_owned()),
+                    path: Some(normalize_path_for_config(&resolved)),
                     ..Default::default()
                 };
                 crates_io.insert(
@@ -11559,7 +11570,7 @@ pub mod generic_preview {
             && let Some(local_path) =
                 super::local_project_crate_path(project_root, coordinates.crate_name.as_str())?
         {
-            let resolved = std::fs::canonicalize(&local_path).unwrap_or(local_path);
+            let resolved = dunce::canonicalize(&local_path).unwrap_or(local_path);
             let crates_io = patch.entry("crates-io".to_string()).or_default();
             crates_io.insert(
                 coordinates.crate_name.clone(),
@@ -11587,7 +11598,7 @@ pub mod generic_preview {
         if let Some(project_root) = ctx.project_root_path.as_deref()
             && let Some(local_path) = super::local_project_crate_path(project_root, pkg)?
         {
-            let resolved = std::fs::canonicalize(&local_path).unwrap_or(local_path);
+            let resolved = dunce::canonicalize(&local_path).unwrap_or(local_path);
             return Ok(DependencyDetail {
                 path: Some(super::normalize_path_for_config(&resolved)),
                 features: vec![feature.to_string()],
@@ -12144,5 +12155,26 @@ mod write_file_if_changed_tests {
                 .expect("changed bytes are written");
             assert_eq!(std::fs::read(&path).expect("contents"), b"second");
         });
+    }
+}
+
+#[cfg(test)]
+mod normalize_path_for_config_tests {
+    use std::path::Path;
+
+    #[test]
+    fn strips_windows_verbatim_drive_and_unc_prefixes() {
+        assert_eq!(
+            super::normalize_path_for_config(Path::new(r"\\?\D:\a\winui-backend\winui-backend")),
+            "D:/a/winui-backend/winui-backend"
+        );
+        assert_eq!(
+            super::normalize_path_for_config(Path::new(r"\\?\UNC\server\share\crate")),
+            "//server/share/crate"
+        );
+        assert_eq!(
+            super::normalize_path_for_config(Path::new("/Users/dev/project")),
+            "/Users/dev/project"
+        );
     }
 }
