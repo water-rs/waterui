@@ -3550,7 +3550,7 @@ pub struct Lowering<'a> {
     /// picture-free walks carry no picture state.
     pub pictures: Option<PictureInputs<'a>>,
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-    pub(super) preparation: Option<&'a rayon::ThreadPool>,
+    pub(super) preparation: Option<&'a super::PreparationPool>,
     frame: &'a mut Frame,
     anchor_scratch: &'a mut AnchorScratch,
     /// Path emission buffers, owned by the surface so their capacity
@@ -7451,7 +7451,7 @@ impl<'a> Lowering<'a> {
         storage: &mut EmissionStorage,
         glyphs: &GlyphContext<'_>,
     ) -> Result<(), RenderError> {
-        let Some(pool) = self.preparation else {
+        let Some(preparation) = self.preparation else {
             return Ok(());
         };
         if self.coverage_route == path::CoverageRoute::Gpu {
@@ -7536,6 +7536,9 @@ impl<'a> Lowering<'a> {
         if jobs.len() < 8 && total_complexity < 512 {
             return Ok(());
         }
+        let Some(pool) = preparation.get() else {
+            return Ok(());
+        };
         let surface = (f64::from(self.width), f64::from(self.height));
         let workers = &mut self.anchor_scratch.emit_workers;
         match pool.install(|| prepare_geometry_batch(jobs, surface, workers))? {
@@ -7731,7 +7734,11 @@ impl<'a> Lowering<'a> {
             &outlines,
             &cells,
             #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-            self.preparation,
+            if outlines.len() >= 16 || cells.len() >= 64 {
+                self.preparation.and_then(super::PreparationPool::get)
+            } else {
+                None
+            },
         )?;
         self.admit_glyph_batch(batch);
         Ok(())
@@ -7807,7 +7814,11 @@ impl<'a> Lowering<'a> {
             &outlines,
             &cells,
             #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-            self.preparation,
+            if outlines.len() >= 16 || cells.len() >= 64 {
+                self.preparation.and_then(super::PreparationPool::get)
+            } else {
+                None
+            },
         )?;
         self.admit_glyph_batch(batch);
         Ok(())
@@ -8004,7 +8015,11 @@ impl<'a> Lowering<'a> {
             &outlines,
             &cells,
             #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-            self.preparation,
+            if outlines.len() >= 16 || cells.len() >= 64 {
+                self.preparation.and_then(super::PreparationPool::get)
+            } else {
+                None
+            },
         )?;
         self.admit_glyph_batch(batch);
         Ok(())
@@ -11280,7 +11295,7 @@ impl<'a> Lowering<'a> {
 
         #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
         let has_opaque_polygon = if num_segs >= 8192
-            && let Some(pool) = self.preparation
+            && let Some(pool) = self.preparation.and_then(super::PreparationPool::get)
         {
             use rayon::prelude::*;
             const CHUNK_SEGS: usize = 2048;

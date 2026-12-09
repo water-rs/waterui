@@ -62,7 +62,7 @@ pub struct Resources<'a> {
 pub struct Recording<'a> {
     /// Existing renderer workers used for missing pipeline creation.
     #[cfg(feature = "parallel")]
-    pub preparation: &'a rayon::ThreadPool,
+    pub preparation: &'a crate::render::PreparationPool,
     /// The frame encoder. It is finished into `buffers` before the
     /// epoch's own command buffer and replaced with a fresh one, which
     /// the caller goes on recording into.

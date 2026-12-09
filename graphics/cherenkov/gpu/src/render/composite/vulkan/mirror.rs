@@ -312,8 +312,8 @@ pub struct Mirror {
     /// gradient, image source, clipped glyph, span composite and simple (see [`family`]):
     /// `engine_tile{,_long,_image}.spv` for a draw sourcing another slot,
     /// `engine_tile{,_long,_image}_self.spv` for a draw sourcing its own
-    /// slot.
-    modules: [[vk::ShaderModule; 2]; 6],
+    /// slot. Each module is created lazily when a pipeline key first needs it.
+    modules: [[Option<vk::ShaderModule>; 2]; 6],
     linear_sampler: vk::Sampler,
     set_layouts: [vk::DescriptorSetLayout; 3],
     layout: vk::PipelineLayout,
@@ -431,7 +431,7 @@ impl Mirror {
             barrier,
             local_read,
             eligible,
-            modules: built.modules,
+            modules: [[None; 2]; 6],
             linear_sampler: built.linear_sampler,
             set_layouts: built.set_layouts,
             layout: built.layout,
@@ -1090,6 +1090,30 @@ impl Mirror {
         self.pipelines.get(&key).copied()
     }
 
+    /// Lazily loads the SPIR-V shader module for `(fam, self_source)` on first use.
+    fn ensure_module(&mut self, fam: usize, self_source: usize) -> Result<(), MirrorError> {
+        const BLOBS: [[&[u8]; 2]; 6] = [
+            [spirv::TILE, spirv::TILE_SELF],
+            [spirv::TILE_LONG, spirv::TILE_LONG_SELF],
+            [spirv::TILE_IMAGE, spirv::TILE_IMAGE_SELF],
+            [spirv::TILE_GLYPH, spirv::TILE_GLYPH_SELF],
+            [spirv::TILE_COMPOSITE, spirv::TILE_COMPOSITE_SELF],
+            [spirv::TILE_SIMPLE, spirv::TILE_SIMPLE_SELF],
+        ];
+        if self.modules[fam][self_source].is_some() {
+            return Ok(());
+        }
+        let code = words(BLOBS[fam][self_source]);
+        // SAFETY: `self.device` is live and `code` is SPIR-V emitted by build.rs.
+        let module = unsafe {
+            self.device
+                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)
+        }
+        .map_err(|e| MirrorError::Vulkan("vkCreateShaderModule", e))?;
+        self.modules[fam][self_source] = Some(module);
+        Ok(())
+    }
+
     /// Creates the distinct missing keys together, joining every result before
     /// publishing the cache. Successful creations remain owned if another fails.
     ///
@@ -1098,18 +1122,27 @@ impl Mirror {
     pub fn prepare(
         &mut self,
         keys: &[PipeKey],
-        #[cfg(feature = "parallel")] pool: &rayon::ThreadPool,
+        #[cfg(feature = "parallel")] pool: &crate::render::PreparationPool,
     ) -> Result<(), MirrorError> {
         if keys.is_empty() {
             return Ok(());
         }
+        for &key in keys {
+            self.ensure_module(family(key.variant), usize::from(key.source == key.target))?;
+        }
         #[cfg(feature = "parallel")]
-        let results: Vec<_> = pool.install(|| {
-            use rayon::prelude::*;
-            keys.par_iter()
-                .map(|&key| self.create_pipeline(key))
-                .collect()
-        });
+        let results: Vec<_> = if keys.len() > 1
+            && let Some(pool) = pool.get()
+        {
+            pool.install(|| {
+                use rayon::prelude::*;
+                keys.par_iter()
+                    .map(|&key| self.create_pipeline(key))
+                    .collect()
+            })
+        } else {
+            keys.iter().map(|&key| self.create_pipeline(key)).collect()
+        };
         #[cfg(not(feature = "parallel"))]
         let results: Vec<_> = keys.iter().map(|&key| self.create_pipeline(key)).collect();
         let mut failed = None;
@@ -1154,7 +1187,8 @@ impl Mirror {
     /// source-over (or replaces) and writes all channels, and every
     /// other slot writes none.
     fn create_pipeline(&self, key: PipeKey) -> Result<vk::Pipeline, MirrorError> {
-        let module = self.modules[family(key.variant)][usize::from(key.source == key.target)];
+        let module = self.modules[family(key.variant)][usize::from(key.source == key.target)]
+            .expect("tile shader module ensured before pipeline creation");
         let fragment_entry = match key.variant {
             0 => c"tile_simple",
             1 => c"tile_shadow",
@@ -1438,7 +1472,7 @@ impl Mirror {
                 self.device.destroy_descriptor_set_layout(layout, None);
             }
             self.device.destroy_sampler(self.linear_sampler, None);
-            for module in self.modules.iter().flatten() {
+            for module in self.modules.iter().flatten().flatten() {
                 self.device.destroy_shader_module(*module, None);
             }
         }
@@ -1696,8 +1730,6 @@ fn raw_view(view: vk::ImageView) -> u64 {
 /// failure part way through can destroy exactly what was made.
 #[derive(Default)]
 struct Built {
-    /// `[family][self]` — see [`Mirror::modules`].
-    modules: [[vk::ShaderModule; 2]; 6],
     linear_sampler: vk::Sampler,
     set_layouts: [vk::DescriptorSetLayout; 3],
     layout: vk::PipelineLayout,
@@ -1706,39 +1738,7 @@ struct Built {
 
 impl Built {
     /// Creates the mirror's immutable objects on `device`.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "builds the immutable Vulkan pipeline layout, descriptor set layouts, and pipeline cache together"
-    )]
     fn build(&mut self, device: &ash::Device, data: Option<&[u8]>) -> Result<(), MirrorError> {
-        let create_module = |bytes| {
-            let code = words(bytes);
-            // SAFETY: `device` is live and `code` is SPIR-V the build
-            // emitted into this binary — valid words by construction.
-            unsafe {
-                device
-                    .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)
-            }
-            .map_err(|e| MirrorError::Vulkan("vkCreateShaderModule", e))
-        };
-        let blobs = [
-            spirv::TILE,
-            spirv::TILE_SELF,
-            spirv::TILE_LONG,
-            spirv::TILE_LONG_SELF,
-            spirv::TILE_IMAGE,
-            spirv::TILE_IMAGE_SELF,
-            spirv::TILE_GLYPH,
-            spirv::TILE_GLYPH_SELF,
-            spirv::TILE_COMPOSITE,
-            spirv::TILE_COMPOSITE_SELF,
-            spirv::TILE_SIMPLE,
-            spirv::TILE_SIMPLE_SELF,
-        ];
-        for (slot, bytes) in self.modules.iter_mut().flatten().zip(blobs) {
-            *slot = create_module(bytes)?;
-        }
-
         let fragment = vk::ShaderStageFlags::FRAGMENT;
         let both = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT;
         let sampled = |binding| {
@@ -1873,9 +1873,6 @@ impl Built {
                 device.destroy_descriptor_set_layout(layout, None);
             }
             device.destroy_sampler(self.linear_sampler, None);
-            for module in self.modules.iter().flatten() {
-                device.destroy_shader_module(*module, None);
-            }
         }
     }
 }
