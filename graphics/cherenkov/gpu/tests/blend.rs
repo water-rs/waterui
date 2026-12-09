@@ -890,3 +890,66 @@ fn an_encoded_surface_blends_translucent_paint_in_srgb() -> Result<(), Box<dyn s
     Ok(())
 }
 }
+
+split_test! {
+/// Consecutive `SrgbEncoded` groups compositing over an opaque clear on a
+/// `LinearF16` surface (hoisted sRGB-encoded tile run + pre-converted clear)
+/// must match exact repeated sRGB-encoded `SrcOver` math both inside and
+/// outside the groups.
+fn consecutive_srgb_encoded_groups_over_opaque_clear_match_encoded_math()
+-> Result<(), Box<dyn std::error::Error>> {
+    let Some(engine) = wait!(engine()) else {
+        return Ok(());
+    };
+    let surface = wait!(engine.surface(Offscreen::new((16, 16), OffscreenFormat::LinearF16), || {}))?;
+    let clear = Color::<Srgb>::new([0.2, 0.4, 0.6, 1.0]).to_working();
+    let fg = Color::<Srgb>::new([0.9, 0.5, 0.1, 1.0]).to_working();
+    surface.clear_color(clear);
+    surface.update(|tx| {
+        tx[surface.root()].content(surface.record(|c| {
+            for _ in 0..3 {
+                c.group(
+                    Group::new()
+                        .blend_space(BlendSpace::SrgbEncoded)
+                        .opacity(0.5_f32),
+                    |c| {
+                        c.fill(Rect::new(0.0, 0.0, 12.0, 16.0), fg);
+                    },
+                );
+            }
+        }));
+    });
+    wait!(engine.render(cherenkov::FrameTime::now()))?;
+    let pixels = wait!(surface.readback())?.pixels;
+    let inside = pixels[8 * 16 + 6];
+    let outside = pixels[8 * 16 + 14];
+
+    // Inside: 3 consecutive opacity=0.5 blends of fg over clear in sRGB-encoded space.
+    let mut enc = [0.2_f64, 0.4, 0.6];
+    let fg_enc = [0.9_f64, 0.5, 0.1];
+    for _ in 0..3 {
+        for i in 0..3 {
+            enc[i] = enc[i].mul_add(0.5, fg_enc[i] * 0.5);
+        }
+    }
+    let want_inside = cherenkov_oracle::color::linear_srgb_to_linear_p3(
+        enc.map(cherenkov_oracle::color::srgb_decode),
+    );
+    let want_outside = cherenkov_oracle::color::linear_srgb_to_linear_p3(
+        [0.2_f64, 0.4, 0.6].map(cherenkov_oracle::color::srgb_decode),
+    );
+    for i in 0..3 {
+        assert!(
+            (f64::from(inside[i]) - want_inside[i]).abs() < 0.01,
+            "inside ch {i}: got {inside:?}, want {want_inside:?}"
+        );
+        assert!(
+            (f64::from(outside[i]) - want_outside[i]).abs() < 0.01,
+            "outside ch {i}: got {outside:?}, want {want_outside:?}"
+        );
+    }
+    assert!((inside[3] - 1.0).abs() < 1e-3);
+    assert!((outside[3] - 1.0).abs() < 1e-3);
+    Ok(())
+}
+}

@@ -277,6 +277,9 @@ const OPEN_HAS_GPU_PATH: u8 = 8;
 /// Pass contains a `KIND_FILL` with rounded corners or a non-axis-aligned
 /// transform, requiring full `shape_coverage` / `corner_coverage`.
 pub const PASS_GENERAL_SHAPE: u8 = 16;
+/// Internal `OpenPass` flag: the open pass's attachment extent is strictly
+/// bounded by `[0, width] × [0, height]` so off-viewport leaves can be culled.
+const OPEN_CULLABLE: u8 = 32;
 
 /// A backdrop capture's copy source, on a [`Target::Backdrop`] pass.
 #[derive(Clone, Copy, Debug)]
@@ -1246,7 +1249,8 @@ struct OpenPass {
     /// `KIND_POLYLINE`.
     has_analytic_path: bool,
     /// Bitmask of `PASS_OUTSET_HULL`, `PASS_OPAQUE_POLYGON`,
-    /// `OPEN_HAS_OPAQUE_SPAN`, and `OPEN_HAS_GPU_PATH`.
+    /// `OPEN_HAS_OPAQUE_SPAN`, `OPEN_HAS_GPU_PATH`, `PASS_GENERAL_SHAPE`,
+    /// and `OPEN_CULLABLE`.
     vertex_flags: u8,
 }
 
@@ -5095,7 +5099,16 @@ impl<'a> Lowering<'a> {
             has_opaque_interior: false,
             opaque_area: 0.0,
             has_analytic_path: false,
-            vertex_flags: 0,
+            vertex_flags: if matches!(target, Target::Part(_))
+                || (matches!(target, Target::Scratch(_))
+                    && self.local.is_none()
+                    && self.depth == self.isolations.len()
+                    && self.isolations.iter().all(|iso| iso.filter.is_none()))
+            {
+                OPEN_CULLABLE
+            } else {
+                0
+            },
         });
         // Any replaced pass ended without its entries; drop them.
         self.frame.tier_scratch.clear();
@@ -5649,6 +5662,16 @@ impl<'a> Lowering<'a> {
             saved_target,
             saved_scratches,
         });
+        if let Some(open) = &mut self.frame.open {
+            if self.local.is_none()
+                && self.depth == self.isolations.len()
+                && self.isolations.iter().all(|iso| iso.filter.is_none())
+            {
+                open.vertex_flags |= OPEN_CULLABLE;
+            } else {
+                open.vertex_flags &= !OPEN_CULLABLE;
+            }
+        }
     }
 
     /// Closes the innermost open isolation: finishes its scratch segment,
@@ -8881,15 +8904,42 @@ impl<'a> Lowering<'a> {
 
     /// Active visible rectangle in device space: the target viewport
     /// intersected with any active axis-aligned clip rectangle.
-    /// Whether the currently open pass targets a surface part directly (as
-    /// opposed to an offscreen scratch/filter/projected target whose filter
-    /// apron may read outside `[0, width] × [0, height]`).
+    /// Whether the currently open pass targets a surface part directly, or an
+    /// unprojected, filter-free isolation scratch whose extent is bounded by
+    /// `[0, width] × [0, height]` (unlike a filtered, silhouette,
+    /// content-shader, or projected scratch whose apron or local coordinates
+    /// may extend past the viewport).
     #[inline]
     fn is_surface_pass(&self) -> bool {
         self.frame
             .open
             .as_ref()
+            .is_some_and(|o| (o.vertex_flags & OPEN_CULLABLE) != 0)
+    }
+
+    /// Whether the currently open pass targets a surface part directly.
+    #[inline]
+    fn is_part_pass(&self) -> bool {
+        self.frame
+            .open
+            .as_ref()
             .is_some_and(|o| matches!(o.target, Target::Part(_)))
+    }
+
+    #[inline]
+    fn is_outside_visible(&self, r: Rect) -> bool {
+        let (x0, y0, x1, y1) = self.clip.and_then(|c| c.aligned_rect).map_or_else(
+            || (0.0, 0.0, f64::from(self.width), f64::from(self.height)),
+            |cr| {
+                (
+                    cr.x0.max(0.0),
+                    cr.y0.max(0.0),
+                    cr.x1.min(f64::from(self.width)),
+                    cr.y1.min(f64::from(self.height)),
+                )
+            },
+        );
+        r.x1 <= x0 || r.x0 >= x1 || r.y1 <= y0 || r.y0 >= y1
     }
 
     fn visible_rect(&self) -> Rect {
@@ -9084,7 +9134,7 @@ impl<'a> Lowering<'a> {
                     return Ok(false);
                 }
             } else if self.layer_volatile
-                && self.is_surface_pass()
+                && self.is_part_pass()
                 && let Op::Shadow {
                     local,
                     ambient,
@@ -9120,7 +9170,7 @@ impl<'a> Lowering<'a> {
                     return Ok(false);
                 }
             } else if self.layer_volatile
-                && self.is_surface_pass()
+                && self.is_part_pass()
                 && let Op::Shaped {
                     local,
                     ambient,
@@ -9146,7 +9196,7 @@ impl<'a> Lowering<'a> {
                     return Ok(false);
                 }
             } else if self.layer_volatile
-                && self.is_surface_pass()
+                && self.is_part_pass()
                 && let Op::Convex {
                     local,
                     vertices,
@@ -10187,8 +10237,7 @@ impl<'a> Lowering<'a> {
                 let b = bounds.inflate(margin, margin);
                 let to_device = self.transform * *local;
                 let device_b = Self::device_bbox_fast(to_device, b);
-                if self.is_surface_pass() && device_b.intersect(self.visible_rect()).is_zero_area()
-                {
+                if self.is_surface_pass() && self.is_outside_visible(device_b) {
                     return Ok(None);
                 }
                 if self.clip.is_none() {
@@ -11095,9 +11144,7 @@ impl<'a> Lowering<'a> {
                                 let local = Affine::translate(shadow.offset) * boxed.extra;
                                 let to_device = self.transform * local;
                                 let device_b = Self::device_bbox_fast(to_device, inflated);
-                                if !(self.is_surface_pass()
-                                    && device_b.intersect(self.visible_rect()).is_zero_area())
-                                {
+                                if vis.is_none_or(|v| !device_b.intersect(v).is_zero_area()) {
                                     if self.clip.is_none() {
                                         self.command_bounds = [
                                             f32_f64(device_b.x0),
@@ -14162,7 +14209,7 @@ impl Lowering<'_> {
         }
         let to_device = self.transform * local;
         let device_b = Self::device_bbox_fast(to_device, b);
-        if self.is_surface_pass() && device_b.intersect(self.visible_rect()).is_zero_area() {
+        if self.is_surface_pass() && self.is_outside_visible(device_b) {
             return Ok(());
         }
         if self.clip.is_none() {
@@ -24197,6 +24244,47 @@ mod tests {
                 first_ptr = Some(ptr);
             }
         }
+    }
+
+    #[test]
+    fn surface_pass_culls_filter_free_isolation_scratch_only() {
+        let mut frame = Frame::default();
+        let mut anchors = AnchorScratch::default();
+        let mut raster = path::EmitScratch::new();
+        let mut lowering = Lowering::new(&mut frame, (400, 300), &mut anchors, &mut raster, None);
+        lowering.begin_pass(Target::Part(0), None);
+        assert!(lowering.is_surface_pass());
+
+        lowering.open_isolation(
+            None,
+            None,
+            0.8,
+            cherenkov::BlendMode::Normal,
+            cherenkov::BlendSpace::SrgbEncoded,
+        );
+        assert!(
+            lowering.is_surface_pass(),
+            "filter-free unprojected isolation scratch is bounded by the viewport"
+        );
+
+        lowering.open_isolation(
+            None,
+            Some(LayerFilter {
+                id: cherenkov::FilterId::new(1),
+                transform: None,
+            }),
+            1.0,
+            cherenkov::BlendMode::Normal,
+            cherenkov::BlendSpace::Linear,
+        );
+        assert!(
+            !lowering.is_surface_pass(),
+            "filtered isolation scratch must not cull off-viewport filter apron contributors"
+        );
+        lowering.close_isolation();
+        assert!(lowering.is_surface_pass());
+        lowering.close_isolation();
+        assert!(lowering.is_surface_pass());
     }
 
     #[test]
