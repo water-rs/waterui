@@ -1791,6 +1791,7 @@ define_scaffold_templates! {
     HydrolysisAndroidEmbeddedSettingsTemplate => (HydrolysisAndroidEmbedded, "src/templates/hydrolysis_android_embedded/settings.gradle.kts.tpl"),
     HydrolysisAndroidEmbeddedModuleTemplate => (HydrolysisAndroidEmbedded, "src/templates/hydrolysis_android_embedded/waterui/build.gradle.kts.tpl"),
     HydrolysisAndroidEmbeddedWaterUiTemplate => (HydrolysisAndroidEmbedded, "src/templates/hydrolysis_android_embedded/waterui/src/main/java/WaterUi.kt.tpl"),
+    RootLibTemplate => (Root, "src/templates/lib.rs.tpl"),
     RootWebLibTemplate => (Root, "src/templates/web_lib.rs.tpl"),
     HydrolysisLibTemplate => (Hydrolysis, "src/templates/hydrolysis/src/lib.rs.tpl"),
     HydrolysisCefHelperTemplate => (Hydrolysis, "src/templates/hydrolysis/src/bin/waterui-cef-helper.rs.tpl"),
@@ -2008,6 +2009,40 @@ mod tests {
             .expect("template must be utf-8");
         render_scaffold_template(namespace, std::path::Path::new(relative), template, ctx)
             .unwrap_or_else(|error| panic!("template {relative} render: {error}"))
+    }
+
+    #[test]
+    fn root_lib_templates_render_app_display_name() {
+        let mut ctx = project_ctx();
+        ctx.app_display_name = "Bench282 Demo".to_owned();
+
+        for (relative, template) in [
+            ("lib.rs.tpl", include_str!("../templates/lib.rs.tpl")),
+            (
+                "web_lib.rs.tpl",
+                include_str!("../templates/web_lib.rs.tpl"),
+            ),
+        ] {
+            let rendered = render_scaffold_template(
+                TemplateNamespace::Root,
+                std::path::Path::new(relative),
+                template,
+                &ctx,
+            )
+            .unwrap_or_else(|error| panic!("template {relative} render: {error}"));
+            assert!(
+                rendered.contains("Window::new(\"Bench282 Demo\", main)"),
+                "root template {relative} must substitute app_display_name: {rendered}"
+            );
+            assert!(
+                !rendered.contains("{{"),
+                "root template {relative} must not leave unrendered placeholders: {rendered}"
+            );
+            assert!(
+                !rendered.contains('\r'),
+                "root template {relative} must use LF line endings"
+            );
+        }
     }
 
     #[test]
