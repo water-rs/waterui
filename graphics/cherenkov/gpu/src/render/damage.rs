@@ -1416,6 +1416,7 @@ fn hash_shape(hash: &mut FxHasher, s: &Shape) {
 #[inline]
 pub(super) fn compact_glyph_signature(
     bounds: [f32; 4],
+    sub: [f32; 2],
     color: [f32; 4],
     entry_x: u16,
     entry_y: u16,
@@ -1425,7 +1426,7 @@ pub(super) fn compact_glyph_signature(
     hash.write_u64(0);
     hash_f32_pair(&mut hash, bounds[0], bounds[1]);
     hash_f32_pair(&mut hash, bounds[2], bounds[3]);
-    hash.write_u64(0);
+    hash_f32_pair(&mut hash, sub[0], sub[1]);
     hash_f32_pair(&mut hash, color[0], color[1]);
     hash_f32_pair(&mut hash, color[2], color[3]);
     hash_f32_pair(&mut hash, f32::from(entry_x), f32::from(entry_y));

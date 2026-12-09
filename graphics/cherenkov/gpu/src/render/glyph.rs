@@ -1035,6 +1035,25 @@ pub struct InlineAtlasCopy {
     pub h: u32,
 }
 
+/// Vulkan layout and initialization state of the atlas texture or 1×1
+/// placeholder.
+#[cfg(all(unix, not(target_vendor = "apple")))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VulkanAtlasState {
+    /// No backing atlas texture yet; the 1×1 placeholder is uninitialized.
+    PlaceholderUninitialized,
+    /// No backing atlas texture yet; the 1×1 placeholder is in `RESOURCE`.
+    PlaceholderReady,
+    /// Backing atlas texture was freshly allocated and needs a clear +
+    /// `RESOURCE` transition.
+    TextureNeedsClear,
+    /// Backing atlas texture is initialized, but a `COPY_DST` write left it
+    /// needing a `RESOURCE` transition.
+    TextureNeedsReadTransition,
+    /// Backing atlas texture is initialized and in `SHADER_READ_ONLY_OPTIMAL`.
+    TextureReady,
+}
+
 /// The `R8Unorm` coverage atlas.
 pub struct Atlas {
     /// The atlas texture — `None` until the first committed cell writes
@@ -1150,9 +1169,10 @@ pub struct Atlas {
     /// instances tail for zero-allocation single-command-buffer atlas upload.
     #[cfg(all(unix, not(target_vendor = "apple")))]
     inline_copies: Vec<InlineAtlasCopy>,
-    /// Atlas texture `generation` already initialized through `wgpu` (so its
-    /// Vulkan image layout is `SHADER_READ_ONLY_OPTIMAL`, never `UNDEFINED`).
-    texture_initialized_gen: u64,
+    /// Vulkan initialization/layout state of the active atlas texture or
+    /// placeholder.
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    vulkan_state: VulkanAtlasState,
     /// Reusable deduplicated shelf-slot buffer for [`Self::place_path`].
     place_slots: Vec<u32>,
     /// Reusable key drain buffer for [`Self::evict_one`] so recycled shelf slots
@@ -1171,6 +1191,38 @@ pub struct Atlas {
     /// Commit counter used to pace shrink probes on paged atlases (`pages > 1`)
     /// so steady-state frames still take the strict fast path.
     shrink_cooldown: u8,
+}
+
+#[cfg(all(unix, not(target_vendor = "apple")))]
+fn clear_atlas_view(encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
+    let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("glyph atlas init"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+}
+
+#[cfg(all(unix, not(target_vendor = "apple")))]
+fn transition_atlas_read(encoder: &mut wgpu::CommandEncoder, texture: &wgpu::Texture) {
+    encoder.transition_resources(
+        std::iter::empty(),
+        std::iter::once(wgpu::TextureTransition {
+            texture,
+            selector: None,
+            state: wgpu::TextureUses::RESOURCE,
+        }),
+    );
 }
 
 impl Atlas {
@@ -1192,6 +1244,9 @@ impl Atlas {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::R8Unorm,
+            #[cfg(all(unix, not(target_vendor = "apple")))]
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            #[cfg(not(all(unix, not(target_vendor = "apple"))))]
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
@@ -1253,7 +1308,8 @@ impl Atlas {
             pending_upload: None,
             #[cfg(all(unix, not(target_vendor = "apple")))]
             inline_copies: Vec::new(),
-            texture_initialized_gen: 0,
+            #[cfg(all(unix, not(target_vendor = "apple")))]
+            vulkan_state: VulkanAtlasState::PlaceholderUninitialized,
             place_slots: Vec::new(),
             evict_keys: Vec::new(),
             plan_all: Vec::new(),
@@ -1287,7 +1343,15 @@ impl Atlas {
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::R8Unorm,
             // COPY_SRC: `relocate` copies live cells texture-to-texture
-            // instead of re-rasterizing them (#3302).
+            // instead of re-rasterizing them (#3302). On Vulkan,
+            // RENDER_ATTACHMENT lets a zero-pipeline clear pass initialize the
+            // texture for Frame-0 `vulkan_fast` sampling and inline uploads.
+            #[cfg(all(unix, not(target_vendor = "apple")))]
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            #[cfg(not(all(unix, not(target_vendor = "apple"))))]
             usage: wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_DST
                 | wgpu::TextureUsages::COPY_SRC,
@@ -1317,6 +1381,10 @@ impl Atlas {
             return;
         }
         let (texture, view) = Self::allocate(device, self.size, self.pages);
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        {
+            self.vulkan_state = VulkanAtlasState::TextureNeedsClear;
+        }
         self.texture = Some(texture);
         self.view = view;
         self.layout.reserve_shelves(INITIAL_SHELF_CAPACITY);
@@ -1581,17 +1649,35 @@ impl Atlas {
         }
     }
 
-    /// Marks the current atlas texture generation as transitioned into
-    /// `SHADER_READ_ONLY_OPTIMAL` by a `wgpu` pass.
+    /// Marks the currently active atlas texture (or placeholder) as initialized
+    /// and in `SHADER_READ_ONLY_OPTIMAL`.
+    #[cfg(all(unix, not(target_vendor = "apple")))]
     pub const fn mark_texture_initialized(&mut self) {
-        self.texture_initialized_gen = self.generation;
+        self.vulkan_state = if self.texture.is_some() {
+            VulkanAtlasState::TextureReady
+        } else {
+            VulkanAtlasState::PlaceholderReady
+        };
     }
 
-    /// Whether the current atlas texture generation is in
+    /// Whether the currently bound atlas texture (or placeholder) is in
     /// `SHADER_READ_ONLY_OPTIMAL` and safe to sample/transition directly.
     #[cfg(all(unix, not(target_vendor = "apple")))]
     pub const fn is_texture_initialized(&self) -> bool {
-        self.texture_initialized_gen == self.generation
+        matches!(
+            self.vulkan_state,
+            VulkanAtlasState::PlaceholderReady | VulkanAtlasState::TextureReady
+        )
+    }
+
+    /// Whether the active atlas binding needs a one-time clear pass before
+    /// transitioning to `SHADER_READ_ONLY_OPTIMAL`.
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    pub const fn needs_clear_init(&self) -> bool {
+        matches!(
+            self.vulkan_state,
+            VulkanAtlasState::PlaceholderUninitialized | VulkanAtlasState::TextureNeedsClear
+        )
     }
 
     /// Uploads one commit batch: a single `write_texture` when all dirty
@@ -1689,7 +1775,7 @@ impl Atlas {
         }
         #[cfg(all(unix, not(target_vendor = "apple")))]
         let staged_inline = if !self.upload_runs.is_empty()
-            && self.texture_initialized_gen == self.generation
+            && self.vulkan_state == VulkanAtlasState::TextureReady
             && let Some((direct, used_inst_bytes)) = direct_tail
         {
             const ROW_ALIGN: u32 = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
@@ -1750,25 +1836,50 @@ impl Atlas {
         };
         #[cfg(not(all(unix, not(target_vendor = "apple"))))]
         let staged_inline = false;
-        if !staged_inline {
-            match self.upload_runs.len() {
-                0 => {}
-                1..=8 => {
-                    for run_idx in 0..self.upload_runs.len() {
-                        let (x0, run_y, run_w, run_h, start, end) = self.upload_runs[run_idx];
-                        self.upload_run(
-                            device,
-                            queue,
-                            &cells,
-                            start..end,
-                            (x0, run_y, run_w, run_h),
-                        );
-                    }
-                    self.texture_initialized_gen = u64::MAX;
+        if !staged_inline && !self.upload_runs.is_empty() {
+            #[cfg(all(unix, not(target_vendor = "apple")))]
+            let vulkan_single_submit = self.vulkan_state == VulkanAtlasState::TextureNeedsClear
+                || self.upload_runs.len() > 8;
+            #[cfg(not(all(unix, not(target_vendor = "apple"))))]
+            let vulkan_single_submit = false;
+            if vulkan_single_submit {
+                #[cfg(all(unix, not(target_vendor = "apple")))]
+                {
+                    let clear_first = self.vulkan_state == VulkanAtlasState::TextureNeedsClear;
+                    let cb = self.upload_runs_staged(device, &cells, clear_first);
+                    queue.submit([cb]);
+                    // Recycle the single wgpu CommandEncoder immediately so
+                    // Frame 0's render encoder reuses the same VkCommandPool
+                    // instead of allocating another ~1 MiB pool permanently.
+                    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+                    self.vulkan_state = VulkanAtlasState::TextureReady;
                 }
-                _ => {
-                    self.pending_upload = Some(self.upload_runs_staged(device, &cells));
-                    self.texture_initialized_gen = u64::MAX;
+            } else {
+                match self.upload_runs.len() {
+                    0 => {}
+                    1..=8 => {
+                        for run_idx in 0..self.upload_runs.len() {
+                            let (x0, run_y, run_w, run_h, start, end) = self.upload_runs[run_idx];
+                            self.upload_run(
+                                device,
+                                queue,
+                                &cells,
+                                start..end,
+                                (x0, run_y, run_w, run_h),
+                            );
+                        }
+                        #[cfg(all(unix, not(target_vendor = "apple")))]
+                        {
+                            self.vulkan_state = VulkanAtlasState::TextureNeedsReadTransition;
+                        }
+                    }
+                    _ => {
+                        self.pending_upload = Some(self.upload_runs_staged(device, &cells, false));
+                        #[cfg(all(unix, not(target_vendor = "apple")))]
+                        {
+                            self.vulkan_state = VulkanAtlasState::TextureNeedsReadTransition;
+                        }
+                    }
                 }
             }
         }
@@ -1799,7 +1910,19 @@ impl Atlas {
     /// staging buffer and records one `copy_buffer_to_texture` pass, replacing
     /// dozens to hundreds of individual `queue.write_texture` staging buffer
     /// allocations with a single GPU buffer creation.
-    fn upload_runs_staged(&self, device: &wgpu::Device, cells: &CellWrites) -> wgpu::CommandBuffer {
+    fn upload_runs_staged(
+        &self,
+        device: &wgpu::Device,
+        cells: &CellWrites,
+        #[cfg_attr(
+            not(all(unix, not(target_vendor = "apple"))),
+            expect(
+                unused_variables,
+                reason = "only Vulkan clears and transitions the atlas here"
+            )
+        )]
+        clear_first: bool,
+    ) -> wgpu::CommandBuffer {
         const ROW_ALIGN: u32 = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let mut total_bytes = 0u64;
         for &(_, _, run_w, run_h, _, _) in &self.upload_runs {
@@ -1847,6 +1970,10 @@ impl Atlas {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("glyph atlas upload"),
         });
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        if clear_first {
+            clear_atlas_view(&mut encoder, &self.view);
+        }
         let mut offset = 0u64;
         for &(x0, run_y, run_w, run_h, _, _) in &self.upload_runs {
             let stride = run_w.next_multiple_of(ROW_ALIGN);
@@ -1883,6 +2010,8 @@ impl Atlas {
             );
             offset += u64::from(stride) * u64::from(run_h);
         }
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        transition_atlas_read(&mut encoder, texture);
         encoder.finish()
     }
 
@@ -2932,6 +3061,8 @@ impl Atlas {
                 let old_bytes = self.gpu_bytes();
                 let old_texture = self.texture.take().expect("checked is_some above");
                 let (texture, view) = Self::allocate(device, size, pages);
+                #[cfg(all(unix, not(target_vendor = "apple")))]
+                clear_atlas_view(encoder, &view);
                 encoder.copy_texture_to_texture(
                     wgpu::TexelCopyTextureInfo {
                         texture: &old_texture,
@@ -2951,6 +3082,11 @@ impl Atlas {
                         depth_or_array_layers: 1,
                     },
                 );
+                #[cfg(all(unix, not(target_vendor = "apple")))]
+                {
+                    transition_atlas_read(encoder, &texture);
+                    self.vulkan_state = VulkanAtlasState::TextureReady;
+                }
                 self.pages = pages;
                 self.texture = Some(texture);
                 self.view = view;
@@ -3001,6 +3137,8 @@ impl Atlas {
             let mut copied = false;
             if let Some(old_texture) = self.texture.take() {
                 let (texture, view) = Self::allocate(device, size, pages);
+                #[cfg(all(unix, not(target_vendor = "apple")))]
+                clear_atlas_view(encoder, &view);
                 let mut bi = 0;
                 let mut copied_texels = 0u64;
                 while bi < shelf_blits.len() {
@@ -3046,6 +3184,11 @@ impl Atlas {
                     copied_texels += u64::from(run_w) * u64::from(run_h);
                     copied = true;
                     bi = bj;
+                }
+                #[cfg(all(unix, not(target_vendor = "apple")))]
+                {
+                    transition_atlas_read(encoder, &texture);
+                    self.vulkan_state = VulkanAtlasState::TextureReady;
                 }
                 self.texture = Some(texture);
                 self.view = view;
@@ -3105,6 +3248,8 @@ impl Atlas {
             let mut copied = false;
             if let Some(old_texture) = self.texture.take() {
                 let (texture, view) = Self::allocate(device, size, pages);
+                #[cfg(all(unix, not(target_vendor = "apple")))]
+                clear_atlas_view(encoder, &view);
                 // Coalesce horizontally adjacent moves on the same source and
                 // destination rows to cut Metal/Vulkan per-cell blit overhead.
                 let mut mi = 0;
@@ -3155,6 +3300,11 @@ impl Atlas {
                     );
                     copied = true;
                     mi = mj;
+                }
+                #[cfg(all(unix, not(target_vendor = "apple")))]
+                {
+                    transition_atlas_read(encoder, &texture);
+                    self.vulkan_state = VulkanAtlasState::TextureReady;
                 }
                 self.texture = Some(texture);
                 self.view = view;

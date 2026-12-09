@@ -742,7 +742,7 @@ fn compact_glyph_fast_path_matches_instance_rendering() -> Result<(), Box<dyn st
     ))?;
     surface.clear_color(WorkingColor::BLACK);
 
-    // Frame 1: `compact_glyph_hint` starts false, so rendering uses full `Instance`.
+    // Frame 1: pure solid glyphs promote to `CompactGlyph` + `glyph_fast` on Frame 0.
     surface.update(|tx| {
         tx[surface.root()].content(surface.record(|c| {
             c.glyphs(run1.clone(), color);
@@ -752,6 +752,33 @@ fn compact_glyph_fast_path_matches_instance_rendering() -> Result<(), Box<dyn st
     wait!(engine.render(FrameTime::now()))?;
     let frame1 = wait!(surface.readback())?.pixels;
     assert!(frame1.iter().any(|p| p[3] > 0.0 && p[2] > 0.1));
+    // Verify vertical orientation (guards against Vulkan negative-height viewport Y-flip):
+    // `run1` starts at baseline y=44 (above y=20 is empty) and `run2` sits at baseline y=72.
+    assert!(
+        frame1[..400 * 16].iter().all(|p| p[2] == 0.0),
+        "top margin above glyphs must remain clear (no vertical flip)"
+    );
+
+    // Explicit full-`Instance` reference surface: a 1×1 black rect matching the
+    // clear colour at the bottom-right corner forces `engine0` without altering
+    // any pixel.
+    let instance_ref = wait!(engine.surface(
+        Offscreen::new((400, 96), OffscreenFormat::LinearF16),
+        || {},
+    ))?;
+    instance_ref.clear_color(WorkingColor::BLACK);
+    instance_ref.update(|tx| {
+        tx[instance_ref.root()].content(instance_ref.record(|c| {
+            c.fill(
+                cherenkov::kurbo::Rect::new(399.0, 95.0, 400.0, 96.0),
+                WorkingColor::BLACK,
+            );
+            c.glyphs(run1.clone(), color);
+            c.glyphs(run2.clone(), color);
+        }));
+    });
+    wait!(engine.render(FrameTime::now()))?;
+    let instance_pixels = wait!(instance_ref.readback())?.pixels;
 
     // Frames 2–4: replace content each frame so streaming (`replace_streak >= 2`)
     // activates `CompactGlyph` + `glyph_fast` by frame 4.
@@ -788,11 +815,21 @@ fn compact_glyph_fast_path_matches_instance_rendering() -> Result<(), Box<dyn st
     // multiply across the `PAINT_TARGET_PREMULTIPLIED` branch, keeping all channels
     // bit-identical on strict `f16` targets and within 1 `f16` ULP (`2^-11 = 4.88e-4`)
     // on Metal.
-    for (idx, (a, b)) in frame5.iter().zip(&frame1).enumerate() {
+    for (idx, (a, b)) in frame1.iter().zip(&instance_pixels).enumerate() {
         for c in 0..4 {
             assert!(
                 (a[c] - b[c]).abs() <= 5e-4,
-                "pixel ({}, {}) ch {c} differed between compact glyph fast path ({a:?}) and instance path ({b:?})",
+                "pixel ({}, {}) ch {c} differed between Frame-0 compact glyph fast path ({a:?}) and instance path ({b:?})",
+                idx % 400,
+                idx / 400,
+            );
+        }
+    }
+    for (idx, (a, b)) in frame5.iter().zip(&instance_pixels).enumerate() {
+        for c in 0..4 {
+            assert!(
+                (a[c] - b[c]).abs() <= 5e-4,
+                "pixel ({}, {}) ch {c} differed between streaming compact glyph fast path ({a:?}) and instance path ({b:?})",
                 idx % 400,
                 idx / 400,
             );
@@ -979,6 +1016,118 @@ fn compact_glyph_retained_transform_and_partial_damage_match_instance()
                 "partial-damage compact pixel ({}, {}) ch {c} differed ({a:?} vs {b:?})",
                 idx % 400,
                 idx / 400,
+            );
+        }
+    }
+    Ok(())
+}
+}
+
+split_test! {
+/// Multi-frame bilinear outline glyph runs (`size >= BILINEAR_GLYPH_MIN_PX`) at
+/// fractional subpixel offsets take the `CompactGlyph` + `glyph_fast` path and
+/// match full-instance rendering within 1 `f16` ULP (including partial-damage
+/// materialization).
+fn compact_glyph_bilinear_matches_instance_rendering() -> Result<(), Box<dyn std::error::Error>> {
+    let Some(engine) = wait!(engine()) else {
+        return Ok(());
+    };
+    let bytes = std::fs::read(OUTLINE_PATH)?;
+    let font = engine.font(FontSource::bytes(bytes.clone()))?;
+    let make_run = |text: &str, x0: f32, y: f32| GlyphRun {
+        font: font.id(),
+        size: 36.0,
+        coords: Vec::new().into(),
+        glyphs: text
+            .chars()
+            .enumerate()
+            .map(|(i, ch)| Glyph {
+                id: glyph_id(&bytes, ch),
+                x: f32::from(u16::try_from(i).expect("short string")).mul_add(21.37, x0),
+                y,
+                transform: None,
+            })
+            .collect::<Vec<_>>()
+            .into(),
+        style: GlyphStyle::Fill,
+    };
+    let run1 = make_run("Bilinear 36px", 12.37, 52.61);
+    let run2 = make_run("Subpixel shift", 14.83, 196.29);
+    let color = WorkingColor::new([0.85, 0.35, 0.2, 0.92]);
+    let surface = wait!(engine.surface(
+        Offscreen::new((420, 240), OffscreenFormat::LinearF16),
+        || {},
+    ))?;
+    surface.clear_color(WorkingColor::BLACK);
+    let layer_top = surface.layer();
+    let layer_bot = surface.layer();
+    surface.update(|tx| {
+        tx[surface.root()].push(&layer_top);
+        tx[surface.root()].push(&layer_bot);
+        tx[&layer_top].content(surface.record(|c| c.glyphs(run1.clone(), color)));
+        tx[&layer_bot].content(surface.record(|c| c.glyphs(run2.clone(), color)));
+    });
+
+    // Frame 1: full `Instance` rendering sets `compact_glyph_hint`.
+    wait!(engine.render(FrameTime::now()))?;
+    let frame1 = wait!(surface.readback())?.pixels;
+    assert!(frame1.iter().any(|p| p[3] > 0.0 && p[0] > 0.1));
+
+    // Frames 2–3: fractional transform moves retained layers through compact
+    // bilinear rendering, then returns to identity.
+    surface.update(|tx| {
+        tx[surface.root()].transform(Affine::translate((2.63, 1.41)));
+    });
+    wait!(engine.render(FrameTime::now()))?;
+    surface.update(|tx| {
+        tx[surface.root()].transform(Affine::IDENTITY);
+    });
+    wait!(engine.render(FrameTime::now()))?;
+    let frame3 = wait!(surface.readback())?.pixels;
+    for (idx, (a, b)) in frame3.iter().zip(&frame1).enumerate() {
+        for c in 0..4 {
+            assert!(
+                (a[c] - b[c]).abs() <= 5e-4,
+                "bilinear compact pixel ({}, {}) ch {c} differed ({a:?} vs {b:?})",
+                idx % 420,
+                idx / 420,
+            );
+        }
+    }
+
+    // Frame 4: move only the small bottom layer to verify partial-damage
+    // materialization of bilinear compact glyphs.
+    let partial_tx = Affine::translate((5.31, -1.73));
+    surface.update(|tx| {
+        tx[&layer_bot].transform(partial_tx);
+    });
+    wait!(engine.render(FrameTime::now()))?;
+    let frame4 = wait!(surface.readback())?.pixels;
+
+    let reference = wait!(engine.surface(
+        Offscreen::new((420, 240), OffscreenFormat::LinearF16),
+        || {},
+    ))?;
+    reference.clear_color(WorkingColor::BLACK);
+    let ref_top = reference.layer();
+    let ref_bot = reference.layer();
+    reference.update(|tx| {
+        tx[reference.root()].push(&ref_top);
+        tx[reference.root()].push(&ref_bot);
+        tx[&ref_top].content(reference.record(|c| c.glyphs(run1, color)));
+        tx[&ref_bot]
+            .transform(partial_tx)
+            .content(reference.record(|c| c.glyphs(run2, color)));
+    });
+    wait!(engine.render(FrameTime::now()))?;
+    let ref_pixels = wait!(reference.readback())?.pixels;
+    for (idx, (a, b)) in frame4.iter().zip(&ref_pixels).enumerate() {
+        for c in 0..4 {
+            assert!(
+                (a[c] - b[c]).abs() <= 5e-4,
+                "bilinear partial-damage compact pixel ({}, {}) ch {c} differed ({a:?} vs {b:?})",
+                idx % 420,
+                idx / 420,
             );
         }
     }

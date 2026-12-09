@@ -336,6 +336,8 @@ pub struct InstanceBuf {
     direct_read: std::cell::Cell<bool>,
     capture_first: bool,
     captured_first: Option<Instance>,
+    captured_first_sig: Option<std::num::NonZeroU64>,
+    captured_first_kind: u32,
 }
 
 // SAFETY: `ptr` points either to `vec`'s owned allocation or to an exclusively
@@ -356,6 +358,8 @@ impl Default for InstanceBuf {
             direct_read: std::cell::Cell::new(false),
             capture_first: false,
             captured_first: None,
+            captured_first_sig: None,
+            captured_first_kind: 0,
         }
     }
 }
@@ -377,6 +381,8 @@ impl InstanceBuf {
             direct_read: std::cell::Cell::new(false),
             capture_first: false,
             captured_first: None,
+            captured_first_sig: None,
+            captured_first_kind: 0,
         }
     }
 
@@ -407,6 +413,7 @@ impl InstanceBuf {
         self.direct_read.set(false);
         self.capture_first = false;
         self.captured_first = None;
+        self.captured_first_sig = None;
     }
 
     /// Detaches any active direct GPU slot pointer.
@@ -415,6 +422,7 @@ impl InstanceBuf {
         self.len = 0;
         self.capture_first = false;
         self.captured_first = None;
+        self.captured_first_sig = None;
         self.vec.clear();
         self.sync_vec_ptr();
     }
@@ -427,6 +435,7 @@ impl InstanceBuf {
         if self.direct {
             self.capture_first = true;
             self.captured_first = None;
+            self.captured_first_sig = None;
             self.cap = 0;
         }
     }
@@ -443,22 +452,59 @@ impl InstanceBuf {
     pub const fn record_first_if_armed(&mut self, value: &Instance) {
         if self.capture_first {
             self.captured_first = Some(*value);
+            self.captured_first_kind = value.meta[0];
             self.capture_first = false;
             self.cap = self.real_cap;
         }
     }
 
-    /// Returns the captured first [`Instance`] of the command that just lowered
+    /// Records the precomputed damage signature and `meta[0]` kind of a
+    /// command's first emitted [`Instance`] without copying all 176 bytes.
+    #[inline]
+    pub const fn record_first_sig_if_armed(
+        &mut self,
+        sig: Option<std::num::NonZeroU64>,
+        kind: u32,
+    ) {
+        if self.capture_first {
+            self.captured_first_sig = sig;
+            self.captured_first_kind = kind;
+            self.capture_first = false;
+            self.cap = self.real_cap;
+        }
+    }
+
+    /// Returns the captured damage signature of the command that just lowered
     /// (only populated when writing directly into a GPU slot).
     #[inline]
-    pub const fn take_captured_first(&mut self) -> Option<&Instance> {
+    pub fn take_captured_first_sig(&mut self, stops: &[Stop]) -> Option<std::num::NonZeroU64> {
         if self.direct {
             self.capture_first = false;
             self.cap = self.real_cap;
-            self.captured_first.as_ref()
+            if let Some(sig) = self.captured_first_sig.take() {
+                return Some(sig);
+            }
+            self.captured_first
+                .as_ref()
+                .filter(|inst| inst.meta[3] & (FLAG_HAS_CLIP << 24) == 0)
+                .map(|inst| super::damage::instance_signature(inst, stops))
         } else {
             None
         }
+    }
+
+    /// Returns the `meta[0]` kind of the instance at `first_instance` if any
+    /// were emitted since `first_instance`, using the CPU-cached first kind
+    /// when direct-attached to avoid reading back from uncached GPU memory.
+    #[inline]
+    pub fn peek_first_kind(&self, first_instance: usize) -> Option<u32> {
+        if first_instance >= self.len {
+            return None;
+        }
+        if self.direct && (self.captured_first_sig.is_some() || self.captured_first.is_some()) {
+            return Some(self.captured_first_kind);
+        }
+        Some(self[first_instance].meta[0])
     }
 
     /// Whether emitted instances currently live directly in the attached GPU
@@ -533,15 +579,16 @@ impl InstanceBuf {
 
     #[cold]
     #[inline(never)]
-    fn push_slow(&mut self, value: Instance) {
+    fn push_slow(&mut self, value: &Instance) {
         if self.capture_first {
-            self.captured_first = Some(value);
+            self.captured_first = Some(*value);
+            self.captured_first_kind = value.meta[0];
             self.capture_first = false;
             self.cap = self.real_cap;
             if self.len < self.cap {
                 // SAFETY: `len < cap <= real_cap`.
                 unsafe {
-                    self.ptr.as_ptr().add(self.len).write(value);
+                    std::ptr::copy_nonoverlapping(value, self.ptr.as_ptr().add(self.len), 1);
                 }
                 self.len += 1;
                 return;
@@ -550,7 +597,7 @@ impl InstanceBuf {
         self.grow(1);
         // SAFETY: `grow(1)` ensured `len < real_cap`.
         unsafe {
-            self.ptr.as_ptr().add(self.len).write(value);
+            std::ptr::copy_nonoverlapping(value, self.ptr.as_ptr().add(self.len), 1);
         }
         self.len += 1;
     }
@@ -572,7 +619,7 @@ impl InstanceBuf {
             self.len += 1;
             return;
         }
-        self.push_slow(value);
+        self.push_slow(&value);
     }
 
     #[inline]
@@ -585,7 +632,7 @@ impl InstanceBuf {
             self.len += 1;
             return;
         }
-        self.push_slow(*value);
+        self.push_slow(value);
     }
 
     /// Raw pointer to the first uninitialized spare slot at `self.len()`.
@@ -712,6 +759,19 @@ impl InstanceBuf {
         }
     }
 
+    /// Write-only patch of an already-emitted instance's `meta[3]` without
+    /// reading back from write-combined direct GPU storage.
+    #[inline]
+    pub fn patch_meta3(&mut self, index: usize, value: u32) {
+        assert!(index < self.len, "instance index out of bounds");
+        // SAFETY: `index < self.len <= self.real_cap` and `&mut self` grants
+        // exclusive write access to `meta[3]` without reading back.
+        unsafe {
+            let slot = self.ptr.as_ptr().add(index);
+            std::ptr::addr_of_mut!((*slot).meta[3]).write(value);
+        }
+    }
+
     pub fn shrink_to_fit(&mut self) {
         if self.direct {
             self.vec.shrink_to_fit();
@@ -788,6 +848,8 @@ impl From<Vec<Instance>> for InstanceBuf {
             direct_read: std::cell::Cell::new(false),
             capture_first: false,
             captured_first: None,
+            captured_first_sig: None,
+            captured_first_kind: 0,
         }
     }
 }
@@ -1037,6 +1099,21 @@ impl CompactGlyphBuf {
     }
 }
 
+/// CPU-cached snapshot of an opaque ellipse promoted to a 16- or 32-gon
+/// interior tier, avoiding readback from direct write-combined GPU storage when
+/// the coverage-order pass closes.
+#[derive(Clone, Copy)]
+struct TierPromotion {
+    src_index: u32,
+    tier: u32,
+    orig_meta3: u32,
+    affine: [f32; 8],
+    bounds: [f32; 4],
+    shape: Shape,
+    color: [f32; 4],
+    params: [f32; 4],
+}
+
 /// A lowered frame.
 #[derive(Default)]
 pub struct Frame {
@@ -1048,7 +1125,7 @@ pub struct Frame {
     pub instances: InstanceBuf,
     /// Compact 32-byte glyph data for single-pass pure-glyph frames.
     pub compact_glyphs: CompactGlyphBuf,
-    /// Number of unclipped solid-paint non-bilinear outline glyphs emitted into
+    /// Number of unclipped solid-paint unscaled outline glyphs emitted into
     /// `instances` on a frame where `compact_glyphs` was not yet active. Equal
     /// to `instances.len()` iff every draw in the frame was eligible for
     /// `CompactGlyph`.
@@ -1084,12 +1161,13 @@ pub struct Frame {
     /// group's level count `n`: the pass at the index reduces its region
     /// into `n − 1` pyramid levels, one globals slot each.
     pub reduces: Vec<(usize, u32)>,
-    /// `index | tier << 30` of live painter-order instances whose opaque
+    /// CPU-cached snapshots of live painter-order instances whose opaque
     /// interior is promoted to a wider polygon, in increasing index.
     /// Appended as [`KIND_POLYGON`] slots when their pass closes in
-    /// coverage order. One buffer for the frame: passes close in
-    /// emission order, so an entry always belongs to the open pass.
-    tier_scratch: Vec<u32>,
+    /// coverage order without reading back from `instances`. One buffer for
+    /// the frame: passes close in emission order, so an entry always belongs
+    /// to the open pass.
+    tier_scratch: Vec<TierPromotion>,
     /// Reusable scratch buffer for `compute_hoisted_waves` so shadow
     /// hoisting never allocates per frame.
     hoist_simple_bboxes: Vec<[f32; 4]>,
@@ -1178,8 +1256,16 @@ impl Frame {
             let ay = f32::from((g.atlas_xy >> 16) as u16);
             let aw = f32::from((g.atlas_wh & 0xffff) as u16);
             let ah = f32::from((g.atlas_wh >> 16) as u16);
+            let ox = g.pos[0].floor();
+            let oy = g.pos[1].floor();
+            let fx = g.pos[0] - ox;
+            let fy = g.pos[1] - oy;
+            let qw = aw + f32::from(u8::from(fx > 0.0));
+            let qh = ah + f32::from(u8::from(fy > 0.0));
             let mut inst = Instance::new(KIND_GLYPH);
-            inst.bounds = [g.pos[0], g.pos[1], g.pos[0] + aw, g.pos[1] + ah];
+            inst.bounds = [ox, oy, ox + qw, oy + qh];
+            inst.shape.half = [fx, fy];
+            inst.shape.aspect = 1.0;
             inst.color = g.color;
             inst.uv = [ax, ay, 0.0, 0.0];
             inst.params = [0.0, 1.0, 0.0, 0.0];
@@ -1188,6 +1274,84 @@ impl Frame {
         }
         self.compact_glyphs.detach();
         self.compact_glyph_candidates = 0;
+    }
+
+    /// Compacts a pure solid-glyph `instances` list into 32-byte
+    /// [`CompactGlyph`] records ahead of Frame 0 upload so text-only scenes
+    /// route directly to `glyph_fast` without compiling `engine0` on Frame 0.
+    ///
+    /// Returns `true` when compacted; returns `false` leaving `instances`
+    /// intact if any record cannot be represented losslessly as a
+    /// [`CompactGlyph`].
+    #[cfg(not(target_arch = "wasm32"))]
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "exact u16 range and integrality are checked before casting"
+    )]
+    pub fn compact_instances_to_glyphs(&mut self) -> bool {
+        if self.compact_glyphs.is_active() || self.instances.is_empty() {
+            return self.compact_glyphs.is_active();
+        }
+        let slice: &[Instance] = &self.instances;
+        let default_params = [0.0f32, 1.0, 0.0, 0.0].map(f32::to_bits);
+        for inst in slice {
+            if inst.meta != [KIND_GLYPH, PAINT_SOLID, 0, 0]
+                || inst.params.map(f32::to_bits) != default_params
+                || inst.uv[2] != 0.0
+                || inst.uv[3] != 0.0
+                || inst.shape.aspect.to_bits() != 1.0_f32.to_bits()
+            {
+                return false;
+            }
+            let [fx, fy] = inst.shape.half;
+            let x0 = inst.bounds[0];
+            let y0 = inst.bounds[1];
+            if !(0.0..1.0).contains(&fx)
+                || !(0.0..1.0).contains(&fy)
+                || x0.floor().to_bits() != x0.to_bits()
+                || y0.floor().to_bits() != y0.to_bits()
+                || (x0 + fx).floor().to_bits() != x0.to_bits()
+                || (y0 + fy).floor().to_bits() != y0.to_bits()
+                || ((x0 + fx) - x0).to_bits() != fx.to_bits()
+                || ((y0 + fy) - y0).to_bits() != fy.to_bits()
+            {
+                return false;
+            }
+            let ax = inst.uv[0];
+            let ay = inst.uv[1];
+            let aw = (inst.bounds[2] - x0) - f32::from(u8::from(fx > 0.0));
+            let ah = (inst.bounds[3] - y0) - f32::from(u8::from(fy > 0.0));
+            if !(0.0..=f32::from(u16::MAX)).contains(&ax)
+                || !(0.0..=f32::from(u16::MAX)).contains(&ay)
+                || !(0.0..=f32::from(u16::MAX)).contains(&aw)
+                || !(0.0..=f32::from(u16::MAX)).contains(&ah)
+                || f32::from(ax as u16).to_bits() != ax.to_bits()
+                || f32::from(ay as u16).to_bits() != ay.to_bits()
+                || f32::from(aw as u16).to_bits() != aw.to_bits()
+                || f32::from(ah as u16).to_bits() != ah.to_bits()
+            {
+                return false;
+            }
+        }
+        self.compact_glyphs.activate_vec(slice.len());
+        for inst in slice {
+            let [fx, fy] = inst.shape.half;
+            let x0 = inst.bounds[0];
+            let y0 = inst.bounds[1];
+            let ax = u32::from(inst.uv[0] as u16);
+            let ay = u32::from(inst.uv[1] as u16);
+            let aw = u32::from(((inst.bounds[2] - x0) - f32::from(u8::from(fx > 0.0))) as u16);
+            let ah = u32::from(((inst.bounds[3] - y0) - f32::from(u8::from(fy > 0.0))) as u16);
+            self.compact_glyphs.push(CompactGlyph {
+                pos: [x0 + fx, y0 + fy],
+                atlas_xy: ax | (ay << 16),
+                atlas_wh: aw | (ah << 16),
+                color: inst.color,
+            });
+        }
+        self.instances.clear();
+        true
     }
 
     /// Captures the frame's emission state.
@@ -1226,7 +1390,7 @@ impl Frame {
         let keep = self
             .tier_scratch
             .iter()
-            .position(|&entry| (entry & 0x3fff_ffff) as usize >= snap.instances)
+            .position(|entry| entry.src_index as usize >= snap.instances)
             .unwrap_or(self.tier_scratch.len());
         self.tier_scratch.truncate(keep);
     }
@@ -3456,7 +3620,7 @@ enum StreamChunkEntry {
 struct StreamWorkerChunk {
     instances: InstanceBuf,
     commands: Vec<super::damage::Command>,
-    tier_scratch: Vec<(usize, u32)>,
+    tier_scratch: Vec<TierPromotion>,
     entries: Vec<StreamChunkEntry>,
     acc: Option<ParallelLayerAcc>,
 }
@@ -3474,7 +3638,7 @@ impl StreamWorkerChunk {
     const fn heap_bytes(&self) -> u64 {
         (self.instances.capacity() * size_of::<Instance>()
             + self.commands.capacity() * size_of::<super::damage::Command>()
-            + self.tier_scratch.capacity() * size_of::<(usize, u32)>()
+            + self.tier_scratch.capacity() * size_of::<TierPromotion>()
             + self.entries.capacity() * size_of::<StreamChunkEntry>()) as u64
     }
 }
@@ -4881,35 +5045,30 @@ impl<'a> Lowering<'a> {
                 let mut entries = std::mem::take(&mut self.frame.tier_scratch);
                 let cut = entries
                     .iter()
-                    .position(|&entry| (entry & 0x3fff_ffff) >= end_index)
+                    .position(|entry| entry.src_index >= end_index)
                     .unwrap_or(entries.len());
                 if cut != 0 && use_coverage_order {
                     for tier in 0u32..2 {
                         let start = instance_index(self.frame.instances.len());
-                        for &entry in &entries[..cut] {
-                            if entry >> 30 != tier + 1 {
+                        for entry in &entries[..cut] {
+                            if entry.tier != tier + 1 {
                                 continue;
                             }
-                            let src_index = (entry & 0x3fff_ffff) as usize;
-                            let index = self.frame.instances.len();
-                            self.frame.instances.push(Instance::new(KIND_POLYGON));
-                            let (head, tail) = self.frame.instances.split_at_mut(index);
-                            let (src, dst) = (&mut head[src_index], &mut tail[0]);
-                            dst.affine = src.affine;
-                            dst.bounds = src.bounds;
-                            dst.shape = src.shape;
-                            dst.color = src.color;
-                            dst.params = src.params;
-                            dst.meta = [
-                                KIND_POLYGON,
-                                PAINT_SOLID,
-                                u32::try_from(src_index).unwrap_or(u32::MAX),
-                                tier + 1,
-                            ];
+                            let mut dst = Instance::new(KIND_POLYGON);
+                            dst.affine = entry.affine;
+                            dst.bounds = entry.bounds;
+                            dst.shape = entry.shape;
+                            dst.color = entry.color;
+                            dst.params = entry.params;
+                            dst.meta = [KIND_POLYGON, PAINT_SOLID, entry.src_index, tier + 1];
+                            self.frame.instances.push_ref(&dst);
                             // The polygon covers the octagon this fill would
                             // have drawn; the low bits tell vs_opaque to
-                            // skip it.
-                            src.meta[3] |= tier + 1;
+                            // skip it (write-only patch avoids GPU readback).
+                            self.frame.instances.patch_meta3(
+                                entry.src_index as usize,
+                                entry.orig_meta3 | (tier + 1),
+                            );
                         }
                         tier_ranges[usize::try_from(tier).unwrap_or(usize::MAX)] =
                             start..instance_index(self.frame.instances.len());
@@ -4947,6 +5106,10 @@ impl<'a> Lowering<'a> {
             let hoisted_waves = if use_coverage_order
                 && open.ranges.len() >= 4
                 && matches!(open.target, Target::Part(_))
+                && open
+                    .ranges
+                    .iter()
+                    .any(|r| r.variant == ShaderVariant::Shadow)
             {
                 compute_hoisted_waves(
                     &open.ranges,
@@ -5155,10 +5318,36 @@ impl<'a> Lowering<'a> {
                 }
                 if inst.shape.exponent == 2.0 && inst.shape.radii == [inst.shape.half[0]; 4] {
                     open.vertex_flags |= PASS_OUTSET_HULL | PASS_OPAQUE_POLYGON;
+                } else if (open.vertex_flags & PASS_OPAQUE_POLYGON) == 0
+                    && inst.meta[1] == PAINT_SOLID
+                    && inst.color[3] * inst.params[1] == 1.0
+                    && ((inst.shape.radii[0].to_bits()
+                        | inst.shape.radii[1].to_bits()
+                        | inst.shape.radii[2].to_bits()
+                        | inst.shape.radii[3].to_bits())
+                        & 0x7fff_ffff)
+                        != 0
+                {
+                    open.vertex_flags |= PASS_OPAQUE_POLYGON;
                 }
             }
             Self::accumulate_opaque(open, inst, kind);
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_tier_promotion(&mut self, inst: &Instance, tier: u32) {
+        self.frame.tier_scratch.push(TierPromotion {
+            src_index: instance_index(self.frame.instances.len()),
+            tier,
+            orig_meta3: inst.meta[3],
+            affine: inst.affine,
+            bounds: inst.bounds,
+            shape: inst.shape,
+            color: inst.color,
+            params: inst.params,
+        });
     }
 
     /// Emits `inst` into the current draw range, segmenting on its
@@ -5206,15 +5395,31 @@ impl<'a> Lowering<'a> {
                 if kind == KIND_FILL {
                     if inst.shape.exponent == 2.0 && inst.shape.radii == [inst.shape.half[0]; 4] {
                         open.vertex_flags |= PASS_OUTSET_HULL | PASS_OPAQUE_POLYGON;
+                    } else if (open.vertex_flags & PASS_OPAQUE_POLYGON) == 0
+                        && inst.meta[1] == PAINT_SOLID
+                        && inst.color[3] * inst.params[1] == 1.0
+                        && ((inst.shape.radii[0].to_bits()
+                            | inst.shape.radii[1].to_bits()
+                            | inst.shape.radii[2].to_bits()
+                            | inst.shape.radii[3].to_bits())
+                            & 0x7fff_ffff)
+                            != 0
+                    {
+                        open.vertex_flags |= PASS_OPAQUE_POLYGON;
                     }
                     let tier = interior_tier(inst);
                     if tier != 0 {
-                        self.frame
-                            .tier_scratch
-                            .push(instance_index(self.frame.instances.len()) | (tier << 30));
+                        self.push_tier_promotion(inst, tier);
                     }
                 }
             }
+        }
+        if self.frame.instances.is_capturing_first() {
+            let sig = (inst.meta[3] & (FLAG_HAS_CLIP << 24) == 0)
+                .then(|| super::damage::instance_signature(inst, &self.frame.stops));
+            self.frame
+                .instances
+                .record_first_sig_if_armed(sig, inst.meta[0]);
         }
         self.frame.instances.push_ref(inst);
         if let Some(pending) = self.mask_pending {
@@ -8714,11 +8919,12 @@ impl<'a> Lowering<'a> {
             let range = super::content_range::of_op(op, glyphs.images);
             open.color_range = open.color_range.max(range);
         }
-        let cover = if matches!(op, Op::Shadow { .. }) {
-            self.shadow_cover(op, next)
-        } else {
-            None
-        };
+        let mut cover =
+            if matches!(op, Op::Shadow { .. }) && (!self.layer_volatile || cache.data.is_some()) {
+                self.shadow_cover(op, next)
+            } else {
+                None
+            };
         let hit = cache.valid
             && cache.data.as_mut().is_some_and(|e| {
                 e.transform == self.transform
@@ -8889,7 +9095,11 @@ impl<'a> Lowering<'a> {
                     return Ok(false);
                 }
             }
+            if matches!(op, Op::Shadow { .. }) && self.layer_volatile && cache.data.is_none() {
+                cover = self.shadow_cover(op, next);
+            }
             self.command_bounds = super::damage::UNSET_BOUNDS;
+            self.frame.instances.arm_command_first();
             self.realize_leaf(indexed, cover, cache, storage, glyphs, source)?;
             (true, self.frame.revision)
         } else {
@@ -8916,6 +9126,9 @@ impl<'a> Lowering<'a> {
             // GPU leaves retain like CPU leaves (water-rs/waterui#3081): the
             // anchor instance and its coverage draw record live on the
             // emission; the coverage entry itself survives by placement key.
+            if matches!(op, Op::Shadow { .. }) && self.layer_volatile && cache.data.is_none() {
+                cover = self.shadow_cover(op, next);
+            }
             self.command_bounds = super::damage::UNSET_BOUNDS;
             self.frame.instances.arm_command_first();
             if needs_clip {
@@ -8941,9 +9154,7 @@ impl<'a> Lowering<'a> {
         let first_sig = self
             .frame
             .instances
-            .take_captured_first()
-            .filter(|inst| inst.meta[3] & (FLAG_HAS_CLIP << 24) == 0)
-            .map(|inst| super::damage::instance_signature(inst, &self.frame.stops));
+            .take_captured_first_sig(&self.frame.stops);
         self.frame.commands.push(super::damage::Command {
             instances_end: self.frame.instances.len(),
             revision,
@@ -9274,31 +9485,38 @@ impl<'a> Lowering<'a> {
         };
         self.transform = transform;
         let geometry = realized?;
-        let emitted = &self.frame.instances[first_instance..];
         if self.layer_volatile {
             let pure_analytic = matches!(
                 op,
                 Op::Shaped { .. } | Op::Shadow { .. } | Op::Convex { .. }
             ) || (emitted_path && first_pending == self.pending.len())
                 || (matches!(op, Op::Polyline { .. })
-                    && emitted
-                        .first()
-                        .is_none_or(|inst| matches!(inst.meta[0], KIND_CONVEX | KIND_POLYLINE)));
-            let volatile_glyph = matches!(op, Op::Glyphs { .. });
-            if (pure_analytic || volatile_glyph)
+                    && self
+                        .frame
+                        .instances
+                        .peek_first_kind(first_instance)
+                        .is_none_or(|kind| matches!(kind, KIND_CONVEX | KIND_POLYLINE)));
+            let volatile_atlas = matches!(op, Op::Glyphs { .. } | Op::Path { .. });
+            if (pure_analytic || volatile_atlas)
                 && geometry.is_none()
-                && first_epatch == self.emission_patches.len()
-                && first_pending == self.pending.len()
+                && (!emitted_path || first_pending == self.pending.len())
                 && first_stop == self.frame.stops.len()
                 && self.frame.open.as_ref().is_none_or(|o| o.image.is_none())
             {
-                if volatile_glyph && !emitted.is_empty() {
+                // This leaf is not retained (`cache.data = None`), so drop any
+                // retained-emission patches recorded for it while keeping
+                // `cell_patches` and `pending` intact for this frame.
+                self.emission_patches.truncate(first_epatch);
+                if (volatile_atlas || matches!(op, Op::Shadow { .. }))
+                    && self.frame.instances.len() > first_instance
+                {
                     self.has_volatile_glyphs = true;
                 }
                 cache.data = None;
                 return Ok(());
             }
         }
+        let emitted = &self.frame.instances[first_instance..];
         let stop_base = u32::try_from(first_stop).expect("stop count fits u32");
         let instance_base = u32::try_from(first_instance).expect("instance count fits u32");
         let retained_instance = storage.instances.len();
@@ -9519,6 +9737,10 @@ impl<'a> Lowering<'a> {
         clippy::float_cmp,
         reason = "exact unit-opacity test avoids libm fmaf on non-FMA targets"
     )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "write-only direct-upload retained emission replay with optional first-instance signature capture"
+    )]
     fn compose(
         &mut self,
         emission: &Emission,
@@ -9557,27 +9779,71 @@ impl<'a> Lowering<'a> {
             } else {
                 self.record_instance_kind(&template);
                 let first = self.frame.instances.len();
-                check_instance_bound(first + retained.len());
-                self.frame
-                    .instances
-                    .resize(first + retained.len(), template);
+                let count = retained.len();
+                check_instance_bound(first + count);
+                let want_first = self.frame.instances.is_capturing_first();
+                self.frame.instances.reserve(count);
+                let dst_ptr = self.frame.instances.spare_ptr();
                 let mut has_interior = false;
-                for (inst, source) in self.frame.instances[first..].iter_mut().zip(retained) {
+                let mut first_sig: Option<std::num::NonZeroU64> = None;
+                let mut first_kind = 0_u32;
+                for (idx, source) in retained.iter().enumerate() {
                     let kind = source.kind();
-                    inst.bounds = source.bounds;
-                    inst.uv[..2].copy_from_slice(&source.uv);
-                    inst.meta[0] = kind;
-                    if source.glyph_sub != [0, 0] {
-                        inst.shape.half = source.sub_offset();
-                    }
                     if matches!(kind, KIND_SPAN | KIND_REGION) {
                         has_interior = true;
                     }
-                    inst.meta[2] = source.first_stop + if kind == KIND_REGION { 0 } else { offset };
+                    let meta2 = source.first_stop + if kind == KIND_REGION { 0 } else { offset };
                     debug_assert!(
                         kind == stored_template.kind || matches!(kind, KIND_SPAN | KIND_REGION),
                         "a retained leaf has one boundary geometry and optional interior spans or regions"
                     );
+                    if want_first && idx == 0 {
+                        let mut first_inst = template;
+                        first_inst.bounds = source.bounds;
+                        first_inst.uv[..2].copy_from_slice(&source.uv);
+                        first_inst.meta[0] = kind;
+                        if source.glyph_sub != [0, 0] {
+                            first_inst.shape.half = source.sub_offset();
+                        }
+                        first_inst.meta[2] = meta2;
+                        first_kind = kind;
+                        if first_inst.meta[3] & (FLAG_HAS_CLIP << 24) == 0 {
+                            first_sig = Some(super::damage::instance_signature(
+                                &first_inst,
+                                &self.frame.stops,
+                            ));
+                        }
+                        // SAFETY: `reserve(count)` guaranteed `idx < spare capacity`.
+                        unsafe {
+                            dst_ptr.add(idx).write(first_inst);
+                        }
+                    } else {
+                        // SAFETY: `reserve(count)` guaranteed `idx < spare capacity`;
+                        // write `template` directly and overwrite only per-piece fields
+                        // without reading back from write-combined GPU memory.
+                        unsafe {
+                            let slot = dst_ptr.add(idx);
+                            std::ptr::copy_nonoverlapping(&raw const template, slot, 1);
+                            std::ptr::addr_of_mut!((*slot).bounds).write(source.bounds);
+                            std::ptr::addr_of_mut!((*slot).uv[0]).write(source.uv[0]);
+                            std::ptr::addr_of_mut!((*slot).uv[1]).write(source.uv[1]);
+                            std::ptr::addr_of_mut!((*slot).meta[0]).write(kind);
+                            if source.glyph_sub != [0, 0] {
+                                std::ptr::addr_of_mut!((*slot).shape.half)
+                                    .write(source.sub_offset());
+                            }
+                            std::ptr::addr_of_mut!((*slot).meta[2]).write(meta2);
+                        }
+                    }
+                }
+                // SAFETY: `dst_ptr[..count]` was initialized in-bounds above.
+                unsafe {
+                    self.frame.instances.set_len(first + count);
+                }
+                if want_first && count > 0 {
+                    self.frame
+                        .instances
+                        .record_first_sig_if_armed(first_sig, first_kind);
                 }
                 if has_interior
                     && let Some(open) = &mut self.frame.open
@@ -10812,9 +11078,7 @@ impl<'a> Lowering<'a> {
             let first_sig = self
                 .frame
                 .instances
-                .take_captured_first()
-                .filter(|inst| inst.meta[3] & (FLAG_HAS_CLIP << 24) == 0)
-                .map(|inst| super::damage::instance_signature(inst, &self.frame.stops));
+                .take_captured_first_sig(&self.frame.stops);
             self.frame.commands.push(super::damage::Command {
                 instances_end: self.frame.instances.len(),
                 revision: command_revision,
@@ -11512,10 +11776,11 @@ impl<'a> Lowering<'a> {
             run_opaque |= acc.has_opaque_interior;
             run_area += acc.opaque_area;
             if maybe_coverage {
-                for &(local_idx, tier) in &chunk.tier_scratch {
-                    self.frame
-                        .tier_scratch
-                        .push(instance_index(local_idx + chunk_inst_base) | (tier << 30));
+                for promo in &chunk.tier_scratch {
+                    self.frame.tier_scratch.push(TierPromotion {
+                        src_index: instance_index(promo.src_index as usize + chunk_inst_base),
+                        ..*promo
+                    });
                 }
             }
             chunk_inst_base += chunk.instances.len();
@@ -11864,10 +12129,11 @@ impl<'a> Lowering<'a> {
             let mut chunk_cmd_base = base_cmd;
             for chunk in &chunks[..active_chunks] {
                 if maybe_coverage {
-                    for &(local_idx, tier) in &chunk.tier_scratch {
-                        self.frame
-                            .tier_scratch
-                            .push(instance_index(local_idx + chunk_inst_base) | (tier << 30));
+                    for promo in &chunk.tier_scratch {
+                        self.frame.tier_scratch.push(TierPromotion {
+                            src_index: instance_index(promo.src_index as usize + chunk_inst_base),
+                            ..*promo
+                        });
                     }
                 }
                 for entry in &chunk.entries {
@@ -11971,12 +12237,13 @@ impl<'a> Lowering<'a> {
                                 });
                             }
                             if self.frame.open.as_ref().is_some_and(|o| o.maybe_coverage) {
-                                for &(local_idx, tier) in
-                                    &chunk.tier_scratch[local_tier_start..local_tier_end]
-                                {
-                                    self.frame.tier_scratch.push(
-                                        instance_index(local_idx + inst_shift) | (tier << 30),
-                                    );
+                                for promo in &chunk.tier_scratch[local_tier_start..local_tier_end] {
+                                    self.frame.tier_scratch.push(TierPromotion {
+                                        src_index: instance_index(
+                                            promo.src_index as usize + inst_shift,
+                                        ),
+                                        ..*promo
+                                    });
                                 }
                             }
                             let mut run_color = super::present::ColorRange::Standard;
@@ -13984,6 +14251,15 @@ impl Lowering<'_> {
         glyphs: &GlyphContext<'_>,
         is_streaming: bool,
     ) {
+        if self.clip.is_none() && self.frame.instances.is_direct() {
+            let device_b = Self::device_bbox_fast(to_device, b);
+            self.command_bounds = [
+                f32_f64(device_b.x0),
+                f32_f64(device_b.y0),
+                f32_f64(device_b.x1),
+                f32_f64(device_b.y1),
+            ];
+        }
         if sigma_eff < 0.25 {
             let mut inst = self.base(KIND_FILL, affine(to_device), self.clip);
             inst.bounds = [f32_f64(b.x0), f32_f64(b.y0), f32_f64(b.x1), f32_f64(b.y1)];
@@ -14029,7 +14305,7 @@ impl Lowering<'_> {
                 inst.uv[1] = hit.uv[1];
                 inst.meta[1] = PAINT_SOLID;
                 let first = self.frame.instances.len();
-                self.push_shadow_quads(inst, b, cover);
+                self.push_shadow_quads(&mut inst, b, cover);
                 if let Some(pending_idx) = hit.pending {
                     for idx in first..self.frame.instances.len() {
                         let patch = (instance_index(idx), pending_idx, 0);
@@ -14046,7 +14322,7 @@ impl Lowering<'_> {
         inst.params[0] = sigma_f32;
         inst.color = color;
         inst.meta[1] = PAINT_SOLID;
-        self.push_shadow_quads(inst, b, cover);
+        self.push_shadow_quads(&mut inst, b, cover);
     }
 
     /// Pushes `inst` either as one quad or, when the shadow's local
@@ -14062,12 +14338,12 @@ impl Lowering<'_> {
         clippy::inline_always,
         reason = "the split is exact only at full opacity; keep shadow emission inline in realize_leaf"
     )]
-    fn push_shadow_quads(&mut self, mut inst: Instance, b: Rect, covered: Option<Cover>) {
+    fn push_shadow_quads(&mut self, inst: &mut Instance, b: Rect, covered: Option<Cover>) {
         let c = covered.filter(|_| inst.params[1] == 1.0);
         match c {
             None => {
                 inst.bounds = [f32_f64(b.x0), f32_f64(b.y0), f32_f64(b.x1), f32_f64(b.y1)];
-                self.push_instance(&inst);
+                self.push_instance(inst);
             }
             Some(c) => {
                 for strip in cover_strips(b, c) {
@@ -14077,7 +14353,7 @@ impl Lowering<'_> {
                         f32_f64(strip.x1),
                         f32_f64(strip.y1),
                     ];
-                    self.push_instance(&inst);
+                    self.push_instance(inst);
                 }
             }
         }
@@ -15017,7 +15293,8 @@ impl Lowering<'_> {
             let [_, ky, kx, _, _, _] = self.transform.as_coeffs();
             if ky == 0.0
                 && kx == 0.0
-                && !bilinear
+                && !scaled
+                && (!bilinear || (self.width < 65536.0 && self.height < 65536.0))
                 && !font.has_colr
                 && !font.has_bitmap
                 && matches!(run.style, cherenkov::GlyphStyle::Fill)
@@ -15025,16 +15302,29 @@ impl Lowering<'_> {
                 && self.mask_pending.is_none()
                 && let ResolvedPaint::Solid(color) = paint
             {
-                return self.glyph_run_compact(
-                    run,
-                    *color,
-                    font,
-                    base_key,
-                    strike,
-                    origin_cull,
-                    glyphs,
-                    stream_tail,
-                );
+                return if bilinear {
+                    self.glyph_run_compact_bilinear(
+                        run,
+                        *color,
+                        font,
+                        base_key,
+                        strike,
+                        origin_cull,
+                        glyphs,
+                        stream_tail,
+                    )
+                } else {
+                    self.glyph_run_compact(
+                        run,
+                        *color,
+                        font,
+                        base_key,
+                        strike,
+                        origin_cull,
+                        glyphs,
+                        stream_tail,
+                    )
+                };
             }
             self.frame.materialize_compact_glyphs();
         }
@@ -15076,7 +15366,7 @@ impl Lowering<'_> {
             let want_first = self.frame.instances.is_capturing_first();
             let dst_ptr = self.frame.instances.spare_ptr();
             let mut out_n = 0_usize;
-            let mut first_written = std::mem::MaybeUninit::<Instance>::uninit();
+            let mut first_sig: Option<std::num::NonZeroU64> = None;
             if bilinear {
                 let mut cached_dev_y = 0.0_f64;
                 for (idx, glyph) in run.glyphs.iter().enumerate() {
@@ -15129,7 +15419,13 @@ impl Lowering<'_> {
                     inst.uv[0] = f32::from(entry.x);
                     inst.uv[1] = f32::from(entry.y);
                     if want_first && out_n == 0 {
-                        first_written.write(inst);
+                        first_sig = Some(if scaled {
+                            super::damage::instance_signature(&inst, &self.frame.stops)
+                        } else {
+                            super::damage::compact_glyph_signature(
+                                bounds, sub, *color, entry.x, entry.y,
+                            )
+                        });
                     }
                     // SAFETY: `reserve(run.glyphs.len())` guaranteed `out_n < spare capacity`.
                     unsafe {
@@ -15247,10 +15543,13 @@ impl Lowering<'_> {
                         let b = [x0, y0, x1, y1];
                         let uv_xy = [f32::from(entry.x), f32::from(entry.y), 0.0, 0.0];
                         if want_first && out_n == 0 {
-                            inst.bounds = b;
-                            inst.uv[0] = uv_xy[0];
-                            inst.uv[1] = uv_xy[1];
-                            first_written.write(inst);
+                            first_sig = Some(super::damage::compact_glyph_signature(
+                                b,
+                                [0.0, 0.0],
+                                *color,
+                                entry.x,
+                                entry.y,
+                            ));
                         }
                         #[cfg(target_arch = "aarch64")]
                         // SAFETY: `out_n < run.glyphs.len() <= spare capacity` and `Instance` layout is 11 × 16 bytes.
@@ -15404,10 +15703,14 @@ impl Lowering<'_> {
                                         v_max = vmaxq_f32(v_max, vb);
                                         let uv_xy = [f32::from(e0.x), f32::from(e0.y), 0.0, 0.0];
                                         if want_first && out_n == 0 {
-                                            inst.bounds = b;
-                                            inst.uv[0] = uv_xy[0];
-                                            inst.uv[1] = uv_xy[1];
-                                            first_written.write(inst);
+                                            first_sig =
+                                                Some(super::damage::compact_glyph_signature(
+                                                    b,
+                                                    [0.0, 0.0],
+                                                    *color,
+                                                    e0.x,
+                                                    e0.y,
+                                                ));
                                         }
                                         let dst = dst_ptr.add(out_n).cast::<f32>();
                                         vst1q_f32(dst, v_zero);
@@ -15438,10 +15741,14 @@ impl Lowering<'_> {
                                         v_max = vmaxq_f32(v_max, vb);
                                         let uv_xy = [f32::from(e1.x), f32::from(e1.y), 0.0, 0.0];
                                         if want_first && out_n == 0 {
-                                            inst.bounds = b;
-                                            inst.uv[0] = uv_xy[0];
-                                            inst.uv[1] = uv_xy[1];
-                                            first_written.write(inst);
+                                            first_sig =
+                                                Some(super::damage::compact_glyph_signature(
+                                                    b,
+                                                    [0.0, 0.0],
+                                                    *color,
+                                                    e1.x,
+                                                    e1.y,
+                                                ));
                                         }
                                         let dst = dst_ptr.add(out_n).cast::<f32>();
                                         vst1q_f32(dst, v_zero);
@@ -15529,7 +15836,13 @@ impl Lowering<'_> {
                         inst.uv[0] = f32::from(entry.x);
                         inst.uv[1] = f32::from(entry.y);
                         if want_first && out_n == 0 {
-                            first_written.write(inst);
+                            first_sig = Some(super::damage::compact_glyph_signature(
+                                [x0, y0, x1, y1],
+                                [0.0, 0.0],
+                                *color,
+                                entry.x,
+                                entry.y,
+                            ));
                         }
                         // SAFETY: `reserve(run.glyphs.len())` guaranteed `out_n < spare capacity`.
                         unsafe {
@@ -15545,9 +15858,9 @@ impl Lowering<'_> {
                     self.frame.instances.set_len(first + out_n);
                 }
                 if want_first {
-                    // SAFETY: `out_n > 0` and `want_first` initialized `first_written` at `out_n == 0`.
-                    let first_inst = unsafe { first_written.assume_init_ref() };
-                    self.frame.instances.record_first_if_armed(first_inst);
+                    self.frame
+                        .instances
+                        .record_first_sig_if_armed(first_sig, KIND_GLYPH);
                 }
                 self.set_variant(&inst);
                 self.record_instance_kind(&inst);
@@ -15556,7 +15869,8 @@ impl Lowering<'_> {
             if start_idx == run.glyphs.len() {
                 if inst_ready {
                     self.command_bounds = [min_x, min_y, max_x, max_y];
-                    if !bilinear
+                    if !scaled
+                        && (!bilinear || (self.width < 65536.0 && self.height < 65536.0))
                         && !font.has_colr
                         && !font.has_bitmap
                         && matches!(run.style, cherenkov::GlyphStyle::Fill)
@@ -15724,7 +16038,8 @@ impl Lowering<'_> {
         let emitted = self.frame.instances.len() - first;
         if emitted > 0
             && axis_aligned
-            && !bilinear
+            && !scaled
+            && (!bilinear || (self.width < 65536.0 && self.height < 65536.0))
             && !font.has_colr
             && !font.has_bitmap
             && matches!(run.style, cherenkov::GlyphStyle::Fill)
@@ -15865,6 +16180,7 @@ impl Lowering<'_> {
                     if want_first && out_n == 0 {
                         first_sig = Some(super::damage::compact_glyph_signature(
                             [x0, y0, x1, y1],
+                            [0.0, 0.0],
                             color,
                             entry.x,
                             entry.y,
@@ -15998,6 +16314,7 @@ impl Lowering<'_> {
                                     if want_first && out_n == 0 {
                                         first_sig = Some(super::damage::compact_glyph_signature(
                                             [x0, y0, x1_i as f32, y1_i as f32],
+                                            [0.0, 0.0],
                                             color,
                                             e0.x,
                                             e0.y,
@@ -16029,6 +16346,7 @@ impl Lowering<'_> {
                                     if want_first && out_n == 0 {
                                         first_sig = Some(super::damage::compact_glyph_signature(
                                             [x0, y0, x1_i as f32, y1_i as f32],
+                                            [0.0, 0.0],
                                             color,
                                             e1.x,
                                             e1.y,
@@ -16119,6 +16437,7 @@ impl Lowering<'_> {
                     if want_first && out_n == 0 {
                         first_sig = Some(super::damage::compact_glyph_signature(
                             [x0, y0, x1, y1],
+                            [0.0, 0.0],
                             color,
                             entry.x,
                             entry.y,
@@ -16240,6 +16559,7 @@ impl Lowering<'_> {
                 self.frame.compact_glyphs.record_first_sig_if_armed(
                     super::damage::compact_glyph_signature(
                         [x0, y0, x1, y1],
+                        [0.0, 0.0],
                         color,
                         entry.x,
                         entry.y,
@@ -16249,6 +16569,397 @@ impl Lowering<'_> {
             let glyph_idx = instance_index(self.frame.compact_glyphs.len());
             self.frame.compact_glyphs.push(CompactGlyph {
                 pos: [x0, y0],
+                atlas_xy: u32::from(entry.x) | (u32::from(entry.y) << 16),
+                atlas_wh: u32::from(entry.w) | (u32::from(entry.h) << 16),
+                color,
+            });
+            any_emitted = true;
+            if let Some(pending) = pending {
+                let patch = (glyph_idx, pending, 0);
+                self.emission_patches.push(patch);
+                self.cell_patches.push(patch);
+            }
+        }
+        if any_emitted {
+            self.command_bounds = [min_x, min_y, max_x, max_y];
+        }
+        Ok(())
+    }
+
+    /// Compact 32-byte solid unscaled bilinear glyph emission directly into
+    /// `self.frame.compact_glyphs`, packing the 1/256-quantized fractional
+    /// subpixel shift into `CompactGlyph::pos` (`[x0 + fx, y0 + fy]`).
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        clippy::suboptimal_flops,
+        reason = "inlined axis-aligned bilinear subpixel emission into 32-byte CompactGlyph slots without libm fma"
+    )]
+    fn glyph_run_compact_bilinear(
+        &mut self,
+        run: &GlyphRun,
+        color: [f32; 4],
+        font: &FontData,
+        base_key: glyph::GlyphKey,
+        strike: Option<&glyph::StrikeCache>,
+        origin_cull: Option<[f64; 4]>,
+        glyphs: &GlyphContext<'_>,
+        stream_tail: Option<(&[cherenkov::Command], &[Affine])>,
+    ) -> Result<(), RenderError> {
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        let first = self.frame.compact_glyphs.len();
+        check_instance_bound(first + run.glyphs.len());
+        self.frame.compact_glyphs.reserve(run.glyphs.len());
+        let [sx, _, _, sy, tx, ty] = self.transform.as_coeffs();
+        let mut last_gy = f32::NAN;
+        let mut cached_dev_y = 0.0_f64;
+        let mut cached_int_y = 0.0_f64;
+        let mut cached_fy_sub = 0.0_f32;
+        let mut cached_fy_pad = 0.0_f32;
+        let mut start_idx = 0_usize;
+        let mut any_emitted = false;
+        let want_first = self.frame.compact_glyphs.is_capturing_first();
+
+        if let Some(strike) = strike {
+            let dst_ptr = self.frame.compact_glyphs.spare_ptr();
+            let mut out_n = 0_usize;
+            let mut first_sig: Option<std::num::NonZeroU64> = None;
+            #[cfg(target_arch = "aarch64")]
+            let mut idx = 0_usize;
+            #[cfg(target_arch = "aarch64")]
+            if origin_cull.is_none() {
+                use std::arch::aarch64::{
+                    vaddq_f64, vcvtq_s64_f64, vdupq_n_f64, vgetq_lane_f64, vgetq_lane_s64,
+                    vld1q_f32, vld1q_f64, vmulq_f64, vrndmq_f64, vst1q_f32,
+                };
+                let mut cached_iy_i64 = 0_i64;
+                let mut cached_fy_pad_i64 = 0_i64;
+                let mut cached_iy_fast = false;
+                if let Some(first_g) = run.glyphs.first() {
+                    cached_dev_y = sy * f64::from(first_g.y) + ty;
+                    let qy = (cached_dev_y * 256.0 + 0.5).floor();
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        clippy::cast_precision_loss,
+                        clippy::cast_sign_loss,
+                        reason = "pixel glyph coordinates fit exact i64/f64 range and (& 255) is 0..=255"
+                    )]
+                    if qy.is_finite() && qy.abs() < 4.5e15 {
+                        let qyi = qy as i64;
+                        cached_iy_i64 = qyi >> 8;
+                        cached_int_y = cached_iy_i64 as f64;
+                        let fy_u8 = (qyi & 255) as u8;
+                        cached_fy_sub = f32::from(fy_u8) * (1.0 / 256.0);
+                        cached_fy_pad = f32::from(u8::from(fy_u8 != 0));
+                        cached_fy_pad_i64 = i64::from(fy_u8 != 0);
+                        cached_iy_fast = true;
+                    } else {
+                        let (iy, fy) = split_bilinear_origin(cached_dev_y);
+                        cached_int_y = iy;
+                        cached_fy_sub = fy;
+                        cached_fy_pad = f32::from(u8::from(fy > 0.0));
+                    }
+                    last_gy = first_g.y;
+                }
+                let last_gy_bits = last_gy.to_bits();
+                if cached_iy_fast && run.glyphs.len() >= 2 {
+                    const {
+                        assert!(std::mem::size_of::<CompactGlyph>() == 32);
+                        assert!(std::mem::offset_of!(CompactGlyph, pos) == 0);
+                        assert!(std::mem::offset_of!(CompactGlyph, atlas_xy) == 8);
+                        assert!(std::mem::offset_of!(CompactGlyph, atlas_wh) == 12);
+                        assert!(std::mem::offset_of!(CompactGlyph, color) == 16);
+                    }
+                    // SAFETY: `aarch64` NEON is always available and `CompactGlyph` is 2 × 16 bytes.
+                    unsafe {
+                        let v_color = vld1q_f32(color.as_ptr());
+                        let sx_v = vdupq_n_f64(sx);
+                        let tx_v = vdupq_n_f64(tx);
+                        let scale256_v = vdupq_n_f64(256.0);
+                        let half_v = vdupq_n_f64(0.5);
+                        let mut left_min = i64::MAX;
+                        let mut top_min = i64::MAX;
+                        let mut right_max = i64::MIN;
+                        let mut bottom_max = i64::MIN;
+                        while idx + 1 < run.glyphs.len() {
+                            let g0 = &run.glyphs[idx];
+                            let g1 = &run.glyphs[idx + 1];
+                            if stream_tail.is_some()
+                                && (g0.transform.is_some() || g1.transform.is_some())
+                            {
+                                self.stream_needs_retained = true;
+                                return Ok(());
+                            }
+                            if g0.y.to_bits() != last_gy_bits || g1.y.to_bits() != last_gy_bits {
+                                break;
+                            }
+                            let gx = [f64::from(g0.x), f64::from(g1.x)];
+                            let ox_v = vaddq_f64(vmulq_f64(sx_v, vld1q_f64(gx.as_ptr())), tx_v);
+                            let qx_v = vrndmq_f64(vaddq_f64(vmulq_f64(ox_v, scale256_v), half_v));
+                            let qx0 = vgetq_lane_f64::<0>(qx_v);
+                            let qx1 = vgetq_lane_f64::<1>(qx_v);
+                            if !(qx0.abs() < 4.5e15 && qx1.abs() < 4.5e15) {
+                                break;
+                            }
+                            let int_v = vcvtq_s64_f64(qx_v);
+                            let iq0 = vgetq_lane_s64::<0>(int_v);
+                            let iq1 = vgetq_lane_s64::<1>(int_v);
+                            let e0 = strike.get(g0.id, 0).or_else(|| {
+                                Self::strike_atlas_fallback(glyphs.atlas, &base_key, g0.id, 0)
+                            });
+                            let e1 = strike.get(g1.id, 0).or_else(|| {
+                                Self::strike_atlas_fallback(glyphs.atlas, &base_key, g1.id, 0)
+                            });
+                            let (Some(e0), Some(e1)) = (e0, e1) else {
+                                break;
+                            };
+                            #[expect(
+                                clippy::cast_precision_loss,
+                                clippy::cast_sign_loss,
+                                reason = "(& 255) is 0..=255 and pixel glyph coordinates fit exact f32 integer range"
+                            )]
+                            if e0.w != 0 && e0.h != 0 {
+                                let fx0_u8 = (iq0 & 255) as u8;
+                                let fx0 = f32::from(fx0_u8) * (1.0 / 256.0);
+                                let x0_i = (iq0 >> 8) + i64::from(e0.left);
+                                let y0_i = cached_iy_i64 + i64::from(e0.top);
+                                let x1_i = x0_i + i64::from(e0.w) + i64::from(fx0_u8 != 0);
+                                let y1_i = y0_i + i64::from(e0.h) + cached_fy_pad_i64;
+                                left_min = left_min.min(x0_i);
+                                top_min = top_min.min(y0_i);
+                                right_max = right_max.max(x1_i);
+                                bottom_max = bottom_max.max(y1_i);
+                                let x0 = x0_i as f32;
+                                let y0 = y0_i as f32;
+                                if want_first && out_n == 0 {
+                                    first_sig = Some(super::damage::compact_glyph_signature(
+                                        [x0, y0, x1_i as f32, y1_i as f32],
+                                        [fx0, cached_fy_sub],
+                                        color,
+                                        e0.x,
+                                        e0.y,
+                                    ));
+                                }
+                                let xy = u32::from(e0.x) | (u32::from(e0.y) << 16);
+                                let wh = u32::from(e0.w) | (u32::from(e0.h) << 16);
+                                let hdr = [
+                                    x0 + fx0,
+                                    y0 + cached_fy_sub,
+                                    f32::from_bits(xy),
+                                    f32::from_bits(wh),
+                                ];
+                                let dst = dst_ptr.add(out_n).cast::<f32>();
+                                vst1q_f32(dst, vld1q_f32(hdr.as_ptr()));
+                                vst1q_f32(dst.add(4), v_color);
+                                out_n += 1;
+                            }
+                            #[expect(
+                                clippy::cast_precision_loss,
+                                clippy::cast_sign_loss,
+                                reason = "(& 255) is 0..=255 and pixel glyph coordinates fit exact f32 integer range"
+                            )]
+                            if e1.w != 0 && e1.h != 0 {
+                                let fx1_u8 = (iq1 & 255) as u8;
+                                let fx1 = f32::from(fx1_u8) * (1.0 / 256.0);
+                                let x0_i = (iq1 >> 8) + i64::from(e1.left);
+                                let y0_i = cached_iy_i64 + i64::from(e1.top);
+                                let x1_i = x0_i + i64::from(e1.w) + i64::from(fx1_u8 != 0);
+                                let y1_i = y0_i + i64::from(e1.h) + cached_fy_pad_i64;
+                                left_min = left_min.min(x0_i);
+                                top_min = top_min.min(y0_i);
+                                right_max = right_max.max(x1_i);
+                                bottom_max = bottom_max.max(y1_i);
+                                let x0 = x0_i as f32;
+                                let y0 = y0_i as f32;
+                                if want_first && out_n == 0 {
+                                    first_sig = Some(super::damage::compact_glyph_signature(
+                                        [x0, y0, x1_i as f32, y1_i as f32],
+                                        [fx1, cached_fy_sub],
+                                        color,
+                                        e1.x,
+                                        e1.y,
+                                    ));
+                                }
+                                let xy = u32::from(e1.x) | (u32::from(e1.y) << 16);
+                                let wh = u32::from(e1.w) | (u32::from(e1.h) << 16);
+                                let hdr = [
+                                    x0 + fx1,
+                                    y0 + cached_fy_sub,
+                                    f32::from_bits(xy),
+                                    f32::from_bits(wh),
+                                ];
+                                let dst = dst_ptr.add(out_n).cast::<f32>();
+                                vst1q_f32(dst, vld1q_f32(hdr.as_ptr()));
+                                vst1q_f32(dst.add(4), v_color);
+                                out_n += 1;
+                            }
+                            idx += 2;
+                            start_idx = idx;
+                        }
+                        #[expect(
+                            clippy::cast_precision_loss,
+                            reason = "pixel glyph bounds fit exact f32 integer range"
+                        )]
+                        if left_min <= right_max {
+                            min_x = min_x.min(left_min as f32);
+                            min_y = min_y.min(top_min as f32);
+                            max_x = max_x.max(right_max as f32);
+                            max_y = max_y.max(bottom_max as f32);
+                        }
+                    }
+                }
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            let idx = 0_usize;
+            for (idx, glyph) in run.glyphs.iter().enumerate().skip(idx) {
+                if stream_tail.is_some() && glyph.transform.is_some() {
+                    self.stream_needs_retained = true;
+                    return Ok(());
+                }
+                let ox = sx * f64::from(glyph.x) + tx;
+                if glyph.y.to_bits() != last_gy.to_bits() {
+                    cached_dev_y = sy * f64::from(glyph.y) + ty;
+                    let (iy, fy) = split_bilinear_origin(cached_dev_y);
+                    cached_int_y = iy;
+                    cached_fy_sub = fy;
+                    cached_fy_pad = f32::from(u8::from(fy > 0.0));
+                    last_gy = glyph.y;
+                }
+                if let Some([cx0, cx1, cy0, cy1]) = origin_cull
+                    && (ox < cx0 || ox > cx1 || cached_dev_y < cy0 || cached_dev_y > cy1)
+                {
+                    start_idx = idx + 1;
+                    continue;
+                }
+                let Some(entry) = strike
+                    .get(glyph.id, 0)
+                    .or_else(|| Self::strike_atlas_fallback(glyphs.atlas, &base_key, glyph.id, 0))
+                else {
+                    start_idx = idx;
+                    break;
+                };
+                start_idx = idx + 1;
+                if entry.w == 0 || entry.h == 0 {
+                    continue;
+                }
+                let (ix, fx) = split_bilinear_origin(ox);
+                let x0 = f32_f64(ix + f64::from(entry.left));
+                let y0 = f32_f64(cached_int_y + f64::from(entry.top));
+                let x1 = x0 + f32::from(entry.w) + f32::from(u8::from(fx > 0.0));
+                let y1 = y0 + f32::from(entry.h) + cached_fy_pad;
+                min_x = min_x.min(x0);
+                min_y = min_y.min(y0);
+                max_x = max_x.max(x1);
+                max_y = max_y.max(y1);
+                if want_first && out_n == 0 {
+                    first_sig = Some(super::damage::compact_glyph_signature(
+                        [x0, y0, x1, y1],
+                        [fx, cached_fy_sub],
+                        color,
+                        entry.x,
+                        entry.y,
+                    ));
+                }
+                let rec = CompactGlyph {
+                    pos: [x0 + fx, y0 + cached_fy_sub],
+                    atlas_xy: u32::from(entry.x) | (u32::from(entry.y) << 16),
+                    atlas_wh: u32::from(entry.w) | (u32::from(entry.h) << 16),
+                    color,
+                };
+                // SAFETY: `reserve(run.glyphs.len())` guaranteed `out_n < spare capacity`.
+                unsafe {
+                    dst_ptr.add(out_n).write(rec);
+                }
+                out_n += 1;
+            }
+            if out_n > 0 {
+                // SAFETY: `dst_ptr[..out_n]` was initialized in-bounds after `reserve`.
+                unsafe {
+                    self.frame.compact_glyphs.set_len(first + out_n);
+                }
+                if let Some(sig) = first_sig {
+                    self.frame.compact_glyphs.record_first_sig_if_armed(sig);
+                }
+                any_emitted = true;
+            }
+            if start_idx == run.glyphs.len() {
+                if any_emitted {
+                    self.command_bounds = [min_x, min_y, max_x, max_y];
+                }
+                return Ok(());
+            }
+        }
+
+        for (idx, glyph) in run.glyphs.iter().enumerate().skip(start_idx) {
+            if stream_tail.is_some() && glyph.transform.is_some() {
+                self.stream_needs_retained = true;
+                return Ok(());
+            }
+            let ox = sx * f64::from(glyph.x) + tx;
+            if glyph.y.to_bits() != last_gy.to_bits() {
+                cached_dev_y = sy * f64::from(glyph.y) + ty;
+                let (iy, fy) = split_bilinear_origin(cached_dev_y);
+                cached_int_y = iy;
+                cached_fy_sub = fy;
+                last_gy = glyph.y;
+            }
+            let (ix, fx) = split_bilinear_origin(ox);
+            let iy = cached_int_y;
+            if let Some([cmin_x, cmax_x, cmin_y, cmax_y]) = origin_cull
+                && (ix < cmin_x || ix > cmax_x || iy < cmin_y || iy > cmax_y)
+            {
+                continue;
+            }
+            let (entry, pending) = if let Some(entry) = strike.and_then(|s| s.get(glyph.id, 0)) {
+                (entry, None)
+            } else {
+                let key = base_key.at(glyph.id, (0.0, 0.0));
+                if let Some(entry) = glyphs.atlas.get(&key) {
+                    (entry, None)
+                } else if let Some(&pending) = self.anchor_scratch.pending_glyphs.get(&key) {
+                    (self.pending_glyph_entry(pending), Some(pending))
+                } else {
+                    self.run_misses |= 2;
+                    if let Some((tail, tstack)) = stream_tail {
+                        self.prepare_stream_glyphs_from(tail, idx, tstack, glyphs)?;
+                        if self.stream_needs_retained {
+                            return Ok(());
+                        }
+                    } else {
+                        self.prepare_run_glyphs(run, font, base_key, idx, origin_cull, glyphs)?;
+                    }
+                    let pending = self.anchor_scratch.pending_glyphs[&key];
+                    (self.pending_glyph_entry(pending), Some(pending))
+                }
+            };
+            if entry.w == 0 || entry.h == 0 {
+                continue;
+            }
+            let x0 = f32_f64(ix + f64::from(entry.left));
+            let y0 = f32_f64(iy + f64::from(entry.top));
+            let x1 = x0 + f32::from(entry.w) + f32::from(u8::from(fx > 0.0));
+            let y1 = y0 + f32::from(entry.h) + f32::from(u8::from(cached_fy_sub > 0.0));
+            min_x = min_x.min(x0);
+            min_y = min_y.min(y0);
+            max_x = max_x.max(x1);
+            max_y = max_y.max(y1);
+            if !any_emitted && self.frame.compact_glyphs.is_capturing_first() {
+                self.frame.compact_glyphs.record_first_sig_if_armed(
+                    super::damage::compact_glyph_signature(
+                        [x0, y0, x1, y1],
+                        [fx, cached_fy_sub],
+                        color,
+                        entry.x,
+                        entry.y,
+                    ),
+                );
+            }
+            let glyph_idx = instance_index(self.frame.compact_glyphs.len());
+            self.frame.compact_glyphs.push(CompactGlyph {
+                pos: [x0 + fx, y0 + cached_fy_sub],
                 atlas_xy: u32::from(entry.x) | (u32::from(entry.y) << 16),
                 atlas_wh: u32::from(entry.w) | (u32::from(entry.h) << 16),
                 color,
@@ -16830,7 +17541,7 @@ fn stream_layer_parallel_into(
     compute_first_sig: bool,
     instances: &mut InstanceBuf,
     out_commands: &mut Vec<super::damage::Command>,
-    tier_scratch: &mut Vec<(usize, u32)>,
+    tier_scratch: &mut Vec<TierPromotion>,
 ) -> Option<ParallelLayerAcc> {
     let mut acc = ParallelLayerAcc {
         color_range: super::present::ColorRange::Standard,
@@ -16846,7 +17557,7 @@ fn stream_layer_parallel_into(
     let record_fill = |inst: &Instance,
                        inst_idx: usize,
                        acc: &mut ParallelLayerAcc,
-                       tier_scratch: &mut Vec<(usize, u32)>| {
+                       tier_scratch: &mut Vec<TierPromotion>| {
         if (acc.vertex_flags & PASS_GENERAL_SHAPE) == 0
             && ((inst.shape.radii[0].to_bits()
                 | inst.shape.radii[1].to_bits()
@@ -16875,7 +17586,16 @@ fn stream_layer_parallel_into(
             }
             let tier = interior_tier(inst);
             if tier != 0 {
-                tier_scratch.push((inst_idx, tier));
+                tier_scratch.push(TierPromotion {
+                    src_index: instance_index(inst_idx),
+                    tier,
+                    orig_meta3: inst.meta[3],
+                    affine: inst.affine,
+                    bounds: inst.bounds,
+                    shape: inst.shape,
+                    color: inst.color,
+                    params: inst.params,
+                });
             }
         }
     };

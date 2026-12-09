@@ -96,9 +96,13 @@ impl Entry {
     }
 
     const fn texture(binding: u32) -> Self {
+        Self::texture_stages(binding, FRAGMENT)
+    }
+
+    const fn texture_stages(binding: u32, stages: u8) -> Self {
         Self {
             binding,
-            stages: FRAGMENT,
+            stages,
             kind: Kind::Texture { filterable: true },
             dynamic_offset: false,
             min_size: 0,
@@ -255,11 +259,14 @@ pub const REDUCE_GROUP0: &[Entry] = &[
 pub const SPACE_CONVERT_GROUP0: &[Entry] = &[Entry::texture(0)];
 
 /// The compact solid-glyph pipeline's single group (`glyph_fast.wgsl`):
-/// per-pass globals, compact 32-byte glyph storage buffer, and the glyph atlas.
+/// per-pass globals, compact 32-byte glyph storage buffer, the glyph atlas
+/// (vertex-visible for `textureDimensions` UV normalization), and its linear
+/// clamp-to-edge sampler for bilinear subpixel-shifted glyphs.
 pub const GLYPH_FAST_GROUP0: &[Entry] = &[
     Entry::uniform(0, VERTEX, true, 32),
     Entry::storage_read(1, VERTEX),
-    Entry::texture(2),
+    Entry::texture_stages(2, VERTEX | FRAGMENT),
+    Entry::sampler(3),
 ];
 
 /// The engine pipelines' two groups, in declaration order.
