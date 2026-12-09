@@ -851,7 +851,7 @@ impl GpuCoverage {
         let geometry_slots: usize = slices.iter().map(|slice| slice.bound.instance_cap).sum();
         let texels: usize = slices
             .iter()
-            .map(|slice| slice.bound.texels.div_ceil(4) + slice.bound.cell_cap)
+            .map(|slice| slice.bound.texels.div_ceil(4))
             .sum();
         let geometry_slots = u32::try_from(geometry_slots).expect("instance cap fits u32");
         let texels = u32::try_from(texels).expect("texel words fit u32");
@@ -1333,9 +1333,7 @@ impl GpuCoverage {
         // size again in empty capacity. Clamped to what one binding can
         // address; the live set plus the immediate need already fit.
         let need = u64::from(tail) + u64::from(extra);
-        let words = (need + u64::from(extra).max(need / 4))
-            .min(self.limit.words())
-            .max(16);
+        let words = (need + need / 4).min(self.limit.words()).max(16);
         // Generated content's source: an unrecorded compaction's buffer
         // still holds it, otherwise the live arena does.
         let source = self
@@ -2102,7 +2100,8 @@ impl GpuCoverage {
             }
             if strip_total > 0 {
                 pass.set_pipeline(&pipes.prefix_strips);
-                dispatch(&mut pass, strip_total);
+                let groups = strip_total.div_ceil(32);
+                pass.dispatch_workgroups(groups.min(256), groups.div_ceil(256), 1);
             }
             if tile_total > 0 {
                 pass.set_bind_group(0, args_bind, &[0]);
@@ -2349,7 +2348,7 @@ impl BatchPlan {
             list_base,
             ..
         } = scratch;
-        let active_tile_cap = tile_total.min(fragments);
+        let active_tile_cap = batch.totals.active_tiles;
         let nodes_base =
             u32::try_from(batch.totals.stroke_end_words()).expect("nodes base fits u32");
         let tail_base = nodes_base + fragments * NODE_WORDS;
@@ -2509,6 +2508,7 @@ struct FrameTotals {
     fragments: u32,
     strips: u32,
     tiles: u32,
+    active_tiles: u32,
     bins: u32,
     dash_total: u32,
     stage_total: u32,
@@ -2535,11 +2535,7 @@ impl FrameTotals {
     /// every field.
     #[inline]
     const fn coverage_words(self) -> u64 {
-        let active_tile_cap = if self.tiles < self.fragments {
-            self.tiles as u64
-        } else {
-            self.fragments as u64
-        };
+        let active_tile_cap = self.active_tiles as u64;
         let cx_pix_cap = self.fragments as u64 / 3;
         let bin_words = if self.uses_bins {
             self.bins as u64 * 3
@@ -2563,7 +2559,7 @@ pub fn block_bytes(bound: &GpuBound) -> u64 {
     let to64 = |n: usize| u64::try_from(n).expect("bound fits u64");
     let arena_words = (u64::from(BLOCK_HEADER_WORDS)
         + to64(bound.instance_cap) * u64::from(GEOMETRY_WORDS)
-        + to64(bound.texels.div_ceil(4) + bound.cell_cap))
+        + to64(bound.texels.div_ceil(4)))
     .next_multiple_of(u64::from(GEOMETRY_WORDS));
     arena_words * 4
 }
@@ -2615,6 +2611,9 @@ fn path_rows(
             ))?,
         strips: before.strips + u32::try_from(strips).map_err(|_| key_range())?,
         tiles: before.tiles + u32::try_from(tiles).map_err(|_| key_range())?,
+        active_tiles: before.active_tiles
+            + u32::try_from(tiles.min(bound.fragments).min(bound.active_tiles))
+                .map_err(|_| key_range())?,
         bins: u32::try_from(bound.bins)
             .ok()
             .and_then(|bins| before.bins.checked_add(bins))
@@ -3080,10 +3079,11 @@ mod tests {
                 true,
             )
             .expect("fits the device's own limits");
-        // A device whose binding limit sits below the largest single
-        // buffer's bound of this draw, far under the 256 MiB cap.
+        // A device whose binding limit sits below the combined arena block
+        // bound of this draw (which row-slicing cannot shrink), far under the
+        // 256 MiB cap.
         let small = wgpu::Limits {
-            max_storage_buffer_binding_size: probe.batch.bound.largest() / 2,
+            max_storage_buffer_binding_size: probe.batch.bound.arena / 2,
             ..wgpu::Limits::default()
         };
         let mut frame = GpuCoverage::with_limits(&small, None, u64::MAX);
@@ -3567,8 +3567,15 @@ mod tests {
             Some(start + interval),
             "the deadline is an idle interval after the generating frame"
         );
-        // The same work at new placements misses again: nothing allocates.
-        let second = [moved(small, 11)];
+        // The same content at a shifted subpixel placement misses again,
+        // superseding its prior arena block: nothing allocates.
+        let second = [GpuDraw::new(
+            10,
+            0,
+            Affine::translate((0.25, 0.0)),
+            small.path.clone(),
+            (1024, 768),
+        )];
         coverage_frame(&mut frame, gpu, &[&second[0]], start + step);
         assert_eq!(scratch(&frame), retained, "an equal frame reuses scratch");
         assert_eq!(frame.bytes(), bytes, "and holds no more");

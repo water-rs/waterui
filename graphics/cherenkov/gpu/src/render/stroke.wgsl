@@ -122,12 +122,13 @@ struct Chain {
     out: u32,
     prev: vec2<f32>,
     reverse: bool,
+    bmin: vec2<f32>,
+    bmax: vec2<f32>,
 }
 
 // A chain starting at the device point `from`; `out` is path-relative.
-fn chain_start(pi: u32, out: u32, src: vec2<f32>, reverse: bool) -> Chain {
-    reduce_bbox(pi, src);
-    return Chain(pi, out, src, reverse);
+fn chain_start(pi: u32, out: u32, src: vec2<f32>, reverse: bool, bmin: vec2<f32>, bmax: vec2<f32>) -> Chain {
+    return Chain(pi, out, src, reverse, min(bmin, src), max(bmax, src));
 }
 
 fn chain_to(c: ptr<function, Chain>, device: vec2<f32>) {
@@ -138,7 +139,8 @@ fn chain_to(c: ptr<function, Chain>, device: vec2<f32>) {
         vec4<f32>(device, prev),
         (*c).reverse,
     );
-    reduce_bbox(pi, device);
+    (*c).bmin = min((*c).bmin, device);
+    (*c).bmax = max((*c).bmax, device);
     (*c).prev = device;
     (*c).out = (*c).out + 1u;
 }
@@ -157,12 +159,12 @@ fn cap_chords(pi: u32, kind: u32) -> u32 {
     return select(select(round_cap_chords(pi), 3u, kind == CAP_SQUARE), 1u, kind == CAP_BUTT);
 }
 
-// Chords one side of the record's join takes.
-fn join_chords(r: StrokeRecord) -> u32 {
+// Total chords both sides of the record's join take together.
+fn join_total_chords(r: StrokeRecord) -> u32 {
     let code = join_code(r);
-    if code == JOIN_BEVEL { return 1u; }
-    if code == JOIN_MITER { return 2u; }
-    if code == JOIN_ROUND { return r.aux.x & 0xffffu; }
+    if code == JOIN_BEVEL { return 2u; }
+    if code == JOIN_MITER { return 4u; }
+    if code == JOIN_ROUND { return (r.aux.x & 0xffffu) + 1u; }
     return 0u;
 }
 
@@ -171,8 +173,9 @@ fn join_chords(r: StrokeRecord) -> u32 {
 fn has_join(r: StrokeRecord) -> bool { return join_code(r) >= JOIN_BEVEL; }
 
 // One side of the record's join, from the previous record's end vertex to this
-// record's start vertex (kurbo `do_join`, decided in f32). Both sides take the
-// same chord count whichever way the kernel decides.
+// record's start vertex (kurbo `do_join`, decided in f32). For JOIN_ROUND, the
+// outer arc side emits `k` chords and the inner side emits a single bevel chord,
+// so the two sides together always emit `k + 1` chords.
 fn emit_join_side(c: ptr<function, Chain>, r: StrokeRecord, tp: vec2<f32>, bwd: bool, prev: Vtx, cur: Vtx) {
     let pi = (*c).pi;
     let code = join_code(r);
@@ -201,29 +204,37 @@ fn emit_join_side(c: ptr<function, Chain>, r: StrokeRecord, tp: vec2<f32>, bwd: 
         chain_to(c, cur.device);
         return;
     }
-    // JOIN_ROUND: the arc side turns with the tangent, the other side takes
-    // the bevel chord in as many equal pieces.
+    // JOIN_ROUND: the outer arc side turns with the tangent in `k` chords;
+    // the inner side takes the single straight bevel chord.
     let k = r.aux.x & 0xffffu;
     // Not `atan2(cr, dt)`: it is wrong at `dt == 0` (perpendicular tangents)
     // on the fast-math shader path, and turned that round join into a bevel.
     let phi = select(-1.0, 1.0, cr > 0.0) * acos(clamp(dt / length(vec2<f32>(cr, dt)), -1.0, 1.0));
-    let v0 = prev.local - p0;
-    let arc = bwd == (phi <= 0.0);
-    for (var j = 1u; j < k; j += 1u) {
-        let u = f32(j) / f32(k);
-        if arc {
+    if bwd == (phi <= 0.0) {
+        let v0 = prev.local - p0;
+        for (var j = 1u; j < k; j += 1u) {
+            let u = f32(j) / f32(k);
             chain_local(c, p0 + rot(v0, phi * u));
-        } else {
-            chain_local(c, mix(prev.local, cur.local, u));
         }
     }
     chain_to(c, cur.device);
 }
 
-fn write_join(pi: u32, out: u32, r: StrokeRecord, tp: vec2<f32>, bwd: bool, cur: Vtx) -> u32 {
+fn write_join(
+    pi: u32,
+    out: u32,
+    r: StrokeRecord,
+    tp: vec2<f32>,
+    bwd: bool,
+    cur: Vtx,
+    bmin: ptr<function, vec2<f32>>,
+    bmax: ptr<function, vec2<f32>>,
+) -> u32 {
     let prev = vertex(pi, select(r.link.x, r.link.y, bwd));
-    var c = chain_start(pi, out, prev.device, bwd);
+    var c = chain_start(pi, out, prev.device, bwd, *bmin, *bmax);
     emit_join_side(&c, r, tp, bwd, prev, cur);
+    *bmin = c.bmin;
+    *bmax = c.bmax;
     return c.out;
 }
 
@@ -248,9 +259,23 @@ fn emit_offset(c: ptr<function, Chain>, r: StrokeRecord, bwd: bool, ta: f32, tb:
     chain_to(c, to);
 }
 
-fn write_offset(pi: u32, out: u32, r: StrokeRecord, bwd: bool, ta: f32, tb: f32, n: u32, src: Vtx, to: Vtx) -> u32 {
-    var c = chain_start(pi, out, src.device, bwd);
+fn write_offset(
+    pi: u32,
+    out: u32,
+    r: StrokeRecord,
+    bwd: bool,
+    ta: f32,
+    tb: f32,
+    n: u32,
+    src: Vtx,
+    to: Vtx,
+    bmin: ptr<function, vec2<f32>>,
+    bmax: ptr<function, vec2<f32>>,
+) -> u32 {
+    var c = chain_start(pi, out, src.device, bwd, *bmin, *bmax);
     emit_offset(&c, r, bwd, ta, tb, n, to.device);
+    *bmin = c.bmin;
+    *bmax = c.bmax;
     return c.out;
 }
 
@@ -271,9 +296,20 @@ fn emit_cap(c: ptr<function, Chain>, kind: u32, k: u32, src: Vtx, to: Vtx, ctr: 
     chain_to(c, to.device);
 }
 
-fn write_cap(pi: u32, out: u32, kind: u32, src: Vtx, to: Vtx, ctr: vec2<f32>) -> u32 {
-    var c = chain_start(pi, out, src.device, false);
+fn write_cap(
+    pi: u32,
+    out: u32,
+    kind: u32,
+    src: Vtx,
+    to: Vtx,
+    ctr: vec2<f32>,
+    bmin: ptr<function, vec2<f32>>,
+    bmax: ptr<function, vec2<f32>>,
+) -> u32 {
+    var c = chain_start(pi, out, src.device, false, *bmin, *bmax);
     emit_cap(&c, kind, round_cap_chords(pi), src, to, ctr);
+    *bmin = c.bmin;
+    *bmax = c.bmax;
     return c.out;
 }
 
@@ -310,15 +346,21 @@ fn stroke_emit(@builtin(global_invocation_id) gid: vec3<u32>) {
     var tp = vec2<f32>(0.0);
     if joined { tp = end_tangent(i - 1u); }
     var out = r.head.w;
+    var bmin = vec2<f32>(F_INF);
+    var bmax = vec2<f32>(F_NINF);
     if (r.head.x & CAP_START) != 0u {
-        out = write_cap(pi, out, start_cap(pi), bs, fs, r.p.xy);
+        out = write_cap(pi, out, start_cap(pi), bs, fs, r.p.xy, &bmin, &bmax);
     }
-    if joined { out = write_join(pi, out, r, tp, false, fs); }
-    if kind != PIECE_JOIN_ONLY { out = write_offset(pi, out, r, false, 0.0, 1.0, n, fs, fe); }
-    if joined { out = write_join(pi, out, r, tp, true, bs); }
-    if kind != PIECE_JOIN_ONLY { out = write_offset(pi, out, r, true, 0.0, 1.0, n, bs, be); }
+    if joined { out = write_join(pi, out, r, tp, false, fs, &bmin, &bmax); }
+    if kind != PIECE_JOIN_ONLY { out = write_offset(pi, out, r, false, 0.0, 1.0, n, fs, fe, &bmin, &bmax); }
+    if joined { out = write_join(pi, out, r, tp, true, bs, &bmin, &bmax); }
+    if kind != PIECE_JOIN_ONLY { out = write_offset(pi, out, r, true, 0.0, 1.0, n, bs, be, &bmin, &bmax); }
     if (r.head.x & CAP_END) != 0u {
-        out = write_cap(pi, out, end_cap(pi), fe, be, r.q.xy);
+        out = write_cap(pi, out, end_cap(pi), fe, be, r.q.xy, &bmin, &bmax);
+    }
+    if bmin.x <= bmax.x {
+        reduce_bbox(pi, bmin);
+        reduce_bbox(pi, bmax);
     }
 }
 
@@ -747,7 +789,7 @@ fn fragment_chords(pi: u32, r: StrokeRecord, flags: u32, ta: f32, tb: f32) -> u3
         o = max(1u, u32(ceil(f32(r.aux.x >> 16u) * (tb - ta))));
     }
     var chords = 2u * o;
-    if (flags & FRAG_JOIN) != 0u { chords += 2u * join_chords(r); }
+    if (flags & FRAG_JOIN) != 0u { chords += join_total_chords(r); }
     if (flags & FRAG_START_CAP) != 0u { chords += cap_chords(pi, start_cap(pi)); }
     if (flags & FRAG_END_CAP) != 0u { chords += cap_chords(pi, end_cap(pi)); }
     return chords;
@@ -934,9 +976,11 @@ fn dash_emit(@builtin(global_invocation_id) gid: vec3<u32>) {
     var join_n = 0u;
     if (flags & FRAG_START_CAP) != 0u { cap_s = cap_chords(pi, start_cap(pi)); }
     if (flags & FRAG_END_CAP) != 0u { cap_e = cap_chords(pi, end_cap(pi)); }
-    if (flags & FRAG_JOIN) != 0u { join_n = 2u * join_chords(r); }
+    if (flags & FRAG_JOIN) != 0u { join_n = join_total_chords(r); }
     let n = (chords - join_n - cap_s - cap_e) / 2u;
 
+    var bmin = vec2<f32>(F_INF);
+    var bmax = vec2<f32>(F_NINF);
     // The dash's end vertices: the record's own slots at its ends, otherwise
     // computed once here.
     var sf = vertex(pi, r.link.z);
@@ -945,8 +989,8 @@ fn dash_emit(@builtin(global_invocation_id) gid: vec3<u32>) {
     // takes no join chords, though the dash runs through it.
     if (flags & FRAG_JOIN) != 0u && has_join(r) {
         let tp = end_tangent(i - 1u);
-        out = write_join(pi, out, r, tp, false, sf);
-        out = write_join(pi, out, r, tp, true, sb);
+        out = write_join(pi, out, r, tp, false, sf, &bmin, &bmax);
+        out = write_join(pi, out, r, tp, true, sb, &bmin, &bmax);
     }
     var start_centre = r.p.xy;
     if ta != 0.0 {
@@ -964,10 +1008,14 @@ fn dash_emit(@builtin(global_invocation_id) gid: vec3<u32>) {
         eb = make_vertex(pi, offset_point(fr.centre, fr.tangent, hw));
         end_centre = fr.centre;
     }
-    if cap_s != 0u { out = write_cap(pi, out, start_cap(pi), sb, sf, start_centre); }
-    if kind != PIECE_JOIN_ONLY { out = write_offset(pi, out, r, false, ta, tb, n, sf, ef); }
-    if cap_e != 0u { out = write_cap(pi, out, end_cap(pi), ef, eb, end_centre); }
-    if kind != PIECE_JOIN_ONLY { out = write_offset(pi, out, r, true, ta, tb, n, sb, eb); }
+    if cap_s != 0u { out = write_cap(pi, out, start_cap(pi), sb, sf, start_centre, &bmin, &bmax); }
+    if kind != PIECE_JOIN_ONLY { out = write_offset(pi, out, r, false, ta, tb, n, sf, ef, &bmin, &bmax); }
+    if cap_e != 0u { out = write_cap(pi, out, end_cap(pi), ef, eb, end_centre, &bmin, &bmax); }
+    if kind != PIECE_JOIN_ONLY { out = write_offset(pi, out, r, true, ta, tb, n, sb, eb, &bmin, &bmax); }
+    if bmin.x <= bmax.x {
+        reduce_bbox(pi, bmin);
+        reduce_bbox(pi, bmax);
+    }
 }
 
 // One invocation per fragment, indirect: bins its chords.
