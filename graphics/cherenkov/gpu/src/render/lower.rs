@@ -336,6 +336,8 @@ pub struct InstanceBuf {
     direct_read: std::cell::Cell<bool>,
     capture_first: bool,
     captured_first: Option<Instance>,
+    captured_first_sig: Option<std::num::NonZeroU64>,
+    captured_first_kind: u32,
 }
 
 // SAFETY: `ptr` points either to `vec`'s owned allocation or to an exclusively
@@ -356,6 +358,8 @@ impl Default for InstanceBuf {
             direct_read: std::cell::Cell::new(false),
             capture_first: false,
             captured_first: None,
+            captured_first_sig: None,
+            captured_first_kind: 0,
         }
     }
 }
@@ -377,6 +381,8 @@ impl InstanceBuf {
             direct_read: std::cell::Cell::new(false),
             capture_first: false,
             captured_first: None,
+            captured_first_sig: None,
+            captured_first_kind: 0,
         }
     }
 
@@ -407,6 +413,7 @@ impl InstanceBuf {
         self.direct_read.set(false);
         self.capture_first = false;
         self.captured_first = None;
+        self.captured_first_sig = None;
     }
 
     /// Detaches any active direct GPU slot pointer.
@@ -415,6 +422,7 @@ impl InstanceBuf {
         self.len = 0;
         self.capture_first = false;
         self.captured_first = None;
+        self.captured_first_sig = None;
         self.vec.clear();
         self.sync_vec_ptr();
     }
@@ -427,6 +435,7 @@ impl InstanceBuf {
         if self.direct {
             self.capture_first = true;
             self.captured_first = None;
+            self.captured_first_sig = None;
             self.cap = 0;
         }
     }
@@ -443,36 +452,57 @@ impl InstanceBuf {
     pub const fn record_first_if_armed(&mut self, value: &Instance) {
         if self.capture_first {
             self.captured_first = Some(*value);
+            self.captured_first_kind = value.meta[0];
             self.capture_first = false;
             self.cap = self.real_cap;
         }
     }
 
-    /// Returns the captured first [`Instance`] of the command that just lowered
+    /// Records the precomputed damage signature and `meta[0]` kind of a
+    /// command's first emitted [`Instance`] without copying all 176 bytes.
+    #[inline]
+    pub const fn record_first_sig_if_armed(
+        &mut self,
+        sig: Option<std::num::NonZeroU64>,
+        kind: u32,
+    ) {
+        if self.capture_first {
+            self.captured_first_sig = sig;
+            self.captured_first_kind = kind;
+            self.capture_first = false;
+            self.cap = self.real_cap;
+        }
+    }
+
+    /// Returns the captured damage signature of the command that just lowered
     /// (only populated when writing directly into a GPU slot).
     #[inline]
-    pub const fn take_captured_first(&mut self) -> Option<&Instance> {
+    pub fn take_captured_first_sig(&mut self, stops: &[Stop]) -> Option<std::num::NonZeroU64> {
         if self.direct {
             self.capture_first = false;
             self.cap = self.real_cap;
-            self.captured_first.as_ref()
+            if let Some(sig) = self.captured_first_sig.take() {
+                return Some(sig);
+            }
+            self.captured_first
+                .as_ref()
+                .filter(|inst| inst.meta[3] & (FLAG_HAS_CLIP << 24) == 0)
+                .map(|inst| super::damage::instance_signature(inst, stops))
         } else {
             None
         }
     }
 
     /// Returns the `meta[0]` kind of the instance at `first_instance` if any
-    /// were emitted since `first_instance`, using the CPU-cached `captured_first`
+    /// were emitted since `first_instance`, using the CPU-cached first kind
     /// when direct-attached to avoid reading back from uncached GPU memory.
     #[inline]
     pub fn peek_first_kind(&self, first_instance: usize) -> Option<u32> {
         if first_instance >= self.len {
             return None;
         }
-        if self.direct
-            && let Some(ref first) = self.captured_first
-        {
-            return Some(first.meta[0]);
+        if self.direct && (self.captured_first_sig.is_some() || self.captured_first.is_some()) {
+            return Some(self.captured_first_kind);
         }
         Some(self[first_instance].meta[0])
     }
@@ -549,15 +579,16 @@ impl InstanceBuf {
 
     #[cold]
     #[inline(never)]
-    fn push_slow(&mut self, value: Instance) {
+    fn push_slow(&mut self, value: &Instance) {
         if self.capture_first {
-            self.captured_first = Some(value);
+            self.captured_first = Some(*value);
+            self.captured_first_kind = value.meta[0];
             self.capture_first = false;
             self.cap = self.real_cap;
             if self.len < self.cap {
                 // SAFETY: `len < cap <= real_cap`.
                 unsafe {
-                    self.ptr.as_ptr().add(self.len).write(value);
+                    std::ptr::copy_nonoverlapping(value, self.ptr.as_ptr().add(self.len), 1);
                 }
                 self.len += 1;
                 return;
@@ -566,7 +597,7 @@ impl InstanceBuf {
         self.grow(1);
         // SAFETY: `grow(1)` ensured `len < real_cap`.
         unsafe {
-            self.ptr.as_ptr().add(self.len).write(value);
+            std::ptr::copy_nonoverlapping(value, self.ptr.as_ptr().add(self.len), 1);
         }
         self.len += 1;
     }
@@ -588,7 +619,7 @@ impl InstanceBuf {
             self.len += 1;
             return;
         }
-        self.push_slow(value);
+        self.push_slow(&value);
     }
 
     #[inline]
@@ -601,7 +632,7 @@ impl InstanceBuf {
             self.len += 1;
             return;
         }
-        self.push_slow(*value);
+        self.push_slow(value);
     }
 
     /// Raw pointer to the first uninitialized spare slot at `self.len()`.
@@ -808,6 +839,8 @@ impl From<Vec<Instance>> for InstanceBuf {
             direct_read: std::cell::Cell::new(false),
             capture_first: false,
             captured_first: None,
+            captured_first_sig: None,
+            captured_first_kind: 0,
         }
     }
 }
@@ -5071,29 +5104,50 @@ impl<'a> Lowering<'a> {
                     }
                 }
             } else if kind == KIND_FILL {
-                let radii_bits = (inst.shape.radii[0].to_bits()
-                    | inst.shape.radii[1].to_bits()
-                    | inst.shape.radii[2].to_bits()
-                    | inst.shape.radii[3].to_bits())
-                    & 0x7fff_ffff;
                 if (open.vertex_flags & PASS_GENERAL_SHAPE) == 0
-                    && (radii_bits
-                        | ((inst.affine[1].to_bits() | inst.affine[2].to_bits()) & 0x7fff_ffff))
+                    && ((inst.shape.radii[0].to_bits()
+                        | inst.shape.radii[1].to_bits()
+                        | inst.shape.radii[2].to_bits()
+                        | inst.shape.radii[3].to_bits()
+                        | inst.affine[1].to_bits()
+                        | inst.affine[2].to_bits())
+                        & 0x7fff_ffff)
                         != 0
                 {
                     open.vertex_flags |= PASS_GENERAL_SHAPE;
                 }
                 if inst.shape.exponent == 2.0 && inst.shape.radii == [inst.shape.half[0]; 4] {
                     open.vertex_flags |= PASS_OUTSET_HULL | PASS_OPAQUE_POLYGON;
-                } else if radii_bits != 0
+                } else if (open.vertex_flags & PASS_OPAQUE_POLYGON) == 0
                     && inst.meta[1] == PAINT_SOLID
                     && inst.color[3] * inst.params[1] == 1.0
+                    && ((inst.shape.radii[0].to_bits()
+                        | inst.shape.radii[1].to_bits()
+                        | inst.shape.radii[2].to_bits()
+                        | inst.shape.radii[3].to_bits())
+                        & 0x7fff_ffff)
+                        != 0
                 {
                     open.vertex_flags |= PASS_OPAQUE_POLYGON;
                 }
             }
             Self::accumulate_opaque(open, inst, kind);
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_tier_promotion(&mut self, inst: &Instance, tier: u32) {
+        self.frame.tier_scratch.push(TierPromotion {
+            src_index: instance_index(self.frame.instances.len()),
+            tier,
+            orig_meta3: inst.meta[3],
+            affine: inst.affine,
+            bounds: inst.bounds,
+            shape: inst.shape,
+            color: inst.color,
+            params: inst.params,
+        });
     }
 
     /// Emits `inst` into the current draw range, segmenting on its
@@ -5139,34 +5193,33 @@ impl<'a> Lowering<'a> {
             if open.maybe_coverage {
                 Self::accumulate_opaque(open, inst, kind);
                 if kind == KIND_FILL {
-                    let radii_bits = (inst.shape.radii[0].to_bits()
-                        | inst.shape.radii[1].to_bits()
-                        | inst.shape.radii[2].to_bits()
-                        | inst.shape.radii[3].to_bits())
-                        & 0x7fff_ffff;
                     if inst.shape.exponent == 2.0 && inst.shape.radii == [inst.shape.half[0]; 4] {
                         open.vertex_flags |= PASS_OUTSET_HULL | PASS_OPAQUE_POLYGON;
-                    } else if radii_bits != 0
+                    } else if (open.vertex_flags & PASS_OPAQUE_POLYGON) == 0
                         && inst.meta[1] == PAINT_SOLID
                         && inst.color[3] * inst.params[1] == 1.0
+                        && ((inst.shape.radii[0].to_bits()
+                            | inst.shape.radii[1].to_bits()
+                            | inst.shape.radii[2].to_bits()
+                            | inst.shape.radii[3].to_bits())
+                            & 0x7fff_ffff)
+                            != 0
                     {
                         open.vertex_flags |= PASS_OPAQUE_POLYGON;
                     }
                     let tier = interior_tier(inst);
                     if tier != 0 {
-                        self.frame.tier_scratch.push(TierPromotion {
-                            src_index: instance_index(self.frame.instances.len()),
-                            tier,
-                            orig_meta3: inst.meta[3],
-                            affine: inst.affine,
-                            bounds: inst.bounds,
-                            shape: inst.shape,
-                            color: inst.color,
-                            params: inst.params,
-                        });
+                        self.push_tier_promotion(inst, tier);
                     }
                 }
             }
+        }
+        if self.frame.instances.is_capturing_first() {
+            let sig = (inst.meta[3] & (FLAG_HAS_CLIP << 24) == 0)
+                .then(|| super::damage::instance_signature(inst, &self.frame.stops));
+            self.frame
+                .instances
+                .record_first_sig_if_armed(sig, inst.meta[0]);
         }
         self.frame.instances.push_ref(inst);
         if let Some(pending) = self.mask_pending {
@@ -8446,7 +8499,6 @@ impl<'a> Lowering<'a> {
         #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
         let mut prepared = false;
         let mut glyphs_prepared = false;
-        let mut glyph_cache = StreamGlyphCacheTable::new();
         let mut i = range.start;
         let mut changed = false;
         while i < range.end {
@@ -8462,15 +8514,7 @@ impl<'a> Lowering<'a> {
             ) {
                 break;
             }
-            changed |= self.leaf(
-                (i, op),
-                ops.get(i + 1),
-                cache,
-                storage,
-                glyphs,
-                source,
-                Some(&mut glyph_cache),
-            )?;
+            changed |= self.leaf((i, op), ops.get(i + 1), cache, storage, glyphs, source)?;
             i += 1;
             if self.run_misses != 0 {
                 #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
@@ -8651,18 +8695,16 @@ impl<'a> Lowering<'a> {
     /// clipped instances' shader variant.
     #[expect(
         clippy::too_many_lines,
-        clippy::too_many_arguments,
-        reason = "retains, culls, clips, and records precomputed bounds for one leaf command with per-run glyph cache"
+        reason = "retains, culls, clips, and records precomputed bounds for one leaf command"
     )]
-    fn leaf<'g>(
+    fn leaf(
         &mut self,
         indexed: (usize, &Op),
         next: Option<&Op>,
         cache: &mut Realization<Emission>,
         storage: &mut EmissionStorage,
-        glyphs: &GlyphContext<'g>,
+        glyphs: &GlyphContext<'_>,
         source: &cherenkov::DisplayList,
-        glyph_cache: Option<&mut StreamGlyphCacheTable<'g>>,
     ) -> Result<bool, RenderError> {
         let (_, op) = indexed;
         if let Some(open) = &mut self.frame.open
@@ -8852,7 +8894,7 @@ impl<'a> Lowering<'a> {
             }
             self.command_bounds = super::damage::UNSET_BOUNDS;
             self.frame.instances.arm_command_first();
-            self.realize_leaf(indexed, cover, cache, storage, glyphs, source, glyph_cache)?;
+            self.realize_leaf(indexed, cover, cache, storage, glyphs, source)?;
             (true, self.frame.revision)
         } else {
             // Under an active clip, cull off-clip leaves (including shaped
@@ -8884,15 +8926,7 @@ impl<'a> Lowering<'a> {
             self.command_bounds = super::damage::UNSET_BOUNDS;
             self.frame.instances.arm_command_first();
             if needs_clip {
-                self.realize_clipped_leaf(
-                    indexed,
-                    cover,
-                    cache,
-                    storage,
-                    glyphs,
-                    source,
-                    glyph_cache,
-                )?;
+                self.realize_clipped_leaf(indexed, cover, cache, storage, glyphs, source)?;
             } else {
                 // An unmasked aligned rect clip enclosing this leaf (or the
                 // whole viewport) has coverage identically 1 across every
@@ -8900,8 +8934,7 @@ impl<'a> Lowering<'a> {
                 // FLAG_HAS_CLIP. `mask_key` and `mask_pending` are already
                 // `None` because `clip.mask.is_none()`.
                 let saved_clip = self.clip.take();
-                let result =
-                    self.realize_leaf(indexed, cover, cache, storage, glyphs, source, glyph_cache);
+                let result = self.realize_leaf(indexed, cover, cache, storage, glyphs, source);
                 self.clip = saved_clip;
                 result?;
             }
@@ -8915,9 +8948,7 @@ impl<'a> Lowering<'a> {
         let first_sig = self
             .frame
             .instances
-            .take_captured_first()
-            .filter(|inst| inst.meta[3] & (FLAG_HAS_CLIP << 24) == 0)
-            .map(|inst| super::damage::instance_signature(inst, &self.frame.stops));
+            .take_captured_first_sig(&self.frame.stops);
         self.frame.commands.push(super::damage::Command {
             instances_end: self.frame.instances.len(),
             revision,
@@ -9158,19 +9189,14 @@ impl<'a> Lowering<'a> {
 
     /// Clipped misses need a rollback because clipping can change draw variants.
     /// Keep their large clip/snapshot values off the ordinary miss path.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "forwards leaf realization state plus per-run glyph cache"
-    )]
-    fn realize_clipped_leaf<'g>(
+    fn realize_clipped_leaf(
         &mut self,
         indexed: (usize, &Op),
         cover: Option<Cover>,
         cache: &mut Realization<Emission>,
         storage: &mut EmissionStorage,
-        glyphs: &GlyphContext<'g>,
+        glyphs: &GlyphContext<'_>,
         source: &cherenkov::DisplayList,
-        glyph_cache: Option<&mut StreamGlyphCacheTable<'g>>,
     ) -> Result<(), RenderError> {
         debug_assert!(!self.frame.compact_glyphs.is_active());
         self.set_image(None);
@@ -9181,7 +9207,7 @@ impl<'a> Lowering<'a> {
         let saved_volatile = self.layer_volatile;
         self.layer_volatile = false;
         self.set_clip(None);
-        let result = self.realize_leaf(indexed, cover, cache, storage, glyphs, source, glyph_cache);
+        let result = self.realize_leaf(indexed, cover, cache, storage, glyphs, source);
         self.layer_volatile = saved_volatile;
         self.set_clip(clip);
         result?;
@@ -9209,18 +9235,16 @@ impl<'a> Lowering<'a> {
 
     #[expect(
         clippy::too_many_lines,
-        clippy::too_many_arguments,
         reason = "retains both uniform-template and heterogeneous multi-piece leaf emissions in one pass"
     )]
-    fn realize_leaf<'g>(
+    fn realize_leaf(
         &mut self,
         indexed: (usize, &Op),
         cover: Option<Cover>,
         cache: &mut Realization<Emission>,
         storage: &mut EmissionStorage,
-        glyphs: &GlyphContext<'g>,
+        glyphs: &GlyphContext<'_>,
         source: &cherenkov::DisplayList,
-        glyph_cache: Option<&mut StreamGlyphCacheTable<'g>>,
     ) -> Result<(), RenderError> {
         let (index, op) = indexed;
         debug_assert!(self.clip.is_none());
@@ -9251,14 +9275,7 @@ impl<'a> Lowering<'a> {
         let realized = if emitted_path {
             Ok(None)
         } else {
-            self.realize(
-                op,
-                cover,
-                glyphs,
-                source,
-                &mut storage.geometry,
-                glyph_cache,
-            )
+            self.realize(op, cover, glyphs, source, &mut storage.geometry)
         };
         self.transform = transform;
         let geometry = realized?;
@@ -9514,6 +9531,10 @@ impl<'a> Lowering<'a> {
         clippy::float_cmp,
         reason = "exact unit-opacity test avoids libm fmaf on non-FMA targets"
     )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "write-only direct-upload retained emission replay with optional first-instance signature capture"
+    )]
     fn compose(
         &mut self,
         emission: &Emission,
@@ -9555,33 +9576,58 @@ impl<'a> Lowering<'a> {
                 let count = retained.len();
                 check_instance_bound(first + count);
                 let want_first = self.frame.instances.is_capturing_first();
-                let mut first_written = std::mem::MaybeUninit::<Instance>::uninit();
                 self.frame.instances.reserve(count);
                 let dst_ptr = self.frame.instances.spare_ptr();
                 let mut has_interior = false;
+                let mut first_sig: Option<std::num::NonZeroU64> = None;
+                let mut first_kind = 0_u32;
                 for (idx, source) in retained.iter().enumerate() {
-                    let mut inst = template;
                     let kind = source.kind();
-                    inst.bounds = source.bounds;
-                    inst.uv[..2].copy_from_slice(&source.uv);
-                    inst.meta[0] = kind;
-                    if source.glyph_sub != [0, 0] {
-                        inst.shape.half = source.sub_offset();
-                    }
                     if matches!(kind, KIND_SPAN | KIND_REGION) {
                         has_interior = true;
                     }
-                    inst.meta[2] = source.first_stop + if kind == KIND_REGION { 0 } else { offset };
+                    let meta2 = source.first_stop + if kind == KIND_REGION { 0 } else { offset };
                     debug_assert!(
                         kind == stored_template.kind || matches!(kind, KIND_SPAN | KIND_REGION),
                         "a retained leaf has one boundary geometry and optional interior spans or regions"
                     );
                     if want_first && idx == 0 {
-                        first_written.write(inst);
-                    }
-                    // SAFETY: `reserve(count)` guaranteed `idx < spare capacity`.
-                    unsafe {
-                        dst_ptr.add(idx).write(inst);
+                        let mut first_inst = template;
+                        first_inst.bounds = source.bounds;
+                        first_inst.uv[..2].copy_from_slice(&source.uv);
+                        first_inst.meta[0] = kind;
+                        if source.glyph_sub != [0, 0] {
+                            first_inst.shape.half = source.sub_offset();
+                        }
+                        first_inst.meta[2] = meta2;
+                        first_kind = kind;
+                        if first_inst.meta[3] & (FLAG_HAS_CLIP << 24) == 0 {
+                            first_sig = Some(super::damage::instance_signature(
+                                &first_inst,
+                                &self.frame.stops,
+                            ));
+                        }
+                        // SAFETY: `reserve(count)` guaranteed `idx < spare capacity`.
+                        unsafe {
+                            dst_ptr.add(idx).write(first_inst);
+                        }
+                    } else {
+                        // SAFETY: `reserve(count)` guaranteed `idx < spare capacity`;
+                        // write `template` directly and overwrite only per-piece fields
+                        // without reading back from write-combined GPU memory.
+                        unsafe {
+                            let slot = dst_ptr.add(idx);
+                            std::ptr::copy_nonoverlapping(&raw const template, slot, 1);
+                            std::ptr::addr_of_mut!((*slot).bounds).write(source.bounds);
+                            std::ptr::addr_of_mut!((*slot).uv[0]).write(source.uv[0]);
+                            std::ptr::addr_of_mut!((*slot).uv[1]).write(source.uv[1]);
+                            std::ptr::addr_of_mut!((*slot).meta[0]).write(kind);
+                            if source.glyph_sub != [0, 0] {
+                                std::ptr::addr_of_mut!((*slot).shape.half)
+                                    .write(source.sub_offset());
+                            }
+                            std::ptr::addr_of_mut!((*slot).meta[2]).write(meta2);
+                        }
                     }
                 }
                 // SAFETY: `dst_ptr[..count]` was initialized in-bounds above.
@@ -9589,9 +9635,9 @@ impl<'a> Lowering<'a> {
                     self.frame.instances.set_len(first + count);
                 }
                 if want_first && count > 0 {
-                    // SAFETY: `count > 0` initialized `first_written` at `idx == 0`.
-                    let first_inst = unsafe { first_written.assume_init_ref() };
-                    self.frame.instances.record_first_if_armed(first_inst);
+                    self.frame
+                        .instances
+                        .record_first_sig_if_armed(first_sig, first_kind);
                 }
                 if has_interior
                     && let Some(open) = &mut self.frame.open
@@ -9758,14 +9804,13 @@ impl<'a> Lowering<'a> {
         clippy::too_many_lines,
         reason = "single flat dispatch across every prepared Op variant"
     )]
-    fn realize<'g>(
+    fn realize(
         &mut self,
         op: &Op,
         cover: Option<Cover>,
-        glyphs: &GlyphContext<'g>,
+        glyphs: &GlyphContext<'_>,
         source: &cherenkov::DisplayList,
         geometry: &mut GeometryCache,
-        glyph_cache: Option<&mut StreamGlyphCacheTable<'g>>,
     ) -> Result<Option<NonZeroU64>, RenderError> {
         match op {
             Op::Shaped {
@@ -9913,8 +9958,7 @@ impl<'a> Lowering<'a> {
                 local, run, paint, ..
             } => {
                 self.transform *= *local;
-                let run_cache = glyph_cache.filter(|_| same_linear(*local, Affine::IDENTITY));
-                self.glyph_run(run.get(source), paint, glyphs, run_cache)?;
+                self.glyph_run(run.get(source), paint, glyphs)?;
             }
             Op::BitmapGlyph {
                 local,
@@ -10808,9 +10852,7 @@ impl<'a> Lowering<'a> {
             let first_sig = self
                 .frame
                 .instances
-                .take_captured_first()
-                .filter(|inst| inst.meta[3] & (FLAG_HAS_CLIP << 24) == 0)
-                .map(|inst| super::damage::instance_signature(inst, &self.frame.stops));
+                .take_captured_first_sig(&self.frame.stops);
             self.frame.commands.push(super::damage::Command {
                 instances_end: self.frame.instances.len(),
                 revision: command_revision,
@@ -13256,7 +13298,7 @@ impl Lowering<'_> {
         glyphs: &GlyphContext<'_>,
         is_streaming: bool,
     ) {
-        if self.clip.is_none() {
+        if self.clip.is_none() && self.frame.instances.is_direct() {
             let device_b = Self::device_bbox_fast(to_device, b);
             self.command_bounds = [
                 f32_f64(device_b.x0),
@@ -13310,7 +13352,7 @@ impl Lowering<'_> {
                 inst.uv[1] = hit.uv[1];
                 inst.meta[1] = PAINT_SOLID;
                 let first = self.frame.instances.len();
-                self.push_shadow_quads(inst, b, cover);
+                self.push_shadow_quads(&mut inst, b, cover);
                 if let Some(pending_idx) = hit.pending {
                     for idx in first..self.frame.instances.len() {
                         let patch = (instance_index(idx), pending_idx, 0);
@@ -13327,7 +13369,7 @@ impl Lowering<'_> {
         inst.params[0] = sigma_f32;
         inst.color = color;
         inst.meta[1] = PAINT_SOLID;
-        self.push_shadow_quads(inst, b, cover);
+        self.push_shadow_quads(&mut inst, b, cover);
     }
 
     /// Pushes `inst` either as one quad or, when the shadow's local
@@ -13343,12 +13385,12 @@ impl Lowering<'_> {
         clippy::inline_always,
         reason = "the split is exact only at full opacity; keep shadow emission inline in realize_leaf"
     )]
-    fn push_shadow_quads(&mut self, mut inst: Instance, b: Rect, covered: Option<Cover>) {
+    fn push_shadow_quads(&mut self, inst: &mut Instance, b: Rect, covered: Option<Cover>) {
         let c = covered.filter(|_| inst.params[1] == 1.0);
         match c {
             None => {
                 inst.bounds = [f32_f64(b.x0), f32_f64(b.y0), f32_f64(b.x1), f32_f64(b.y1)];
-                self.push_instance(&inst);
+                self.push_instance(inst);
             }
             Some(c) => {
                 for strip in cover_strips(b, c) {
@@ -13358,7 +13400,7 @@ impl Lowering<'_> {
                         f32_f64(strip.x1),
                         f32_f64(strip.y1),
                     ];
-                    self.push_instance(&inst);
+                    self.push_instance(inst);
                 }
             }
         }
@@ -14059,14 +14101,13 @@ impl Lowering<'_> {
 
     /// `Glyphs`: rasterize missing atlas entries and emit one quad per
     /// glyph.
-    fn glyph_run<'g>(
+    fn glyph_run(
         &mut self,
         run: &GlyphRun,
         paint: &ResolvedPaint,
-        glyphs: &GlyphContext<'g>,
-        run_cache: Option<&mut StreamGlyphCacheTable<'g>>,
+        glyphs: &GlyphContext<'_>,
     ) -> Result<(), RenderError> {
-        self.glyph_run_inner(run, paint, glyphs, None, run_cache)
+        self.glyph_run_inner(run, paint, glyphs, None, None)
     }
 
     /// Conservative surface-viewport visibility classification for a default-
@@ -14372,7 +14413,7 @@ impl Lowering<'_> {
             let want_first = self.frame.instances.is_capturing_first();
             let dst_ptr = self.frame.instances.spare_ptr();
             let mut out_n = 0_usize;
-            let mut first_written = std::mem::MaybeUninit::<Instance>::uninit();
+            let mut first_sig: Option<std::num::NonZeroU64> = None;
             if bilinear {
                 let mut cached_dev_y = 0.0_f64;
                 for (idx, glyph) in run.glyphs.iter().enumerate() {
@@ -14425,7 +14466,13 @@ impl Lowering<'_> {
                     inst.uv[0] = f32::from(entry.x);
                     inst.uv[1] = f32::from(entry.y);
                     if want_first && out_n == 0 {
-                        first_written.write(inst);
+                        first_sig = Some(if scaled {
+                            super::damage::instance_signature(&inst, &self.frame.stops)
+                        } else {
+                            super::damage::compact_glyph_signature(
+                                bounds, sub, *color, entry.x, entry.y,
+                            )
+                        });
                     }
                     // SAFETY: `reserve(run.glyphs.len())` guaranteed `out_n < spare capacity`.
                     unsafe {
@@ -14543,10 +14590,13 @@ impl Lowering<'_> {
                         let b = [x0, y0, x1, y1];
                         let uv_xy = [f32::from(entry.x), f32::from(entry.y), 0.0, 0.0];
                         if want_first && out_n == 0 {
-                            inst.bounds = b;
-                            inst.uv[0] = uv_xy[0];
-                            inst.uv[1] = uv_xy[1];
-                            first_written.write(inst);
+                            first_sig = Some(super::damage::compact_glyph_signature(
+                                b,
+                                [0.0, 0.0],
+                                *color,
+                                entry.x,
+                                entry.y,
+                            ));
                         }
                         #[cfg(target_arch = "aarch64")]
                         // SAFETY: `out_n < run.glyphs.len() <= spare capacity` and `Instance` layout is 11 × 16 bytes.
@@ -14700,10 +14750,14 @@ impl Lowering<'_> {
                                         v_max = vmaxq_f32(v_max, vb);
                                         let uv_xy = [f32::from(e0.x), f32::from(e0.y), 0.0, 0.0];
                                         if want_first && out_n == 0 {
-                                            inst.bounds = b;
-                                            inst.uv[0] = uv_xy[0];
-                                            inst.uv[1] = uv_xy[1];
-                                            first_written.write(inst);
+                                            first_sig =
+                                                Some(super::damage::compact_glyph_signature(
+                                                    b,
+                                                    [0.0, 0.0],
+                                                    *color,
+                                                    e0.x,
+                                                    e0.y,
+                                                ));
                                         }
                                         let dst = dst_ptr.add(out_n).cast::<f32>();
                                         vst1q_f32(dst, v_zero);
@@ -14734,10 +14788,14 @@ impl Lowering<'_> {
                                         v_max = vmaxq_f32(v_max, vb);
                                         let uv_xy = [f32::from(e1.x), f32::from(e1.y), 0.0, 0.0];
                                         if want_first && out_n == 0 {
-                                            inst.bounds = b;
-                                            inst.uv[0] = uv_xy[0];
-                                            inst.uv[1] = uv_xy[1];
-                                            first_written.write(inst);
+                                            first_sig =
+                                                Some(super::damage::compact_glyph_signature(
+                                                    b,
+                                                    [0.0, 0.0],
+                                                    *color,
+                                                    e1.x,
+                                                    e1.y,
+                                                ));
                                         }
                                         let dst = dst_ptr.add(out_n).cast::<f32>();
                                         vst1q_f32(dst, v_zero);
@@ -14825,7 +14883,13 @@ impl Lowering<'_> {
                         inst.uv[0] = f32::from(entry.x);
                         inst.uv[1] = f32::from(entry.y);
                         if want_first && out_n == 0 {
-                            first_written.write(inst);
+                            first_sig = Some(super::damage::compact_glyph_signature(
+                                [x0, y0, x1, y1],
+                                [0.0, 0.0],
+                                *color,
+                                entry.x,
+                                entry.y,
+                            ));
                         }
                         // SAFETY: `reserve(run.glyphs.len())` guaranteed `out_n < spare capacity`.
                         unsafe {
@@ -14841,9 +14905,9 @@ impl Lowering<'_> {
                     self.frame.instances.set_len(first + out_n);
                 }
                 if want_first {
-                    // SAFETY: `out_n > 0` and `want_first` initialized `first_written` at `out_n == 0`.
-                    let first_inst = unsafe { first_written.assume_init_ref() };
-                    self.frame.instances.record_first_if_armed(first_inst);
+                    self.frame
+                        .instances
+                        .record_first_sig_if_armed(first_sig, KIND_GLYPH);
                 }
                 self.set_variant(&inst);
                 self.record_instance_kind(&inst);
@@ -20056,7 +20120,6 @@ mod tests {
                         &mut retained.storage,
                         &glyphs,
                         &cherenkov::DisplayList::default(),
-                        None,
                     )
                     .expect("offscreen automatic coverage");
                 assert_eq!(lowering.paths_rasterized(), 0);
@@ -20105,7 +20168,6 @@ mod tests {
                         &mut retained.storage,
                         &glyphs,
                         &cherenkov::DisplayList::default(),
-                        None,
                     )
                     .expect("automatic coverage");
                 assert_eq!(changed, iteration != 1, "only the unmoved frame hits");
@@ -20205,7 +20267,6 @@ mod tests {
                         &mut retained.storage,
                         &glyphs,
                         &cherenkov::DisplayList::default(),
-                        None,
                     )
                     .expect("shader paint after non-shader cache entry");
                 let prepared = &retained.storage.gpu_paths[&0];
@@ -20309,7 +20370,6 @@ mod tests {
                     &mut retained.storage,
                     &glyphs,
                     &cherenkov::DisplayList::default(),
-                    None,
                 )
                 .expect("capped automatic lowering succeeds");
         }
@@ -20455,7 +20515,6 @@ mod tests {
                 glyphs,
                 &cherenkov::DisplayList::default(),
                 &mut geometry,
-                None,
             )?;
         }
         Ok(())
