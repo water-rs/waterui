@@ -10269,7 +10269,7 @@ impl GpuCore {
                 .all(|surf| surf.layers.values().all(lower::ContentData::is_streaming))
         {
             self.gpu_cov.settle(false);
-            self.atlas.begin_commit(&[]);
+            self.atlas.begin_empty_commit();
             return;
         }
         let rasters: Vec<&glyph::PendingRaster> = results
@@ -10303,10 +10303,17 @@ impl GpuCore {
         // `plan` also decides whether a paged atlas may release pages (#211);
         // pace those shrink probes so steady-state paged frames still take the
         // strict fast path without scanning retained emissions every frame.
+        let has_atlas_rasters = rasters
+            .iter()
+            .any(|r| !matches!(r, glyph::PendingRaster::GpuPath { .. }));
         let plan_dbg = if !self.atlas.should_check_shrink()
-            && (rasters.is_empty() || self.atlas.fits_strict(&rasters))
+            && (!has_atlas_rasters || self.atlas.fits_strict(&rasters))
         {
-            self.atlas.begin_commit(&[]);
+            if has_atlas_rasters {
+                self.atlas.begin_commit(&[]);
+            } else {
+                self.atlas.begin_empty_commit();
+            }
             "fits"
         } else {
             let mut touches = std::mem::take(&mut self.commit_touches);

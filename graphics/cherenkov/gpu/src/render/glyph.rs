@@ -1772,6 +1772,10 @@ impl Atlas {
                 }
             }
         }
+        for &shelf_idx in &self.upload_shelves {
+            let row = &mut self.layout.shelves[shelf_idx];
+            row.base = row.x;
+        }
         cells.clear();
         cells
     }
@@ -3301,6 +3305,17 @@ impl Atlas {
     /// shelf `touches` hit during lowering as live this commit so it is
     /// never a victim, and freezes each live shelf's `x` as `base` for
     /// [`Self::upload_committed`]'s region diffing.
+    /// Fast-path commit start when the frame places no atlas rasters and needs
+    /// no eviction or shrink check.
+    pub fn begin_empty_commit(&mut self) {
+        if !self.slot_dead.is_empty() {
+            self.slot_holes.append(&mut self.slot_dead);
+        }
+        self.tick += 1;
+        self.evicting = false;
+        self.evicted.clear();
+    }
+
     pub fn begin_commit(&mut self, touches: &[u32]) {
         self.slot_holes.append(&mut self.slot_dead);
         self.tick += 1;
@@ -3866,8 +3881,12 @@ pub fn shadow_mask_dims(key: ShadowMaskKey) -> (u32, u32, f32) {
     let ext_y = ey + SHADOW_MASK_SUPPORT_SIGMAS;
     let max_ext = ext_x.max(ext_y).max(1e-6);
     let texels_per_sigma = T_BASE.min((MAX_TILE - 1) as f32 / max_ext);
-    let w = ((ext_x * texels_per_sigma).ceil() as u32 + 1).clamp(2, MAX_TILE);
-    let h = ((ext_y * texels_per_sigma).ceil() as u32 + 1).clamp(2, MAX_TILE);
+    let fx = ext_x * texels_per_sigma;
+    let fy = ext_y * texels_per_sigma;
+    let ix = fx as u32;
+    let iy = fy as u32;
+    let w = (ix + u32::from(fx > ix as f32) + 1).clamp(2, MAX_TILE);
+    let h = (iy + u32::from(fy > iy as f32) + 1).clamp(2, MAX_TILE);
     (w, h, texels_per_sigma)
 }
 

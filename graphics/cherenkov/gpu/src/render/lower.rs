@@ -3406,6 +3406,16 @@ struct MemberEntry {
 /// Reusable state for anchor planning and capture emission, owned by the
 /// surface and lent to each lowering so its capacity carries across
 /// frames.
+/// Single-entry lowering cache for repeated identical rounded-rect drop shadows.
+#[derive(Clone, Copy)]
+struct CachedShadowMaskHit {
+    flat_half: [f32; 2],
+    scale: f32,
+    max_uv: [f32; 2],
+    uv: [f32; 2],
+    pending: Option<u32>,
+}
+
 #[derive(Default)]
 pub(super) struct AnchorScratch {
     /// The layers the surface's groups anchor at.
@@ -3425,6 +3435,8 @@ pub(super) struct AnchorScratch {
     pending_glyphs: FxHashMap<glyph::GlyphKey, u32>,
     /// Shadow mask keys admitted during the current lowering, before atlas commit.
     pending_shadow_masks: FxHashMap<glyph::ShadowMaskKey, u32>,
+    /// Single-entry lookup cache for repeated identical shadow geometries within one frame.
+    last_shadow_mask: Option<([u32; 4], Option<CachedShadowMaskHit>)>,
     /// Reusable device-space segment buffer for long analytic polylines so
     /// validation and emission run in a single transform/sqrt pass.
     polyline_segs: Vec<PolylineSeg>,
@@ -3443,6 +3455,7 @@ impl AnchorScratch {
         self.hidden.clear();
         self.pending_glyphs.clear();
         self.pending_shadow_masks.clear();
+        self.last_shadow_mask = None;
         self.polyline_segs.clear();
     }
 
@@ -7219,6 +7232,7 @@ impl<'a> Lowering<'a> {
                             }
                             glyph::PendingRaster::ShadowMask { key, .. } => {
                                 self.anchor_scratch.pending_shadow_masks.remove(key);
+                                self.anchor_scratch.last_shadow_mask = None;
                             }
                             _ => {}
                         }
@@ -10755,6 +10769,7 @@ impl<'a> Lowering<'a> {
                     }
                     glyph::PendingRaster::ShadowMask { key, .. } => {
                         self.anchor_scratch.pending_shadow_masks.remove(key);
+                        self.anchor_scratch.last_shadow_mask = None;
                     }
                     _ => {}
                 }
@@ -12868,10 +12883,58 @@ impl Lowering<'_> {
         );
     }
 
+    #[inline(never)]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "shadow mask tile dimensions are <= 128 and fit f32 exactly"
+    )]
+    fn resolve_shadow_mask(
+        &mut self,
+        raw: [u32; 4],
+        shape: Shape,
+        sigma_f32: f32,
+        glyphs: &GlyphContext<'_>,
+    ) -> Option<CachedShadowMaskHit> {
+        let hit = shadow_mask_key_and_flat(shape, sigma_f32).and_then(|(key, flat_half)| {
+            let (w, h, texels_per_sigma) = glyph::shadow_mask_dims(key);
+            if !glyphs.atlas.can_ever_fit(w, h) {
+                return None;
+            }
+            let (uv, pending) = if let Some(entry) = glyphs.atlas.shadow_mask(&key) {
+                ([f32::from(entry.x), f32::from(entry.y)], None)
+            } else if let Some(&pending_idx) = self.anchor_scratch.pending_shadow_masks.get(&key) {
+                ([0.0, 0.0], Some(pending_idx))
+            } else {
+                let (rw, rh, texels) = glyph::rasterize_shadow_mask(key);
+                let pending_idx =
+                    u32::try_from(self.pending.len()).expect("pending count fits u32");
+                self.pending.push(glyph::PendingRaster::ShadowMask {
+                    key,
+                    w: rw,
+                    h: rh,
+                    texels,
+                });
+                self.anchor_scratch
+                    .pending_shadow_masks
+                    .insert(key, pending_idx);
+                ([0.0, 0.0], Some(pending_idx))
+            };
+            Some(CachedShadowMaskHit {
+                flat_half,
+                scale: texels_per_sigma / sigma_f32,
+                max_uv: [(w - 1) as f32, (h - 1) as f32],
+                uv,
+                pending,
+            })
+        });
+        self.anchor_scratch.last_shadow_mask = Some((raw, hit));
+        hit
+    }
+
+    #[inline]
     #[expect(
         clippy::too_many_arguments,
-        clippy::cast_precision_loss,
-        reason = "shared shadow emitter for Op::Shadow and Command::Shadow; tile dimensions <= 128 fit f32"
+        reason = "shared shadow emitter for Op::Shadow and Command::Shadow"
     )]
     fn emit_shadow(
         &mut self,
@@ -12894,49 +12957,43 @@ impl Lowering<'_> {
             return;
         }
         let sigma_f32 = f32_f64(sigma_eff);
-        if let Some((key, flat_half)) = shadow_mask_key_and_flat(shape, sigma_f32) {
-            let (w, h, texels_per_sigma) = glyph::shadow_mask_dims(key);
-            if glyphs.atlas.can_ever_fit(w, h) {
-                let (uv, pending) = if let Some(entry) = glyphs.atlas.shadow_mask(&key) {
-                    if self.layer_volatile || is_streaming {
-                        self.has_volatile_glyphs = true;
-                    }
-                    ([f32::from(entry.x), f32::from(entry.y)], None)
-                } else if let Some(&pending_idx) =
-                    self.anchor_scratch.pending_shadow_masks.get(&key)
-                {
-                    ([0.0, 0.0], Some(pending_idx))
-                } else {
-                    let (rw, rh, texels) = glyph::rasterize_shadow_mask(key);
-                    let pending_idx =
-                        u32::try_from(self.pending.len()).expect("pending count fits u32");
-                    self.pending.push(glyph::PendingRaster::ShadowMask {
-                        key,
-                        w: rw,
-                        h: rh,
-                        texels,
-                    });
-                    self.anchor_scratch
-                        .pending_shadow_masks
-                        .insert(key, pending_idx);
-                    ([0.0, 0.0], Some(pending_idx))
-                };
+        let r0_bits = shape.radii[0].to_bits();
+        if shape.aspect.to_bits() == 1.0_f32.to_bits()
+            && shape.exponent.to_bits() == 2.0_f32.to_bits()
+            && shape.radii[1].to_bits() == r0_bits
+            && shape.radii[2].to_bits() == r0_bits
+            && shape.radii[3].to_bits() == r0_bits
+        {
+            let raw = [
+                shape.half[0].to_bits(),
+                shape.half[1].to_bits(),
+                r0_bits,
+                sigma_f32.to_bits(),
+            ];
+            let cached = match self.anchor_scratch.last_shadow_mask {
+                Some((prev_raw, hit)) if prev_raw == raw => hit,
+                _ => self.resolve_shadow_mask(raw, shape, sigma_f32, glyphs),
+            };
+            if let Some(hit) = cached {
+                if hit.pending.is_none() && (self.layer_volatile || is_streaming) {
+                    self.has_volatile_glyphs = true;
+                }
                 let mut inst = self.base(KIND_SHADOW, affine(to_device), self.clip);
                 inst.bounds = [f32_f64(b.x0), f32_f64(b.y0), f32_f64(b.x1), f32_f64(b.y1)];
                 inst.shape = Shape {
-                    half: flat_half,
-                    aspect: texels_per_sigma / sigma_f32,
+                    half: hit.flat_half,
+                    aspect: hit.scale,
                     exponent: 0.0,
-                    radii: [(w - 1) as f32, (h - 1) as f32, 0.0, 0.0],
+                    radii: [hit.max_uv[0], hit.max_uv[1], 0.0, 0.0],
                 };
                 inst.params[0] = 0.0;
                 inst.color = color;
-                inst.uv[0] = uv[0];
-                inst.uv[1] = uv[1];
+                inst.uv[0] = hit.uv[0];
+                inst.uv[1] = hit.uv[1];
                 inst.meta[1] = PAINT_SOLID;
                 let first = self.frame.instances.len();
                 self.push_shadow_quads(inst, b, cover);
-                if let Some(pending_idx) = pending {
+                if let Some(pending_idx) = hit.pending {
                     for idx in first..self.frame.instances.len() {
                         let patch = (instance_index(idx), pending_idx, 0);
                         self.emission_patches.push(patch);
@@ -18282,13 +18339,13 @@ fn shadow_mask_key_and_flat(shape: Shape, sigma: f32) -> Option<(glyph::ShadowMa
         let half_norm = half * inv_sigma;
         let flat_norm = (half_norm - r_norm - support).max(0.0);
         let edge_norm = half_norm - flat_norm;
-        let edge_q = (edge_norm * q_scale).round() as u32;
+        let edge_q = edge_norm.mul_add(q_scale, 0.5) as u32;
         let flat_local = (edge_q as f32 * inv_q).mul_add(-sigma, half).max(0.0);
         (edge_q, flat_local)
     };
     let (ex, flat_x) = quant_axis(hx);
     let (ey, flat_y) = quant_axis(hy);
-    let radius_q = ((r_norm * q_scale).round() as u32).min(ex.min(ey));
+    let radius_q = (r_norm.mul_add(q_scale, 0.5) as u32).min(ex.min(ey));
     Some((
         glyph::ShadowMaskKey {
             ex,
