@@ -513,7 +513,7 @@ jobs:
           stow setup
           stow status
       - name: Upload Test Snapshots
-        if: always()
+        if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: test-snapshots-${{ matrix.os }}
@@ -614,7 +614,7 @@ jobs:
       - name: Test (hydrolysis doc tests)
         run: cargo test --timings --locked --doc -p hydrolysis --features accessibility,inspector-signals,testing,web
       - name: Upload Test Snapshots
-        if: always()
+        if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: test-snapshots-ubuntu-latest-all-features
@@ -723,7 +723,7 @@ jobs:
       - name: Test (waterui-core, every stable feature)
         run: cargo nextest run --timings --locked -p waterui-core --features std,serde,erased-dispatch --profile ci
       - name: Upload Test Snapshots
-        if: always()
+        if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: test-snapshots-macos-all-features
@@ -775,7 +775,7 @@ jobs:
       - name: Clippy (macOS host crates)
         uses: ./.github/actions/macos-lint
       - name: Upload Test Snapshots
-        if: always()
+        if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: test-snapshots-macos-lint
@@ -855,7 +855,7 @@ jobs:
           cargo nextest run --timings --locked -p icons-example --profile ci --no-tests=pass
           cargo test --timings --locked --doc -p icons-example
       - name: Upload Test Snapshots
-        if: always()
+        if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: test-snapshots-examples-${{ matrix.os }}

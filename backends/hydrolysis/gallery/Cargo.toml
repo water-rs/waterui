@@ -1,0 +1,24 @@
+[package]
+name = "hydrolysis-gallery"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+description = "Hydrolysis gallery host rendering waterui-catalog on Linux Lavapipe"
+
+[lints]
+workspace = true
+
+[dependencies]
+waterui-catalog = { path = "../../../components/devtools/preview/catalog", default-features = false, features = [
+    "containers",
+    "controls",
+    "effects",
+    "graphics",
+    "media",
+    "presentation",
+    "primitives",
+    "structure",
+] }
