@@ -739,10 +739,15 @@ impl CanvasScene {
     }
 
     #[cfg(feature = "input")]
-    pub(crate) fn input(&self, event: &crate::input::SurfaceInputEvent) {
-        if let Some(handler) = &self.input {
-            handler(event);
-        }
+    pub(crate) fn input(
+        &self,
+        event: &crate::input::SurfaceInputEvent,
+    ) -> crate::input::SurfaceInputHandling {
+        self.input
+            .as_ref()
+            .map_or(crate::input::SurfaceInputHandling::Ignored, |handler| {
+                handler(event)
+            })
     }
 
     #[cfg(feature = "input")]

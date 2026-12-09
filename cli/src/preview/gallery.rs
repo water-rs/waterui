@@ -8,6 +8,7 @@
 //! `waterui-testing`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -73,6 +74,7 @@ pub struct PreparedBatchPreview {
     platform: TargetPlatform,
     working_dir: Option<PathBuf>,
     binary_path: Option<PathBuf>,
+    payload_path: Option<PathBuf>,
     previews: Vec<PreviewMeta>,
     catalog: Option<Vec<CatalogEntry>>,
 }
@@ -108,9 +110,18 @@ impl PreparedBatchPreview {
             platform,
             working_dir: Some(working_dir),
             binary_path: Some(binary_path),
+            payload_path: None,
             previews,
             catalog,
         }
+    }
+
+    /// Attaches a dynamically loaded preview payload library (used by Apple's
+    /// split runner/payload preview workspace).
+    #[must_use]
+    pub fn with_payload_path(mut self, payload_path: PathBuf) -> Self {
+        self.payload_path = Some(payload_path);
+        self
     }
 
     /// Creates an empty batch runner when a crate defines zero `#[preview]`
@@ -129,6 +140,7 @@ impl PreparedBatchPreview {
             platform,
             working_dir: None,
             binary_path: None,
+            payload_path: None,
             previews: Vec::new(),
             catalog,
         }
@@ -190,35 +202,44 @@ impl PreparedBatchPreview {
         .with_hdr(request.hdr);
         let config_path = write_run_config(working_dir, &config).await?;
         let label = format!("{} preview", self.backend_label);
-        match self.platform {
-            TargetPlatform::IOSSimulator => {
-                run_ios_sim_preview(
-                    host,
-                    IosSimPreviewLaunch {
-                        working_dir,
-                        binary_path,
-                        run_config_path: &config_path,
-                        width: request.width,
-                        height: request.height,
-                        scale: request.scale,
-                        fps: None,
-                        preview_symbol: Some(request.symbol),
-                    },
-                )
-                .await?;
-            }
-            _ => {
-                run::run_preview_binary_with_options(
-                    host,
+        if self.platform == TargetPlatform::IOSSimulator {
+            let Some(payload_path) = self.payload_path.as_deref() else {
+                bail!(
+                    "batch runner `{}` for iOS Simulator has no staged preview payload",
+                    self.backend_label
+                );
+            };
+            run_ios_sim_preview(
+                host,
+                IosSimPreviewLaunch {
                     working_dir,
                     binary_path,
-                    &config_path,
-                    &label,
-                    &[(PREVIEW_SYMBOL_ENV, request.symbol)],
-                    Some(request.case_timeout),
-                )
-                .await?;
+                    payload_path,
+                    run_config_path: &config_path,
+                    width: request.width,
+                    height: request.height,
+                    scale: request.scale,
+                    fps: None,
+                    preview_symbol: Some(request.symbol),
+                },
+            )
+            .await?;
+        } else {
+            let mut extra_env: Vec<(&str, &OsStr)> =
+                vec![(PREVIEW_SYMBOL_ENV, OsStr::new(request.symbol))];
+            if let Some(payload_path) = self.payload_path.as_deref() {
+                extra_env.push((run::PREVIEW_PAYLOAD_LIB_ENV, payload_path.as_os_str()));
             }
+            run::run_preview_binary_with_options(
+                host,
+                working_dir,
+                binary_path,
+                &config_path,
+                &label,
+                &extra_env,
+                Some(request.case_timeout),
+            )
+            .await?;
         }
         expect_nonempty_output(&abs_output, "preview PNG").await
     }

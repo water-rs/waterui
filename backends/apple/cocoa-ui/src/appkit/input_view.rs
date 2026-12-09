@@ -51,6 +51,9 @@ use crate::text_input::{TextInputClient, TextInputNotifier};
 /// Delivers one surface event to the content.
 type EventHandler = Rc<dyn Fn(SurfaceEvent)>;
 
+/// Queries whether the content claims a `performKeyEquivalent:` shortcut.
+type KeyEquivalentHandler = Rc<dyn Fn(SurfaceEvent) -> bool>;
+
 /// `NSNotFound` in `NSRange`'s unsigned indexing domain.
 const NOT_FOUND: usize = NSNotFound.cast_unsigned();
 
@@ -58,6 +61,12 @@ const NOT_FOUND: usize = NSNotFound.cast_unsigned();
 #[derive(Default)]
 pub struct InputViewIvars {
     event_handler: RefCell<Option<EventHandler>>,
+    key_equivalent_handler: RefCell<Option<KeyEquivalentHandler>>,
+    /// Timestamp and physical keyCode of a `performKeyEquivalent:` event that
+    /// the surface handler saw and returned `false` (`Ignored`) for, so a
+    /// subsequent `keyDown:` for the same unbound event does not deliver a
+    /// duplicate `SurfaceEvent::Key`.
+    ignored_key_equivalent: std::cell::Cell<Option<(f64, u16)>>,
     /// The document `NSTextInputClient` edits; `None` is an empty, non-editing
     /// document.
     client: RefCell<Option<Rc<dyn TextInputClient>>>,
@@ -687,10 +696,19 @@ define_class!(
                 // (AppKit withholds a key's release while Command is down
                 // in some flows) must not swallow a later, unrelated one.
                 self.ivars().paste_shortcut_key.set(None);
+                let already_sent_in_key_equivalent = self
+                    .ivars()
+                    .ignored_key_equivalent
+                    .take()
+                    .is_some_and(|(ts, code)| {
+                        ts.to_bits() == event.timestamp().to_bits() && code == event.keyCode()
+                    });
                 // While no editor is focused, every hardware key reaches the
                 // content directly as a `Key` event instead of the text system.
                 if self.editing_client().is_none() {
-                    self.send_key(event, true, keys::surface_code(event));
+                    if !already_sent_in_key_equivalent {
+                        self.send_key(event, true, keys::surface_code(event));
+                    }
                     return;
                 }
                 // The input method sees the key first: a composing keystroke
@@ -715,7 +733,9 @@ define_class!(
                         .consumed_key_codes
                         .borrow_mut()
                         .retain(|&code| code != key_code);
-                    self.send_key(event, true, keys::surface_code(event));
+                    if !already_sent_in_key_equivalent {
+                        self.send_key(event, true, keys::surface_code(event));
+                    }
                 } else if self.ivars().stream_key_emitted.get() {
                     self.ivars()
                         .consumed_key_codes
@@ -756,6 +776,9 @@ define_class!(
         #[unsafe(method(performKeyEquivalent:))]
         fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
             guarded("InputView performKeyEquivalent:", || {
+                if self.handle_key_equivalent(event) {
+                    return true;
+                }
                 if self.is_paste_shortcut(event) {
                     // The shortcut is the paste command whether or not the
                     // application has a Paste menu item to receive it, and
@@ -917,6 +940,15 @@ impl InputView {
         self.ivars().event_handler.replace(Some(Rc::new(handler)));
     }
 
+    /// Installs `handler` to decide whether a `performKeyEquivalent:` shortcut
+    /// aimed at this focused view is consumed by the content (`true`) or left
+    /// for `AppKit`'s paste fallback and main menu (`false`).
+    pub fn set_key_equivalent_handler(&self, handler: impl Fn(SurfaceEvent) -> bool + 'static) {
+        self.ivars()
+            .key_equivalent_handler
+            .replace(Some(Rc::new(handler)));
+    }
+
     /// Installs `client` as the document `NSTextInputClient` edits, replacing
     /// any previous one.
     pub fn set_text_input_client(&self, client: Rc<dyn TextInputClient>) {
@@ -1026,14 +1058,42 @@ impl InputView {
         });
     }
 
+    fn is_first_responder(&self) -> bool {
+        self.window()
+            .and_then(|window| window.firstResponder())
+            .is_some_and(|responder| std::ptr::addr_eq(&raw const *responder, &raw const *self))
+    }
+
+    fn handle_key_equivalent(&self, event: &NSEvent) -> bool {
+        if !self.is_first_responder() || event.r#type() != NSEventType::KeyDown {
+            return false;
+        }
+        let handler = self.ivars().key_equivalent_handler.borrow().clone();
+        let Some(handler) = handler else {
+            return false;
+        };
+        let code = keys::surface_code(event);
+        let key_event = SurfaceEvent::Key {
+            pressed: true,
+            key: keys::surface_key(event, code),
+            code,
+            modifiers: keys::surface_modifiers(event.modifierFlags()),
+            repeat: event.isARepeat(),
+        };
+        if handler(key_event) {
+            self.ivars().ignored_key_equivalent.set(None);
+            return true;
+        }
+        self.ivars()
+            .ignored_key_equivalent
+            .set(Some((event.timestamp(), event.keyCode())));
+        false
+    }
+
     /// Whether `event` is the platform paste shortcut aimed at this focused
     /// view: Command-V with no other chord modifier.
     fn is_paste_shortcut(&self, event: &NSEvent) -> bool {
-        let focused = self
-            .window()
-            .and_then(|window| window.firstResponder())
-            .is_some_and(|responder| std::ptr::addr_eq(&raw const *responder, &raw const *self));
-        focused
+        self.is_first_responder()
             && event.r#type() == NSEventType::KeyDown
             && is_paste_shortcut(
                 keys::surface_modifiers(event.modifierFlags()),
@@ -1105,6 +1165,8 @@ impl crate::teardown::HandlerSlots for InputView {
     fn clear_handlers(&self) {
         let ivars = self.ivars();
         ivars.event_handler.replace(None);
+        ivars.key_equivalent_handler.replace(None);
+        ivars.ignored_key_equivalent.set(None);
         ivars.client.replace(None);
         ivars.active_key_down.replace(None);
         ivars.consumed_key_codes.borrow_mut().clear();

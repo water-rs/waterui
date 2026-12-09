@@ -6,6 +6,7 @@
 //! write that file, exec the binary in the generated crate's directory, and
 //! check the output the run was asked to produce.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::time::Duration;
@@ -40,6 +41,10 @@ pub async fn write_run_config(dir: &Path, config: &PreviewRunConfig) -> Result<P
     Ok(path)
 }
 
+/// Environment variable carrying the staged Apple preview payload dynamic
+/// library path loaded by the Apple preview runner via `dlopen`.
+pub const PREVIEW_PAYLOAD_LIB_ENV: &str = "WATERUI_PREVIEW_PAYLOAD_LIB";
+
 /// Spawns the preview binary in `working_dir` with
 /// `WATERUI_PREVIEW_RUN_CONFIG` pointing at `run_config_path` and returns
 /// its [`Output`].
@@ -69,6 +74,36 @@ pub async fn run_preview_binary(
     .await
 }
 
+/// Spawns the preview binary in `working_dir` with `WATERUI_PREVIEW_RUN_CONFIG`
+/// plus any additional environment entries and returns its [`Output`].
+///
+/// # Errors
+/// Returns an error when the binary cannot be spawned or exits non-zero —
+/// the error carries its stderr, else its stdout, else the exit status.
+pub async fn run_preview_binary_with_env(
+    host: &crate::toolchain::Host,
+    working_dir: &Path,
+    binary_path: &Path,
+    run_config_path: &Path,
+    extra_env: &[(&str, &Path)],
+    label: &str,
+) -> Result<Output> {
+    let entries: Vec<(&str, &OsStr)> = extra_env
+        .iter()
+        .map(|(key, value)| (*key, value.as_os_str()))
+        .collect();
+    run_preview_binary_with_options(
+        host,
+        working_dir,
+        binary_path,
+        run_config_path,
+        label,
+        &entries,
+        None,
+    )
+    .await
+}
+
 /// Spawns the preview binary with optional extra environment variables and an
 /// optional per-run wall-clock timeout, killing the spawned child on timeout.
 ///
@@ -81,7 +116,7 @@ pub async fn run_preview_binary_with_options(
     binary_path: &Path,
     run_config_path: &Path,
     label: &str,
-    extra_env: &[(&str, &str)],
+    extra_env: &[(&str, &OsStr)],
     timeout: Option<Duration>,
 ) -> Result<Output> {
     let mut cmd = host.command(binary_path)?;

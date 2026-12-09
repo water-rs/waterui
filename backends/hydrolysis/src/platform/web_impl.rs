@@ -230,6 +230,17 @@ impl BrowserSurface {
         drop(probe_surface);
 
         let info = adapter.get_info();
+        // `force_fallback_adapter: false` does not forbid a fallback adapter
+        // when the browser has no other WebGPU adapter. wgpu maps the web
+        // adapter's `isFallbackAdapter` to `DeviceType::Cpu`. That fallback
+        // is not a usable presentation path: Chrome's SwiftShader adapter
+        // accepts the canvas configuration, then destroys the device on the
+        // first presented frame, leaving the accessibility tree alive over a
+        // blank canvas (water-rs/waterui#1602). Treat it as no usable WebGPU
+        // and let `open_generation` select WebGL2.
+        if backends == wgpu::Backends::BROWSER_WEBGPU && info.device_type == wgpu::DeviceType::Cpu {
+            return Err(GpuUnavailable::FallbackWebGpu { adapter: info.name });
+        }
         let required_target_usages = wgpu::TextureUsages::RENDER_ATTACHMENT
             | wgpu::TextureUsages::COPY_SRC
             | wgpu::TextureUsages::COPY_DST
@@ -568,6 +579,7 @@ impl BrowserWindow {
             BrowserSurface::new(root.clone(), initial_resize.width, initial_resize.height).await?;
 
         let mut listeners = register_listeners(
+            &browser_window,
             &root,
             &ime_input,
             pending_events.clone(),
@@ -1120,6 +1132,7 @@ fn measure_root(browser_window: &BrowserHostWindow, root: &HtmlElement) -> Pendi
     reason = "the shared Rc state is moved into listener closures; borrowing would fight the closure 'static bounds"
 )]
 fn register_listeners(
+    browser_window: &BrowserHostWindow,
     root: &HtmlElement,
     ime_input: &HtmlInputElement,
     pending_events: Rc<RefCell<Vec<InputEvent>>>,
@@ -1129,6 +1142,11 @@ fn register_listeners(
     let mut listeners = Vec::new();
     let composing = Rc::new(Cell::new(false));
     let suppress_next_input = Rc::new(Cell::new(false));
+    let pointer_tracker = Rc::new(RefCell::new(
+        super::web_pointer::WebPointerTracker::default(),
+    ));
+    let window_target: EventTarget =
+        <BrowserHostWindow as AsRef<EventTarget>>::as_ref(browser_window).clone();
     let root_target: EventTarget = <HtmlElement as AsRef<EventTarget>>::as_ref(root).clone();
     let ime_input_target: EventTarget =
         <HtmlInputElement as AsRef<EventTarget>>::as_ref(ime_input).clone();
@@ -1195,20 +1213,38 @@ fn register_listeners(
         let pending_events = pending_events.clone();
         let redraw_requested = redraw_requested.clone();
         let schedule_frame = schedule_frame.clone();
+        let pointer_tracker = pointer_tracker.clone();
         listeners.push(add_event_listener(
             &root_target,
             "pointerdown",
             move |event| {
-                if !targets_root(&event, &root) {
-                    return;
-                }
+                let on_root = targets_root(&event, &root);
                 let Some(event) = typed_event::<PointerEvent>(event, "pointerdown") else {
                     return;
                 };
                 let Some((id, kind)) = pointer_identity(&event) else {
                     return;
                 };
+                let (x, y) = event_position(
+                    &root,
+                    f64::from(event.client_x()),
+                    f64::from(event.client_y()),
+                );
+                let Some(down) = pointer_tracker.borrow_mut().on_root_pointer_down(
+                    id,
+                    kind,
+                    x,
+                    y,
+                    map_pointer_button(event.button()),
+                    on_root,
+                    event.is_trusted(),
+                ) else {
+                    return;
+                };
                 event.prevent_default();
+                if down.capture {
+                    let _ = root.set_pointer_capture(event.pointer_id());
+                }
                 // Preventing the default also prevents the press from focusing
                 // the root, which receives the keys. Text editing owns the
                 // hidden input while it holds focus; anything else returns
@@ -1220,18 +1256,7 @@ fn register_listeners(
                 if !editing {
                     let _ = root.focus();
                 }
-                let (x, y) = event_position(
-                    &root,
-                    f64::from(event.client_x()),
-                    f64::from(event.client_y()),
-                );
-                pending_events.borrow_mut().push(InputEvent::PointerDown {
-                    id,
-                    kind,
-                    x,
-                    y,
-                    button: map_pointer_button(event.button()),
-                });
+                pending_events.borrow_mut().push(down.event);
                 redraw_requested.set(true);
                 schedule_frame();
             },
@@ -1243,32 +1268,38 @@ fn register_listeners(
         let pending_events = pending_events.clone();
         let redraw_requested = redraw_requested.clone();
         let schedule_frame = schedule_frame.clone();
+        let pointer_tracker = pointer_tracker.clone();
         listeners.push(add_event_listener(
             &root_target,
             "pointerup",
             move |event| {
-                if !targets_root(&event, &root) {
-                    return;
-                }
+                let on_root = targets_root(&event, &root);
                 let Some(event) = typed_event::<PointerEvent>(event, "pointerup") else {
                     return;
                 };
                 let Some((id, kind)) = pointer_identity(&event) else {
                     return;
                 };
-                event.prevent_default();
                 let (x, y) = event_position(
                     &root,
                     f64::from(event.client_x()),
                     f64::from(event.client_y()),
                 );
-                pending_events.borrow_mut().push(InputEvent::PointerUp {
+                let Some(input) = pointer_tracker.borrow_mut().on_root_pointer_up(
                     id,
                     kind,
                     x,
                     y,
-                    button: map_pointer_button(event.button()),
-                });
+                    map_pointer_button(event.button()),
+                    on_root,
+                ) else {
+                    return;
+                };
+                event.prevent_default();
+                if root.has_pointer_capture(event.pointer_id()) {
+                    let _ = root.release_pointer_capture(event.pointer_id());
+                }
+                pending_events.borrow_mut().push(input);
                 redraw_requested.set(true);
                 schedule_frame();
             },
@@ -1280,13 +1311,12 @@ fn register_listeners(
         let pending_events = pending_events.clone();
         let redraw_requested = redraw_requested.clone();
         let schedule_frame = schedule_frame.clone();
+        let pointer_tracker = pointer_tracker.clone();
         listeners.push(add_event_listener(
             &root_target,
             "pointermove",
             move |event| {
-                if !targets_root(&event, &root) {
-                    return;
-                }
+                let on_root = targets_root(&event, &root);
                 let Some(event) = typed_event::<PointerEvent>(event, "pointermove") else {
                     return;
                 };
@@ -1298,9 +1328,18 @@ fn register_listeners(
                     f64::from(event.client_x()),
                     f64::from(event.client_y()),
                 );
-                pending_events
-                    .borrow_mut()
-                    .push(InputEvent::PointerMove { id, kind, x, y });
+                let events = pointer_tracker.borrow_mut().on_root_pointer_move(
+                    id,
+                    kind,
+                    x,
+                    y,
+                    event.buttons(),
+                    on_root,
+                );
+                if events.is_empty() {
+                    return;
+                }
+                events.push_into(&mut pending_events.borrow_mut());
                 redraw_requested.set(true);
                 schedule_frame();
             },
@@ -1312,26 +1351,138 @@ fn register_listeners(
         let pending_events = pending_events.clone();
         let redraw_requested = redraw_requested.clone();
         let schedule_frame = schedule_frame.clone();
+        let pointer_tracker = pointer_tracker.clone();
         listeners.push(add_event_listener(
             &root_target,
             "pointercancel",
             move |event| {
-                if !targets_root(&event, &root) {
-                    return;
-                }
+                let on_root = targets_root(&event, &root);
                 let Some(event) = typed_event::<PointerEvent>(event, "pointercancel") else {
                     return;
                 };
                 let Some((id, kind)) = pointer_identity(&event) else {
                     return;
                 };
-                pending_events
+                let Some(input) = pointer_tracker
                     .borrow_mut()
-                    .push(InputEvent::PointerCancel { id, kind });
+                    .on_root_pointer_cancel(id, kind, on_root)
+                else {
+                    return;
+                };
+                pending_events.borrow_mut().push(input);
                 redraw_requested.set(true);
                 schedule_frame();
             },
         ));
+    }
+
+    {
+        let pending_events = pending_events.clone();
+        let redraw_requested = redraw_requested.clone();
+        let schedule_frame = schedule_frame.clone();
+        let pointer_tracker = pointer_tracker.clone();
+        listeners.push(add_event_listener(
+            &root_target,
+            "lostpointercapture",
+            move |event| {
+                let Some(event) = typed_event::<PointerEvent>(event, "lostpointercapture") else {
+                    return;
+                };
+                let Some((id, kind)) = pointer_identity(&event) else {
+                    return;
+                };
+                let Some(input) = pointer_tracker
+                    .borrow_mut()
+                    .on_lost_pointer_capture(id, kind)
+                else {
+                    return;
+                };
+                pending_events.borrow_mut().push(input);
+                redraw_requested.set(true);
+                schedule_frame();
+            },
+        ));
+    }
+
+    {
+        let root = root.clone();
+        let pending_events = pending_events.clone();
+        let redraw_requested = redraw_requested.clone();
+        let schedule_frame = schedule_frame.clone();
+        let pointer_tracker = pointer_tracker.clone();
+        listeners.push(add_event_listener(
+            &window_target,
+            "pointerup",
+            move |event| {
+                let Some(event) = typed_event::<PointerEvent>(event, "pointerup") else {
+                    return;
+                };
+                let Some((id, kind)) = pointer_identity(&event) else {
+                    return;
+                };
+                let (x, y) = event_position(
+                    &root,
+                    f64::from(event.client_x()),
+                    f64::from(event.client_y()),
+                );
+                let Some(input) = pointer_tracker.borrow_mut().on_window_pointer_up(
+                    id,
+                    kind,
+                    x,
+                    y,
+                    map_pointer_button(event.button()),
+                ) else {
+                    return;
+                };
+                event.prevent_default();
+                pending_events.borrow_mut().push(input);
+                redraw_requested.set(true);
+                schedule_frame();
+            },
+        ));
+    }
+
+    {
+        let pending_events = pending_events.clone();
+        let redraw_requested = redraw_requested.clone();
+        let schedule_frame = schedule_frame.clone();
+        let pointer_tracker = pointer_tracker.clone();
+        listeners.push(add_event_listener(
+            &window_target,
+            "pointercancel",
+            move |event| {
+                let Some(event) = typed_event::<PointerEvent>(event, "pointercancel") else {
+                    return;
+                };
+                let Some((id, kind)) = pointer_identity(&event) else {
+                    return;
+                };
+                let Some(input) = pointer_tracker
+                    .borrow_mut()
+                    .on_window_pointer_cancel(id, kind)
+                else {
+                    return;
+                };
+                pending_events.borrow_mut().push(input);
+                redraw_requested.set(true);
+                schedule_frame();
+            },
+        ));
+    }
+
+    {
+        let pending_events = pending_events.clone();
+        let redraw_requested = redraw_requested.clone();
+        let schedule_frame = schedule_frame.clone();
+        listeners.push(add_event_listener(&window_target, "blur", move |_event| {
+            let cancelled = pointer_tracker.borrow_mut().on_window_blur();
+            if cancelled.is_empty() {
+                return;
+            }
+            pending_events.borrow_mut().extend(cancelled);
+            redraw_requested.set(true);
+            schedule_frame();
+        }));
     }
 
     {

@@ -40,7 +40,6 @@ pub trait SessionHost {
 
     /// Hook run after each layout/display drain pass while awaiting owed
     /// content.
-    #[cfg(preview_entry)]
     fn on_content_drain(&self) {}
 }
 
@@ -222,7 +221,6 @@ impl SessionHost for OffscreenHost {
         unreachable!("`mount` refuses an HDR session without an HDR capture")
     }
 
-    #[cfg(preview_entry)]
     fn on_content_drain(&self) {
         #[cfg(feature = "gpu_surface")]
         self.drive.ensure_pumping();

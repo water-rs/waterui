@@ -1278,7 +1278,7 @@ fn canvas_without_input_handler_declines_input_events_and_caret() {
 #[cfg(feature = "input")]
 #[test]
 fn canvas_input_and_ime_caret_forward_events_and_invalidate_reactive_drawing() {
-    use crate::input::{Code, Key, Modifiers, NamedKey, SurfaceInputEvent};
+    use crate::input::{Code, Key, Modifiers, NamedKey, SurfaceInputEvent, SurfaceInputHandling};
 
     let pressed_enter = binding(false);
     let caret_x = binding(12.0_f32);
@@ -1326,13 +1326,16 @@ fn canvas_input_and_ime_caret_forward_events_and_invalidate_reactive_drawing() {
     let _ = content.take_change();
     let invalidations = counting_invalidator(&scene);
 
-    scene.view.input(&SurfaceInputEvent::Key {
-        pressed: true,
-        key: Key::Named(NamedKey::Enter),
-        code: Code::Enter,
-        modifiers: Modifiers::empty(),
-        repeat: false,
-    });
+    assert_eq!(
+        scene.view.input(&SurfaceInputEvent::Key {
+            pressed: true,
+            key: Key::Named(NamedKey::Enter),
+            code: Code::Enter,
+            modifiers: Modifiers::empty(),
+            repeat: false,
+        }),
+        SurfaceInputHandling::Ignored
+    );
 
     assert!(pressed_enter.snapshot());
     assert_eq!(

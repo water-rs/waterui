@@ -314,7 +314,7 @@ and tell the user how to retry — do not fall back to pretending it works.
 
 Put one square `Icon.svg` (or `Icon.png`) at the root of `assets/`. The CLI generates every
 platform format from it: iOS full-bleed, macOS rounded rect, Android adaptive layers,
-Windows `.ico`, Linux `.desktop`. Exactly one root-level `Icon.*` is allowed. New projects
+Windows `.ico` and MSIX logos, Linux `.desktop`. Exactly one root-level `Icon.*` is allowed. New projects
 start with the WaterUI logo, so replacing that one file rebrands the app everywhere.
 
 Everything else under `assets/` is bundled as a regular asset. To mount another directory
@@ -474,7 +474,7 @@ For real-time video, GPU surfaces, animations, and user-facing smoothness checks
 measure and run with `water run --release` or `water package --release` (or `--profiling`
 when sampling symbols).
 
-### Linux packages and background services
+### Desktop packages and background services
 
 `water package --platform linux --format deb` (or `rpm`) writes a package into
 `target/package/`. It installs the app under `/opt/<bundle id>`, links
@@ -483,29 +483,51 @@ when sampling symbols).
 crate's `[package] authors` (the first entry), `license` and `description`;
 packaging fails when one is missing.
 
+`water package --platform windows` writes `<bundle id>_<version>_<architecture>.msix`
+into `target/package/`. The package is an unsigned Windows 11 development MSIX; install
+it from an elevated PowerShell with `Add-AppxPackage -AllowUnsigned <path>` (or sign it
+before use elsewhere). MSIX identity versions carry only numeric `major.minor.patch.0`,
+so Cargo pre-release and build-metadata versions are packaging errors. A distribution
+MSIX requires signing and is not produced by `--distribution` yet.
+
 A crate in the app's dependency graph, the app crate included, declares a
-background service the package installs as a systemd unit:
+background service the desktop packages install:
 
 ```toml
 [[package.metadata.waterui.service]]
 name = "tunnel"                       # lowercase letters, digits and `-`
 entry = "acme_tunnel_main"            # an exported `extern "C" fn() -> i32`
 description = "Acme VPN tunnel"
+
 linux.capabilities = ["CAP_NET_ADMIN"]
 # linux.user = "acme"                 # default: a transient DynamicUser
 # linux.polkit-message = "Authentication is required to control Acme VPN"
+
+windows.startup-type = "auto"         # auto, manual (default), or disabled
+windows.start-account = "local-system" # local-system, local-service (default), network-service
+# windows.name = "AcmeVpnTunnel"      # default: `<bundle id>.<name>`
+# windows.arguments = "--config tunnel"
 ```
 
-The service runs as its own executable, `<binary>-<name>`, whose exit status is
-what `entry` returns; the crate exports `entry` with `#[unsafe(no_mangle)]`. Its
-unit, `<bundle id>.<name>.service`, holds exactly the declared capabilities.
-Installing the package enables and starts it, and removing the package stops it.
-The unit's runtime directory is `/run/<bundle id>.<name>`. With
-`linux.polkit-message`, the package also installs the polkit action
-`<bundle id>.<name>`, which allows users with an active local session and asks
-anyone else to authenticate as an administrator. Every crate `water` builds can
-read the bundle identifier as `option_env!("WATERUI_BUNDLE_ID")`, so a service
-and its app derive the same socket path and action name.
+The service runs as its own executable, `<binary>-<name>` (`.exe` on Windows), whose
+exit status is what `entry` returns; the crate exports `entry` with
+`#[unsafe(no_mangle)]`. Every crate `water` builds can read the bundle identifier as
+`option_env!("WATERUI_BUNDLE_ID")`, so a service and its app derive the same socket path,
+service name, and action name.
+
+On Linux the unit is `<bundle id>.<name>.service` and holds exactly the declared
+capabilities. Installing the package enables and starts it, and removing the package
+stops it. The unit's runtime directory is `/run/<bundle id>.<name>`. With
+`linux.polkit-message`, the package also installs the polkit action `<bundle id>.<name>`,
+which allows users with an active local session and asks anyone else to authenticate as
+an administrator.
+
+On Windows the MSIX registers the service through the packaged-services extension and
+removes it with the app. Service names are machine-wide, so the default
+`<bundle id>.<name>` avoids collisions between apps; override it only when several apps
+intentionally share one service. `local-system` is administrator-equivalent and is for
+services such as a VPN tunnel driver; prefer the default least-privileged
+`local-service` when the service does not need those rights.
 
 ## Platforms and backends
 

@@ -9,12 +9,14 @@ use waterui::preview;
 use waterui::reactive::binding;
 use waterui::video::{Url, video, video_player};
 
-/// `av1C` (`AV1CodecConfigurationRecord`) for 16x16 Main profile 8-bit 4:2:0.
-const SAMPLE_AV1_CONFIG: [u8; 12] = [129, 0, 12, 0, 10, 6, 24, 12, 255, 251, 0, 128];
-/// 1-frame 16x16 bright-green (`Y=149, Cb=43, Cr=21`) AV1 OBU keyframe.
-const SAMPLE_AV1_FRAME: [u8; 30] = [
-    10, 6, 24, 12, 255, 251, 0, 128, 50, 20, 18, 128, 0, 0, 64, 0, 0, 0, 0, 87, 174, 45, 13, 186,
-    255, 219, 127, 31, 218, 176,
+/// `avcC` (`AVCDecoderConfigurationRecord`) for 16x16 Baseline profile 8-bit 4:2:0 H.264.
+const SAMPLE_AVC_CONFIG: [u8; 38] = [
+    1, 66, 192, 30, 255, 225, 0, 22, 103, 66, 192, 30, 217, 30, 192, 68, 0, 0, 3, 0, 4, 0, 0, 3, 0,
+    240, 60, 88, 185, 32, 1, 0, 5, 104, 203, 131, 203, 32,
+];
+/// 1-frame 16x16 bright-green (`#52c41a`) H.264 IDR keyframe in AVCC length-prefixed format.
+const SAMPLE_AVC_FRAME: [u8; 23] = [
+    0, 0, 0, 19, 101, 136, 132, 9, 241, 24, 160, 0, 32, 129, 28, 0, 4, 84, 99, 128, 0, 134, 142,
 ];
 /// Unity 3x3 transformation matrix in ISO BMFF fixed-point representation.
 const UNITY_MATRIX: [u32; 9] = [0x0001_0000, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000];
@@ -36,10 +38,10 @@ fn full_box(kind: [u8; 4], version: u8, flags: u32, body: &[u8]) -> Vec<u8> {
     mp4_box(kind, &full)
 }
 
-fn synthetic_av1_sample_table(sample_size: u32, sample_offset: u32) -> Vec<u8> {
-    let av1_config_box = mp4_box(*b"av1C", &SAMPLE_AV1_CONFIG);
+fn synthetic_avc_sample_table(sample_size: u32, sample_offset: u32) -> Vec<u8> {
+    let avc_config_box = mp4_box(*b"avcC", &SAMPLE_AVC_CONFIG);
 
-    let mut visual_entry_bytes = Vec::with_capacity(78 + av1_config_box.len());
+    let mut visual_entry_bytes = Vec::with_capacity(78 + avc_config_box.len());
     visual_entry_bytes.extend_from_slice(&[0_u8; 6]);
     visual_entry_bytes.extend_from_slice(&1_u16.to_be_bytes());
     visual_entry_bytes.extend_from_slice(&[0_u8; 16]);
@@ -52,8 +54,8 @@ fn synthetic_av1_sample_table(sample_size: u32, sample_offset: u32) -> Vec<u8> {
     visual_entry_bytes.extend_from_slice(&[0_u8; 32]);
     visual_entry_bytes.extend_from_slice(&0x0018_u16.to_be_bytes());
     visual_entry_bytes.extend_from_slice(&(-1_i16).to_be_bytes());
-    visual_entry_bytes.extend_from_slice(&av1_config_box);
-    let visual_entry_box = mp4_box(*b"av01", &visual_entry_bytes);
+    visual_entry_bytes.extend_from_slice(&avc_config_box);
+    let visual_entry_box = mp4_box(*b"avc1", &visual_entry_bytes);
 
     let mut description_bytes = Vec::with_capacity(4 + visual_entry_box.len());
     description_bytes.extend_from_slice(&1_u32.to_be_bytes());
@@ -92,19 +94,20 @@ fn synthetic_av1_sample_table(sample_size: u32, sample_offset: u32) -> Vec<u8> {
     mp4_box(*b"stbl", &table_body)
 }
 
-/// Synthesizes a valid 1-frame 16x16 AV1 MP4 at runtime so catalog previews
-/// never depend on external network video URLs or committed binary fixtures.
+/// Synthesizes a valid 1-frame 16x16 Baseline H.264 MP4 at runtime so catalog
+/// previews decode everywhere without external network video URLs or committed
+/// binary fixtures.
 fn synthetic_sample_mp4() -> Vec<u8> {
     let mut ftyp_body = Vec::with_capacity(24);
     ftyp_body.extend_from_slice(b"isom");
-    ftyp_body.extend_from_slice(&0_u32.to_be_bytes());
-    for brand in [b"isom", b"iso2", b"av01", b"mp41"] {
+    ftyp_body.extend_from_slice(&0x0000_0200_u32.to_be_bytes());
+    for brand in [b"isom", b"iso2", b"avc1", b"mp41"] {
         ftyp_body.extend_from_slice(brand);
     }
     let ftyp = mp4_box(*b"ftyp", &ftyp_body);
     let sample_offset = u32::try_from(ftyp.len() + 8).expect("sample offset fits in u32");
-    let sample_size = u32::try_from(SAMPLE_AV1_FRAME.len()).expect("sample size fits in u32");
-    let mdat = mp4_box(*b"mdat", &SAMPLE_AV1_FRAME);
+    let sample_size = u32::try_from(SAMPLE_AVC_FRAME.len()).expect("sample size fits in u32");
+    let mdat = mp4_box(*b"mdat", &SAMPLE_AVC_FRAME);
 
     let mut movie_header_bytes = Vec::with_capacity(96);
     movie_header_bytes.extend_from_slice(&0_u32.to_be_bytes());
@@ -161,7 +164,7 @@ fn synthetic_sample_mp4() -> Vec<u8> {
     dref_bytes.extend_from_slice(&1_u32.to_be_bytes());
     dref_bytes.extend_from_slice(&url_entry);
     let data_info = mp4_box(*b"dinf", &full_box(*b"dref", 0, 0, &dref_bytes));
-    let sample_table = synthetic_av1_sample_table(sample_size, sample_offset);
+    let sample_table = synthetic_avc_sample_table(sample_size, sample_offset);
 
     let mut minf_body = Vec::new();
     for atom in [&video_media_header, &data_info, &sample_table] {
@@ -193,10 +196,12 @@ fn synthetic_sample_mp4() -> Vec<u8> {
 }
 
 fn sample_video_url() -> Url {
-    let path: PathBuf = std::env::temp_dir().join("waterui-catalog-sample-v1.mp4");
+    let path: PathBuf = std::env::temp_dir().join("waterui-catalog-sample-v2.mp4");
     if !path.is_file() {
-        let staging =
-            std::env::temp_dir().join(format!("waterui-catalog-sample-{}.tmp", std::process::id()));
+        let staging = std::env::temp_dir().join(format!(
+            "waterui-catalog-sample-v2-{}.tmp",
+            std::process::id()
+        ));
         std::fs::write(&staging, synthetic_sample_mp4()).expect("write catalog sample MP4");
         let _ = std::fs::rename(&staging, &path);
     }

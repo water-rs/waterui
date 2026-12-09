@@ -273,6 +273,21 @@ pub enum GpuUnavailable {
     #[cfg(target_arch = "wasm32")]
     #[error("This browser does not provide WebGPU or WebGL2, which this app needs to render.")]
     NoWebGpu(#[source] wgpu::RequestAdapterError),
+    /// The browser's WebGPU adapter is its fallback implementation.
+    ///
+    /// Chrome's `SwiftShader` fallback accepts a canvas configuration and then
+    /// destroys the device when the first canvas frame is presented because
+    /// the browser cannot allocate the swapchain's shared-image backing. It is
+    /// therefore not a usable presentation adapter; the web host uses its
+    /// WebGL2 path.
+    #[cfg(target_arch = "wasm32")]
+    #[error(
+        "the browser's WebGPU adapter '{adapter}' is a fallback adapter, which cannot present a canvas"
+    )]
+    FallbackWebGpu {
+        /// The adapter's name.
+        adapter: String,
+    },
     /// The adapter lacks features the platform's GPU backend requires.
     #[error(
         "the GPU adapter '{adapter}' lacks {missing:?}, which the Apple GPU backend requires \
@@ -4081,6 +4096,9 @@ where
 
 #[cfg(all(target_arch = "wasm32", feature = "web"))]
 pub mod web_impl;
+
+#[cfg(any(all(target_arch = "wasm32", feature = "web"), test))]
+pub mod web_pointer;
 
 #[cfg(all(target_arch = "wasm32", feature = "web"))]
 pub mod web_appearance;

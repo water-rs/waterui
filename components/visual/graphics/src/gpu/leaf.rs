@@ -12,7 +12,7 @@ use waterui_core::{Environment, Native, NativeView, Str, View, contract_violatio
 use super::content::{Erase, ErasedGpuContent};
 use super::{Context, Frame, GpuContentHandle, SurfaceHooks, measure_by_intrinsic_size};
 use crate::draw::kurbo;
-use crate::input::SurfaceInputEvent;
+use crate::input::{SurfaceInputEvent, SurfaceInputHandling};
 use crate::{GpuContent, GpuView};
 
 /// The backend leaf produced by [`GpuView`].
@@ -114,8 +114,8 @@ impl GpuContentLeaf {
     }
 
     /// Routes an input event to the content's handler.
-    pub fn input(&self, event: &SurfaceInputEvent) {
-        self.hooks.input(event);
+    pub fn input(&self, event: &SurfaceInputEvent) -> SurfaceInputHandling {
+        self.hooks.input(event)
     }
 
     /// The natural size of the content, if it has one.
