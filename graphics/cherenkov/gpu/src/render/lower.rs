@@ -2204,7 +2204,7 @@ struct PreparedGpu {
     content: u64,
     linear: [u64; 4],
     /// The outline's local bounding box, which a shader paint's frame
-    /// reads. `None` for a compute stroke, which has no outline on the CPU.
+    /// reads. `None` when prepared for a non-shader paint.
     local_bounds: Option<Rect>,
     path: path::GpuPath,
 }
@@ -8875,6 +8875,53 @@ impl<'a> Lowering<'a> {
             .saturating_add(super::gpu_cov::block_bytes(&draw.path.bound));
     }
 
+    fn prepare_automatic_gpu(
+        outline: OutlineRef<'_>,
+        paint: &ResolvedPaint,
+        content: u64,
+        linear: [f64; 4],
+        tolerance: f64,
+        surface: (f64, f64),
+    ) -> Result<PreparedGpu, RenderError> {
+        let linear_bits = linear.map(f64::to_bits);
+        let linear_affine = Affine::new([linear[0], linear[1], linear[2], linear[3], 0.0, 0.0]);
+        match outline {
+            OutlineRef::Stroke { shape, stroke } if !matches!(paint, ResolvedPaint::Shader(_)) => {
+                Ok(PreparedGpu {
+                    content,
+                    linear: linear_bits,
+                    local_bounds: None,
+                    path: path::stroke::prepare_automatic(
+                        shape,
+                        stroke,
+                        linear_affine,
+                        tolerance,
+                        surface,
+                    )?,
+                })
+            }
+            OutlineRef::Fill { elements, .. } => Ok(PreparedGpu {
+                content,
+                linear: linear_bits,
+                local_bounds: matches!(paint, ResolvedPaint::Shader(_)).then(|| outline.bounds()),
+                path: path::prepare_gpu_automatic(elements, linear_affine, surface),
+            }),
+            OutlineRef::Stroke { .. } => {
+                let local_path = outline.build(tolerance);
+                Ok(PreparedGpu {
+                    content,
+                    linear: linear_bits,
+                    local_bounds: Some(kurbo::Shape::bounding_box(&local_path)),
+                    path: path::prepare_gpu_automatic(
+                        local_path.elements(),
+                        linear_affine,
+                        surface,
+                    ),
+                })
+            }
+        }
+    }
+
     /// Select and emit frame-local coverage before CPU realization retention.
     #[expect(
         clippy::cast_possible_truncation,
@@ -8910,42 +8957,18 @@ impl<'a> Lowering<'a> {
         let [a, b, c, d, tx, ty] = raster.as_coeffs();
         let linear = [a, b, c, d];
         let linear_bits = linear.map(f64::to_bits);
-        if cached
-            .get(&index)
-            .is_none_or(|entry| entry.content != content || entry.linear != linear_bits)
-        {
+        let needs_bounds = matches!(paint, ResolvedPaint::Shader(_));
+        if cached.get(&index).is_none_or(|entry| {
+            entry.content != content
+                || entry.linear != linear_bits
+                || (needs_bounds && entry.local_bounds.is_none())
+        }) {
             if !self.path_visible(outline.bounds(), raster) {
                 return Ok(true);
             }
             let surface = (f64::from(self.width), f64::from(self.height));
-            let linear_affine = Affine::new([linear[0], linear[1], linear[2], linear[3], 0.0, 0.0]);
-            let prepared = match outline {
-                OutlineRef::Stroke { shape, stroke }
-                    if !matches!(paint, ResolvedPaint::Shader(_)) =>
-                {
-                    PreparedGpu {
-                        content,
-                        linear: linear_bits,
-                        local_bounds: None,
-                        path: path::stroke::prepare(
-                            shape,
-                            stroke,
-                            linear_affine,
-                            tolerance,
-                            surface,
-                        )?,
-                    }
-                }
-                _ => {
-                    let local_path = outline.build(tolerance);
-                    PreparedGpu {
-                        content,
-                        linear: linear_bits,
-                        local_bounds: Some(kurbo::Shape::bounding_box(&local_path)),
-                        path: path::prepare_gpu(local_path.elements(), linear_affine, surface),
-                    }
-                }
-            };
+            let prepared =
+                Self::prepare_automatic_gpu(outline, paint, content, linear, tolerance, surface)?;
             cached.insert(index, prepared);
         }
         let geometry = &cached.get(&index).expect("prepared GPU geometry").path;
@@ -8970,7 +8993,7 @@ impl<'a> Lowering<'a> {
                         .get(&index)
                         .expect("prepared GPU geometry")
                         .local_bounds
-                        .expect("a shader-painted stroke keeps its kurbo outline"),
+                        .expect("a shader-painted GPU path keeps its local bounds"),
                     raster,
                 )?,
             ),
@@ -19029,11 +19052,22 @@ mod tests {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         enum Kind {
             Fill,
+            ShaderFill,
             Stroke,
             Dashed,
             ShaderStroke,
             RoundedStroke,
         }
+
+        let make_shader_paint = || {
+            ResolvedPaint::Shader(Box::new(super::super::prepared::ResolvedShader {
+                source: cherenkov::ShaderPaint {
+                    shader: cherenkov::ShaderId::new(1),
+                    uniforms: Vec::new(),
+                },
+                sampling: Affine::IDENTITY,
+            }))
+        };
 
         let (device, _queue) = device_and_queue().expect("coverage test device");
         let atlas = Atlas::new(&device, u64::MAX);
@@ -19052,10 +19086,12 @@ mod tests {
         // Fills and strokes of a large path take the GPU route when the
         // device computes; a stroke ships its centerline as records, and a
         // shader-painted stroke keeps its kurbo outline on the fill route.
+        // Only shader-painted paths retain `local_bounds`.
         // `frames` is 3 where the leaf retains: a hit, then a translation.
         for (has_compute, kind, large, gpu) in [
             (true, Kind::Fill, false, false),
             (true, Kind::Fill, true, true),
+            (true, Kind::ShaderFill, true, true),
             (false, Kind::Fill, true, false),
             (true, Kind::Stroke, true, true),
             (true, Kind::Stroke, false, false),
@@ -19066,8 +19102,9 @@ mod tests {
             (true, Kind::ShaderStroke, true, true),
             (true, Kind::RoundedStroke, true, true),
         ] {
+            let shader_paint = matches!(kind, Kind::ShaderFill | Kind::ShaderStroke);
             let op = match kind {
-                Kind::Fill => {
+                Kind::Fill | Kind::ShaderFill => {
                     let rectangles = if large { 1024 } else { 1 };
                     let mut geometry = BezPath::new();
                     for index in 0..rectangles {
@@ -19088,7 +19125,11 @@ mod tests {
                             content: path::hash_elements(&elements, FillRule::NonZero as u64),
                             elements: elements.into(),
                         },
-                        paint: ResolvedPaint::Solid([1.0; 4]),
+                        paint: if shader_paint {
+                            make_shader_paint()
+                        } else {
+                            ResolvedPaint::Solid([1.0; 4])
+                        },
                     }
                 }
                 Kind::Stroke | Kind::Dashed | Kind::ShaderStroke | Kind::RoundedStroke => {
@@ -19134,16 +19175,8 @@ mod tests {
                         rule: FillRule::NonZero,
                         complexity: path::Complexity::of_shape(&shape),
                         outline: super::super::prepared::Outline::Stroke { shape, stroke },
-                        paint: if kind == Kind::ShaderStroke {
-                            ResolvedPaint::Shader(Box::new(
-                                super::super::prepared::ResolvedShader {
-                                    source: cherenkov::ShaderPaint {
-                                        shader: cherenkov::ShaderId::new(1),
-                                        uniforms: Vec::new(),
-                                    },
-                                    sampling: Affine::IDENTITY,
-                                },
-                            ))
+                        paint: if shader_paint {
+                            make_shader_paint()
                         } else {
                             ResolvedPaint::Solid([1.0; 4])
                         },
@@ -19152,11 +19185,7 @@ mod tests {
             };
             // A shader paint reads device bounds, so a translation does not
             // re-place it: it is checked for its route on one frame.
-            let frames = if gpu && kind != Kind::ShaderStroke {
-                3
-            } else {
-                1
-            };
+            let frames = if gpu && !shader_paint { 3 } else { 1 };
             let mut cache = Realization::default();
             let mut retained = ContentData::new(cherenkov::Picture::record(|_| {}));
             let mut previous_geometry = None;
@@ -19269,7 +19298,7 @@ mod tests {
                     assert_eq!(prepared.path.strokes.is_empty(), !compute_stroke);
                     assert_eq!(prepared.path.elements.is_empty(), compute_stroke);
                     assert_eq!(prepared.path.dash.is_some(), kind == Kind::Dashed);
-                    assert_eq!(prepared.local_bounds.is_some(), !compute_stroke);
+                    assert_eq!(prepared.local_bounds.is_some(), shader_paint);
                     let geometry = if compute_stroke {
                         Arc::as_ptr(&prepared.path.strokes).cast::<u8>()
                     } else {
@@ -19302,6 +19331,41 @@ mod tests {
                     }
                     previous_draw = Arc::as_ptr(draw);
                 }
+            }
+            if gpu && matches!(kind, Kind::Fill | Kind::Stroke) {
+                let mut shader_op = op;
+                if let Op::Path { paint, .. } = &mut shader_op {
+                    *paint = make_shader_paint();
+                }
+                cache.valid = false;
+                retained
+                    .storage
+                    .retain_gpu_paths(std::slice::from_ref(&shader_op));
+                let mut frame = Frame::default();
+                let mut anchors = AnchorScratch::default();
+                let mut raster = path::EmitScratch::new();
+                let mut lowering = Lowering::new(
+                    &mut frame,
+                    (128, 128),
+                    &mut anchors,
+                    &mut raster,
+                    has_compute.then(test_limit),
+                );
+                lowering.begin_pass(Target::Part(0), None);
+                lowering
+                    .leaf(
+                        (0, &shader_op),
+                        None,
+                        &mut cache,
+                        &mut retained.storage,
+                        &glyphs,
+                        &cherenkov::DisplayList::default(),
+                    )
+                    .expect("shader paint after non-shader cache entry");
+                let prepared = &retained.storage.gpu_paths[&0];
+                assert!(prepared.local_bounds.is_some());
+                assert!(prepared.path.strokes.is_empty());
+                assert!(!prepared.path.elements.is_empty());
             }
         }
     }

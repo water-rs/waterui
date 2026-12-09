@@ -2,7 +2,8 @@
 // + linked per-pixel complex-edge integrator + per-pixel complex finalizer:
 //   1. flatten / stroke_emit -> device segments + bbox
 //   2. emit_fragments_direct (or bin + fragment_bins) -> batched per-16x4-tile linked list
-//   3. prefix_strips -> non-atomic active_tiles + tile seeds, self-cleans tile_head/tile_delta, empty spans
+//   3. prefix_strips -> single-pass word-bitscan active_tiles + tile seeds, self-cleans
+//      tile_head/tile_delta, empty-tile solid spans
 //   4. tile_solve_and_emit -> 1 thread/active 16x4 tile, solves k<=2 in place,
 //      emits geometry & texels directly to arena, and rewrites k>=3 nodes in place with precomputed
 //      line_key + tail-encoded pslot into 4-word complex_pix records
@@ -733,9 +734,9 @@ fn emit_empty_spans_at(
 
 // ---- Pass 3: prefix 16x4 tiles per strip (self-cleans tile_delta & tile_head) ---
 
-@compute @workgroup_size(64)
+@compute @workgroup_size(32)
 fn prefix_strips(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = invocation(gid);
+    let i = gid.x + gid.y * 8192u;
     if i >= params.strip_total { return; }
     let pi = path_for_strip(i);
     let strip = i - paths[pi].strip_base;
@@ -752,128 +753,91 @@ fn prefix_strips(@builtin(global_invocation_id) gid: vec3<u32>) {
     let tile_row_base = paths[pi].tile_base + strip * tiles_per_strip;
 
     let rbase = paths[pi].row_base + sy;
-    let init0 = atomicLoad(&work.words[rbase]);
-    var init1 = 0u;
-    var init2 = 0u;
-    var init3 = 0u;
-    if sh > 1u { init1 = atomicLoad(&work.words[rbase + 1u]); }
-    if sh > 2u { init2 = atomicLoad(&work.words[rbase + 2u]); }
-    if sh > 3u { init3 = atomicLoad(&work.words[rbase + 3u]); }
+    var w0 = atomicLoad(&work.words[rbase]);
+    var w1 = 0u;
+    var w2 = 0u;
+    var w3 = 0u;
+    if sh > 1u { w1 = atomicLoad(&work.words[rbase + 1u]); }
+    if sh > 2u { w2 = atomicLoad(&work.words[rbase + 2u]); }
+    if sh > 3u { w3 = atomicLoad(&work.words[rbase + 3u]); }
 
-    // Pass 1: count active tiles and empty-tile solid spans in this strip.
-    // Keep the four row windings in scalars rather than dynamically indexed
-    // `vec4<u32>` locals, which Mali-G715 Vulkan miscompiles when mixed with
-    // whole-vector copies and `OpVectorExtractDynamic`.
-    var w0 = init0;
-    var w1 = init1;
-    var w2 = init2;
-    var w3 = init3;
+    // Count active tiles from the nonempty bitset alone (1 atomicLoad per 32
+    // tiles, zero tile_delta reads).
     var active_cnt = 0u;
-    var span_cnt = 0u;
-    var empty_open = false;
-    var empty_mask = 0u;
     var tc = 0u;
     while tc < active_tiles_in_strip {
         let t = tile_row_base + tc;
         let bit_off = t & 31u;
+        let avail = min(32u - bit_off, active_tiles_in_strip - tc);
         let word = atomicLoad(&work.words[params.nonempty_base + (t >> 5u)]);
-        if bit_off == 0u && word == 0u {
-            if !empty_open {
-                empty_open = true;
-                empty_mask = empty_inside_mask(w0, w1, w2, w3, sh, rule);
-            }
-            tc = min(tc + 32u, active_tiles_in_strip);
-            continue;
-        }
-        if (word & (1u << bit_off)) == 0u {
-            if !empty_open {
-                empty_open = true;
-                empty_mask = empty_inside_mask(w0, w1, w2, w3, sh, rule);
-            }
-            tc += 1u;
-            continue;
-        }
-        if empty_open {
-            span_cnt += count_empty_spans(empty_mask);
-            empty_open = false;
-        }
-        active_cnt += 1u;
-        let dbase = params.tile_delta_base + t * 4u;
-        w0 += atomicLoad(&work.words[dbase]);
-        if sh > 1u { w1 += atomicLoad(&work.words[dbase + 1u]); }
-        if sh > 2u { w2 += atomicLoad(&work.words[dbase + 2u]); }
-        if sh > 3u { w3 += atomicLoad(&work.words[dbase + 3u]); }
-        tc += 1u;
-    }
-    if empty_open {
-        span_cnt += count_empty_spans(empty_mask);
+        let mask = 0xffffffffu >> (32u - avail);
+        active_cnt += countOneBits((word >> bit_off) & mask);
+        tc += avail;
     }
 
-    var span_slot = 0u;
-    if span_cnt > 0u {
-        span_slot = atomicAdd(&paths[pi].atom[4], span_cnt);
-    }
-    var tile_slot = 0u;
-    if active_cnt > 0u {
-        tile_slot = atomicAdd(&work.active_tile_count, active_cnt);
+    if active_cnt == 0u {
+        let m = empty_inside_mask(w0, w1, w2, w3, sh, rule);
+        if m != 0u {
+            let s = count_empty_spans(m);
+            let slot = atomicAdd(&paths[pi].atom[4], s);
+            _ = emit_empty_spans_at(pi, slot, rect, 0u, width, sy, m);
+        }
+        return;
     }
 
-    // Pass 2: write non-atomic `active_tiles` ([tile_id, head, seed0..3]),
-    // self-clean `tile_head` & `tile_delta` to 0, and emit empty-tile solid spans.
-    w0 = init0;
-    w1 = init1;
-    w2 = init2;
-    w3 = init3;
-    empty_open = false;
-    empty_mask = 0u;
-    var cursor_tc = 0u;
+    var tile_slot = atomicAdd(&work.active_tile_count, active_cnt);
+
+    // Single pass: jump directly between active tiles via countTrailingZeros,
+    // self-clean tile_head & tile_delta once, and emit interior empty spans inline.
+    // Keep row windings in scalars rather than dynamically indexed `vec4<u32>`
+    // locals (Mali-G715 Vulkan miscompiles dynamic vector access + copy).
+    var prev_end_tc = 0u;
     tc = 0u;
     while tc < active_tiles_in_strip {
-        let t = tile_row_base + tc;
-        let bit_off = t & 31u;
-        let word = atomicLoad(&work.words[params.nonempty_base + (t >> 5u)]);
-        if bit_off == 0u && word == 0u {
-            if !empty_open {
-                empty_open = true;
-                cursor_tc = tc;
-                empty_mask = empty_inside_mask(w0, w1, w2, w3, sh, rule);
+        let t0 = tile_row_base + tc;
+        let bit_off = t0 & 31u;
+        let avail = min(32u - bit_off, active_tiles_in_strip - tc);
+        let word = atomicLoad(&work.words[params.nonempty_base + (t0 >> 5u)]);
+        let mask = 0xffffffffu >> (32u - avail);
+        var bits = (word >> bit_off) & mask;
+        while bits != 0u {
+            let step = countTrailingZeros(bits);
+            bits &= bits - 1u;
+            let cur_tc = tc + step;
+            if cur_tc > prev_end_tc {
+                let m = empty_inside_mask(w0, w1, w2, w3, sh, rule);
+                if m != 0u {
+                    let s = count_empty_spans(m);
+                    let slot = atomicAdd(&paths[pi].atom[4], s);
+                    _ = emit_empty_spans_at(pi, slot, rect, prev_end_tc * 16u, cur_tc * 16u, sy, m);
+                }
             }
-            tc = min(tc + 32u, active_tiles_in_strip);
-            continue;
+            let t = tile_row_base + cur_tc;
+            let head = atomicExchange(&work.words[params.tile_head_base + t], 0u);
+            let at_base = params.active_tiles_base + tile_slot * ACTIVE_TILE_WORDS;
+            coverage[at_base] = t;
+            coverage[at_base + 1u] = head;
+            let dbase = params.tile_delta_base + t * 4u;
+            coverage[at_base + 2u] = w0;
+            coverage[at_base + 3u] = w1;
+            coverage[at_base + 4u] = w2;
+            coverage[at_base + 5u] = w3;
+            w0 += atomicExchange(&work.words[dbase], 0u);
+            w1 += atomicExchange(&work.words[dbase + 1u], 0u);
+            w2 += atomicExchange(&work.words[dbase + 2u], 0u);
+            w3 += atomicExchange(&work.words[dbase + 3u], 0u);
+            tile_slot += 1u;
+            prev_end_tc = cur_tc + 1u;
         }
-        if (word & (1u << bit_off)) == 0u {
-            if !empty_open {
-                empty_open = true;
-                cursor_tc = tc;
-                empty_mask = empty_inside_mask(w0, w1, w2, w3, sh, rule);
-            }
-            tc += 1u;
-            continue;
-        }
-        if empty_open {
-            if empty_mask != 0u {
-                span_slot = emit_empty_spans_at(pi, span_slot, rect, cursor_tc * 16u, tc * 16u, sy, empty_mask);
-            }
-            empty_open = false;
-        }
-        let head = atomicExchange(&work.words[params.tile_head_base + t], 0u);
-        let at_base = params.active_tiles_base + tile_slot * ACTIVE_TILE_WORDS;
-        coverage[at_base] = t;
-        coverage[at_base + 1u] = head;
-        let dbase = params.tile_delta_base + t * 4u;
-        coverage[at_base + 2u] = w0;
-        coverage[at_base + 3u] = w1;
-        coverage[at_base + 4u] = w2;
-        coverage[at_base + 5u] = w3;
-        w0 += atomicExchange(&work.words[dbase], 0u);
-        w1 += atomicExchange(&work.words[dbase + 1u], 0u);
-        w2 += atomicExchange(&work.words[dbase + 2u], 0u);
-        w3 += atomicExchange(&work.words[dbase + 3u], 0u);
-        tile_slot += 1u;
-        tc += 1u;
+        tc += avail;
     }
-    if empty_open && empty_mask != 0u {
-        _ = emit_empty_spans_at(pi, span_slot, rect, cursor_tc * 16u, width, sy, empty_mask);
+    if prev_end_tc < active_tiles_in_strip {
+        let m = empty_inside_mask(w0, w1, w2, w3, sh, rule);
+        if m != 0u {
+            let s = count_empty_spans(m);
+            let slot = atomicAdd(&paths[pi].atom[4], s);
+            _ = emit_empty_spans_at(pi, slot, rect, prev_end_tc * 16u, width, sy, m);
+        }
     }
 }
 
@@ -1056,13 +1020,6 @@ fn cell_area_2(e0: vec4<f32>, seg0: u32, e1: vec4<f32>, seg1: u32, seed: i32, ru
     return clamp(area, 0.0, 1.0);
 }
 
-fn col_class_u32(is_full: u32, is_partial: u32, c: u32) -> u32 {
-    let b = 1u << c;
-    if (is_partial & b) != 0u { return 2u; }
-    if (is_full & b) != 0u { return 1u; }
-    return 0u;
-}
-
 // ---- Pass 5: Fused 16x4 tile solve + geometry/texel emission ---------------
 
 @compute @workgroup_size(64)
@@ -1097,7 +1054,7 @@ fn tile_solve_and_emit(@builtin(global_invocation_id) gid: vec3<u32>) {
     let rule = paths[pi].rule;
 
     // Single 16-word local buffer: first holds per-column linked-list heads,
-    // then is overwritten in-place with packed 4xR8 column coverage.
+    // then holds packed 4xR8 column coverage for active & mixed-seed columns.
     var buf = array<u32, 16>(0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
     var col_mask = 0u;
     var cur = tile_head;
@@ -1114,21 +1071,30 @@ fn tile_solve_and_emit(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let cov_mask = 0xffffffffu >> ((4u - sh) * 8u);
+    let tile_mask = (1u << tile_w) - 1u;
     var is_full = 0u;
     var is_partial = 0u;
+    var empty_full_mask = 0u;
     var tile_cx_head = 0u;
-    var seed_packed = pack_seed_cov(seed, sh, rule);
+    var seed_packed = pack_seed_cov(seed, sh, rule) & cov_mask;
 
-    for (var c = 0u; c < tile_w; c += 1u) {
-        if (col_mask & (1u << c)) == 0u {
-            let col_val = seed_packed & cov_mask;
-            buf[c] = col_val;
-            if col_val == cov_mask {
-                is_full |= 1u << c;
-            } else if col_val != 0u {
-                is_partial |= 1u << c;
+    // Jump directly over empty columns using countTrailingZeros(col_mask).
+    var prev_c = 0u;
+    var rem_mask = col_mask & tile_mask;
+    while rem_mask != 0u {
+        let c = countTrailingZeros(rem_mask);
+        rem_mask &= rem_mask - 1u;
+        if c > prev_c {
+            let gap_mask = ((1u << c) - 1u) & ~((1u << prev_c) - 1u);
+            if seed_packed == cov_mask {
+                is_full |= gap_mask;
+                empty_full_mask |= gap_mask;
+            } else if seed_packed != 0u {
+                is_partial |= gap_mask;
+                for (var ec = prev_c; ec < c; ec += 1u) {
+                    buf[ec] = seed_packed;
+                }
             }
-            continue;
         }
 
         var counts = vec4<u32>(0u);
@@ -1176,7 +1142,7 @@ fn tile_solve_and_emit(@builtin(global_invocation_id) gid: vec3<u32>) {
             let cnt = counts[r];
             var q = 0u;
             if cnt == 0u {
-                q = select(0u, 255u, inside(seed[r], rule) != 0.0);
+                q = (seed_packed >> (r * 8u)) & 0xffu;
             } else if cnt == 1u {
                 let v = cell_area_1(load_node_local(first_u[r]), seed[r], rule);
                 q = u32(clamp(v, 0.0, 1.0) * 255.0 + 0.5);
@@ -1200,6 +1166,7 @@ fn tile_solve_and_emit(@builtin(global_invocation_id) gid: vec3<u32>) {
             var pslot = atomicAdd(&work.complex_pix_count, cx_in_col);
             for (var r = 0u; r < sh; r += 1u) {
                 if (cx_row_mask & (1u << r)) == 0u { continue; }
+                let cnt = counts[r];
                 var has_left = false;
                 var pcur = pix_head[r];
                 while pcur != 0u {
@@ -1243,7 +1210,7 @@ fn tile_solve_and_emit(@builtin(global_invocation_id) gid: vec3<u32>) {
 
                 let pbase = params.complex_pix_base + pslot * COMPLEX_PIX_WORDS;
                 coverage[pbase] = pix_head[r];
-                coverage[pbase + 1u] = rule | select(0u, 2u, has_left) | (counts[r] << 2u);
+                coverage[pbase + 1u] = rule | select(0u, 2u, has_left) | (cnt << 2u);
                 coverage[pbase + 2u] = bitcast<u32>(seed[r]);
                 coverage[pbase + 3u] = (tile_cx_head << 6u) | (c << 2u) | r;
                 tile_cx_head = pslot + 1u;
@@ -1260,71 +1227,89 @@ fn tile_solve_and_emit(@builtin(global_invocation_id) gid: vec3<u32>) {
 
         if delta.x != 0i || delta.y != 0i || delta.z != 0i || delta.w != 0i {
             seed += delta;
-            seed_packed = pack_seed_cov(seed, sh, rule);
+            seed_packed = pack_seed_cov(seed, sh, rule) & cov_mask;
+        }
+        prev_c = c + 1u;
+    }
+    if prev_c < tile_w {
+        let gap_mask = tile_mask & ~((1u << prev_c) - 1u);
+        if seed_packed == cov_mask {
+            is_full |= gap_mask;
+            empty_full_mask |= gap_mask;
+        } else if seed_packed != 0u {
+            is_partial |= gap_mask;
+            for (var ec = prev_c; ec < tile_w; ec += 1u) {
+                buf[ec] = seed_packed;
+            }
         }
     }
 
-    // Demote full runs shorter than FULL_RUN_MIN (8) to partial.
-    var x = 0u;
-    while x < tile_w {
-        if col_class_u32(is_full, is_partial, x) != 1u { x += 1u; continue; }
-        var end = x + 1u;
-        while end < tile_w && col_class_u32(is_full, is_partial, end) == 1u { end += 1u; }
-        if end - x < FULL_RUN_MIN {
-            let run_mask = ((1u << (end - x)) - 1u) << x;
+    // Demote full runs shorter than FULL_RUN_MIN (8) to partial (bitmask ctz).
+    var fm = is_full;
+    while fm != 0u {
+        let start = countTrailingZeros(fm);
+        let run_len = countTrailingZeros(~(fm >> start));
+        let run_mask = ((1u << run_len) - 1u) << start;
+        if run_len < FULL_RUN_MIN {
             is_full &= ~run_mask;
             is_partial |= run_mask;
         }
-        x = end;
+        fm &= ~run_mask;
     }
     // Bridge short empty gaps (<= PARTIAL_GAP_MAX = 8) between partial runs.
-    x = 0u;
-    while x < tile_w {
-        if col_class_u32(is_full, is_partial, x) != 0u { x += 1u; continue; }
-        var end = x + 1u;
-        while end < tile_w && col_class_u32(is_full, is_partial, end) == 0u { end += 1u; }
-        if x > 0u && end < tile_w
-            && col_class_u32(is_full, is_partial, x - 1u) == 2u
-            && col_class_u32(is_full, is_partial, end) == 2u
-            && end - x <= PARTIAL_GAP_MAX {
-            let run_mask = ((1u << (end - x)) - 1u) << x;
-            is_partial |= run_mask;
+    if is_partial != 0u {
+        let non_empty = is_full | is_partial;
+        var em = (~non_empty) & tile_mask;
+        while em != 0u {
+            let start = countTrailingZeros(em);
+            let gap_len = countTrailingZeros(~(em >> start));
+            let end = start + gap_len;
+            let gap_mask = ((1u << gap_len) - 1u) << start;
+            if start > 0u && end < tile_w
+                && (is_partial & (1u << (start - 1u))) != 0u
+                && (is_partial & (1u << end)) != 0u
+                && gap_len <= PARTIAL_GAP_MAX {
+                is_partial |= gap_mask;
+            }
+            em &= ~gap_mask;
         }
-        x = end;
     }
 
     // Pass 1: count instances and texel words -> 1 atomicAdd pair per active tile.
+    let active_cols = is_full | is_partial;
+    if active_cols == 0u { return; }
     var tile_insts = 0u;
     var tile_words = 0u;
-    x = 0u;
+    var x = countTrailingZeros(active_cols);
     while x < tile_w {
-        let cls = col_class_u32(is_full, is_partial, x);
-        if cls == 0u { x += 1u; continue; }
+        let rem_active = active_cols >> x;
+        if rem_active == 0u { break; }
+        x += countTrailingZeros(rem_active);
         let x0 = x;
-        var end = x + 1u;
-        while end < tile_w && col_class_u32(is_full, is_partial, end) == cls { end += 1u; }
-        tile_insts += 1u;
-        if cls == 1u {
-            x = end;
+        if (is_partial & (1u << x0)) == 0u {
+            // Full run.
+            let run_len = countTrailingZeros(~(is_full >> x0));
+            tile_insts += 1u;
+            x = x0 + run_len;
             continue;
         }
+        // Partial run (possibly absorbing a middle full run between two partials).
+        var end = x0 + countTrailingZeros(~(is_partial >> x0));
         var interior_len = 0u;
-        if end < tile_w && col_class_u32(is_full, is_partial, end) == 1u {
-            let full_start = end;
-            var full_end = end + 1u;
-            while full_end < tile_w && col_class_u32(is_full, is_partial, full_end) == 1u { full_end += 1u; }
-            if full_end < tile_w && col_class_u32(is_full, is_partial, full_end) == 2u {
-                interior_len = full_end - full_start;
-                end = full_end + 1u;
-                while end < tile_w && col_class_u32(is_full, is_partial, end) == 2u { end += 1u; }
+        if end < tile_w && (is_full & (1u << end)) != 0u {
+            let full_len = countTrailingZeros(~(is_full >> end));
+            let full_end = end + full_len;
+            if full_end < tile_w && (is_partial & (1u << full_end)) != 0u {
+                interior_len = full_len;
+                end = full_end + countTrailingZeros(~(is_partial >> full_end));
             }
         }
+        tile_insts += 1u;
         let stored_width = (end - x0) - interior_len;
         tile_words += (stored_width * sh + 3u) >> 2u;
         x = end;
     }
 
-    if tile_insts == 0u { return; }
     var slot = atomicAdd(&paths[pi].atom[4], tile_insts);
     var tex_off = 0u;
     if tile_words > 0u {
@@ -1332,14 +1317,14 @@ fn tile_solve_and_emit(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     // Pass 2: emit geometry records and pack row-major R8 texels directly to arena.
-    x = 0u;
+    x = countTrailingZeros(active_cols);
     while x < tile_w {
-        let cls = col_class_u32(is_full, is_partial, x);
-        if cls == 0u { x += 1u; continue; }
+        let rem_active = active_cols >> x;
+        if rem_active == 0u { break; }
+        x += countTrailingZeros(rem_active);
         let x0 = x;
-        var end = x + 1u;
-        while end < tile_w && col_class_u32(is_full, is_partial, end) == cls { end += 1u; }
-        if cls == 1u {
+        if (is_partial & (1u << x0)) == 0u {
+            let end = x0 + countTrailingZeros(~(is_full >> x0));
             let b = vec4<f32>(
                 rect.x + f32(tile_x0 + x0),
                 rect.y + f32(sy),
@@ -1351,19 +1336,19 @@ fn tile_solve_and_emit(@builtin(global_invocation_id) gid: vec3<u32>) {
             x = end;
             continue;
         }
+        var end = x0 + countTrailingZeros(~(is_partial >> x0));
         var interior = 0u;
         var interior_start = 0u;
         var interior_len = 0u;
-        if end < tile_w && col_class_u32(is_full, is_partial, end) == 1u {
+        if end < tile_w && (is_full & (1u << end)) != 0u {
             let full_start = end;
-            var full_end = end + 1u;
-            while full_end < tile_w && col_class_u32(is_full, is_partial, full_end) == 1u { full_end += 1u; }
-            if full_end < tile_w && col_class_u32(is_full, is_partial, full_end) == 2u {
+            let full_len = countTrailingZeros(~(is_full >> full_start));
+            let full_end = full_start + full_len;
+            if full_end < tile_w && (is_partial & (1u << full_end)) != 0u {
                 interior_start = full_start - x0;
-                interior_len = full_end - full_start;
+                interior_len = full_len;
                 interior = interior_start | ((full_end - x0) << 16u);
-                end = full_end + 1u;
-                while end < tile_w && col_class_u32(is_full, is_partial, end) == 2u { end += 1u; }
+                end = full_end + countTrailingZeros(~(is_partial >> full_end));
             }
         }
         let b = vec4<f32>(
@@ -1384,7 +1369,8 @@ fn tile_solve_and_emit(@builtin(global_invocation_id) gid: vec3<u32>) {
             let shift = r * 8u;
             for (var pc = 0u; pc < stored_width; pc += 1u) {
                 let col = x0 + pc + select(0u, interior_len, pc >= interior_start);
-                let q = (buf[col] >> shift) & 0xffu;
+                let col_val = select(buf[col], cov_mask, (empty_full_mask & (1u << col)) != 0u);
+                let q = (col_val >> shift) & 0xffu;
                 cur_word |= q << (cur_byte * 8u);
                 cur_byte += 1u;
                 if cur_byte == 4u {
@@ -1428,31 +1414,11 @@ fn tile_solve_and_emit(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 }
 
-// ---- Pass 6: 1 thread per fragment (early-out k<=2, linked-list complex edges) ---
-
-@compute @workgroup_size(64)
-fn integrate_complex_edges(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let u = invocation(gid);
-    let frag_total = atomicLoad(&work.fragment_count);
-    if u >= frag_total { return; }
-
+// Integrates a single prepared complex edge `u` against the pixel's edge list.
+fn integrate_one_edge(u: u32, head: u32, edge_count: u32, seed: i32, rule: u32) -> f32 {
     let nbase = params.nodes_base + u * NODE_WORDS;
     let flags = coverage[nbase + 1u];
-    if (flags & COMPLEX_TAG) != COMPLEX_TAG || (flags & HORIZ_BIT) != 0u { return; }
-
-    var tail = coverage[nbase];
-    var guard = 0u;
-    while (tail & 0x80000000u) == 0u && guard < frag_total {
-        guard += 1u;
-        tail = coverage[params.nodes_base + (tail - 1u) * NODE_WORDS];
-    }
-    let pslot = tail & 0x7fffffffu;
-    let pbase = params.complex_pix_base + pslot * COMPLEX_PIX_WORDS;
-    let head = coverage[pbase];
-    let rmeta = coverage[pbase + 1u];
-    let seed = bitcast<i32>(coverage[pbase + 2u]);
-    let rule = rmeta & 1u;
-    let edge_count = rmeta >> 2u;
+    if (flags & HORIZ_BIT) != 0u { return 0.0; }
 
     let y0 = bitcast<f32>(coverage[nbase + 2u]);
     let y1 = bitcast<f32>(coverage[nbase + 3u]);
@@ -1531,12 +1497,12 @@ fn integrate_complex_edges(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    var contrib = 0.0;
     if split_count == 0u {
         let mid_x = clamp(lkey.x + (lkey.y - lkey.x) * mid_half_y, 0.0, 1.0);
         let change = inside(w_half + transition, rule) - inside(w_half, rule);
-        contrib = change * (1.0 - mid_x) * abs_dy;
-    } else if split_count == 1u {
+        return change * (1.0 - mid_x) * abs_dy;
+    }
+    if split_count == 1u {
         let mid0_y = y0 + dy * (0.5 * first_hit);
         let mid1_y = y0 + dy * (0.5 * (first_hit + 1.0));
         var w0 = seed;
@@ -1578,82 +1544,111 @@ fn integrate_complex_edges(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         let mid0_x = clamp(lkey.x + (lkey.y - lkey.x) * mid0_y, 0.0, 1.0);
         let mid1_x = clamp(lkey.x + (lkey.y - lkey.x) * mid1_y, 0.0, 1.0);
-        contrib = (inside(w0 + transition, rule) - inside(w0, rule)) * (1.0 - mid0_x) * abs_dy * first_hit
+        return (inside(w0 + transition, rule) - inside(w0, rule)) * (1.0 - mid0_x) * abs_dy * first_hit
             + (inside(w1 + transition, rule) - inside(w1, rule)) * (1.0 - mid1_x) * abs_dy * (1.0 - first_hit);
-    } else {
-        var t = 0.0;
-        var steps = 0u;
-        let max_steps = edge_count + 1u;
-        while t < 1.0 && steps < max_steps {
-            steps += 1u;
-            var t_end = 1.0;
-            cur = head;
-            seen = 0u;
-            while (cur & 0x80000000u) == 0u && seen < edge_count {
-                seen += 1u;
-                let v = cur - 1u;
-                let vbase = params.nodes_base + v * NODE_WORDS;
-                cur = coverage[vbase];
-                if v == u { continue; }
-                let vfl = coverage[vbase + 1u];
-                let vy0 = bitcast<f32>(coverage[vbase + 2u]);
-                let vy1 = bitcast<f32>(coverage[vbase + 3u]);
-                if max(vy0, vy1) <= e_min_y || min(vy0, vy1) >= e_max_y { continue; }
+    }
+    var contrib = 0.0;
+    var t = 0.0;
+    var steps = 0u;
+    let max_steps = edge_count + 1u;
+    while t < 1.0 && steps < max_steps {
+        steps += 1u;
+        var t_end = 1.0;
+        cur = head;
+        seen = 0u;
+        while (cur & 0x80000000u) == 0u && seen < edge_count {
+            seen += 1u;
+            let v = cur - 1u;
+            let vbase = params.nodes_base + v * NODE_WORDS;
+            cur = coverage[vbase];
+            if v == u { continue; }
+            let vfl = coverage[vbase + 1u];
+            let vy0 = bitcast<f32>(coverage[vbase + 2u]);
+            let vy1 = bitcast<f32>(coverage[vbase + 3u]);
+            if max(vy0, vy1) <= e_min_y || min(vy0, vy1) >= e_max_y { continue; }
+            let vkey = vec2<f32>(
+                bitcast<f32>(coverage[vbase + 4u]),
+                bitcast<f32>(coverage[vbase + 5u]),
+            );
+            var hit = F_INF;
+            if (vfl & HORIZ_BIT) != 0u {
+                let x = lkey.x + (lkey.y - lkey.x) * vy0;
+                if x >= vkey.x && x <= vkey.y {
+                    hit = (vy0 - y0) * inv_dy;
+                }
+            } else {
+                let swap = order_seg(seg, lkey, vfl & SEG_MASK, vkey).swap;
+                if swap != F_INF { hit = (swap - y0) * inv_dy; }
+            }
+            if hit > t && hit < t_end { t_end = hit; }
+        }
+        let mid_y = y0 + dy * ((t + t_end) * 0.5);
+        var winding = seed;
+        cur = head;
+        seen = 0u;
+        while (cur & 0x80000000u) == 0u && seen < edge_count {
+            seen += 1u;
+            let v = cur - 1u;
+            let vbase = params.nodes_base + v * NODE_WORDS;
+            cur = coverage[vbase];
+            let vfl = coverage[vbase + 1u];
+            let vy0 = bitcast<f32>(coverage[vbase + 2u]);
+            let vy1 = bitcast<f32>(coverage[vbase + 3u]);
+            if (vfl & LEFT_IN_BIT) != 0u && vy0 <= mid_y { winding -= 1i; }
+            if (vfl & LEFT_OUT_BIT) != 0u && vy1 <= mid_y { winding += 1i; }
+            if v != u && (vfl & HORIZ_BIT) == 0u && mid_y >= min(vy0, vy1) && mid_y < max(vy0, vy1) {
                 let vkey = vec2<f32>(
                     bitcast<f32>(coverage[vbase + 4u]),
                     bitcast<f32>(coverage[vbase + 5u]),
                 );
-                var hit = F_INF;
-                if (vfl & HORIZ_BIT) != 0u {
-                    let x = lkey.x + (lkey.y - lkey.x) * vy0;
-                    if x >= vkey.x && x <= vkey.y {
-                        hit = (vy0 - y0) * inv_dy;
-                    }
-                } else {
-                    let swap = order_seg(seg, lkey, vfl & SEG_MASK, vkey).swap;
-                    if swap != F_INF { hit = (swap - y0) * inv_dy; }
-                }
-                if hit > t && hit < t_end { t_end = hit; }
-            }
-            let mid_y = y0 + dy * ((t + t_end) * 0.5);
-            var winding = seed;
-            cur = head;
-            seen = 0u;
-            while (cur & 0x80000000u) == 0u && seen < edge_count {
-                seen += 1u;
-                let v = cur - 1u;
-                let vbase = params.nodes_base + v * NODE_WORDS;
-                cur = coverage[vbase];
-                let vfl = coverage[vbase + 1u];
-                let vy0 = bitcast<f32>(coverage[vbase + 2u]);
-                let vy1 = bitcast<f32>(coverage[vbase + 3u]);
-                if (vfl & LEFT_IN_BIT) != 0u && vy0 <= mid_y { winding -= 1i; }
-                if (vfl & LEFT_OUT_BIT) != 0u && vy1 <= mid_y { winding += 1i; }
-                if v != u && (vfl & HORIZ_BIT) == 0u && mid_y >= min(vy0, vy1) && mid_y < max(vy0, vy1) {
-                    let vkey = vec2<f32>(
-                        bitcast<f32>(coverage[vbase + 4u]),
-                        bitcast<f32>(coverage[vbase + 5u]),
-                    );
-                    let o = order_seg(seg, lkey, vfl & SEG_MASK, vkey);
-                    if select(o.below, o.above, mid_y < o.swap) != 0u {
-                        winding += select(-1i, 1i, (vfl & UP_BIT) != 0u);
-                    }
+                let o = order_seg(seg, lkey, vfl & SEG_MASK, vkey);
+                if select(o.below, o.above, mid_y < o.swap) != 0u {
+                    winding += select(-1i, 1i, (vfl & UP_BIT) != 0u);
                 }
             }
-            let mid_x = clamp(lkey.x + (lkey.y - lkey.x) * mid_y, 0.0, 1.0);
-            let change = inside(winding + transition, rule) - inside(winding, rule);
-            contrib += change * (1.0 - mid_x) * abs_dy * (t_end - t);
-            t = t_end;
         }
+        let mid_x = clamp(lkey.x + (lkey.y - lkey.x) * mid_y, 0.0, 1.0);
+        let change = inside(winding + transition, rule) - inside(winding, rule);
+        contrib += change * (1.0 - mid_x) * abs_dy * (t_end - t);
+        t = t_end;
     }
+    return contrib;
+}
 
+// ---- Pass 6: 1 thread per fragment (only dispatched when any pixel has k>16) ---
+
+@compute @workgroup_size(64)
+fn integrate_complex_edges(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let u = invocation(gid);
+    let frag_total = atomicLoad(&work.fragment_count);
+    if u >= frag_total { return; }
+
+    let nbase = params.nodes_base + u * NODE_WORDS;
+    let flags = coverage[nbase + 1u];
+    if (flags & COMPLEX_TAG) != COMPLEX_TAG || (flags & HORIZ_BIT) != 0u { return; }
+
+    var tail = coverage[nbase];
+    var guard = 0u;
+    while (tail & 0x80000000u) == 0u && guard < frag_total {
+        guard += 1u;
+        tail = coverage[params.nodes_base + (tail - 1u) * NODE_WORDS];
+    }
+    let pslot = tail & 0x7fffffffu;
+    let pbase = params.complex_pix_base + pslot * COMPLEX_PIX_WORDS;
+    let head = coverage[pbase];
+    let rmeta = coverage[pbase + 1u];
+    let seed = bitcast<i32>(coverage[pbase + 2u]);
+    let rule = rmeta & 1u;
+    let edge_count = rmeta >> 2u;
+
+    let contrib = integrate_one_edge(u, head, edge_count, seed, rule);
     let fixed = i32(round(contrib * AREA_SCALE));
     if fixed != 0i {
         atomicAdd(&work.words[params.complex_area_base + pslot], bitcast<u32>(fixed));
     }
 }
 
-// ---- Pass 7: 1 thread per complex PIXEL — atomicOr arena texel patch -------
+// ---- Pass 7: 1 thread per complex PIXEL — direct k<=16 + atomicOr arena patch ---
 
 @compute @workgroup_size(64)
 fn finalize_complex_pixels(@builtin(global_invocation_id) gid: vec3<u32>) {

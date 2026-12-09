@@ -17,8 +17,8 @@ use std::sync::Arc;
 use cherenkov::{RenderError, ShapeData};
 use kurbo::common::solve_quadratic;
 use kurbo::{
-    Affine, BezPath, Cap, CubicBez, Join, ParamCurve, ParamCurveArclen, ParamCurveDeriv,
-    ParamCurveNearest, PathEl, Point, QuadBez, Rect, Stroke, Vec2,
+    Affine, Cap, CubicBez, Join, ParamCurve, ParamCurveArclen, ParamCurveDeriv, ParamCurveNearest,
+    PathEl, Point, QuadBez, Rect, Stroke, Vec2,
 };
 
 use super::{
@@ -136,6 +136,32 @@ pub fn prepare(
     tol: f64,
     surface: (f64, f64),
 ) -> Result<GpuPath, RenderError> {
+    prepare_inner(shape, stroke, raster, tol, surface, true)
+}
+
+/// Like [`prepare`], without building the row-slicing profile or subpath list.
+///
+/// Callers on `CoverageRoute::Automatic` only admit paths whose whole bound
+/// fits the device buffer limit (`CoverageLimit::admits`), so `GpuPath::row_slice`
+/// and `GpuPath::input_units` are never called on the returned path.
+pub fn prepare_automatic(
+    shape: &ShapeData,
+    stroke: &Stroke,
+    raster: Affine,
+    tol: f64,
+    surface: (f64, f64),
+) -> Result<GpuPath, RenderError> {
+    prepare_inner(shape, stroke, raster, tol, surface, false)
+}
+
+fn prepare_inner(
+    shape: &ShapeData,
+    stroke: &Stroke,
+    raster: Affine,
+    tol: f64,
+    surface: (f64, f64),
+    track_profile: bool,
+) -> Result<GpuPath, RenderError> {
     let [.., e, f] = raster.as_coeffs();
     let origin = Vec2::new(e, f);
     // Non-finite parameters draw nothing, as the sweep draws kurbo's
@@ -156,9 +182,15 @@ pub fn prepare(
     if !(stroke.width > 0.0 && tol.is_finite() && tol > 0.0) {
         return Err(RenderError::Unsupported("invalid stroke parameters"));
     }
-    let centerline = shape_path(shape, tol);
-    let mut encoder = Encoder::new(stroke, raster, tol, dash);
-    encoder.walk(&centerline)?;
+    let owned;
+    let elements: &[PathEl] = if let ShapeData::Path { elements, .. } = shape {
+        elements
+    } else {
+        owned = shape_path(shape, tol);
+        owned.elements()
+    };
+    let mut encoder = Encoder::new(stroke, raster, tol, dash, elements.len(), track_profile);
+    encoder.walk(elements)?;
     Ok(encoder.finish_path(origin, surface))
 }
 
@@ -201,16 +233,28 @@ const fn f32x2v(v: Vec2) -> [f32; 2] {
     [v.x as f32, v.y as f32]
 }
 
-/// The turn from `from` to `to` as the kernel sees it: the angle between
-/// their f32 roundings, which is what a record stores. The products of two
-/// f32 values are exact in f64, so the angle is accurate to f64 rounding.
-fn kernel_turn(from: Vec2, to: Vec2) -> f64 {
-    let f32v = |v: Vec2| {
-        let [x, y] = f32x2v(v);
-        Vec2::new(f64::from(x), f64::from(y))
+/// `tan(|turn| / 2)` for the turn between the f32 roundings of `from` and `to`
+/// (which is what a record stores), clamped to `limit`. Uses the exact
+/// half-angle identity `tan(|atan2(c, d)| / 2) = |c| / (sqrt(c^2 + d^2) + d)`
+/// with no trig calls. The products of two f32 values are exact in f64.
+fn kernel_miter_reach(from: Vec2, to: Vec2, limit: f64) -> f64 {
+    let [ax, ay] = f32x2v(from);
+    let [bx, by] = f32x2v(to);
+    let (ax, ay, bx, by) = (f64::from(ax), f64::from(ay), f64::from(bx), f64::from(by));
+    let c = ax.mul_add(by, -(ay * bx)).abs();
+    let d = ax.mul_add(bx, ay * by);
+    let h2 = d.mul_add(d, c * c);
+    let h = if h2.is_finite() && h2 > 0.0 {
+        h2.sqrt()
+    } else {
+        c.hypot(d)
     };
-    let (a, b) = (f32v(from), f32v(to));
-    a.cross(b).atan2(a.dot(b))
+    let denom = h + d;
+    if denom > 0.0 && denom.is_finite() {
+        (c / denom).min(limit)
+    } else {
+        limit
+    }
 }
 
 /// A nonnegative `x < 2^31` in `2^-32` fixed point: `[integer, fraction]`.
@@ -640,10 +684,9 @@ struct JoinRec {
     k: u32,
     /// The encoder's f64 turn angle.
     phi: f64,
-    /// The turn between the f32 tangents the kernel reads for this join
-    /// (the previous record's end tangent and this one's start tangent),
-    /// evaluated in f64: the angle of the kernel's own miter geometry.
-    kernel_turn: f64,
+    /// `min(tan(|kernel_turn| / 2), max(miter_limit, 1))` for `JOIN_MITER`:
+    /// the outer miter reach factor of the kernel's own f32 tangents.
+    miter_reach: f64,
     /// The tangent the join turns to.
     tan: Vec2,
     at: Point,
@@ -737,11 +780,22 @@ struct Encoder<'a> {
     hw: f64,
     /// `raster.spectral_norm()`.
     s: f64,
+    /// `s * tol`: device-space tolerance margin for `group()`.
+    s_tol: f64,
+    /// Precomputed `(bins, fragments)` for the inner side of a miter join
+    /// (constant `2 * s * hw` variation, 2 chords).
+    miter_inner_group: (usize, usize),
+    /// `1.0 / (2.0 * acos(clamp(1.0 - (tol / 2) / hw, -1, 1)))`, loop-invariant
+    /// inverse step angle for round joins and caps.
+    inv_arc_step: f64,
     join_thresh: f64,
+    join_thresh_sq: f64,
+    /// Whether to record per-record row charges and subpaths for row-slicing.
+    track_profile: bool,
     k_cap: u32,
     dash: Option<DashPlan>,
     records: Vec<GpuStrokeRecord>,
-    /// `2 * (j + o)` chords of each record, before caps.
+    /// `join_total + 2 * o` chords of each record, before caps (only populated for dashed strokes).
     body_chords: Vec<usize>,
     // The walk.
     start_pt: Point,
@@ -778,19 +832,45 @@ struct Encoder<'a> {
 }
 
 impl<'a> Encoder<'a> {
-    fn new(stroke: &'a Stroke, raster: Affine, tol: f64, dash: Option<DashPlan>) -> Self {
+    fn new(
+        stroke: &'a Stroke,
+        raster: Affine,
+        tol: f64,
+        dash: Option<DashPlan>,
+        element_hint: usize,
+        track_profile: bool,
+    ) -> Self {
         let hw = stroke.width / 2.0;
+        let s = raster.spectral_norm();
+        let s_tol = s * tol;
+        let inner_v = (2.0 * s * hw).mul_add(1.0 + VARIATION_MARGIN, s_tol);
+        let miter_inner_group = (
+            3 + ceil_count(inner_v * 0.25),
+            5 + ceil_count(inner_v + inner_v),
+        );
+        let join_thresh = 2.0 * tol / stroke.width;
+        let arc_step = 2.0 * (1.0 - (tol * 0.5) / hw).clamp(-1.0, 1.0).acos();
+        let dashed = dash.is_some();
         Self {
             stroke,
             raster,
             tol,
             hw,
-            s: raster.spectral_norm(),
-            join_thresh: 2.0 * tol / stroke.width,
+            s,
+            s_tol,
+            miter_inner_group,
+            inv_arc_step: 1.0 / arc_step,
+            join_thresh,
+            join_thresh_sq: join_thresh * join_thresh,
+            track_profile,
             k_cap: 0,
             dash,
-            records: Vec::new(),
-            body_chords: Vec::new(),
+            records: Vec::with_capacity(element_hint),
+            body_chords: if dashed {
+                Vec::with_capacity(element_hint)
+            } else {
+                Vec::new()
+            },
             start_pt: Point::ORIGIN,
             start_tan: Vec2::ZERO,
             last_pt: Point::ORIGIN,
@@ -804,9 +884,21 @@ impl<'a> Encoder<'a> {
             bins: 0,
             fragments: 0,
             hull: Rect::new(f64::MAX, f64::MAX, f64::MIN, f64::MIN),
-            charges: Vec::new(),
-            joins: Vec::new(),
-            dash_charges: Vec::new(),
+            charges: if track_profile {
+                Vec::with_capacity(element_hint)
+            } else {
+                Vec::new()
+            },
+            joins: if track_profile {
+                Vec::with_capacity(element_hint)
+            } else {
+                Vec::new()
+            },
+            dash_charges: if track_profile && dashed {
+                Vec::with_capacity(element_hint)
+            } else {
+                Vec::new()
+            },
             subpaths: Vec::new(),
             subpath_rows: [f64::INFINITY, f64::NEG_INFINITY],
             curved_records: 0,
@@ -816,40 +908,70 @@ impl<'a> Encoder<'a> {
         }
     }
 
+    #[inline]
+    fn arc_chords_fast(&self, phi: f64) -> Result<u32, RenderError> {
+        let chords = (phi.abs() * self.inv_arc_step).ceil().max(1.0);
+        if chords > f64::from(FIELD_MAX) {
+            return Err(RenderError::Unsupported("stroke arc chord count"));
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "the count is a whole number in 1..=FIELD_MAX"
+        )]
+        Ok(chords as u32)
+    }
+
     /// The walk of design section 6.2, following kurbo's `stroke_undashed`.
-    fn walk(&mut self, path: &BezPath) -> Result<(), RenderError> {
-        self.k_cap = arc_chords(PI, self.tol / 2.0, self.hw)?;
-        for el in path.iter() {
+    fn walk(&mut self, elements: &[PathEl]) -> Result<(), RenderError> {
+        self.k_cap = self.arc_chords_fast(PI)?;
+        let r = self.raster;
+        let finite_pt = |p: Point| {
+            #[expect(clippy::cast_possible_truncation, reason = "device coords are f32")]
+            let ok = (p.x as f32).is_finite() && (p.y as f32).is_finite();
+            ok
+        };
+        let mut last_dp = r * self.last_pt;
+        let mut last_ok = finite_pt(self.last_pt) && finite_pt(last_dp);
+        let mut start_dp = last_dp;
+        let mut start_ok = last_ok;
+        for &el in elements {
             let p0 = self.last_pt;
-            // An element with a non-finite point is skipped, the cursor still
-            // advancing to its end, as `prepare_gpu` skips it.
-            let r = self.raster;
-            let checked = match el {
-                PathEl::MoveTo(_) => None,
-                PathEl::LineTo(p1) => Some((p1, encodable(r, &[p0, p1]))),
-                PathEl::QuadTo(p1, p2) => Some((p2, encodable(r, &[p0, p1, p2]))),
-                PathEl::CurveTo(p1, p2, p3) => Some((p3, encodable(r, &[p0, p1, p2, p3]))),
-                PathEl::ClosePath => Some((self.start_pt, encodable(r, &[p0, self.start_pt]))),
-            };
-            if let Some((end, false)) = checked {
-                self.last_pt = end;
-                continue;
-            }
             match el {
                 PathEl::MoveTo(p) => {
                     self.finish(false)?;
                     self.start_pt = p;
                     self.last_pt = p;
+                    last_dp = r * p;
+                    last_ok = finite_pt(p) && finite_pt(last_dp);
+                    start_dp = last_dp;
+                    start_ok = last_ok;
                 }
                 PathEl::LineTo(p1) => {
+                    let dp1 = r * p1;
+                    let p1_ok = finite_pt(p1) && finite_pt(dp1);
+                    if !(last_ok && p1_ok) {
+                        self.last_pt = p1;
+                        last_dp = dp1;
+                        last_ok = p1_ok;
+                        continue;
+                    }
                     if p1 != p0 {
                         let t = p1 - p0;
                         self.join(t, self.stroke.join)?;
-                        self.line(p0, p1, t)?;
+                        self.line_with_dev(p0, p1, t, last_dp, dp1)?;
                         self.last_tan = t;
                     }
+                    last_dp = dp1;
+                    last_ok = p1_ok;
                 }
                 PathEl::QuadTo(p1, p2) => {
+                    if !encodable(r, &[p0, p1, p2]) {
+                        self.last_pt = p2;
+                        last_dp = r * p2;
+                        last_ok = finite_pt(p2) && finite_pt(last_dp);
+                        continue;
+                    }
                     if p1 != p0 || p2 != p0 {
                         let q = QuadBez::new(p0, p1, p2);
                         let (t0, t1) = tangents_quad(q);
@@ -857,8 +979,16 @@ impl<'a> Encoder<'a> {
                         self.cubic(q.raise(), t0, t1)?;
                         self.last_tan = t1;
                     }
+                    last_dp = r * p2;
+                    last_ok = true;
                 }
                 PathEl::CurveTo(p1, p2, p3) => {
+                    if !encodable(r, &[p0, p1, p2, p3]) {
+                        self.last_pt = p3;
+                        last_dp = r * p3;
+                        last_ok = finite_pt(p3) && finite_pt(last_dp);
+                        continue;
+                    }
                     if p1 != p0 || p2 != p0 || p3 != p0 {
                         let c = CubicBez::new(p0, p1, p2, p3);
                         let (t0, t1) = tangents_cubic(c);
@@ -866,15 +996,25 @@ impl<'a> Encoder<'a> {
                         self.cubic(c, t0, t1)?;
                         self.last_tan = t1;
                     }
+                    last_dp = r * p3;
+                    last_ok = true;
                 }
                 PathEl::ClosePath => {
+                    if !(last_ok && start_ok) {
+                        self.last_pt = self.start_pt;
+                        last_dp = start_dp;
+                        last_ok = start_ok;
+                        continue;
+                    }
                     if p0 != self.start_pt {
                         let t = self.start_pt - p0;
                         self.join(t, self.stroke.join)?;
-                        self.line(p0, self.start_pt, t)?;
+                        self.line_with_dev(p0, self.start_pt, t, last_dp, start_dp)?;
                         self.last_tan = t;
                     }
                     self.finish_closed()?;
+                    last_dp = start_dp;
+                    last_ok = start_ok;
                 }
             }
         }
@@ -897,7 +1037,7 @@ impl<'a> Encoder<'a> {
                 code: JOIN_START,
                 k: 0,
                 phi: 0.0,
-                kernel_turn: 0.0,
+                miter_reach: 0.0,
                 tan: tan0,
                 at,
             });
@@ -906,25 +1046,69 @@ impl<'a> Encoder<'a> {
         let ab = self.last_tan;
         let cross = ab.cross(tan0);
         let dot = ab.dot(tan0);
-        let hypot = cross.hypot(dot);
-        let phi = cross.atan2(dot);
-        let (code, k) = if dot > 0.0 && cross.abs() < hypot * self.join_thresh {
-            (JOIN_SHARED, 0)
+        let shared = if dot > 0.0 {
+            let c2 = cross * cross;
+            let h2 = dot.mul_add(dot, c2);
+            if h2.is_finite() && h2 > 0.0 {
+                c2 < h2 * self.join_thresh_sq
+            } else {
+                cross.abs() < cross.hypot(dot) * self.join_thresh
+            }
+        } else {
+            false
+        };
+        let (code, k, phi, miter_reach) = if shared {
+            (JOIN_SHARED, 0, 0.0, 0.0)
         } else {
             match style {
-                Join::Bevel => (JOIN_BEVEL, 0),
-                Join::Miter => (JOIN_MITER, 0),
-                Join::Round => (JOIN_ROUND, arc_chords(phi, self.tol / 2.0, self.hw)?),
+                Join::Bevel => (JOIN_BEVEL, 0, cross.atan2(dot), 0.0),
+                Join::Miter => (
+                    JOIN_MITER,
+                    0,
+                    0.0,
+                    kernel_miter_reach(ab, tan0, self.stroke.miter_limit.max(1.0)),
+                ),
+                Join::Round => {
+                    let phi = cross.atan2(dot);
+                    (JOIN_ROUND, self.arc_chords_fast(phi)?, phi, 0.0)
+                }
             }
         };
         self.pending = Some(JoinRec {
             code,
             k,
             phi,
-            kernel_turn: kernel_turn(ab, tan0),
+            miter_reach,
             tan: tan0,
             at,
         });
+        Ok(())
+    }
+
+    /// kurbo `do_line` with pre-transformed device endpoints.
+    fn line_with_dev(
+        &mut self,
+        p0: Point,
+        p1: Point,
+        t: Vec2,
+        dp0: Point,
+        dp1: Point,
+    ) -> Result<(), RenderError> {
+        let join = self.pending.take();
+        self.append_with_dev(
+            &Piece {
+                body: Body::Line,
+                p0,
+                t0: t,
+                p1,
+                t1: t,
+            },
+            0,
+            join,
+            None,
+            Some((dp0, dp1)),
+        )?;
+        self.last_pt = p1;
         Ok(())
     }
 
@@ -1071,14 +1255,25 @@ impl<'a> Encoder<'a> {
         self.append(piece, 0, join, None)
     }
 
-    /// Appends one record (design sections 5.2 and 6.2): resolves its vertex
-    /// slots, counts its chords and adds its groups to the bound.
     fn append(
         &mut self,
         piece: &Piece,
         extra: u32,
         join: Option<JoinRec>,
         close_to: Option<usize>,
+    ) -> Result<(), RenderError> {
+        self.append_with_dev(piece, extra, join, close_to, None)
+    }
+
+    /// Appends one record (design sections 5.2 and 6.2): resolves its vertex
+    /// slots, counts its chords and adds its groups to the bound.
+    fn append_with_dev(
+        &mut self,
+        piece: &Piece,
+        extra: u32,
+        join: Option<JoinRec>,
+        close_to: Option<usize>,
+        dev_endpoints: Option<(Point, Point)>,
     ) -> Result<(), RenderError> {
         let i = self.records.len();
         let slot = |record: usize, slot: u32| -> Result<u32, RenderError> {
@@ -1108,14 +1303,15 @@ impl<'a> Encoder<'a> {
             (slot(i, SLOT_FE)?, slot(i, SLOT_BE)?)
         };
         let (kind, n_off, n_len, c) = body_fields(&piece.body);
-        let join_chords = match code {
-            JOIN_BEVEL => 1,
-            JOIN_MITER => 2,
-            JOIN_ROUND => k_join,
+        let join_total_chords = match code {
+            JOIN_BEVEL => 2,
+            JOIN_MITER => 4,
+            JOIN_ROUND => k_join as usize + 1,
             _ => 0,
         };
-        let body_chords = 2 * (join_chords as usize + n_off as usize);
-        let polygon = polygon_length(piece);
+        let body_chords = join_total_chords + 2 * n_off as usize;
+        let dashed = self.dash.is_some();
+        let polygon = if dashed { polygon_length(piece) } else { 0.0 };
         let (stage_cap, stage_base) = if let Some(plan) = &self.dash {
             let cap = if join_only {
                 // Its join and, when it ends the subpath, the cap dot of a
@@ -1130,7 +1326,7 @@ impl<'a> Encoder<'a> {
         };
         // A dashed LINE carries its length in `c.xy`, a dashed POINT_ARC
         // its sub-cubic's in `c.yz` (design section 6.6).
-        let c = dash_piece_length(piece, polygon, self.dash.is_some()).map_or(c, |length| {
+        let c = dash_piece_length(piece, polygon, dashed).map_or(c, |length| {
             let [integer, fraction] = fixed(length);
             let (x, y) = (f32::from_bits(integer), f32::from_bits(fraction));
             if matches!(piece.body, Body::Line) {
@@ -1146,10 +1342,15 @@ impl<'a> Encoder<'a> {
         let flags = kind | (code << JOIN_SHIFT) | extra;
         debug_assert_eq!(flags & PIECE_MASK, kind);
         debug_assert_eq!((flags >> JOIN_SHIFT) & JOIN_MASK, code);
+        let head1 = if dashed {
+            count_u32(stage_cap, "dash staging capacity")?
+        } else {
+            count_u32(body_chords, "stroke chord count")?
+        };
         self.records.push(GpuStrokeRecord {
             head: [
                 flags,
-                count_u32(stage_cap, "dash staging capacity")?,
+                head1,
                 0,
                 count_u32(stage_base, "dash staging capacity")?,
             ],
@@ -1159,13 +1360,13 @@ impl<'a> Encoder<'a> {
             q: [p1x, p1y, t1x, t1y],
             c,
         });
-        self.body_chords.push(body_chords);
-        self.stage_total += stage_cap;
-        self.subpath_polygon += polygon;
-        if self.dash.is_some() {
+        if dashed {
+            self.body_chords.push(body_chords);
+            self.stage_total += stage_cap;
+            self.subpath_polygon += polygon;
             self.segments += body_chords;
         }
-        self.bound_piece(piece, join, polygon);
+        self.bound_piece(piece, join, polygon, dev_endpoints);
         if code == JOIN_START {
             self.first = i;
         }
@@ -1191,15 +1392,17 @@ impl<'a> Encoder<'a> {
     /// variations costs at most `n - 1` above the ceiling of their sum,
     /// giving `2n - 1 + ceil(vy / 4)` and `3n - 1 + ceil(vx + vy)`.
     /// The caller's variation and the margin cover the generated f32 chords.
+    #[inline]
     fn group(&self, chords: usize, vx: f64, vy: f64) -> (usize, usize) {
-        let margin = |v: f64| self.s.mul_add(self.tol, v * (1.0 + VARIATION_MARGIN));
-        let (vx, vy) = (margin(vx), margin(vy));
+        let vx = vx.mul_add(1.0 + VARIATION_MARGIN, self.s_tol);
+        let vy = vy.mul_add(1.0 + VARIATION_MARGIN, self.s_tol);
         (
-            2 * chords - 1 + ceil_count(vy / 4.0),
+            2 * chords - 1 + ceil_count(vy * 0.25),
             3 * chords - 1 + ceil_count(vx + vy),
         )
     }
 
+    #[inline]
     fn add_group(&mut self, times: usize, chords: usize, vx: f64, vy: f64) {
         let (bins, fragments) = self.group(chords, vx, vy);
         self.bins += times * bins;
@@ -1209,23 +1412,34 @@ impl<'a> Encoder<'a> {
     /// Adds a piece's offset and join groups to the bound, and the piece to
     /// the hull. A join is drawn on either side, so every join row applies to
     /// both.
-    fn bound_piece(&mut self, piece: &Piece, join: Option<JoinRec>, polygon: f64) {
+    fn bound_piece(
+        &mut self,
+        piece: &Piece,
+        join: Option<JoinRec>,
+        polygon: f64,
+        dev_endpoints: Option<(Point, Point)>,
+    ) {
         let before = (self.bins, self.fragments);
         let sh = self.s * self.hw;
+        let (dp0, dp1) =
+            dev_endpoints.unwrap_or_else(|| (self.raster * piece.p0, self.raster * piece.p1));
         // A line's two offset sides are straight chords parallel to it.
         let mut straight = None;
         match &piece.body {
             Body::Line => {
-                let (vx, vy) = self.device(piece.p1 - piece.p0);
+                let vx = (dp1.x - dp0.x).abs();
+                let vy = (dp1.y - dp0.y).abs();
                 self.add_group(2, 1, vx, vy);
-                let margin = self.s * self.tol;
-                if vy > margin {
-                    straight = Some(StraightChords {
-                        chords: 2,
-                        slope: (vx + margin) / (vy - margin) * (1.0 + VARIATION_MARGIN),
-                        bins: (self.bins - before.0) as u64,
-                        fragments: (self.fragments - before.1) as u64,
-                    });
+                if self.track_profile {
+                    let margin = self.s * self.tol;
+                    if vy > margin {
+                        straight = Some(StraightChords {
+                            chords: 2,
+                            slope: (vx + margin) / (vy - margin) * (1.0 + VARIATION_MARGIN),
+                            bins: (self.bins - before.0) as u64,
+                            fragments: (self.fragments - before.1) as u64,
+                        });
+                    }
                 }
             }
             Body::Curve { cubic, n_off, .. } => {
@@ -1265,25 +1479,30 @@ impl<'a> Encoder<'a> {
                     self.add_group(2, 1, v, v);
                 }
                 JOIN_MITER => {
-                    let (inner, outer) = self.miter_rows(join.kernel_turn);
-                    self.add_group(1, 2, inner, inner);
+                    self.bins += self.miter_inner_group.0;
+                    self.fragments += self.miter_inner_group.1;
+                    let outer = (2.0 * sh) * join.miter_reach;
                     self.add_group(1, 2, outer, outer);
                 }
                 JOIN_ROUND => {
                     let v = sh * join.phi.abs();
-                    self.add_group(2, join.k as usize, v, v);
+                    // Outer side emits `join.k` arc chords; inner side emits 1 straight bevel chord.
+                    self.add_group(1, join.k as usize, v, v);
+                    self.add_group(1, 1, v, v);
                 }
                 _ => {}
             }
         }
-        let mut dev = Rect::from_points(self.raster * piece.p0, self.raster * piece.p1);
+        let mut dev = Rect::from_points(dp0, dp1);
         if let Body::Curve { cubic, .. } = &piece.body {
             dev = dev
                 .union_pt(self.raster * cubic.p1)
                 .union_pt(self.raster * cubic.p2);
         }
         self.hull = self.hull.union(dev);
-        self.charge_record(piece, dev, [before, body_end], straight, polygon);
+        if self.track_profile {
+            self.charge_record(piece, dev, dp0.y, [before, body_end], straight, polygon);
+        }
     }
 
     /// Charges the record of `piece` to the rows it reaches
@@ -1298,6 +1517,7 @@ impl<'a> Encoder<'a> {
         &mut self,
         piece: &Piece,
         mut dev: Rect,
+        at: f64,
         [before, body_end]: [(usize, usize); 2],
         straight: Option<StraightChords>,
         polygon: f64,
@@ -1320,7 +1540,6 @@ impl<'a> Encoder<'a> {
             dashes: None,
         });
         if (self.bins, self.fragments) != body_end {
-            let at = (self.raster * piece.p0).y;
             let reach = self.outline_reach() + margin;
             rows = [rows[0].min(at - reach), rows[1].max(at + reach)];
             self.joins.push(RowCharge {
@@ -1404,51 +1623,12 @@ impl<'a> Encoder<'a> {
 
     /// Charges the bound added since `before` to `record`'s rows.
     fn charge(&mut self, record: usize, before: (usize, usize)) {
+        if !self.track_profile {
+            return;
+        }
         let charge = &mut self.charges[record];
         charge.bins += (self.bins - before.0) as u64;
         charge.fragments += (self.fragments - before.1) as u64;
-    }
-
-    /// The device variations of a miter join's two sides (design section
-    /// 6.5), each two chords, for the turn `turn` between the f32 tangents
-    /// the kernel reads.
-    ///
-    /// In the f32 geometry the kernel builds from those tangents, with
-    /// `ψ = |turn| / 2`, each side of `emit_join_side` is one of:
-    ///
-    /// - the inner side of a drawn miter, previous end vertex → `p0` →
-    ///   start vertex: two chords of length `hw`, `2·hw` in all;
-    /// - the outer side of a drawn miter, previous end vertex → miter point
-    ///   → start vertex: two chords of length `hw·tan ψ`. The kernel draws a
-    ///   miter only when `2·hy < (hy + dt)·ml²`, that is `sec² ψ < ml²`, and
-    ///   `tan ψ < sec ψ`, so `hw·tan ψ ≤ hw·min(tan ψ, ml)`;
-    /// - either side of a miter that fails the limit test, previous end
-    ///   vertex → midpoint → start vertex: two chords of length
-    ///   `hw·sin ψ`, and `sin ψ ≤ min(tan ψ, max(ml, 1))` because
-    ///   `sin ψ ≤ tan ψ` and `sin ψ ≤ 1`.
-    ///
-    /// So whichever side the kernel's f32 `cross` sign makes outer, and
-    /// whether or not its f32 limit test passes, the two sides' variations
-    /// are dominated, in some order, by `2·s·hw` and
-    /// `2·s·hw·min(tan ψ, max(ml, 1))`. The bin and fragment rows are summed
-    /// over the path, never per side, so charging one row to each side
-    /// bounds the join without the encoder ever deciding which side is
-    /// which: the f64 side assignment does not have to match the kernel's.
-    /// `turn` is the angle of the f32 tangents themselves, so their rounding
-    /// costs nothing; the kernel's f32 evaluation of the points is covered
-    /// by [`VARIATION_MARGIN`] and the `s·tol` term like every other row.
-    /// Its f32 limit test can admit `sec ψ` past `ml` only by its own
-    /// rounding, the same exposure the earlier `2·s·hw·ml` row had at
-    /// `tan ψ` near `ml`; below the clamp the row is the drawn length.
-    /// At `ψ = π/2`, an exact reversal, `tan` is huge and `max(ml, 1)`
-    /// decides; a NaN turn, from tangents that overflow f32, also leaves
-    /// `max(ml, 1)`, since `f64::min` ignores a NaN.
-    fn miter_rows(&self, turn: f64) -> (f64, f64) {
-        let sh = self.s * self.hw;
-        let reach = (turn.abs() / 2.0)
-            .tan()
-            .min(self.stroke.miter_limit.max(1.0));
-        (2.0 * sh, 2.0 * sh * reach)
     }
 
     /// The chord count and bound row of a cap style (design section 6.5).
@@ -1512,29 +1692,31 @@ impl<'a> Encoder<'a> {
             }
             let dashes = plan.starts(self.subpath_polygon).saturating_add(1);
             self.dashes = self.dashes.saturating_add(dashes);
-            // The subpath's share of what `finish_path` adds for the whole
-            // dashed path: its dashes' allowances and caps, and its curved
-            // records' rounding allowance.
-            let records = &self.records[first..=last];
-            let curved = records
-                .iter()
-                .filter(|record| {
-                    matches!(record.head[0] & PIECE_MASK, PIECE_CURVE | PIECE_POINT_ARC)
-                })
-                .count();
-            counts.stage = records.iter().map(|record| record.head[1] as usize).sum();
-            counts.dashes = dashes;
-            counts.segments = self.body_chords[first..=last].iter().sum::<usize>()
-                + 2 * (dashes + curved)
-                + dashes * (start.chords + end.chords);
-            // A run of the subpath's records can begin at its first record,
-            // and its terminal dot lies on its last (`DashCost`). Every
-            // dashed record has its share, in record order.
-            for (record, starts) in [(first, plan.on()), (last, 1.0)] {
-                *self.dash_charges[record]
-                    .dashes
-                    .as_mut()
-                    .expect("a dashed record's share") += starts;
+            if self.track_profile {
+                // The subpath's share of what `finish_path` adds for the whole
+                // dashed path: its dashes' allowances and caps, and its curved
+                // records' rounding allowance.
+                let records = &self.records[first..=last];
+                let curved = records
+                    .iter()
+                    .filter(|record| {
+                        matches!(record.head[0] & PIECE_MASK, PIECE_CURVE | PIECE_POINT_ARC)
+                    })
+                    .count();
+                counts.stage = records.iter().map(|record| record.head[1] as usize).sum();
+                counts.dashes = dashes;
+                counts.segments = self.body_chords[first..=last].iter().sum::<usize>()
+                    + 2 * (dashes + curved)
+                    + dashes * (start.chords + end.chords);
+                // A run of the subpath's records can begin at its first record,
+                // and its terminal dot lies on its last (`DashCost`). Every
+                // dashed record has its share, in record order.
+                for (record, starts) in [(first, plan.on()), (last, 1.0)] {
+                    *self.dash_charges[record]
+                        .dashes
+                        .as_mut()
+                        .expect("a dashed record's share") += starts;
+                }
             }
         } else {
             if !closed {
@@ -1546,33 +1728,35 @@ impl<'a> Encoder<'a> {
                 let before = (self.bins, self.fragments);
                 self.add_group(1, end.chords, end.reach, end.reach);
                 self.charge(last, before);
+                self.records[first].head[1] = count_u32(
+                    self.records[first].head[1] as usize + start.chords,
+                    "stroke chord count",
+                )?;
+                self.records[last].head[1] = count_u32(
+                    self.records[last].head[1] as usize + end.chords,
+                    "stroke chord count",
+                )?;
             }
-            for i in first..=last {
-                let flags = self.records[i].head[0];
-                let mut n = self.body_chords[i];
-                if flags & CAP_START != 0 {
-                    n += start.chords;
-                }
-                if flags & CAP_END != 0 {
-                    n += end.chords;
-                }
-                self.records[i].head[1] = count_u32(n, "stroke chord count")?;
-                self.records[i].head[3] = count_u32(self.segments, "stroke segment count")?;
+            for record in &mut self.records[first..=last] {
+                let n = record.head[1] as usize;
+                record.head[3] = count_u32(self.segments, "stroke segment count")?;
                 self.segments += n;
             }
             counts.segments = self.segments - segments_before;
         }
-        let [top, bottom] =
-            std::mem::replace(&mut self.subpath_rows, [f64::INFINITY, f64::NEG_INFINITY]);
-        self.subpaths.push(InputUnit {
-            top,
-            bottom,
-            inputs: [
-                count_u32(first, "stroke records")?,
-                count_u32(last + 1, "stroke records")?,
-            ],
-            counts,
-        });
+        if self.track_profile {
+            let [top, bottom] =
+                std::mem::replace(&mut self.subpath_rows, [f64::INFINITY, f64::NEG_INFINITY]);
+            self.subpaths.push(InputUnit {
+                top,
+                bottom,
+                inputs: [
+                    count_u32(first, "stroke records")?,
+                    count_u32(last + 1, "stroke records")?,
+                ],
+                counts,
+            });
+        }
         self.has_forward = false;
         self.subpath_polygon = 0.0;
         Ok(())
@@ -1642,6 +1826,7 @@ impl<'a> Encoder<'a> {
             segments: self.segments,
             bins: self.bins,
             fragments: self.fragments,
+            active_tiles: self.fragments,
             ..GpuBound::default()
         };
         #[expect(
@@ -1655,6 +1840,17 @@ impl<'a> Encoder<'a> {
             end_cap: cap_code(self.stroke.end_cap),
             k_cap: self.k_cap,
         };
+        let profile = if self.track_profile {
+            Arc::new(RowProfile::new(
+                self.charges
+                    .iter()
+                    .chain(&self.joins)
+                    .chain(&self.dash_charges),
+                dash_cost,
+            ))
+        } else {
+            Arc::default()
+        };
         let path = GpuPath {
             elements: Arc::from([]),
             strokes: self.records.into(),
@@ -1663,23 +1859,19 @@ impl<'a> Encoder<'a> {
             hull,
             origin,
             bound,
-            profile: Arc::new(RowProfile::new(
-                self.charges
-                    .iter()
-                    .chain(&self.joins)
-                    .chain(&self.dash_charges),
-                dash_cost,
-            )),
+            profile,
             subpaths: self.subpaths.into(),
         };
-        debug_assert_eq!(
-            path.subpaths
-                .iter()
-                .map(|unit| unit.counts)
-                .sum::<InputCounts>(),
-            path.inputs(),
-            "the subpaths partition the path's inputs"
-        );
+        if self.track_profile {
+            debug_assert_eq!(
+                path.subpaths
+                    .iter()
+                    .map(|unit| unit.counts)
+                    .sum::<InputCounts>(),
+                path.inputs(),
+                "the subpaths partition the path's inputs"
+            );
+        }
         path.placed(origin, surface)
     }
 }
@@ -1696,7 +1888,7 @@ const fn cap_code(cap: Cap) -> u32 {
 mod tests {
     use std::collections::{HashMap, HashSet};
 
-    use kurbo::ParamCurveArclen;
+    use kurbo::{BezPath, ParamCurveArclen};
 
     use super::*;
     use crate::render::path::FLATTEN;
@@ -1880,6 +2072,15 @@ mod tests {
         (r.head[0] >> 2) & 0b111
     }
 
+    fn join_total_chords(r: &GpuStrokeRecord) -> usize {
+        match join_code(r) {
+            2 => 2,
+            3 => 4,
+            4 => (r.aux[0] & 0xFFFF) as usize + 1,
+            _ => 0,
+        }
+    }
+
     fn join_chords(r: &GpuStrokeRecord) -> usize {
         match join_code(r) {
             2 => 1,
@@ -1968,7 +2169,8 @@ mod tests {
                     let end = !closed && k == subpath.len() - 1;
                     assert_eq!(r.head[0] & CAP_START_FLAG != 0, start, "start cap flag");
                     assert_eq!(r.head[0] & CAP_END_FLAG != 0, end, "end cap flag");
-                    let expected = 2 * (join_chords(r) + offset_chords(r))
+                    let expected = join_total_chords(r)
+                        + 2 * offset_chords(r)
                         + if start {
                             cap_chords(cap_code(stroke.start_cap), k_cap)
                         } else {

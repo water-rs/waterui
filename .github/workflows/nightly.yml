@@ -271,9 +271,18 @@ jobs:
     needs: target
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    env:
+      # LLVM source-based coverage (`-C instrument-coverage`) embeds coverage
+      # mappings directly without DWARF debuginfo; omitting dev/test debuginfo
+      # keeps the instrumented target dir from exhausting runner disk (#4109).
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     # A full instrumented rebuild shares nothing with the ordinary builds, so
     # it belongs to the nightly matrix, not to any per-change gate.
     steps:
+      - name: Free unused runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.target.outputs.sha }}
