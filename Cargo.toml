@@ -305,7 +305,7 @@ waterui-core = { version = "0.5.1", path = "core" }
 waterui-capture = { version = "0.5.1", path = "components/foundation/capture", default-features = false }
 waterui-resources = { version = "0.5.1", path = "utils/resources" }
 # Renamed and extracted to water-rs/suiteki.
-suiteki = { version = "0.1", default-features = false, features = ["nami"] }
+suiteki = { version = "0.2", default-features = false, features = ["nami"] }
 waterui-url = { version = "0.5.1", path = "utils/url" }
 waterui-signal = { version = "0.5.1", path = "utils/signal" }
 waterui-watcher-set = { version = "0.5.1", path = "utils/watcher-set" }
@@ -332,7 +332,7 @@ waterui-widgets = { version = "0.5.1", path = "components/platform/widgets" }
 waterui-chromium = { version = "0.5.1", path = "components/platform/chromium" }
 waterui-browser-cef = { version = "0.1.0", git = "https://github.com/water-rs/browsers", branch = "main", default-features = false }
 waterui-browser-wpe = { version = "0.1.0", git = "https://github.com/water-rs/browsers", branch = "main", default-features = false }
-wgpu-external-frame = "0.4.0"
+wgpu-external-frame = "0.4.1"
 waterui-icon = { version = "0.5.1", path = "components/foundation/icon" }
 waterui-icons-material-icon = { version = "0.5.1", path = "components/icon/material" }
 waterui-icons-lucide = { version = "0.5.1", path = "components/icon/lucide" }
@@ -346,20 +346,20 @@ waterui-contract = { version = "0.5.1", path = "utils/contract" }
 waterui-easing = { version = "0.5.1", path = "utils/easing" }
 waterui-frame-rate = { version = "0.5.1", path = "utils/frame-rate", default-features = false }
 apple-availability = { version = "0.5.1", path = "utils/apple-availability" }
-waterkit-location = "0.3"
-waterkit-deeplink = "0.3"
-waterkit-audio = { version = "0.3", default-features = false }
-waterkit-clipboard = "0.3"
-waterkit-permission = "0.3"
-waterkit-dialog = "0.3"
-waterkit-fs = "0.3"
-waterkit-haptic = "0.3"
-waterkit-hotkey = "0.3"
-waterkit-camera = "0.3"
-waterkit-build = "0.3"
-waterkit-menu = "0.3"
-waterkit-video-core = "0.3"
-waterkit-video-processing = "0.2"
+waterkit-location = "0.3.1"
+waterkit-deeplink = "0.3.1"
+waterkit-audio = { version = "0.3.1", default-features = false }
+waterkit-clipboard = "0.3.1"
+waterkit-permission = "0.3.1"
+waterkit-dialog = "0.3.1"
+waterkit-fs = "0.3.1"
+waterkit-haptic = "0.3.1"
+waterkit-hotkey = "0.3.1"
+waterkit-camera = "0.3.1"
+waterkit-build = "0.3.1"
+waterkit-menu = "0.3.1"
+waterkit-video-core = "0.3.1"
+waterkit-video-processing = "0.2.1"
 waterui-backend-core = { version = "0.5.2", path = "backends/core", default-features = false }
 # The `filtrate` family — the filter library `.filter(F)`/`.effect(E)` and
 # Cherenkov share — lives in-tree under `graphics/filtrate/` (#1449). Every
@@ -393,7 +393,7 @@ waterui-apple-menu = { version = "0.5.1", path = "backends/apple/menu" }
 waterui = { version = "0.5.2", path = ".", default-features = false }
 waterui-icons-codegen = { version = "0.5.1", path = "components/icon/codegen" }
 # Members opt into `runtime` (links wgpu) and/or `build` (naga, for build scripts).
-shaderloom = { version = "0.2.1", default-features = false }
+shaderloom = { version = "0.3", default-features = false }
 hydrolysis-m3 = "0.3.1"
 native-executor = { version = "0.8.0" }
 waterui-macros = { version = "0.5.1", path = "macros" }
@@ -737,7 +737,6 @@ lto = "thin"
 # this normalizes a git checkout of the same package, such as the git patches
 # in this table, to that form (dtolnay/trybuild has no such normalization).
 trybuild = { git = "https://github.com/lexoliu/trybuild", branch = "normalize-git-checkouts" }
-shaderloom = { git = "https://github.com/water-rs/shaderloom", branch = "main" }
 # Extracted crates on crates.io (waterui-chart #188, …) depend on the
 # registry `waterui-core` and `waterui-graphics`; the workspace must resolve
 # those to its own copies or the graph carries two of each and every `View`
@@ -789,14 +788,6 @@ waterui-watcher-set = { path = "utils/watcher-set" }
 hydrolysis = { path = "backends/hydrolysis" }
 hydrolysis-style = { path = "backends/hydrolysis-style" }
 hydrolysis-m3 = { git = "https://github.com/water-rs/hydrolysis-m3", branch = "main" }
-# The waterkit family follows waterkit's `dev` so the framework consumes its
-# unreleased changes; the patches apply only while the `[workspace.dependencies]`
-# requirements admit `dev`'s version (0.3). Every waterkit crate the
-# video/audio graph shares types across comes from the same source — a
-# registry `waterkit-audio` beside the patched `waterkit-video` gives two
-# `DecodedAudioFrame` types — and `waterkit-core` keeps the whole waterkit
-# graph on one source. waterkit-*, waterui-image and waterui-video-gpu are
-# patched by the block at the bottom of this table.
 
 # The `cherenkov`/`filtrate` families live in this repository under
 # `graphics/` (water-rs/waterui#1449) and publish from here. Components
@@ -831,13 +822,8 @@ vello_common = { git = "https://github.com/lexoliu/vello", branch = "waterui/v0.
 vello_gpu_shaders = { git = "https://github.com/lexoliu/vello", branch = "waterui/v0.11" }
 glifo = { git = "https://github.com/lexoliu/vello", branch = "waterui/v0.11" }
 
-# wgpu-external-frame's crates.io 0.4.0 predates opt-in `gles` (#46), per-target
-# backend features (#48), and crates.io wgpu 30.0.2 alignment (#54). Drop once a
-# release carries them.
-wgpu-external-frame = { git = "https://github.com/water-rs/wgpu-external-frame", branch = "main" }
-
-# Split component repositories, the waterkit family and suiteki follow their
-# `main` branch; `Cargo.lock` records the exact commit.
+# Split component repositories follow their `main` branch; `Cargo.lock` records
+# the exact commit.
 waterui-barcode = { git = "https://github.com/water-rs/barcode", branch = "main" }
 waterui-chart = { git = "https://github.com/water-rs/chart", branch = "main" }
 waterui-map-gpu = { git = "https://github.com/water-rs/map-gpu", branch = "main" }
@@ -845,31 +831,7 @@ waterui-video-gpu = { git = "https://github.com/water-rs/video-gpu", branch = "m
 waterui-particle = { git = "https://github.com/water-rs/particle", branch = "main" }
 waterui-image = { git = "https://github.com/water-rs/image", branch = "main" }
 waterui-svg = { git = "https://github.com/water-rs/svg", branch = "main" }
-waterkit-build = { git = "https://github.com/water-rs/waterkit", branch = "main" }
-waterkit-camera = { git = "https://github.com/water-rs/waterkit", branch = "main" }
-waterkit-clipboard = { git = "https://github.com/water-rs/waterkit", branch = "main" }
-waterkit-deeplink = { git = "https://github.com/water-rs/waterkit", branch = "main" }
-waterkit-dialog = { git = "https://github.com/water-rs/waterkit", branch = "main" }
-waterkit-fs = { git = "https://github.com/water-rs/waterkit", branch = "main" }
-waterkit-haptic = { git = "https://github.com/water-rs/waterkit", branch = "main" }
-waterkit-hotkey = { git = "https://github.com/water-rs/waterkit", branch = "main" }
-waterkit-location = { git = "https://github.com/water-rs/waterkit", branch = "main" }
-waterkit-menu = { git = "https://github.com/water-rs/waterkit", branch = "main" }
-waterkit-permission = { git = "https://github.com/water-rs/waterkit", branch = "main" }
-waterkit-audio = { git = "https://github.com/water-rs/waterkit", branch = "main" }
-waterkit-codec = { git = "https://github.com/water-rs/waterkit", branch = "main" }
-waterkit-core = { git = "https://github.com/water-rs/waterkit", branch = "main" }
-waterkit-video = { git = "https://github.com/water-rs/waterkit", branch = "main" }
-waterkit-video-container = { git = "https://github.com/water-rs/waterkit", branch = "main" }
-waterkit-video-core = { git = "https://github.com/water-rs/waterkit", branch = "main" }
-waterkit-video-processing = { git = "https://github.com/water-rs/waterkit", branch = "main" }
-waterkit-video-player = { git = "https://github.com/water-rs/waterkit", branch = "main" }
-waterkit-video-streaming = { git = "https://github.com/water-rs/waterkit", branch = "main" }
 waterui-math = { git = "https://github.com/water-rs/math", branch = "main" }
-# suiteki 0.1.1 on crates.io implements nami-core 0.3's `Signal`; suiteki's
-# `main` implements 0.6's (water-rs/suiteki#35). Drop once a release carries
-# it.
-suiteki = { git = "https://github.com/water-rs/suiteki", branch = "main" }
 # `homedir` (via axoupdater) pins `windows` 0.61 — inside gpu-allocator's
 # `>=0.58, <=0.62` range, so any relock can settle gpu-allocator on a different
 # `windows` than wgpu-hal's and split the ID3D12 types at the dx12 boundary
