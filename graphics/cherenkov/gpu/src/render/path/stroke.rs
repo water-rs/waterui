@@ -1910,7 +1910,7 @@ fn dedup_stroke_tiles(
     outline_reach: f64,
     hull: Rect,
     additive_active: usize,
-) -> Option<(usize, usize)> {
+) -> Option<(usize, usize, usize)> {
     let mut set = TileBitset::new(hull, additive_active)?;
     let [xx, yx, xy, yy, _, _] = raster.as_coeffs();
     let tol_dev = s * tol;

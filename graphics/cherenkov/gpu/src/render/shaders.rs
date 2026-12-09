@@ -133,6 +133,16 @@ pub(super) const fn cell_fast_metallib() -> &'static [u8] {
 }
 
 #[cfg(target_vendor = "apple")]
+pub(super) const fn coverage_nowg_metallib() -> &'static [u8] {
+    COVERAGE_NOWG_METALLIB
+}
+
+#[cfg(target_vendor = "apple")]
+pub(super) const fn cov_simd_metallib() -> &'static [u8] {
+    COV_SIMD_METALLIB
+}
+
+#[cfg(target_vendor = "apple")]
 pub(super) const fn engine12_metallib() -> &'static [u8] {
     ENGINE_METALLIB[12]
 }
@@ -617,6 +627,8 @@ const HEADROOM_METALLIB: &[u8] = &[];
 #[cfg(target_vendor = "apple")]
 const COVERAGE_NOWG_METALLIB: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/coverage_nowg.metallib"));
+#[cfg(target_vendor = "apple")]
+const COV_SIMD_METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cov_simd.metallib"));
 
 macro_rules! precise_engine {
     ($name:literal, $entry:ident, $programs:expr) => {
@@ -1175,7 +1187,7 @@ impl ShaderDelivery {
     }
 
     #[cfg(target_vendor = "apple")]
-    fn coverage_programs_metallib(device: &wgpu::Device) -> Vec<ComputeProgram> {
+    fn coverage_programs_metallib(device: &wgpu::Device, include_wg: bool) -> Vec<ComputeProgram> {
         // SAFETY: `COVERAGE_NOWG_METALLIB` is precompiled from the
         // zero-workgroup subset of `coverage.wgsl` + `stroke.wgsl` with
         // wgpu-hal's exact Metal argument slots.
@@ -1187,27 +1199,30 @@ impl ShaderDelivery {
                 ..wgpu::ShaderModuleDescriptorPassthrough::default()
             })
         };
-        let wg_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("gpu coverage (wgsl)"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(COVERAGE.wgsl)),
+        let wg_module = include_wg.then(|| {
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("gpu coverage (wgsl)"),
+                source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(COVERAGE.wgsl)),
+            })
         });
         COVERAGE
             .programs
             .iter()
-            .map(|program| {
+            .filter_map(|program| {
                 let Program::Compute { entry, layout } = *program else {
                     unreachable!("programs::COVERAGE is compute only");
                 };
                 let in_nowg = entries::COVERAGE_NOWG.iter().any(|ep| ep.name == entry);
-                ComputeProgram {
-                    module: if in_nowg {
-                        nowg_module.clone()
-                    } else {
-                        wg_module.clone()
-                    },
+                let module = if in_nowg {
+                    nowg_module.clone()
+                } else {
+                    wg_module.as_ref()?.clone()
+                };
+                Some(ComputeProgram {
+                    module,
                     entry,
                     layout,
-                }
+                })
             })
             .collect()
     }
@@ -1216,6 +1231,18 @@ impl ShaderDelivery {
     /// order.
     #[must_use]
     pub fn coverage_programs(self, device: &wgpu::Device) -> Vec<ComputeProgram> {
+        self.coverage_programs_for(device, true)
+    }
+
+    /// Like [`Self::coverage_programs`], omitting `var<workgroup>` dash-scan
+    /// kernels on Metal when `include_wg` is false so undashed frames never
+    /// compile the fallback WGSL module at runtime.
+    #[must_use]
+    pub fn coverage_programs_for(
+        self,
+        device: &wgpu::Device,
+        include_wg: bool,
+    ) -> Vec<ComputeProgram> {
         let label = "gpu coverage";
         let compute = |program: &Program| match *program {
             Program::Compute { entry, layout } => (entry, layout),
@@ -1227,8 +1254,9 @@ impl ShaderDelivery {
         // upstream wgpu ships gfx-rs/wgpu#10800 (water-rs/waterui#5446).
         #[cfg(target_vendor = "apple")]
         if self == Self::Metallib {
-            return Self::coverage_programs_metallib(device);
+            return Self::coverage_programs_metallib(device, include_wg);
         }
+        let _ = include_wg;
         let delivery = match self {
             Self::Metallib => Self::Wgsl,
             other => other,

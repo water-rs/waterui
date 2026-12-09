@@ -44,8 +44,9 @@ struct Globals {
 struct CellFastOut {
     @builtin(position) position: vec4<f32>,
     // x = pack_i16x2(ox, oy), y = width | (int_s << 16) | (int_e << 21),
-    // z = texel_base (0xffffffffu for solid span), w = anchor instance index.
+    // z = texel_base (0xffffffffu for solid span), w = unused.
     @location(0) @interpolate(flat) cell: vec4<u32>,
+    @location(1) @interpolate(flat) color: Color,
 }
 
 fn premultiplied_in_space(color: vec4<f32>, dst: u32) -> Color {
@@ -68,8 +69,10 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> 
     let w0 = coverage_arena[base];
     let w1 = coverage_arena[base + 1u];
     let offset = coverage_arena[base + 2u];
-    let x0 = f32(w0 & 0xffffu);
-    let x1 = f32(w0 >> 16u);
+    let ix0 = w0 & 0xffffu;
+    let ix1 = w0 >> 16u;
+    let x0 = f32(ix0);
+    let x1 = f32(ix1);
     let y0 = f32(w1 & 0xffffu);
     let sh = f32(((w1 >> 16u) & 3u) + 1u);
     let int_s = (w1 >> 18u) & 31u;
@@ -80,19 +83,10 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> 
     let sy = f32(corner >> 1u);
     let p = vec2<f32>(mix(ox, x1 + shift.x, sx), mix(oy, oy + sh, sy));
     let ndc = (p - globals.origin) / globals.size * 2.0 - 1.0;
-    let width = u32(x1 - x0);
+    let width = ix1 - ix0;
     let texel_base = select(bitcast<u32>(instances[a].uv.x) + offset, 0xffffffffu, offset == 0xffffffffu);
     let packed_xy = (u32(i32(ox)) & 0xffffu) | ((u32(i32(oy)) & 0xffffu) << 16u);
     let packed_meta = (width & 0xffffu) | (int_s << 16u) | (int_e << 21u);
-    return CellFastOut(
-        vec4<f32>(ndc.x, -ndc.y, 0.0, 1.0),
-        vec4<u32>(packed_xy, packed_meta, texel_base, a),
-    );
-}
-
-@fragment
-fn fs_main(in: CellFastOut) -> @location(0) vec4<f32> {
-    let a = in.cell.w;
     let paint_kind = instances[a].meta_.y;
     let raw_color = instances[a].color;
     var col = Color(vec4<f32>(0.0));
@@ -102,6 +96,16 @@ fn fs_main(in: CellFastOut) -> @location(0) vec4<f32> {
         col = premultiplied_in_space(raw_color, globals.space);
     }
     col = col * ColorScalar(instances[a].params.y);
+    return CellFastOut(
+        vec4<f32>(ndc.x, -ndc.y, 0.0, 1.0),
+        vec4<u32>(packed_xy, packed_meta, texel_base, 0u),
+        col,
+    );
+}
+
+@fragment
+fn fs_main(in: CellFastOut) -> @location(0) vec4<f32> {
+    let col = in.color;
     let texel_base = in.cell.z;
     if texel_base == 0xffffffffu {
         return vec4<f32>(col);
@@ -118,8 +122,8 @@ fn fs_main(in: CellFastOut) -> @location(0) vec4<f32> {
         let omitted = int_e - int_s;
         let column = local.x - select(0u, omitted, local.x >= int_e);
         let pixel = local.y * (width - omitted) + column;
-        let word = coverage_arena[texel_base + pixel / 4u];
-        cov = f32((word >> ((pixel % 4u) * 8u)) & 255u) / 255.0;
+        let word = coverage_arena[texel_base + (pixel >> 2u)];
+        cov = f32((word >> ((pixel & 3u) << 3u)) & 255u) / 255.0;
     }
     return vec4<f32>(col) * cov;
 }
