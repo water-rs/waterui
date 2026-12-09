@@ -812,6 +812,7 @@ fn commit<B: Backend>(
     mut producer_wakes: Option<&mut ProducerWakeTable>,
     surface: SurfaceId,
     changes: &mut ChangeSet<B>,
+    defer_large_recycle: bool,
 ) {
     let ChangeSet {
         clear,
@@ -853,20 +854,27 @@ fn commit<B: Backend>(
                 true
             }
             Realize::Content(layer, content) => {
-                let replacement = match &content {
-                    Some(ContentOp::Replace(picture)) => Some(picture.clone()),
-                    _ => None,
+                let already_dirty = state.commits == Commits::Other;
+                let replacement = if already_dirty {
+                    None
+                } else {
+                    match &content {
+                        Some(ContentOp::Replace(picture)) => Some(picture.clone()),
+                        _ => None,
+                    }
                 };
                 let previous = renderer.set_content(surface, layer, content);
                 if track_unbinds {
                     scratch.push((layer, None));
                 }
-                let invalidates = replacement
-                    .as_ref()
-                    .zip(previous.as_ref())
-                    .is_none_or(|(new, old)| new != old);
+                let invalidates = already_dirty
+                    || replacement
+                        .as_ref()
+                        .zip(previous.as_ref())
+                        .is_none_or(|(new, old)| new != old);
                 if let Some(mut old) = previous
-                    && old.try_recycle()
+                    && ((defer_large_recycle && old.display_list().len() >= 512)
+                        || old.try_recycle())
                 {
                     recycled.push((layer, old));
                 }
@@ -978,7 +986,7 @@ fn apply_hidden<B: Backend>(
         Visibility::Hidden,
         "only a hidden surface sends its changes as it makes them"
     );
-    commit(renderer, surfaces, producer_wakes, id, changes);
+    commit(renderer, surfaces, producer_wakes, id, changes, false);
     resources.settle(renderer, surfaces);
 }
 
@@ -1012,7 +1020,14 @@ fn apply_commits<B: Backend>(
     commits: &mut [(SurfaceId, ChangeSet<B>)],
 ) -> Vec<SurfaceRejection> {
     for (surface, changes) in commits.iter_mut() {
-        commit(renderer, surfaces, Some(producer_wakes), *surface, changes);
+        commit(
+            renderer,
+            surfaces,
+            Some(producer_wakes),
+            *surface,
+            changes,
+            true,
+        );
     }
     resources.settle(renderer, surfaces);
     resources.rejected(renderer, surfaces)
@@ -1159,6 +1174,86 @@ fn next_at(time: crate::Instant, rate: FrameRate) -> Next {
 /// and completed background compilations, checks idle releases, applies
 /// commits, samples animations, renders, and drains any retirements.
 ///
+/// Clears large replaced pictures deferred out of `commit` so GPU submission
+/// begins without waiting on `Vec<Command>` teardown. When many commands need
+/// dropping across multiple pictures, fans the work out across `blocking`'s
+/// thread pool in parallel with the already-submitted GPU pass.
+#[cfg(not(target_arch = "wasm32"))]
+fn recycle_deferred_pictures<B: Backend>(commits: &mut [(SurfaceId, ChangeSet<B>)]) {
+    let mut deferred_count = 0_usize;
+    let mut deferred_cmds = 0_usize;
+    for (_, changes) in commits.iter() {
+        for (_, pic) in &changes.recycled {
+            let len = pic.display_list().len();
+            if len > 0 {
+                deferred_count += 1;
+                deferred_cmds += len;
+            }
+        }
+    }
+    if deferred_count == 0 {
+        return;
+    }
+    let workers = if deferred_count >= 4 && deferred_cmds >= 4096 {
+        std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(6)
+            .min(deferred_count)
+    } else {
+        1
+    };
+    if workers <= 1 {
+        for (_, changes) in commits.iter_mut() {
+            changes
+                .recycled
+                .retain_mut(|(_, pic)| pic.display_list().is_empty() || pic.try_recycle());
+        }
+        return;
+    }
+    let mut buckets: Vec<Vec<(usize, LayerId, crate::Picture)>> = (0..workers)
+        .map(|_| Vec::with_capacity(deferred_count.div_ceil(workers)))
+        .collect();
+    let mut next_bucket = 0_usize;
+    for (commit_idx, (_, changes)) in commits.iter_mut().enumerate() {
+        let mut i = 0;
+        while i < changes.recycled.len() {
+            if changes.recycled[i].1.display_list().is_empty() {
+                i += 1;
+            } else {
+                let (layer, pic) = changes.recycled.swap_remove(i);
+                buckets[next_bucket].push((commit_idx, layer, pic));
+                next_bucket += 1;
+                if next_bucket == workers {
+                    next_bucket = 0;
+                }
+            }
+        }
+    }
+    let mut local = buckets.pop().expect("workers >= 2");
+    let remote_count = buckets.len();
+    let (tx, rx) = crossbeam_channel::bounded(remote_count);
+    for mut bucket in buckets {
+        let tx = tx.clone();
+        blocking::unblock(move || {
+            bucket.retain_mut(|(_, _, pic)| pic.try_recycle());
+            let _ = tx.send(bucket);
+        })
+        .detach();
+    }
+    drop(tx);
+    local.retain_mut(|(_, _, pic)| pic.try_recycle());
+    for (commit_idx, layer, pic) in local {
+        commits[commit_idx].1.recycled.push((layer, pic));
+    }
+    for _ in 0..remote_count {
+        if let Ok(bucket) = rx.recv() {
+            for (commit_idx, layer, pic) in bucket {
+                commits[commit_idx].1.recycled.push((layer, pic));
+            }
+        }
+    }
+}
+
 /// Kept `#[inline(never)]` so Callgrind's CPU IR gate (`ir_gate.py`) finds one
 /// stable root symbol per backend (`render_frame::<Raster>`).
 #[cfg(not(target_arch = "wasm32"))]
@@ -1211,14 +1306,16 @@ pub(super) fn render_frame<B: Backend>(
     }
     let frames = sample_frames(&mut state.surfaces, instant, &rejected, &deferred);
     let mut frame_stats = FrameStats::default();
-    let redraw = state.renderer.render(
+    let render_result = state.renderer.render(
         &Frame {
             id,
             time,
             surfaces: &frames,
         },
         &mut frame_stats,
-    )?;
+    );
+    recycle_deferred_pictures(commits);
+    let redraw = render_result?;
     frame_stats.shaders_pending = shaders_pending;
     drop(frames);
     let (next, surface_next) = finish_frame::<B>(
@@ -1498,7 +1595,14 @@ mod tests {
             recycled: Vec::new(),
             animating: false,
         };
-        commit(&mut renderer, &mut surfaces, None, surface, &mut first);
+        commit(
+            &mut renderer,
+            &mut surfaces,
+            None,
+            surface,
+            &mut first,
+            false,
+        );
         let mut second = ChangeSet::<Null> {
             clear: None,
             storage_space: None,
@@ -1512,7 +1616,14 @@ mod tests {
             animating: false,
         };
 
-        commit(&mut renderer, &mut surfaces, None, surface, &mut second);
+        commit(
+            &mut renderer,
+            &mut surfaces,
+            None,
+            surface,
+            &mut second,
+            false,
+        );
 
         assert_eq!(second.recycled, []);
         assert_eq!(caller_picture.display_list().len(), 1);
@@ -1571,5 +1682,46 @@ mod tests {
         assert_eq!(pointers[3], pointers[5]);
         assert_eq!(pointers[4], pointers[6]);
         assert_ne!(pointers[0], pointers[1]);
+    }
+
+    #[test]
+    fn parallel_deferred_recycle_clears_unique_and_preserves_shared() {
+        let make_large = || {
+            Picture::record(|c| {
+                for i in 0..1200_u32 {
+                    let x = f64::from(i % 60);
+                    c.fill(
+                        crate::kurbo::Rect::new(x, 0.0, x + 1.0, 1.0),
+                        WorkingColor::WHITE,
+                    );
+                }
+            })
+        };
+        let shared = make_large();
+        let mut commits = vec![(
+            SurfaceId::new(1),
+            ChangeSet::<Null> {
+                clear: None,
+                storage_space: None,
+                ops: Vec::new(),
+                recycled: vec![
+                    (LayerId::new(1), make_large()),
+                    (LayerId::new(2), make_large()),
+                    (LayerId::new(3), make_large()),
+                    (LayerId::new(4), make_large()),
+                    (LayerId::new(5), shared.clone()),
+                ],
+                animating: false,
+            },
+        )];
+        super::recycle_deferred_pictures(&mut commits);
+        let recycled = &commits[0].1.recycled;
+        assert_eq!(recycled.len(), 4);
+        assert!(
+            recycled
+                .iter()
+                .all(|(layer, pic)| { *layer != LayerId::new(5) && pic.display_list().is_empty() })
+        );
+        assert_eq!(shared.display_list().len(), 1200);
     }
 }

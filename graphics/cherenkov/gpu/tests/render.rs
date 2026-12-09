@@ -670,3 +670,145 @@ fn plain_device()
     Ok((instance, adapter, device, queue))
 }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "small modular loop indices fit exactly in f32"
+)]
+fn record_parallel_stream_batch(c: &mut cherenkov::Recorder, seed: u32, count: u32) {
+    use cherenkov::kurbo::{Affine, Ellipse, Line, Point, Stroke, Vec2};
+    c.transform(
+        cherenkov::Fixed(Affine::translate(Vec2::new(0.0, 0.0))),
+        |c| {
+            for i in 0..count {
+                let k = seed.wrapping_mul(131) + i;
+                let x = 8.0 + f64::from((k * 17) % 112);
+                let y = 8.0 + f64::from((k * 29) % 112);
+                let color = WorkingColor::new([
+                    ((k % 5) as f32 + 1.0) * 0.18,
+                    (((k / 5) % 5) as f32 + 1.0) * 0.16,
+                    (((k / 25) % 5) as f32 + 1.0) * 0.17,
+                    1.0,
+                ]);
+                match i % 4 {
+                    0 => {
+                        // Mix horizontal, vertical (`rot = pi/2`), and angled ellipses.
+                        let (rx, ry, rot) = match (i / 4) % 3 {
+                            0 => (6.0, 3.0, 0.0),
+                            1 => (3.0, 7.0, 0.0),
+                            _ => (6.0, 2.5, 0.6),
+                        };
+                        c.fill(
+                            cherenkov::Fixed(Ellipse::new((x, y), (rx, ry), rot)),
+                            cherenkov::Fixed(color),
+                        );
+                    }
+                    1 => {
+                        let mut path = BezPath::new();
+                        path.move_to(Point::new(x, y - 4.0));
+                        path.line_to(Point::new(x + 4.5, y + 3.0));
+                        path.line_to(Point::new(x - 4.5, y + 3.0));
+                        path.close_path();
+                        c.fill(cherenkov::Fixed(path), cherenkov::Fixed(color));
+                    }
+                    2 => {
+                        c.stroke(
+                            cherenkov::Fixed(Line::new((x - 5.0, y - 2.0), (x + 5.0, y + 2.5))),
+                            cherenkov::Fixed(Stroke::new(1.5)),
+                            cherenkov::Fixed(color),
+                        );
+                    }
+                    _ => {
+                        let mut poly = BezPath::new();
+                        poly.move_to(Point::new(x - 5.0, y));
+                        poly.line_to(Point::new(x, y - 3.5));
+                        poly.line_to(Point::new(x + 5.0, y + 1.5));
+                        c.stroke(
+                            cherenkov::Fixed(poly),
+                            cherenkov::Fixed(Stroke::new(1.5)),
+                            cherenkov::Fixed(color),
+                        );
+                    }
+                }
+            }
+        },
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn parallel_streaming_matches_retained() -> Result<(), Box<dyn std::error::Error>> {
+    use cherenkov::kurbo::RoundedRect;
+
+    let Some(engine) = engine() else {
+        return Ok(());
+    };
+
+    // 1. Multi-layer sibling streaming (4 streamed layers + 1 fallback layer, >= 4096 cmds).
+    let surface = engine.surface(
+        Offscreen::new((128, 128), OffscreenFormat::LinearF16),
+        || {},
+    )?;
+    let layers: Vec<_> = (0..5).map(|_| surface.layer()).collect();
+    surface.update(|tx| {
+        for layer in &layers {
+            tx[surface.root()].push(layer);
+        }
+    });
+    let mut retained_multi = None;
+    for frame in 0..4_u32 {
+        surface.update(|tx| {
+            for (idx, layer) in layers.iter().enumerate() {
+                tx[layer].record(|c| {
+                    if idx == 2 {
+                        // Forces the mixed-fallback path in `try_stream_children_parallel`.
+                        c.fill(
+                            RoundedRect::new(20.0, 20.0, 108.0, 108.0, 12.0),
+                            WorkingColor::new([0.2, 0.4, 0.7, 1.0]),
+                        );
+                    } else {
+                        record_parallel_stream_batch(
+                            c,
+                            u32::try_from(idx).expect("5 layers"),
+                            1100,
+                        );
+                    }
+                });
+            }
+        });
+        engine.render(cherenkov::FrameTime::now())?;
+        if frame == 0 {
+            retained_multi = Some(F32Image::from(surface.readback()?));
+        }
+    }
+    let streamed_multi = F32Image::from(surface.readback()?);
+    assert_images_match(
+        retained_multi.as_ref().expect("frame 0 captured"),
+        &streamed_multi,
+    );
+
+    // 2. Single-layer chunked streaming (>= 4096 cmds under outer BeginTransform).
+    let single = engine.surface(
+        Offscreen::new((128, 128), OffscreenFormat::LinearF16),
+        || {},
+    )?;
+    let mut retained_single = None;
+    for frame in 0..4_u32 {
+        single.update(|tx| {
+            tx[single.root()].record(|c| {
+                record_parallel_stream_batch(c, 7, 4400);
+            });
+        });
+        engine.render(cherenkov::FrameTime::now())?;
+        if frame == 0 {
+            retained_single = Some(F32Image::from(single.readback()?));
+        }
+    }
+    let streamed_single = F32Image::from(single.readback()?);
+    assert_images_match(
+        retained_single.as_ref().expect("frame 0 captured"),
+        &streamed_single,
+    );
+    Ok(())
+}
