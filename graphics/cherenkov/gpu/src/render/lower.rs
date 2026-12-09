@@ -277,6 +277,30 @@ const OPEN_HAS_GPU_PATH: u8 = 8;
 /// Pass contains a `KIND_FILL` with rounded corners or a non-axis-aligned
 /// transform, requiring full `shape_coverage` / `corner_coverage`.
 pub const PASS_GENERAL_SHAPE: u8 = 16;
+/// Pass contains a `KIND_FILL` that is neither an axis-aligned sharp rectangle
+/// nor an axis-aligned circular rounded rectangle (`exponent == 2`,
+/// `aspect == 1`, zero skew), requiring full `shape_coverage` / `lame_corner`.
+pub const PASS_NON_RRECT_SHAPE: u8 = 32;
+
+/// Whether a `KIND_FILL` instance requires full `shape_coverage` rather than
+/// the register-light axis-aligned circular rounded-rectangle path.
+#[expect(
+    clippy::float_cmp,
+    reason = "exact zero-skew, quadratic-exponent and unit-aspect fast-path check"
+)]
+#[inline]
+fn is_non_rrect_fill(inst: &Instance) -> bool {
+    if ((inst.affine[1].to_bits() | inst.affine[2].to_bits()) & 0x7fff_ffff) != 0 {
+        return true;
+    }
+    let has_radius = ((inst.shape.radii[0].to_bits()
+        | inst.shape.radii[1].to_bits()
+        | inst.shape.radii[2].to_bits()
+        | inst.shape.radii[3].to_bits())
+        & 0x7fff_ffff)
+        != 0;
+    has_radius && (inst.shape.exponent != 2.0 || inst.shape.aspect != 1.0)
+}
 
 /// A backdrop capture's copy source, on a [`Target::Backdrop`] pass.
 #[derive(Clone, Copy, Debug)]
@@ -5031,6 +5055,9 @@ impl<'a> Lowering<'a> {
                 {
                     open.vertex_flags |= PASS_GENERAL_SHAPE;
                 }
+                if (open.vertex_flags & PASS_NON_RRECT_SHAPE) == 0 && is_non_rrect_fill(inst) {
+                    open.vertex_flags |= PASS_NON_RRECT_SHAPE;
+                }
                 if inst.shape.exponent == 2.0 && inst.shape.radii == [inst.shape.half[0]; 4] {
                     open.vertex_flags |= PASS_OUTSET_HULL | PASS_OPAQUE_POLYGON;
                 }
@@ -5066,18 +5093,22 @@ impl<'a> Lowering<'a> {
                         open.vertex_flags |= PASS_OPAQUE_POLYGON;
                     }
                 }
-            } else if kind == KIND_FILL
-                && (open.vertex_flags & PASS_GENERAL_SHAPE) == 0
-                && ((inst.shape.radii[0].to_bits()
-                    | inst.shape.radii[1].to_bits()
-                    | inst.shape.radii[2].to_bits()
-                    | inst.shape.radii[3].to_bits()
-                    | inst.affine[1].to_bits()
-                    | inst.affine[2].to_bits())
-                    & 0x7fff_ffff)
-                    != 0
-            {
-                open.vertex_flags |= PASS_GENERAL_SHAPE;
+            } else if kind == KIND_FILL {
+                if (open.vertex_flags & PASS_GENERAL_SHAPE) == 0
+                    && ((inst.shape.radii[0].to_bits()
+                        | inst.shape.radii[1].to_bits()
+                        | inst.shape.radii[2].to_bits()
+                        | inst.shape.radii[3].to_bits()
+                        | inst.affine[1].to_bits()
+                        | inst.affine[2].to_bits())
+                        & 0x7fff_ffff)
+                        != 0
+                {
+                    open.vertex_flags |= PASS_GENERAL_SHAPE;
+                }
+                if (open.vertex_flags & PASS_NON_RRECT_SHAPE) == 0 && is_non_rrect_fill(inst) {
+                    open.vertex_flags |= PASS_NON_RRECT_SHAPE;
+                }
             }
             if open.maybe_coverage {
                 Self::accumulate_opaque(open, inst, kind);
@@ -9335,6 +9366,7 @@ impl<'a> Lowering<'a> {
         let mut has_outset = false;
         let mut has_poly = false;
         let mut has_general_shape = false;
+        let mut has_non_rrect_shape = false;
         self.frame.instances.extend(full.iter().map(|piece| {
             let mut inst = template;
             inst.bounds = piece.bounds;
@@ -9343,12 +9375,16 @@ impl<'a> Lowering<'a> {
             inst.uv[0] = piece.uv[0];
             inst.uv[1] = piece.uv[1];
             inst.meta[2] = piece.first_stop + offset;
-            if inst.meta[0] == KIND_FILL
-                && (inst.shape.radii.iter().any(|&r| r != 0.0)
+            if inst.meta[0] == KIND_FILL {
+                if inst.shape.radii.iter().any(|&r| r != 0.0)
                     || inst.affine[1] != 0.0
-                    || inst.affine[2] != 0.0)
-            {
-                has_general_shape = true;
+                    || inst.affine[2] != 0.0
+                {
+                    has_general_shape = true;
+                }
+                if is_non_rrect_fill(&inst) {
+                    has_non_rrect_shape = true;
+                }
             }
             if piece.uv[0] > 4.0 {
                 #[expect(
@@ -9375,6 +9411,9 @@ impl<'a> Lowering<'a> {
             }
             if has_general_shape {
                 open.vertex_flags |= PASS_GENERAL_SHAPE;
+            }
+            if has_non_rrect_shape {
+                open.vertex_flags |= PASS_NON_RRECT_SHAPE;
             }
         }
         if let Some(pending) = self.mask_pending {

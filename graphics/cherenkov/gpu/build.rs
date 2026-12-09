@@ -1758,6 +1758,7 @@ fn write_metal(out_dir: &Path, spec: &Spec, module: &naga::Module, apple: Option
         };
         if spec.attachment {
             match spec.name.as_str() {
+                "engine_tile" => defines.push("TILE_MAIN".to_owned()),
                 "engine_tile_long" => defines.push("TILE_LONG_GRADIENT".to_owned()),
                 "engine_tile_glyph" => defines.push("TILE_GLYPH".to_owned()),
                 "engine_tile_composite" => defines.push("TILE_COMPOSITE_SOURCE_OVER".to_owned()),

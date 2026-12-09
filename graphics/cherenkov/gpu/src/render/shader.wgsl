@@ -1984,6 +1984,69 @@ fn fs_simple_rect(in: VsOut) -> @location(0) vec4<f32> {
     return fs_simple_rect_body(in, false);
 }
 
+// Register-light specialization of `fs_simple` for passes whose `KIND_FILL`
+// instances are axis-aligned sharp or circular rounded rectangles
+// (`PASS_NON_RRECT_SHAPE == 0`): excludes `lame_corner`, `corner_coverage`,
+// and `ShapePlanes` so tile GPUs compile with high occupancy and no spill.
+fn fs_simple_rrect(in: VsOut) -> vec4<f32> {
+    var cov: f32;
+    switch in.meta_.x {
+        case KIND_SHADOW: {
+            cov = shadow_mask_coverage(in);
+        }
+        case KIND_GLYPH: {
+            // cell-buffer
+            if (in.meta_.w & 0x80000000u) != 0u {
+                let texel = vec2<i32>(floor(in.device - in.cell.xy)) + vec2<i32>(cell_texel_origin(in.cell.zw, in.meta_.w));
+                cov = path_cell_coverage(texel, in.cell.zw, in.cell_texel, in.shape_a.xy, in.meta_.w);
+            } else {
+            // cell-buffer
+                let inv_scale = in.shape_a.z;
+                let tex_pos = (in.device - in.cell.xy - in.shape_a.xy) * inv_scale + in.cell.zw;
+                if in.shape_a.x == 0.0 && in.shape_a.y == 0.0 && inv_scale == 1.0 {
+                    cov = textureLoad(atlas, vec2<i32>(floor(tex_pos)), 0).r;
+                } else {
+                    cov = textureSampleLevel(atlas, backdrop_sampler, tex_pos / vec2<f32>(textureDimensions(atlas)), 0.0).r;
+                }
+            // cell-buffer
+            }
+            // cell-buffer
+        }
+        case KIND_SPAN: {
+            cov = 1.0;
+        }
+        default: {
+            let sc = abs(vec2<f32>(in.affine0.x, in.affine0.w));
+            let a = abs(in.local) - in.shape_a.xy;
+            let right = in.local.x > 0.0;
+            let bottom = in.local.y > 0.0;
+            let r = select(
+                select(in.shape_radii.x, in.shape_radii.w, bottom),
+                select(in.shape_radii.y, in.shape_radii.z, bottom),
+                right,
+            );
+            let q = a + vec2<f32>(r);
+            if r > 0.0 && q.x > 0.0 && q.y > 0.0 {
+                let len = length(q);
+                let normal = q / max(len, 1e-12);
+                let det = sc.x * sc.y;
+                let scale = select(1.0 / det, 0.0, det < 1e-12);
+                cov = coverage_dir(len - r, vec2<f32>(sc.y * normal.x, sc.x * normal.y), scale, false, r);
+            } else {
+                let h = in.shape_a.xy * sc;
+                let ap = abs(in.local) * sc;
+                let ov = max(vec2<f32>(0.0), min(ap + vec2<f32>(0.5), h) - max(ap - vec2<f32>(0.5), -h));
+                cov = ov.x * ov.y;
+            }
+        }
+    }
+    cov = clamp(cov, 0.0, 1.0) * in.params.y;
+    if in.meta_.y == PAINT_TARGET_PREMULTIPLIED {
+        return in.shape_radii * cov;
+    }
+    return vec4<f32>(in.color * ColorScalar(cov));
+}
+
 fn partial_body_rect(in: PartialOut) -> vec4<f32> {
     let i = in.instance;
     var data: VsOut;
