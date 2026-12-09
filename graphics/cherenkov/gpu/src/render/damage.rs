@@ -1159,6 +1159,9 @@ pub(super) fn instance_signature(instance: &Instance, stops: &[Stop]) -> std::nu
         hash.write_u64(word(4));
         hash.write_u64(word(5));
         hash.write_u64(word(6));
+        if instance.shape.aspect.to_bits() != 1.0_f32.to_bits() {
+            hash.write_u64(word(7));
+        }
         hash.write_u64(word(14));
         hash.write_u64(word(15));
         hash.write_u64(word(16));

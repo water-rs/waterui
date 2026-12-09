@@ -1105,8 +1105,9 @@ fn fs_simple(in: VsOut, classified: bool) -> vec4<f32> {
                 cov = path_cell_coverage(texel, in.cell.zw, in.cell_texel, in.shape_a.xy, in.meta_.w);
             } else {
             // cell-buffer
-                let tex_pos = select(in.device - in.cell.xy + in.cell.zw - in.shape_a.xy, in.local, classified);
-                if in.shape_a.x == 0.0 && in.shape_a.y == 0.0 {
+                let inv_scale = in.shape_a.z;
+                let tex_pos = select((in.device - in.cell.xy - in.shape_a.xy) * inv_scale + in.cell.zw, in.local, classified);
+                if in.shape_a.x == 0.0 && in.shape_a.y == 0.0 && inv_scale == 1.0 {
                     cov = textureLoad(atlas, vec2<i32>(floor(tex_pos)), 0).r;
                 } else {
                     cov = textureSampleLevel(atlas, backdrop_sampler, tex_pos / vec2<f32>(textureDimensions(atlas)), 0.0).r;
@@ -1711,12 +1712,20 @@ fn partial_vertex_inner(vi: u32, ii: u32, skip_opaque_spans: bool) -> PartialOut
         out.position = vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }
     var glyph_sub = out.shape_a.xy;
+    var glyph_inv_scale = out.shape_a.z;
+    var is_cell_buf = false;
     // cell-buffer
     if (out.meta_.w & 0x80000000u) != 0u {
         glyph_sub = vec2<f32>(0.0);
+        glyph_inv_scale = 1.0;
+        is_cell_buf = true;
     }
     // cell-buffer
-    let local = select(out.local, out.device - out.cell.xy + cell_texel_origin(out.cell.zw, out.meta_.w) - glyph_sub, out.meta_.x == KIND_GLYPH);
+    var partial_interior = out.shape_a.xy;
+    if !is_cell_buf && out.meta_.x == KIND_GLYPH && glyph_inv_scale != 1.0 && glyph_sub.x == 0.0 && glyph_sub.y == 0.0 {
+        partial_interior = vec2<f32>(1.0, 0.0);
+    }
+    let local = select(out.local, (out.device - out.cell.xy - glyph_sub) * glyph_inv_scale + cell_texel_origin(out.cell.zw, out.meta_.w), out.meta_.x == KIND_GLYPH);
     return PartialOut(
         out.position,
         local,
@@ -1725,7 +1734,7 @@ fn partial_vertex_inner(vi: u32, ii: u32, skip_opaque_spans: bool) -> PartialOut
         // cell-buffer
         out.cell,
         out.cell_texel,
-        out.shape_a.xy,
+        partial_interior,
         vec2<u32>(out.meta_.x, out.meta_.w),
         // cell-buffer
     );
@@ -1858,7 +1867,7 @@ fn partial_body(in: PartialOut) -> vec4<f32> {
     kind = in.cell_meta.x;
     data.cell = in.cell;
     data.cell_texel = in.cell_texel;
-    data.shape_a = vec4<f32>(in.interior, 0.0, 0.0);
+    data.shape_a = vec4<f32>(in.interior, 1.0, 0.0);
     data.meta_.w = in.cell_meta.y;
     // cell-buffer
     data.meta_.x = select(kind, KIND_GLYPH, kind == KIND_REGION);
@@ -1911,8 +1920,9 @@ fn fs_simple_rect_body(in: VsOut, classified: bool) -> vec4<f32> {
                 cov = path_cell_coverage(texel, in.cell.zw, in.cell_texel, in.shape_a.xy, in.meta_.w);
             } else {
             // cell-buffer
-                let tex_pos = select(in.device - in.cell.xy + in.cell.zw - in.shape_a.xy, in.local, classified);
-                if in.shape_a.x == 0.0 && in.shape_a.y == 0.0 {
+                let inv_scale = in.shape_a.z;
+                let tex_pos = select((in.device - in.cell.xy - in.shape_a.xy) * inv_scale + in.cell.zw, in.local, classified);
+                if in.shape_a.x == 0.0 && in.shape_a.y == 0.0 && inv_scale == 1.0 {
                     cov = textureLoad(atlas, vec2<i32>(floor(tex_pos)), 0).r;
                 } else {
                     cov = textureSampleLevel(atlas, backdrop_sampler, tex_pos / vec2<f32>(textureDimensions(atlas)), 0.0).r;
@@ -1953,7 +1963,7 @@ fn partial_body_rect(in: PartialOut) -> vec4<f32> {
     kind = in.cell_meta.x;
     data.cell = in.cell;
     data.cell_texel = in.cell_texel;
-    data.shape_a = vec4<f32>(in.interior, 0.0, 0.0);
+    data.shape_a = vec4<f32>(in.interior, 1.0, 0.0);
     data.meta_.w = in.cell_meta.y;
     // cell-buffer
     data.meta_.x = select(kind, KIND_GLYPH, kind == KIND_REGION);
@@ -2044,8 +2054,9 @@ fn glyph_coverage(in: VsOut) -> f32 {
         return path_cell_coverage(texel, in.cell.zw, in.cell_texel, in.shape_a.xy, in.meta_.w);
     }
     // cell-buffer
-    let tex_pos = in.device - in.cell.xy + in.cell.zw - in.shape_a.xy;
-    if in.shape_a.x == 0.0 && in.shape_a.y == 0.0 {
+    let inv_scale = in.shape_a.z;
+    let tex_pos = (in.device - in.cell.xy - in.shape_a.xy) * inv_scale + in.cell.zw;
+    if in.shape_a.x == 0.0 && in.shape_a.y == 0.0 && inv_scale == 1.0 {
         return textureLoad(atlas, vec2<i32>(floor(tex_pos)), 0).r;
     }
     return textureSampleLevel(atlas, backdrop_sampler, tex_pos / vec2<f32>(textureDimensions(atlas)), 0.0).r;
