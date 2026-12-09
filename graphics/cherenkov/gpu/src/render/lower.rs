@@ -8710,6 +8710,55 @@ impl<'a> Lowering<'a> {
             .saturating_add(super::gpu_cov::block_bytes(&draw.path.bound));
     }
 
+    fn prepare_automatic_gpu(
+        outline: OutlineRef<'_>,
+        paint: &ResolvedPaint,
+        content: u64,
+        linear: [f64; 4],
+        tolerance: f64,
+        surface: (f64, f64),
+    ) -> Result<PreparedGpu, RenderError> {
+        let linear_bits = linear.map(f64::to_bits);
+        let linear_affine = Affine::new([linear[0], linear[1], linear[2], linear[3], 0.0, 0.0]);
+        match outline {
+            OutlineRef::Stroke { shape, stroke } if !matches!(paint, ResolvedPaint::Shader(_)) => {
+                Ok(PreparedGpu {
+                    content,
+                    linear: linear_bits,
+                    local_bounds: None,
+                    path: path::stroke::prepare_automatic(
+                        shape,
+                        stroke,
+                        linear_affine,
+                        tolerance,
+                        surface,
+                    )?,
+                })
+            }
+            OutlineRef::Fill { elements, .. } if !matches!(paint, ResolvedPaint::Shader(_)) => {
+                Ok(PreparedGpu {
+                    content,
+                    linear: linear_bits,
+                    local_bounds: None,
+                    path: path::prepare_gpu_automatic(elements, linear_affine, surface),
+                })
+            }
+            _ => {
+                let local_path = outline.build(tolerance);
+                Ok(PreparedGpu {
+                    content,
+                    linear: linear_bits,
+                    local_bounds: Some(kurbo::Shape::bounding_box(&local_path)),
+                    path: path::prepare_gpu_automatic(
+                        local_path.elements(),
+                        linear_affine,
+                        surface,
+                    ),
+                })
+            }
+        }
+    }
+
     /// Select and emit frame-local coverage before CPU realization retention.
     #[expect(
         clippy::cast_possible_truncation,
@@ -8753,34 +8802,8 @@ impl<'a> Lowering<'a> {
                 return Ok(true);
             }
             let surface = (f64::from(self.width), f64::from(self.height));
-            let linear_affine = Affine::new([linear[0], linear[1], linear[2], linear[3], 0.0, 0.0]);
-            let prepared = match outline {
-                OutlineRef::Stroke { shape, stroke }
-                    if !matches!(paint, ResolvedPaint::Shader(_)) =>
-                {
-                    PreparedGpu {
-                        content,
-                        linear: linear_bits,
-                        local_bounds: None,
-                        path: path::stroke::prepare(
-                            shape,
-                            stroke,
-                            linear_affine,
-                            tolerance,
-                            surface,
-                        )?,
-                    }
-                }
-                _ => {
-                    let local_path = outline.build(tolerance);
-                    PreparedGpu {
-                        content,
-                        linear: linear_bits,
-                        local_bounds: Some(kurbo::Shape::bounding_box(&local_path)),
-                        path: path::prepare_gpu(local_path.elements(), linear_affine, surface),
-                    }
-                }
-            };
+            let prepared =
+                Self::prepare_automatic_gpu(outline, paint, content, linear, tolerance, surface)?;
             cached.insert(index, prepared);
         }
         let geometry = &cached.get(&index).expect("prepared GPU geometry").path;
