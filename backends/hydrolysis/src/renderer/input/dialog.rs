@@ -32,11 +32,13 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use crate::theme::{DialogActionsLayout, DialogLook, ModalInteraction};
+use crate::widgets::controls::button::FillSlotChrome;
 use nami::{Computed, SignalExt as _};
 use waterui_accessibility::{AccessibilityHidden, AccessibilityLabel, AccessibilityRole};
 use waterui_controls::dialog::{Dialog, DialogAction};
 use waterui_controls::theme::color::Scrim;
-use waterui_controls::{ButtonRole, ButtonStyle, button};
+use waterui_controls::{ButtonRole, ButtonStyle, Label, button};
+use waterui_core::env::with;
 use waterui_core::handler::shared_action;
 use waterui_core::plugin::Plugin;
 use waterui_core::{Environment, Metadata, OneOf2, Str, View};
@@ -250,14 +252,18 @@ fn action_button(
     emphasized: bool,
     look: &DialogLook,
 ) -> impl View + use<> {
-    let title = text(action.title().clone());
+    let title = action.title().clone();
     let role = action.role();
     let (style, color, semibold) = resolve_action_presentation(role, emphasized, look);
-    let label = if semibold {
-        title.weight(FontWeight::SemiBold).color(color)
-    } else {
-        title.color(color)
-    };
+    let label_title = title.clone();
+    let label = Label::new(text(title), move || {
+        let view = text(label_title.clone()).color(color.clone());
+        if semibold {
+            view.weight(FontWeight::SemiBold)
+        } else {
+            view
+        }
+    });
     let dialog = dialog.clone();
     let btn = button(label)
         .style(style)
@@ -449,13 +455,16 @@ fn dialog_actions_area(dialog: &Dialog, look: &DialogLook) -> impl View + use<> 
             button_min_height,
         } => OneOf2::B(Padding::new(
             EdgeInsets::new(look.actions_top_padding, 0.0, 0.0, 0.0),
-            FixedContainer::new(
-                EqualActionSlots {
-                    spacing: look.actions_spacing,
-                    max_horizontal,
-                    button_min_height,
-                },
-                buttons,
+            with(
+                FixedContainer::new(
+                    EqualActionSlots {
+                        spacing: look.actions_spacing,
+                        max_horizontal,
+                        button_min_height,
+                    },
+                    buttons,
+                ),
+                FillSlotChrome,
             ),
         )),
         DialogActionsLayout::Row { alignment } => OneOf2::A(

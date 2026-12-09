@@ -606,11 +606,16 @@ fn button_size(
         f64_as_f32(content_width.max(min_width)),
         f64_as_f32(content_height.max(min_height)),
     );
+    let mut fill_slot = env.get::<FillSlotChrome>().is_some();
     #[cfg(feature = "menu")]
-    if env.get::<MenuRowChrome>().is_some() {
-        // Popup menu rows span the full menu panel width and row slot height so
-        // pointer hit-testing, hover state layers, and accessibility bounds
-        // cover the entire row rather than only the label glyphs.
+    {
+        fill_slot |= env.get::<MenuRowChrome>().is_some();
+    }
+    if fill_slot {
+        // Slot-filling buttons (equal-width dialog actions, popup menu rows)
+        // span the full assigned slot width and height so chrome, pointer
+        // hit-testing, hover state layers, and accessibility bounds cover the
+        // entire slot rather than shrinking back to the label glyphs.
         let mut size = base_size;
         if let Some(width) = proposal.width
             && width.is_finite()
@@ -626,8 +631,6 @@ fn button_size(
         }
         return size;
     }
-    #[cfg(not(feature = "menu"))]
-    let _ = env;
     base_size
 }
 
@@ -1664,6 +1667,12 @@ fn held_label_view<E: crate::text::TextEngine>(
     }
 }
 
+/// Marks a subtree whose buttons span the full finite slot width and height
+/// proposed by their enclosing layout (for example equal-width modal dialog
+/// action pills), rather than shrinking back to intrinsic label width.
+#[derive(Debug, Clone, Copy)]
+pub struct FillSlotChrome;
+
 /// Marks the subtree of a list row.
 ///
 /// A row's content is body text that happens to be tappable, so it keeps the
@@ -1944,6 +1953,19 @@ mod tests {
             ),
             Size::new(31.0, 29.0)
         );
+        {
+            use super::FillSlotChrome;
+            let slot_env = env.extending(FillSlotChrome);
+            assert_eq!(
+                button_size(
+                    label,
+                    &look,
+                    ProposalSize::new(Some(131.0), Some(44.0)),
+                    &slot_env
+                ),
+                Size::new(131.0, 44.0)
+            );
+        }
         #[cfg(feature = "menu")]
         {
             use super::MenuRowChrome;
