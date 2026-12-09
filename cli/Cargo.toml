@@ -241,7 +241,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [target.'cfg(not(target_vendor = "apple"))'.dependencies]
-zenwave = { workspace = true, features = ["rustls"] }
+zenwave = { workspace = true, features = ["rustls-ring"] }
 
 [build-dependencies]
 toml = "1.1.8"
