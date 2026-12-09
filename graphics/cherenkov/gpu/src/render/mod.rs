@@ -2242,6 +2242,10 @@ pub struct GpuCore {
     bound_stop_size: u64,
     /// The globals buffer size `bind0` was built against.
     bound_globals_size: u64,
+    /// Monotonic generation bumped whenever non-direct frame tables (`globals`,
+    /// `instances`, `stops`) are reallocated or trimmed.
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    frame_tables_gen: u64,
     /// The one-word stand-in `bind0` binds as the coverage arena until
     /// the GPU coverage route allocates the real one; `None` on storage-less
     /// devices where compute coverage never runs.
@@ -4692,6 +4696,8 @@ pub fn init(config: GpuConfig) -> Result<(GpuCore, GpuInfo), EngineError> {
             gpu_cov,
             bound_stop_size,
             bound_globals_size: 256,
+            #[cfg(all(unix, not(target_vendor = "apple")))]
+            frame_tables_gen: 1,
             atlas,
             commit_writes: glyph::CellWrites::default(),
             pending_origins: Vec::new(),
@@ -5063,6 +5069,8 @@ pub async fn init(config: GpuConfig) -> Result<(GpuCore, GpuInfo), EngineError> 
         bound_instance_size,
         bound_stop_size,
         bound_globals_size: 256,
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        frame_tables_gen: 1,
         atlas,
         commit_writes: glyph::CellWrites::default(),
         pending_origins: Vec::new(),
@@ -6145,6 +6153,10 @@ impl Renderer for GpuRenderer {
             });
         }
         core.bound_instance_size = core.instances.size();
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        {
+            core.frame_tables_gen = core.frame_tables_gen.wrapping_add(1);
+        }
         core.bound_stop_size = core.stops.size();
         core.bound_globals_size = core.globals.size();
         let atlas = &core.atlas;
@@ -12354,6 +12366,10 @@ impl GpuCore {
             self.bound_stop_size = self.stops.size();
             self.bound_globals_size = self.globals.size();
             self.bound_arena_gen = self.gpu_cov.arena_generation();
+            #[cfg(all(unix, not(target_vendor = "apple")))]
+            {
+                self.frame_tables_gen = self.frame_tables_gen.wrapping_add(1);
+            }
         }
 
         Ok(())
@@ -12716,7 +12732,7 @@ impl GpuCore {
                         .iter()
                         .all(|pass| !coverage_order(pass) || pass.hoisted_waves.is_empty())
             });
-        let uploaded = direct.write(
+        let outcome = direct.write(
             &self.device,
             upload::DirectInstanceWrite {
                 size: instance_bytes,
@@ -12746,7 +12762,18 @@ impl GpuCore {
                 }
             },
         );
-        diag::upload(&self.device, "frame direct", uploaded, None);
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        if let Some(dead_gen) = outcome.retired_gen
+            && let Some(fast) = &mut self.vulkan_fast
+        {
+            // SAFETY: `direct.acquire()` confirmed the active slot was GPU-idle
+            // before `direct.write()` reallocated its buffers and retired
+            // `dead_gen`.
+            unsafe {
+                fast.evict_direct_gen(dead_gen);
+            }
+        }
+        diag::upload(&self.device, "frame direct", outcome.uploaded, None);
         self.direct_uploads = Some(direct);
         self.direct_bindings_synced = false;
         if !defer_bindings {
@@ -12948,6 +12975,10 @@ impl GpuCore {
             self.bound_stop_size = self.stops.size();
             self.bound_globals_size = self.globals.size();
             self.bound_arena_gen = self.gpu_cov.arena_generation();
+            #[cfg(all(unix, not(target_vendor = "apple")))]
+            {
+                self.frame_tables_gen = self.frame_tables_gen.wrapping_add(1);
+            }
             self.glyph_fast_bind0 = None;
             self.invalidate_painter_replays();
         }
@@ -13457,7 +13488,7 @@ impl GpuCore {
                     };
                     #[cfg(all(unix, not(target_vendor = "apple")))]
                     let fast_res = if let Some(fast) = &mut self.vulkan_fast
-                        && let Some((glob, inst, stops)) = self
+                        && let Some((glob, inst, stops, direct_gen)) = self
                             .direct_uploads
                             .as_ref()
                             .and_then(upload::DirectUploads::active_raw_vk)
@@ -13478,6 +13509,7 @@ impl GpuCore {
                                     surf.format,
                                     format_i,
                                     pass_clear,
+                                    direct_gen,
                                     glob,
                                     globals_offset,
                                     inst,
@@ -13513,6 +13545,7 @@ impl GpuCore {
                                     surf.format,
                                     format_i,
                                     pass_clear,
+                                    direct_gen,
                                     glob,
                                     globals_offset,
                                     inst,
@@ -13549,6 +13582,7 @@ impl GpuCore {
                                 format_i,
                                 pass_clear,
                                 scissor,
+                                direct_gen,
                                 glob,
                                 globals_offset,
                                 inst,
@@ -15108,9 +15142,15 @@ impl GpuCore {
                         .as_ref()
                         .expect("native run implies vulkan")
                         .texture_format_as_raw(target_format);
+                    let buf_gen = self.direct_uploads.as_ref().map_or(
+                        self.frame_tables_gen,
+                        upload::DirectUploads::active_buffer_gen,
+                    );
                     let native = self.native.as_mut().expect("checked");
                     let set0 = native
                         .set0_set(
+                            buf_gen,
+                            self.atlas.generation(),
                             raw_vk_buffer(&self.globals),
                             raw_vk_buffer(self.instances.storage_buffer()),
                             raw_vk_buffer(self.stops.storage_buffer()),

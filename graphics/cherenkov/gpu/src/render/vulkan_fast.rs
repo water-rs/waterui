@@ -33,8 +33,15 @@ struct PendingTiming {
     complete: Arc<AtomicU8>,
 }
 
-type SetKey = (u64, u64, u64, u64, u64, u64, u64, u64);
-type GlyphSetKey = (u64, u64, u64, u64);
+/// Key for cached `(set0, set1)` descriptor pairs: `(direct_gen, globals,
+/// instances, stops, arena, atlas_view, dummy_view, atlas_gen, arena_gen)`.
+/// `direct_gen` is a process-global monotonic generation for the active
+/// `DirectUploads` slot so destroyed-and-reallocated `VkBuffer` handles that
+/// reuse the same raw address never alias a stale descriptor set.
+type SetKey = (u64, u64, u64, u64, u64, u64, u64, u64, u64);
+/// Key for cached `glyph_fast` set-0 descriptors: `(direct_gen, globals,
+/// instances, atlas_view, atlas_gen)`.
+type GlyphSetKey = (u64, u64, u64, u64, u64);
 
 pub(super) struct VulkanFastPass {
     device: ash::Device,
@@ -71,7 +78,8 @@ pub(super) struct VulkanFastPass {
     pool_reset: [bool; 2],
     next_slot: u32,
     pending: VecDeque<PendingTiming>,
-    owner: wgpu::Device,
+    /// Kept alive so the underlying logical `VkDevice` outlives [`Drop`].
+    _owner: wgpu::Device,
 }
 
 const fn vk_format(format: wgpu::TextureFormat) -> Option<vk::Format> {
@@ -218,6 +226,7 @@ impl VulkanFastPass {
                 },
             ];
             let pool_info = vk::DescriptorPoolCreateInfo::default()
+                .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET)
                 .max_sets(max_sets)
                 .pool_sizes(&pool_sizes);
             // SAFETY: `vk_device` is live and `pool_info` has valid positive sizes.
@@ -273,7 +282,7 @@ impl VulkanFastPass {
                 pool_reset: [false; 2],
                 next_slot: 0,
                 pending: VecDeque::with_capacity(FAST_TS_SLOTS as usize),
-                owner: device.clone(),
+                _owner: device.clone(),
             })
         }
     }
@@ -569,6 +578,62 @@ impl VulkanFastPass {
         Some(pipe)
     }
 
+    /// Frees cached descriptor sets referencing a retired, GPU-idle
+    /// [`super::upload::DirectUploads`] slot generation so growing ring
+    /// buffers neither alias recycled raw `VkBuffer` handles nor exhaust
+    /// `MAX_CACHED_SETS`.
+    ///
+    /// # Safety
+    /// Every submission that bound any descriptor set for `dead_gen` must have
+    /// completed on the GPU (guaranteed after `DirectUploads::acquire` retires
+    /// the slot before `DirectUploads::write` reallocates its buffers).
+    pub unsafe fn evict_direct_gen(&mut self, dead_gen: u64) {
+        for slot in &mut self.recent_sets {
+            if slot.is_some_and(|(k, _)| k.0 == dead_gen) {
+                *slot = None;
+            }
+        }
+        let mut dead_pairs: Vec<vk::DescriptorSet> = Vec::new();
+        self.cached_sets.retain(|k, pair| {
+            if k.0 == dead_gen {
+                dead_pairs.extend_from_slice(pair);
+                false
+            } else {
+                true
+            }
+        });
+        if !dead_pairs.is_empty() {
+            // SAFETY: caller guarantees no in-flight command buffer references
+            // `dead_gen`, and `self.desc_pool` was created with
+            // `FREE_DESCRIPTOR_SET`.
+            let _ = unsafe {
+                self.device
+                    .free_descriptor_sets(self.desc_pool, &dead_pairs)
+            };
+        }
+        for slot in &mut self.glyph_recent_sets {
+            if slot.is_some_and(|(k, _)| k.0 == dead_gen) {
+                *slot = None;
+            }
+        }
+        let mut dead_glyphs: Vec<vk::DescriptorSet> = Vec::new();
+        self.glyph_cached_sets.retain(|k, set| {
+            if k.0 == dead_gen {
+                dead_glyphs.push(*set);
+                false
+            } else {
+                true
+            }
+        });
+        if !dead_glyphs.is_empty()
+            && let Some(pool) = self.glyph_desc_pool
+        {
+            // SAFETY: caller guarantees no in-flight command buffer references
+            // `dead_gen`, and `pool` was created with `FREE_DESCRIPTOR_SET`.
+            let _ = unsafe { self.device.free_descriptor_sets(pool, &dead_glyphs) };
+        }
+    }
+
     #[expect(
         clippy::too_many_arguments,
         clippy::too_many_lines,
@@ -576,6 +641,7 @@ impl VulkanFastPass {
     )]
     fn descriptor_sets(
         &mut self,
+        direct_gen: u64,
         globals: vk::Buffer,
         instances: vk::Buffer,
         stops: vk::Buffer,
@@ -588,6 +654,7 @@ impl VulkanFastPass {
     ) -> Option<[vk::DescriptorSet; 2]> {
         use ash::vk::Handle as _;
         let key: SetKey = (
+            direct_gen,
             globals.as_raw(),
             instances.as_raw(),
             stops.as_raw(),
@@ -800,6 +867,7 @@ impl VulkanFastPass {
 
     fn glyph_descriptor_set(
         &mut self,
+        direct_gen: u64,
         globals: vk::Buffer,
         instances: vk::Buffer,
         atlas_view: vk::ImageView,
@@ -807,6 +875,7 @@ impl VulkanFastPass {
     ) -> Option<vk::DescriptorSet> {
         use ash::vk::Handle as _;
         let key: GlyphSetKey = (
+            direct_gen,
             globals.as_raw(),
             instances.as_raw(),
             atlas_view.as_raw(),
@@ -1060,6 +1129,7 @@ impl VulkanFastPass {
         format: wgpu::TextureFormat,
         format_i: usize,
         clear: Option<[f32; 4]>,
+        direct_gen: u64,
         globals: vk::Buffer,
         globals_offset: u32,
         instances: vk::Buffer,
@@ -1119,7 +1189,9 @@ impl VulkanFastPass {
             };
             Some(img)
         };
-        let Some(set0) = self.glyph_descriptor_set(globals, instances, atlas_vk, atlas_gen) else {
+        let Some(set0) =
+            self.glyph_descriptor_set(direct_gen, globals, instances, atlas_vk, atlas_gen)
+        else {
             return super::FastEncode::Skipped;
         };
         let (ts_slot, reset_range) = self.alloc_ts_slot(timestamps);
@@ -1242,6 +1314,7 @@ impl VulkanFastPass {
         format: wgpu::TextureFormat,
         format_i: usize,
         clear: Option<[f32; 4]>,
+        direct_gen: u64,
         globals: vk::Buffer,
         globals_offset: u32,
         instances: vk::Buffer,
@@ -1350,8 +1423,8 @@ impl VulkanFastPass {
             Some(img)
         };
         let Some(sets) = self.descriptor_sets(
-            globals, instances, stops, arena_vk, decode_vk, atlas_vk, dummy_vk, atlas_gen,
-            arena_gen,
+            direct_gen, globals, instances, stops, arena_vk, decode_vk, atlas_vk, dummy_vk,
+            atlas_gen, arena_gen,
         ) else {
             return super::FastEncode::Skipped;
         };
@@ -1477,6 +1550,7 @@ impl VulkanFastPass {
         format_i: usize,
         clear: Option<[f32; 4]>,
         scissor: [u32; 4],
+        direct_gen: u64,
         globals: vk::Buffer,
         globals_offset: u32,
         instances: vk::Buffer,
@@ -1588,8 +1662,8 @@ impl VulkanFastPass {
             Some(img)
         };
         let Some(sets) = self.descriptor_sets(
-            globals, instances, stops, arena_vk, decode_vk, atlas_vk, dummy_vk, atlas_gen,
-            arena_gen,
+            direct_gen, globals, instances, stops, arena_vk, decode_vk, atlas_vk, dummy_vk,
+            atlas_gen, arena_gen,
         ) else {
             return super::FastEncode::Skipped;
         };
@@ -1791,7 +1865,13 @@ impl VulkanFastPass {
 
 impl Drop for VulkanFastPass {
     fn drop(&mut self) {
-        let _ = self.owner.poll(wgpu::PollType::wait_indefinitely());
+        // Drain the raw Vulkan device directly instead of `wgpu::Device::poll`:
+        // `wgpu_core::Device::poll` panics if the device is already lost (e.g.
+        // when unwinding on a background teardown thread), whereas
+        // `vkDeviceWaitIdle` returns `VK_ERROR_DEVICE_LOST` without panicking.
+        // SAFETY: `self._owner` keeps the logical Vulkan device alive until
+        // after `drop` finishes.
+        let _ = unsafe { self.device.device_wait_idle() };
         // SAFETY: `owner` is idle and keeps the logical Vulkan device alive
         // until after `drop` finishes.
         unsafe {
@@ -1875,6 +1955,7 @@ fn create_glyph_fast_resources(
         },
     ];
     let pool_info = vk::DescriptorPoolCreateInfo::default()
+        .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET)
         .max_sets(max_sets)
         .pool_sizes(&pool_sizes);
     // SAFETY: `vk_device` is live and `pool_info` has valid positive sizes.
