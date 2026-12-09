@@ -7,8 +7,11 @@ use objc2_metal::{MTLResource, MTLStorageMode};
 use rustc_hash::FxHashMap;
 
 use super::demand::is_persistent;
+use super::plan::TileOp;
 use crate::render::composition as report;
-use crate::render::lower::{PipelineKind, ShaderVariant, Target};
+use crate::render::instance::{FLAG_BLEND_SRC, FLAG_TEX_SRGB, Instance, KIND_FILL};
+use crate::render::lower::{PASS_GENERAL_SHAPE, PipelineKind, ShaderVariant, Target};
+use crate::render::repaint::intersection as intersect_region;
 use crate::render::{Bind1Key, ScratchTarget, SurfaceState, create_target, make_bind1};
 
 /// Attachment slots this executor binds at once, slot zero — the
@@ -136,28 +139,62 @@ const GLYPH_TILE_METALLIB: &[u8] =
 const COMPOSITE_TILE_METALLIB: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/engine_tile_composite.metallib"));
 
-/// The passthrough module for one tile family: the declared entries are
-/// identical across families — the attachment interfaces wrap whichever
-/// `fs_*` bodies the family's preincluded source carried.
-fn tile_module(device: &wgpu::Device, metallib: &'static [u8]) -> wgpu::ShaderModule {
+#[derive(Clone, Copy)]
+enum TileFamily {
+    Main,
+    Long,
+    Image,
+    Glyph,
+    Composite,
+}
+
+/// The passthrough module for one tile family: entry points match the
+/// compile-time defines `build.rs` sets for each family's `.metallib`.
+fn tile_module(
+    device: &wgpu::Device,
+    metallib: &'static [u8],
+    family: TileFamily,
+) -> wgpu::ShaderModule {
     let mut entries: Vec<wgpu::PassthroughShaderEntryPoint<'static>> =
-        ["vs_main", "tile_clear_vertex"]
-            .into_iter()
-            .map(|name| wgpu::PassthroughShaderEntryPoint {
-                name: Cow::Borrowed(name),
-                workgroup_size: (0, 0, 0),
-            })
-            .collect();
+        vec![wgpu::PassthroughShaderEntryPoint {
+            name: Cow::Borrowed("vs_main"),
+            workgroup_size: (0, 0, 0),
+        }];
+    if matches!(family, TileFamily::Main) {
+        entries.push(wgpu::PassthroughShaderEntryPoint {
+            name: Cow::Borrowed("tile_clear_vertex"),
+            workgroup_size: (0, 0, 0),
+        });
+    } else if matches!(family, TileFamily::Composite) {
+        entries.push(wgpu::PassthroughShaderEntryPoint {
+            name: Cow::Borrowed("tile_composite_vertex"),
+            workgroup_size: (0, 0, 0),
+        });
+    }
     for target in 0..SLOTS {
-        let sources = ["simple", "shadow", "clear"]
-            .map(String::from)
-            .into_iter()
-            .chain((0..SLOTS).map(|source| source.to_string()));
-        for source in sources {
+        if matches!(family, TileFamily::Main) {
+            for suffix in ["simple", "rect", "rrect", "shadow", "clear"] {
+                entries.push(wgpu::PassthroughShaderEntryPoint {
+                    name: Cow::Owned(format!("tile_{target}_{suffix}")),
+                    workgroup_size: (0, 0, 0),
+                });
+            }
+        }
+        for source in 0..SLOTS {
             entries.push(wgpu::PassthroughShaderEntryPoint {
                 name: Cow::Owned(format!("tile_{target}_{source}")),
                 workgroup_size: (0, 0, 0),
             });
+            if matches!(family, TileFamily::Composite) && source != target {
+                entries.push(wgpu::PassthroughShaderEntryPoint {
+                    name: Cow::Owned(format!("tile_{target}_{source}_over")),
+                    workgroup_size: (0, 0, 0),
+                });
+                entries.push(wgpu::PassthroughShaderEntryPoint {
+                    name: Cow::Owned(format!("tile_{target}_{source}_over_clear")),
+                    workgroup_size: (0, 0, 0),
+                });
+            }
         }
     }
     // SAFETY: build.rs validates the shared WGSL and compiles the
@@ -202,24 +239,22 @@ impl Executor {
         key: Key,
         created: &mut bool,
     ) -> &wgpu::RenderPipeline {
-        // The module is the family's, the entries are shared: variants 4
-        // and 6 draw through the full entry names in their own modules.
         let module = match key.variant {
             4 => self
                 .module_long
-                .get_or_insert_with(|| tile_module(device, LONG_TILE_METALLIB)),
+                .get_or_insert_with(|| tile_module(device, LONG_TILE_METALLIB, TileFamily::Long)),
             6 => self
                 .module_image
-                .get_or_insert_with(|| tile_module(device, IMAGE_TILE_METALLIB)),
+                .get_or_insert_with(|| tile_module(device, IMAGE_TILE_METALLIB, TileFamily::Image)),
             7 => self
                 .module_glyph
-                .get_or_insert_with(|| tile_module(device, GLYPH_TILE_METALLIB)),
-            8 => self
-                .module_composite
-                .get_or_insert_with(|| tile_module(device, COMPOSITE_TILE_METALLIB)),
+                .get_or_insert_with(|| tile_module(device, GLYPH_TILE_METALLIB, TileFamily::Glyph)),
+            8..=10 => self.module_composite.get_or_insert_with(|| {
+                tile_module(device, COMPOSITE_TILE_METALLIB, TileFamily::Composite)
+            }),
             _ => self
                 .module
-                .get_or_insert_with(|| tile_module(device, TILE_METALLIB)),
+                .get_or_insert_with(|| tile_module(device, TILE_METALLIB, TileFamily::Main)),
         };
         self.pipelines.entry(key).or_insert_with(|| {
             *created = true;
@@ -228,15 +263,20 @@ impl Executor {
                 1 => format!("tile_{}_shadow", key.target),
                 2 | 4 | 5 | 6 | 7 | 8 => format!("tile_{}_{}", key.target, key.source),
                 3 => format!("tile_{}_clear", key.target),
+                9 => format!("tile_{}_{}_over", key.target, key.source),
+                10 => format!("tile_{}_{}_over_clear", key.target, key.source),
+                11 => format!("tile_{}_rrect", key.target),
+                12 => format!("tile_{}_rect", key.target),
                 _ => unreachable!("closed tile shader set"),
             };
             let targets: Vec<_> = (0..key.slots)
                 .map(|slot| {
+                    let clear_source = key.variant == 10 && slot == key.source;
                     Some(wgpu::ColorTargetState {
                         format: wgpu::TextureFormat::Rgba16Float,
                         blend: (!key.replace && slot == key.target)
                             .then_some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                        write_mask: if slot == key.target {
+                        write_mask: if slot == key.target || clear_source {
                             wgpu::ColorWrites::ALL
                         } else {
                             wgpu::ColorWrites::empty()
@@ -249,10 +289,10 @@ impl Executor {
                 layout: Some(layout),
                 vertex: wgpu::VertexState {
                     module,
-                    entry_point: Some(if key.variant == 3 {
-                        "tile_clear_vertex"
-                    } else {
-                        "vs_main"
+                    entry_point: Some(match key.variant {
+                        3 => "tile_clear_vertex",
+                        9 | 10 => "tile_composite_vertex",
+                        _ => "vs_main",
                     }),
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                     buffers: &[],
@@ -290,9 +330,9 @@ fn note(
             target: key.target,
             source: key.source,
             variant: match key.variant {
-                0 => report::Variant::Simple,
+                0 | 11 | 12 => report::Variant::Simple,
                 1 => report::Variant::Shadow,
-                2 | 4 | 6 | 7 | 8 => report::Variant::Source,
+                2 | 4 | 6 | 7 | 8 | 9 | 10 => report::Variant::Source,
                 3 => report::Variant::Clear,
                 _ => unreachable!("closed tile shader set"),
             },
@@ -476,7 +516,7 @@ pub fn encode(
         occlusion_query_set: None,
         multiview_mask: None,
     });
-    let mut used = [false; SLOTS as usize];
+    let mut dirty: [Option<[u32; 4]>; SLOTS as usize] = [None; SLOTS as usize];
     // The state the pass has already been given. An epoch spans many
     // canonical passes that share a region, a pipeline or a sampled
     // binding, and rebinding what is already bound is the executor's own
@@ -501,44 +541,75 @@ pub fn encode(
         pass.set_viewport(x as f32, y as f32, width as f32, height as f32, 0.0, 1.0);
         pass.set_scissor_rect(x, y, width, height);
     };
-    for op in &epoch.ops {
+    for (op_idx, op) in epoch.ops.iter().enumerate() {
         tracing::trace!(pass = op.pass, target = op.target, backdrop = ?op.backdrop, "tile operation");
         let canonical = &surf.frame.passes[op.pass];
-        if op.begin && used[usize::from(op.target)] {
+        if op.begin
+            && let Some(prev_dirty) = dirty[usize::from(op.target)]
+        {
             // The slot still holds an image this epoch has finished with,
-            // over a region this draw need not cover. The planner's clear
-            // region is everywhere the opening image is written, which
-            // bounds every read of it.
-            place(&mut pass, &mut viewport, op.clear_region);
-            let key = Key {
-                target: op.target,
-                source: op.target,
-                variant: 3,
-                replace: true,
-                slots: epoch.slots,
-            };
-            let mut created = false;
-            pass.set_pipeline(executor.pipeline(
-                resources.device,
-                resources.layout,
-                key,
-                &mut created,
-            ));
-            note(&mut pipelines, created, op.pass, key);
-            pass.draw(0..3, 0..1);
-            stats.draws += 1;
-            stats.pipeline_switches += 1;
+            // over a region this draw need not cover. Only the intersection
+            // of the previously dirtied region with `op.clear_region` can
+            // hold non-zero pixels inside the new image's bounds.
+            if let Some(overlap) = intersect_region(prev_dirty, op.clear_region) {
+                place(&mut pass, &mut viewport, overlap);
+                let [sx, sy, sw, sh] = origin(overlap);
+                pass.set_scissor_rect(sx, sy, sw, sh);
+                let key = Key {
+                    target: op.target,
+                    source: op.target,
+                    variant: 3,
+                    replace: true,
+                    slots: epoch.slots,
+                };
+                let mut created = false;
+                pass.set_pipeline(executor.pipeline(
+                    resources.device,
+                    resources.layout,
+                    key,
+                    &mut created,
+                ));
+                note(&mut pipelines, created, op.pass, key);
+                pass.draw(0..3, 0..1);
+                stats.draws += 1;
+                stats.pipeline_switches += 1;
+                if contains_region(op.clear_region, prev_dirty) {
+                    dirty[usize::from(op.target)] = None;
+                }
+            }
         }
-        used[usize::from(op.target)] = true;
+        dirty[usize::from(op.target)] = Some(
+            dirty[usize::from(op.target)].map_or(canonical.region, |prev| {
+                cover_region(prev, canonical.region)
+            }),
+        );
         place(&mut pass, &mut viewport, canonical.region);
         pass.set_bind_group(
             0,
             resources.bind0,
             &[(surf.globals_base + u32::try_from(op.pass).expect("pass index")) * 256],
         );
-        for (range, source) in canonical.ranges.iter().zip(&op.sources) {
+        let dst_is_srgb = canonical.space == cherenkov::BlendSpace::SrgbEncoded;
+        for (range_idx, (range, source)) in canonical.ranges.iter().zip(&op.sources).enumerate() {
+            let scissors =
+                crate::render::repaint::Scissors::new(surf.draw_demand.pass(op.pass), epoch.region)
+                    .within(canonical.region);
+            let source_slot = source.unwrap_or(op.target);
+            let mut cleared_source = None;
             let variant = match range.variant {
-                ShaderVariant::Simple => 0,
+                ShaderVariant::Simple => {
+                    if (canonical.vertex_flags & PASS_GENERAL_SHAPE) == 0 {
+                        12
+                    } else if !surf.frame.instances
+                        [range.instances.start as usize..range.instances.end as usize]
+                        .iter()
+                        .any(is_non_rrect_fill)
+                    {
+                        11
+                    } else {
+                        0
+                    }
+                }
                 ShaderVariant::Shadow => 1,
                 ShaderVariant::Full => 2,
                 // A union member is `PAINT_BACKDROP` sampling its group's
@@ -558,11 +629,46 @@ pub fn encode(
                 ShaderVariant::LongGradient | ShaderVariant::Gradient => 4,
                 ShaderVariant::Image => 6,
                 ShaderVariant::Glyph => 7,
-                ShaderVariant::Composite => 8,
+                ShaderVariant::Composite => {
+                    let instances = &surf.frame.instances
+                        [range.instances.start as usize..range.instances.end as usize];
+                    let same_space_over = range.pipeline != PipelineKind::Replace
+                        && source_slot != op.target
+                        && instances.iter().all(|inst| {
+                            let flags = (inst.meta[3] >> 24) & 0xff;
+                            (flags & FLAG_BLEND_SRC) == 0
+                                && ((flags & FLAG_TEX_SRGB) != 0) == dst_is_srgb
+                        });
+                    if same_space_over {
+                        let fuse_clear = source_slot != 0
+                            && instances.len() == 1
+                            && dirty[usize::from(source_slot)].is_some_and(|src_dirty| {
+                                single_scissor_covers(
+                                    scissors.rectangles(),
+                                    epoch.region,
+                                    src_dirty,
+                                ) && bounds_cover_region(instances[0].bounds, src_dirty)
+                                    && is_last_consumer_before_reuse(
+                                        &epoch.ops,
+                                        op_idx,
+                                        range_idx,
+                                        source_slot,
+                                    )
+                            });
+                        if fuse_clear {
+                            cleared_source = Some(source_slot);
+                            10
+                        } else {
+                            9
+                        }
+                    } else {
+                        8
+                    }
+                }
             };
             let key = Key {
                 target: op.target,
-                source: source.unwrap_or(op.target),
+                source: source_slot,
                 variant,
                 replace: range.pipeline == PipelineKind::Replace,
                 slots: epoch.slots,
@@ -611,17 +717,175 @@ pub fn encode(
                 });
                 pass.set_bind_group(1, &*bind, &[]);
             }
-            let scissors =
-                crate::render::repaint::Scissors::new(surf.draw_demand.pass(op.pass), epoch.region)
-                    .within(canonical.region);
             scissors.draw(&mut pass, |pass| {
                 pass.draw(
                     0..6,
                     surf.inst_base + range.instances.start..surf.inst_base + range.instances.end,
                 );
             });
+            if let Some(slot) = cleared_source {
+                dirty[usize::from(slot)] = None;
+            }
             stats.draws += scissors.draw_count();
             stats.pipeline_switches += 1;
         }
+    }
+}
+
+/// Whether a `KIND_FILL` instance requires full `shape_coverage` rather than
+/// the register-light axis-aligned circular rounded-rectangle path.
+#[expect(
+    clippy::float_cmp,
+    reason = "exact zero-skew, quadratic-exponent and unit-aspect fast-path check"
+)]
+fn is_non_rrect_fill(inst: &Instance) -> bool {
+    if inst.meta[0] != KIND_FILL {
+        return false;
+    }
+    if ((inst.affine[1].to_bits() | inst.affine[2].to_bits()) & 0x7fff_ffff) != 0 {
+        return true;
+    }
+    let has_radius = ((inst.shape.radii[0].to_bits()
+        | inst.shape.radii[1].to_bits()
+        | inst.shape.radii[2].to_bits()
+        | inst.shape.radii[3].to_bits())
+        & 0x7fff_ffff)
+        != 0;
+    has_radius && (inst.shape.exponent != 2.0 || inst.shape.aspect != 1.0)
+}
+
+const fn contains_region(outer: [u32; 4], inner: [u32; 4]) -> bool {
+    let [ox, oy, ow, oh] = outer;
+    let [ix, iy, iw, ih] = inner;
+    ix >= ox && iy >= oy && ix + iw <= ox + ow && iy + ih <= oy + oh
+}
+
+fn cover_region(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
+    let x = a[0].min(b[0]);
+    let y = a[1].min(b[1]);
+    let right = (a[0] + a[2]).max(b[0] + b[2]);
+    let bottom = (a[1] + a[3]).max(b[1] + b[3]);
+    [x, y, right - x, bottom - y]
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "device pixel coordinates fit exactly in f32"
+)]
+fn bounds_cover_region(bounds: [f32; 4], region: [u32; 4]) -> bool {
+    bounds[0] <= region[0] as f32
+        && bounds[1] <= region[1] as f32
+        && bounds[2] >= (region[0] + region[2]) as f32
+        && bounds[3] >= (region[1] + region[3]) as f32
+}
+
+fn single_scissor_covers(
+    mut scissors: impl Iterator<Item = [u32; 4]>,
+    epoch_region: [u32; 4],
+    required: [u32; 4],
+) -> bool {
+    let Some(first) = scissors.next() else {
+        return false;
+    };
+    if scissors.next().is_some() {
+        return false;
+    }
+    let device_scissor = [
+        first[0] + epoch_region[0],
+        first[1] + epoch_region[1],
+        first[2],
+        first[3],
+    ];
+    contains_region(device_scissor, required)
+}
+
+/// Whether `(op_idx, range_idx)` is the last consumer of `slot`'s current
+/// image and `slot` is reused by a subsequent `begin` in this epoch.
+fn is_last_consumer_before_reuse(
+    ops: &[TileOp],
+    op_idx: usize,
+    range_idx: usize,
+    slot: u8,
+) -> bool {
+    if ops[op_idx].sources[range_idx + 1..].contains(&Some(slot)) {
+        return false;
+    }
+    for future in &ops[op_idx + 1..] {
+        if future.sources.contains(&Some(slot)) {
+            return false;
+        }
+        if future.target == slot {
+            return future.begin;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn op(target: u8, sources: &[Option<u8>], begin: bool) -> TileOp {
+        TileOp {
+            pass: 0,
+            target,
+            sources: sources.to_vec(),
+            begin,
+            clear_region: [0, 0, 100, 100],
+            backdrop: None,
+        }
+    }
+
+    #[test]
+    fn fused_clear_only_on_last_consumer_before_reuse() {
+        let ops = vec![
+            op(1, &[None], true),
+            op(0, &[Some(1)], false),
+            op(1, &[None], true),
+            op(0, &[Some(1)], false),
+        ];
+        assert!(is_last_consumer_before_reuse(&ops, 1, 0, 1));
+        assert!(!is_last_consumer_before_reuse(&ops, 3, 0, 1));
+
+        let multi_read = vec![
+            op(1, &[None], true),
+            op(0, &[Some(1), Some(1)], false),
+            op(1, &[None], true),
+        ];
+        assert!(!is_last_consumer_before_reuse(&multi_read, 1, 0, 1));
+        assert!(is_last_consumer_before_reuse(&multi_read, 1, 1, 1));
+
+        let continued_write = vec![
+            op(1, &[None], true),
+            op(0, &[Some(1)], false),
+            op(1, &[None], false),
+            op(0, &[Some(1)], false),
+            op(1, &[None], true),
+        ];
+        assert!(!is_last_consumer_before_reuse(&continued_write, 1, 0, 1));
+        assert!(is_last_consumer_before_reuse(&continued_write, 3, 0, 1));
+    }
+
+    #[test]
+    fn fused_clear_requires_full_single_scissor_and_quad_coverage() {
+        let epoch = [10, 20, 200, 200];
+        let dirty = [30, 40, 50, 60];
+        assert!(single_scissor_covers(
+            [[20, 20, 50, 60]].into_iter(),
+            epoch,
+            dirty
+        ));
+        assert!(!single_scissor_covers(
+            [[20, 20, 49, 60]].into_iter(),
+            epoch,
+            dirty
+        ));
+        assert!(!single_scissor_covers(
+            [[20, 20, 50, 60], [80, 20, 10, 10]].into_iter(),
+            epoch,
+            dirty
+        ));
+        assert!(bounds_cover_region([30.0, 40.0, 80.0, 100.0], dirty));
+        assert!(!bounds_cover_region([30.5, 40.0, 80.0, 100.0], dirty));
     }
 }
