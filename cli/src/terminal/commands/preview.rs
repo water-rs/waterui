@@ -60,7 +60,7 @@ async fn run_preview_test(shell: &Shell, args: PreviewTestArgs) -> Result<()> {
     let color_scheme = args.color_scheme.map(Into::into);
     let crate_name = read_project_crate_name(&project_path).await?;
     let stow_path = super::detect_stow_path(shell, &host).await;
-    let targets = resolve_test_targets(
+    let targets = Box::pin(resolve_test_targets(
         &host,
         &project_path,
         &crate_name,
@@ -69,7 +69,7 @@ async fn run_preview_test(shell: &Shell, args: PreviewTestArgs) -> Result<()> {
         hydrolysis_theme,
         stow_path.as_deref(),
         Some(&shell.build_progress()),
-    )
+    ))
     .await?;
     let automation_body = load_automation_body(
         args.code.as_deref(),
