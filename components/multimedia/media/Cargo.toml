@@ -40,10 +40,10 @@ blocking = "1.7.0"
 zenwave = { workspace = true, features = ["native-tls"], optional = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
-zenwave = { workspace = true, features = ["rustls"], optional = true }
+zenwave = { workspace = true, features = ["rustls-ring"], optional = true }
 
 [target.'cfg(not(any(target_arch = "wasm32", target_vendor = "apple", target_os = "android")))'.dependencies]
-zenwave = { workspace = true, features = ["rustls"], optional = true }
+zenwave = { workspace = true, features = ["rustls-ring"], optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 zenwave = { workspace = true, optional = true }
