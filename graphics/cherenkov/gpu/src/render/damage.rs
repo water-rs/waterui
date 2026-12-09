@@ -394,12 +394,13 @@ impl Commands {
         let mut skip_maps = partial_passes == 0 && unique_sources;
         let mut all_sources_single_pass = unique_sources;
 
+        let large_frame = frame.commands.len() >= 256;
         let mut prev_cursor = 0_usize;
         let mut aligned = true;
         for source_idx in 0..frame.command_sources.len() {
             let source = &frame.command_sources[source_idx];
             #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-            if skip_maps && self.spans.len() == 1 && preparation.is_some() {
+            if large_frame && skip_maps && self.spans.len() == 1 && preparation.is_some() {
                 let remaining = &frame.command_sources[source_idx..];
                 let remaining_cmds: usize = remaining.iter().map(|s| s.commands.len()).sum();
                 let (ref span, pass, binding) = self.spans[0];
@@ -436,67 +437,13 @@ impl Commands {
             if !src_single_pass {
                 all_sources_single_pass = false;
             }
-            if skip_maps
+            if large_frame
+                && skip_maps
                 && let Some((span, pass, binding)) = self.spans.get(span_cursor)
                 && span.start <= source.instances.start
                 && span.end >= source.instances.end
             {
-                let pass = *pass;
-                let binding = *binding;
-                let extent = self.regions[pass].extent();
-                for (offset, command) in frame.commands[source.commands.clone()].iter().enumerate()
-                {
-                    let command_instances = first_instance..command.instances_end;
-                    first_instance = command.instances_end;
-                    if command_instances.is_empty() {
-                        continue;
-                    }
-                    let (bounds, first_signature) = if let Some(inst_sig) = command.first_sig
-                        && command.bounds[0] < command.bounds[2]
-                        && command.bounds[1] < command.bounds[3]
-                    {
-                        (
-                            bounds_to_u32_rect(command.bounds, extent.0, extent.1),
-                            combine_signature(command, source, inst_sig, binding),
-                        )
-                    } else {
-                        let instances = &frame.instances[command_instances];
-                        let bounds = if command.bounds[0] < command.bounds[2]
-                            && command.bounds[1] < command.bounds[3]
-                            && instances[0].meta[3] & (FLAG_HAS_CLIP << 24) == 0
-                        {
-                            bounds_to_u32_rect(command.bounds, extent.0, extent.1)
-                        } else {
-                            super::lower::union_region(
-                                instances
-                                    .iter()
-                                    .map(|inst| clipped_bounds(inst, &frame.stops))
-                                    .filter(|bounds| {
-                                        bounds[0] < bounds[2] && bounds[1] < bounds[3]
-                                    }),
-                                extent.0,
-                                extent.1,
-                            )
-                        };
-                        (
-                            bounds,
-                            signature(command, source, &instances[0], &frame.stops, binding),
-                        )
-                    };
-                    self.prepared.push(Entry {
-                        key: Key {
-                            root: source.root,
-                            layer: source.layer,
-                            op: source.first_op + offset,
-                        },
-                        pass,
-                        footprint: Footprint {
-                            order: source.commands.start + offset,
-                            bounds,
-                            signature: first_signature,
-                        },
-                    });
-                }
+                self.collect_source_skip_maps(frame, source, *pass, *binding);
                 continue;
             }
             let merge_stream = if aligned
@@ -911,7 +858,72 @@ impl Commands {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn collect_source_skip_maps(
+        &mut self,
+        frame: &Frame,
+        source: &CommandSource,
+        pass: usize,
+        binding: u64,
+    ) {
+        let extent = self.regions[pass].extent();
+        let mut first_instance = source.instances.start;
+        for (offset, command) in frame.commands[source.commands.clone()].iter().enumerate() {
+            let command_instances = first_instance..command.instances_end;
+            first_instance = command.instances_end;
+            if command_instances.is_empty() {
+                continue;
+            }
+            let (bounds, first_signature) = if let Some(inst_sig) = command.first_sig
+                && command.bounds[0] < command.bounds[2]
+                && command.bounds[1] < command.bounds[3]
+            {
+                (
+                    bounds_to_u32_rect(command.bounds, extent.0, extent.1),
+                    combine_signature(command, source, inst_sig, binding),
+                )
+            } else {
+                let instances = &frame.instances[command_instances];
+                let bounds = if command.bounds[0] < command.bounds[2]
+                    && command.bounds[1] < command.bounds[3]
+                    && instances[0].meta[3] & (FLAG_HAS_CLIP << 24) == 0
+                {
+                    bounds_to_u32_rect(command.bounds, extent.0, extent.1)
+                } else {
+                    super::lower::union_region(
+                        instances
+                            .iter()
+                            .map(|inst| clipped_bounds(inst, &frame.stops))
+                            .filter(|bounds| bounds[0] < bounds[2] && bounds[1] < bounds[3]),
+                        extent.0,
+                        extent.1,
+                    )
+                };
+                (
+                    bounds,
+                    signature(command, source, &instances[0], &frame.stops, binding),
+                )
+            };
+            self.prepared.push(Entry {
+                key: Key {
+                    root: source.root,
+                    layer: source.layer,
+                    op: source.first_op + offset,
+                },
+                pass,
+                footprint: Footprint {
+                    order: source.commands.start + offset,
+                    bounds,
+                    signature: first_signature,
+                },
+            });
+        }
+    }
+
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    #[cold]
+    #[inline(never)]
     #[expect(
         clippy::too_many_lines,
         reason = "parallel skip_maps collection and disjoint-slice copy merge"

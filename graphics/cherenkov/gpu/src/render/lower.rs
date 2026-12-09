@@ -4372,6 +4372,55 @@ impl<'a> Lowering<'a> {
         Ok(())
     }
 
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    #[cold]
+    #[inline(never)]
+    fn prepare_stream_parallel(
+        &self,
+        caches: &mut FxHashMap<LayerId, ContentData>,
+        fonts_gen: u64,
+    ) {
+        let mut unverified_cmds = 0_usize;
+        for content in caches.values() {
+            if content.stream_verified != Some(fonts_gen)
+                && let Some(pic) = content.stream.as_ref()
+            {
+                unverified_cmds += pic.display_list().len();
+            }
+        }
+        if unverified_cmds >= 4096
+            && let Some(pool) = self.preparation.and_then(super::PreparationPool::get)
+        {
+            use rayon::prelude::*;
+            let targets: Vec<LayerId> = caches
+                .iter()
+                .filter_map(|(&id, content)| {
+                    (content.stream_verified != Some(fonts_gen) && content.stream.is_some())
+                        .then_some(id)
+                })
+                .collect();
+            let verified: Vec<bool> = pool.install(|| {
+                targets
+                    .par_iter()
+                    .map(|id| {
+                        let cmds = caches[id]
+                            .stream
+                            .as_ref()
+                            .expect("filtered to Some")
+                            .display_list()
+                            .commands();
+                        can_stream_no_glyphs(cmds)
+                    })
+                    .collect()
+            });
+            for (id, ok) in targets.into_iter().zip(verified) {
+                if ok && let Some(content) = caches.get_mut(&id) {
+                    content.stream_verified = Some(fonts_gen);
+                }
+            }
+        }
+    }
+
     /// Prepares every layer's retained content once for the frame's walks.
     ///
     /// # Errors
@@ -4386,46 +4435,8 @@ impl<'a> Lowering<'a> {
         let mut pictures = false;
         let auto_route = self.coverage_route == path::CoverageRoute::Automatic;
         #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-        if auto_route && self.preparation.is_some() {
-            let mut unverified_cmds = 0_usize;
-            for content in caches.values() {
-                if content.stream_verified != Some(fonts_gen)
-                    && let Some(pic) = content.stream.as_ref()
-                {
-                    unverified_cmds += pic.display_list().len();
-                }
-            }
-            if unverified_cmds >= 4096
-                && let Some(pool) = self.preparation.and_then(super::PreparationPool::get)
-            {
-                use rayon::prelude::*;
-                let targets: Vec<LayerId> = caches
-                    .iter()
-                    .filter_map(|(&id, content)| {
-                        (content.stream_verified != Some(fonts_gen) && content.stream.is_some())
-                            .then_some(id)
-                    })
-                    .collect();
-                let verified: Vec<bool> = pool.install(|| {
-                    targets
-                        .par_iter()
-                        .map(|id| {
-                            let cmds = caches[id]
-                                .stream
-                                .as_ref()
-                                .expect("filtered to Some")
-                                .display_list()
-                                .commands();
-                            can_stream_no_glyphs(cmds)
-                        })
-                        .collect()
-                });
-                for (id, ok) in targets.into_iter().zip(verified) {
-                    if ok && let Some(content) = caches.get_mut(&id) {
-                        content.stream_verified = Some(fonts_gen);
-                    }
-                }
-            }
+        if auto_route && caches.len() >= 4 && self.preparation.is_some() {
+            self.prepare_stream_parallel(caches, fonts_gen);
         }
         for content in caches.values_mut() {
             if let Some(pic) = content.stream.as_ref() {
@@ -7636,7 +7647,9 @@ impl<'a> Lowering<'a> {
             }
         }
         #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-        if self.try_stream_children_parallel(&node.children, tree, caches, glyphs)? {
+        if node.children.len() >= 4
+            && self.try_stream_children_parallel(&node.children, tree, caches, glyphs)?
+        {
             return Ok(());
         }
         for child in &node.children {
@@ -11310,6 +11323,8 @@ impl<'a> Lowering<'a> {
     /// Lowers large runs of simple flat streaming leaf children in parallel on
     /// `PreparationPool`, merging results back in exact paint order.
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    #[cold]
+    #[inline(never)]
     #[expect(
         clippy::too_many_lines,
         reason = "parallel single-layer streaming coordinates chunking, rayon fan-out, and parallel merge"
@@ -11531,6 +11546,8 @@ impl<'a> Lowering<'a> {
     }
 
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    #[cold]
+    #[inline(never)]
     #[expect(
         clippy::too_many_lines,
         clippy::float_cmp,
