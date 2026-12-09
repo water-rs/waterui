@@ -892,6 +892,8 @@ enum LiveKind {
     Path,
     /// `masks`, keyed by the live key itself.
     Mask,
+    /// `shadow_masks`, keyed by the full `ShadowMaskKey`.
+    ShadowMask(ShadowMaskKey),
 }
 
 /// The cache entry a migrated cell belongs to, for rebuilding origins
@@ -904,6 +906,38 @@ enum CellOwner {
     Path(u64, usize),
     /// `masks`, by key.
     Mask(u64),
+    /// `shadow_masks`, by full key.
+    ShadowMask(ShadowMaskKey),
+}
+
+/// Scale-invariant 1-quadrant rounded-box Gaussian shadow mask key, in units
+/// of `sigma` quantized to `1 / 256` sigma.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ShadowMaskKey {
+    /// Reduced half-width `Ex = Hx - Fx` in `1 / 256` sigma units.
+    pub ex: u32,
+    /// Reduced half-height `Ey = Hy - Fy` in `1 / 256` sigma units.
+    pub ey: u32,
+    /// Uniform circular corner radius `R = r / sigma` in `1 / 256` sigma units.
+    pub radius: u32,
+}
+
+/// Cached 1-quadrant `sqrt(cov)` R8 shadow mask placement inside the atlas.
+#[derive(Clone, Copy, Debug)]
+pub struct ShadowMaskEntry {
+    /// Atlas texel origin X.
+    pub x: u16,
+    /// Atlas texel origin Y.
+    pub y: u16,
+    /// Tile width in texels.
+    pub w: u16,
+    /// Tile height in texels.
+    pub h: u16,
+}
+
+struct CachedShadowMask {
+    entry: ShadowMaskEntry,
+    slot: u32,
 }
 
 /// A preflighted cell migration: the owner whose record the new
@@ -1068,6 +1102,8 @@ pub struct Atlas {
     slot_dead: Vec<Range<usize>>,
     /// Rasterized path-clip masks, keyed by content hash.
     masks: rustc_hash::FxHashMap<u64, MaskCell>,
+    /// Scale-invariant 1-quadrant `sqrt(cov)` rounded-box shadow masks.
+    shadow_masks: rustc_hash::FxHashMap<ShadowMaskKey, CachedShadowMask>,
     /// Path-clip masks too large for the atlas, on their own textures,
     /// keyed by content hash.
     mask_textures: rustc_hash::FxHashMap<u64, MaskTexture>,
@@ -1092,6 +1128,7 @@ pub struct Atlas {
     dedupe_glyphs: rustc_hash::FxHashSet<GlyphKey>,
     dedupe_paths: rustc_hash::FxHashSet<u64>,
     dedupe_masks: rustc_hash::FxHashSet<u64>,
+    dedupe_shadow_masks: rustc_hash::FxHashSet<ShadowMaskKey>,
     plan_cells: Vec<(u32, u32)>,
     plan_all: Vec<(u32, u32)>,
     /// Reusable dry-run layout for `fits_strict` and `plan`, avoiding per-commit
@@ -1194,6 +1231,7 @@ impl Atlas {
             slot_holes: Vec::new(),
             slot_dead: Vec::new(),
             masks: rustc_hash::FxHashMap::default(),
+            shadow_masks: rustc_hash::FxHashMap::default(),
             mask_textures: rustc_hash::FxHashMap::default(),
             texture_limit,
             mask_texture_bytes: 0,
@@ -1204,6 +1242,7 @@ impl Atlas {
             dedupe_glyphs: rustc_hash::FxHashSet::default(),
             dedupe_paths: rustc_hash::FxHashSet::default(),
             dedupe_masks: rustc_hash::FxHashSet::default(),
+            dedupe_shadow_masks: rustc_hash::FxHashSet::default(),
             plan_cells: Vec::new(),
             probe_layout: Layout::new_probe(1),
             bucket_counts: Vec::new(),
@@ -1478,6 +1517,7 @@ impl Atlas {
         self.slot_holes.clear();
         self.slot_dead.clear();
         self.masks.clear();
+        self.shadow_masks.clear();
         self.layout.clear(self.pages as usize);
         self.shelf_rows.clear();
         self.slot_keys.clear();
@@ -1501,6 +1541,11 @@ impl Atlas {
     /// A cached path-clip mask.
     pub fn mask(&self, key: u64) -> Option<&MaskCell> {
         self.masks.get(&key)
+    }
+
+    /// A cached 1-quadrant shadow mask entry.
+    pub fn shadow_mask(&self, key: &ShadowMaskKey) -> Option<ShadowMaskEntry> {
+        self.shadow_masks.get(key).map(|cached| cached.entry)
     }
 
     /// Caches a path-clip mask.
@@ -2163,8 +2208,13 @@ impl Atlas {
         self.shelf_touched(mask.slot) || self.dedupe_masks.contains(&key)
     }
 
+    /// Whether the shadow mask survives a repack: touched shelf or pending key.
+    fn shadow_mask_survives(&self, key: &ShadowMaskKey, cached: &CachedShadowMask) -> bool {
+        self.shelf_touched(cached.slot) || self.dedupe_shadow_masks.contains(key)
+    }
+
     /// Every surviving cached cell in placement order — glyphs, paths,
-    /// masks — yielding `(owner, old texel origin, w, h)`. Entries
+    /// masks, shadow masks — yielding `(owner, old texel origin, w, h)`. Entries
     /// owning no pixels appear nowhere here but stay valid entries.
     #[expect(
         clippy::cast_possible_truncation,
@@ -2204,6 +2254,16 @@ impl Atlas {
                 );
             }
         }
+        for (key, cached) in &self.shadow_masks {
+            if self.shadow_mask_survives(key, cached) {
+                f(
+                    CellOwner::ShadowMask(*key),
+                    (u32::from(cached.entry.x), u32::from(cached.entry.y)),
+                    u32::from(cached.entry.w),
+                    u32::from(cached.entry.h),
+                );
+            }
+        }
     }
 
     /// Whether every pending cell places as-is, with no eviction —
@@ -2229,6 +2289,7 @@ impl Atlas {
         self.dedupe_glyphs.clear();
         self.dedupe_paths.clear();
         self.dedupe_masks.clear();
+        self.dedupe_shadow_masks.clear();
         self.plan_cells.clear();
         for raster in rasters {
             match raster {
@@ -2253,6 +2314,12 @@ impl Atlas {
                 PendingRaster::Mask { key, w, h, .. } => {
                     let new_key = self.dedupe_masks.insert(*key);
                     if !self.masks.contains_key(key) && new_key {
+                        self.plan_cells.push((*w, *h));
+                    }
+                }
+                PendingRaster::ShadowMask { key, w, h, .. } => {
+                    let new_key = self.dedupe_shadow_masks.insert(*key);
+                    if !self.shadow_masks.contains_key(key) && new_key && *w > 0 {
                         self.plan_cells.push((*w, *h));
                     }
                 }
@@ -2688,6 +2755,60 @@ impl Atlas {
         Some(())
     }
 
+    /// Places a 1-quadrant `sqrt(cov)` shadow mask into the atlas, returning
+    /// its texel origin and shelf slot (or the existing placement on a hit).
+    pub fn place_shadow_mask(
+        &mut self,
+        key: ShadowMaskKey,
+        w: u32,
+        h: u32,
+        texels: Vec<u8>,
+        writes: &mut CellWrites,
+    ) -> Option<((u32, u32), Option<u32>)> {
+        if let Some(cached) = self.shadow_masks.get(&key) {
+            let origin = (u32::from(cached.entry.x), u32::from(cached.entry.y));
+            let slot = cached.slot;
+            self.touch(slot);
+            return Some((origin, Some(slot)));
+        }
+        let (cx, cy, slot) = self.alloc(w, h)?;
+        let slot_u32 = u32::try_from(slot).expect("shelf count fits u32");
+        let entry = ShadowMaskEntry {
+            x: u16::try_from(cx).expect("atlas origin fits u16"),
+            y: u16::try_from(cy).expect("atlas origin fits u16"),
+            w: u16::try_from(w).expect("shadow mask width fits u16"),
+            h: u16::try_from(h).expect("shadow mask height fits u16"),
+        };
+        let hk = shadow_mask_live_hash(&key);
+        self.live.insert(
+            hk,
+            LiveEntry {
+                kind: LiveKind::ShadowMask(key),
+            },
+        );
+        self.slot_keys[slot].insert(hk);
+        self.cpu_bytes += u64::from(w) * u64::from(h) + LIVE_ENTRY_BYTES;
+        self.shadow_masks.insert(
+            key,
+            CachedShadowMask {
+                entry,
+                slot: slot_u32,
+            },
+        );
+        let len = texels.len();
+        let arena = writes.push_arena(texels);
+        writes.push(CellWrite {
+            shelf: slot,
+            x: cx,
+            y: cy,
+            w,
+            h,
+            arena,
+            texels: 0..len,
+        });
+        Some(((cx, cy), Some(slot_u32)))
+    }
+
     /// Reserves `slots` in the `emit_slots` arena — a dead range
     /// first, the tail otherwise (#119).
     fn alloc_emit_slots(&mut self, slots: &[u32]) -> Range<usize> {
@@ -2983,6 +3104,7 @@ impl Atlas {
         let dedupe_glyphs = std::mem::take(&mut self.dedupe_glyphs);
         let dedupe_paths = std::mem::take(&mut self.dedupe_paths);
         let dedupe_masks = std::mem::take(&mut self.dedupe_masks);
+        let dedupe_shadow_masks = std::mem::take(&mut self.dedupe_shadow_masks);
         // Dropped entries' bytes, paired like `evict_one`'s record with
         // whether their band served the previous commit.
         let mut dropped: Vec<(u64, bool)> = Vec::new();
@@ -3022,6 +3144,16 @@ impl Atlas {
             ));
             false
         });
+        self.shadow_masks.retain(|key, cached| {
+            if touched_in(&old, tick, cached.slot) || dedupe_shadow_masks.contains(key) {
+                return true;
+            }
+            dropped.push((
+                u64::from(cached.entry.w) * u64::from(cached.entry.h) + LIVE_ENTRY_BYTES,
+                served(cached.slot),
+            ));
+            false
+        });
         for m in &moves {
             match m.owner {
                 CellOwner::Glyph(key) => {
@@ -3040,6 +3172,15 @@ impl Atlas {
                     let mask = self.masks.get_mut(&key).expect("surviving mask");
                     mask.atlas = [m.dst.0 as f32, m.dst.1 as f32];
                     mask.slot = m.dst_slot;
+                }
+                CellOwner::ShadowMask(key) => {
+                    let cached = self
+                        .shadow_masks
+                        .get_mut(&key)
+                        .expect("surviving shadow mask");
+                    cached.entry.x = m.dst.0 as u16;
+                    cached.entry.y = m.dst.1 as u16;
+                    cached.slot = m.dst_slot;
                 }
             }
         }
@@ -3098,9 +3239,22 @@ impl Atlas {
             );
             self.cpu_bytes += (mask.size[0] * mask.size[1]) as u64 + LIVE_ENTRY_BYTES;
         }
+        for (key, cached) in &self.shadow_masks {
+            let hk = shadow_mask_live_hash(key);
+            self.slot_keys[usize::try_from(cached.slot).expect("shelf index")].insert(hk);
+            self.live.insert(
+                hk,
+                LiveEntry {
+                    kind: LiveKind::ShadowMask(*key),
+                },
+            );
+            self.cpu_bytes +=
+                u64::from(cached.entry.w) * u64::from(cached.entry.h) + LIVE_ENTRY_BYTES;
+        }
         self.dedupe_glyphs = dedupe_glyphs;
         self.dedupe_paths = dedupe_paths;
         self.dedupe_masks = dedupe_masks;
+        self.dedupe_shadow_masks = dedupe_shadow_masks;
         self.evicted.extend(dropped);
         Some(Relocation {
             cells: moves
@@ -3350,6 +3504,12 @@ impl Atlas {
                         {
                             bytes += (mask.size[0] * mask.size[1]) as u64 + LIVE_ENTRY_BYTES;
                         }
+                    }
+                }
+                LiveKind::ShadowMask(key) => {
+                    if let Some(cached) = self.shadow_masks.remove(&key) {
+                        bytes += u64::from(cached.entry.w) * u64::from(cached.entry.h)
+                            + LIVE_ENTRY_BYTES;
                     }
                 }
             }
@@ -3650,6 +3810,165 @@ pub fn live_hash(key: &GlyphKey) -> u64 {
     rustc_hash::FxBuildHasher.hash_one(key)
 }
 
+/// Domain-separated `live`/`slot_keys` hash of a [`ShadowMaskKey`].
+fn shadow_mask_live_hash(key: &ShadowMaskKey) -> u64 {
+    const TAG: u64 = 0x5348_4144_4f57_4d4b;
+    rustc_hash::FxBuildHasher.hash_one((TAG, key))
+}
+
+/// Support radius (in units of `sigma`) of cached 1-quadrant shadow masks.
+/// At `4.5 * sigma`, Gaussian tail coverage is `<= 3.4e-6`, so `sqrt(cov) * 255`
+/// rounds to `0` at the outer boundary even for HDR shadow colors.
+pub const SHADOW_MASK_SUPPORT_SIGMAS: f32 = 4.5;
+
+/// Quantization granularity (subdivisions per `sigma`) of [`ShadowMaskKey`].
+pub const SHADOW_MASK_KEY_SCALE: f32 = 256.0;
+
+/// Minimum `r / sigma` routed through the 1-quadrant atlas mask cache; smaller
+/// ratios (including sharp rects `r = 0` and large-`sigma` blurs where analytic
+/// `shadow()` needs at most 2- or 4-point quadrature) stay on the lean analytic
+/// shadow shader without allocating atlas storage.
+pub const SHADOW_MASK_MIN_R_OVER_SIGMA: f32 = 1.0;
+
+/// Maximum `r / sigma` routed through the 1-quadrant atlas mask cache; larger
+/// corner radii fall back to the analytic shader path.
+pub const SHADOW_MASK_MAX_R_OVER_SIGMA: f32 = 24.0;
+
+/// Abramowitz & Stegun 7.1.26 `erf` approximation (max error `1.5e-7`),
+/// matching `shader.wgsl`.
+#[inline]
+fn erf_f64(value: f64) -> f64 {
+    let sign = if value < 0.0 { -1.0 } else { 1.0 };
+    let ax = value.abs();
+    let t = 1.0 / 0.327_591_1_f64.mul_add(ax, 1.0);
+    let poly = t * 1.061_405_429_f64
+        .mul_add(t, -1.453_152_027)
+        .mul_add(t, 1.421_413_741)
+        .mul_add(t, -0.284_496_736)
+        .mul_add(t, 0.254_829_592);
+    sign * (-(-ax * ax).exp()).mul_add(poly, 1.0)
+}
+
+/// Computes `(width, height, texels_per_sigma)` for a [`ShadowMaskKey`].
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "shadow mask dimensions are bounded by MAX_TILE (128)"
+)]
+pub fn shadow_mask_dims(key: ShadowMaskKey) -> (u32, u32, f32) {
+    const T_BASE: f32 = 6.0;
+    const MAX_TILE: u32 = 128;
+    let inv_q = 1.0 / SHADOW_MASK_KEY_SCALE;
+    let ex = key.ex as f32 * inv_q;
+    let ey = key.ey as f32 * inv_q;
+    let ext_x = ex + SHADOW_MASK_SUPPORT_SIGMAS;
+    let ext_y = ey + SHADOW_MASK_SUPPORT_SIGMAS;
+    let max_ext = ext_x.max(ext_y).max(1e-6);
+    let texels_per_sigma = T_BASE.min((MAX_TILE - 1) as f32 / max_ext);
+    let w = ((ext_x * texels_per_sigma).ceil() as u32 + 1).clamp(2, MAX_TILE);
+    let h = ((ext_y * texels_per_sigma).ceil() as u32 + 1).clamp(2, MAX_TILE);
+    (w, h, texels_per_sigma)
+}
+
+/// Rasterizes a scale-invariant 1-quadrant `sqrt(cov)` R8 rounded-box Gaussian
+/// shadow mask for `key` (in units of `sigma = 1.0`).
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "shadow mask dimensions are <= 128 and encoded R8 texels fit u8"
+)]
+pub fn rasterize_shadow_mask(key: ShadowMaskKey) -> (u32, u32, Vec<u8>) {
+    let (w, h, texels_per_sigma) = shadow_mask_dims(key);
+    let inv_q = 1.0 / f64::from(SHADOW_MASK_KEY_SCALE);
+    let ex = f64::from(key.ex) * inv_q;
+    let ey = f64::from(key.ey) * inv_q;
+    let radius = (f64::from(key.radius) * inv_q).min(ex.min(ey));
+    let band = (ey - radius).max(0.0);
+    let inv_t = 1.0 / f64::from(texels_per_sigma);
+    let k = std::f64::consts::FRAC_1_SQRT_2;
+    let k_inv_sqrt_pi = k / std::f64::consts::PI.sqrt();
+
+    let w_us = w as usize;
+    let h_us = h as usize;
+    let mut xs = Vec::with_capacity(w_us);
+    let mut row_straight = Vec::with_capacity(w_us);
+    for col in 0..w_us {
+        let px = col as f64 * inv_t;
+        xs.push(px);
+        row_straight.push(0.5 * (erf_f64((ex - px) * k) - erf_f64((-ex - px) * k)));
+    }
+
+    let mut col_straight = Vec::with_capacity(h_us);
+    for row in 0..h_us {
+        let py = row as f64 * inv_t;
+        let val = if band > 0.0 {
+            0.5 * (erf_f64((band - py) * k) - erf_f64((-band - py) * k))
+        } else {
+            0.0
+        };
+        col_straight.push(val);
+    }
+
+    // Smooth angle substitution `y = band + r * cos(t)` eliminates the
+    // `sqrt(r^2 - dy^2)` endpoint singularity at `y = ey`.
+    let mut corner_nodes: Vec<(f64, f64, Vec<f64>)> = Vec::new();
+    if radius > 0.0 {
+        let steps = ((radius * 6.0).ceil() as usize).clamp(16, 128);
+        let dt = std::f64::consts::FRAC_PI_2 / steps as f64;
+        corner_nodes.reserve(steps);
+        for step in 0..steps {
+            let theta = (step as f64 + 0.5) * dt;
+            let (sin_t, cos_t) = theta.sin_cos();
+            let y_node = radius.mul_add(cos_t, band);
+            let half_x = radius.mul_add(-(1.0 - sin_t), ex);
+            let weight = radius * sin_t * dt * k_inv_sqrt_pi;
+            let mut row_cov = Vec::with_capacity(w_us);
+            for &px in &xs {
+                row_cov.push(0.5 * (erf_f64((half_x - px) * k) - erf_f64((-half_x - px) * k)));
+            }
+            corner_nodes.push((y_node, weight, row_cov));
+        }
+    }
+
+    let mut texels = vec![0u8; w_us * h_us];
+    let mut acc_row = vec![0.0_f64; w_us];
+    for row in 0..h_us {
+        let py = row as f64 * inv_t;
+        let straight_y = col_straight[row];
+        for col in 0..w_us {
+            acc_row[col] = row_straight[col] * straight_y;
+        }
+        for (y_node, weight, row_cov) in &corner_nodes {
+            let dp = (*y_node - py) * k;
+            let dn = (-*y_node - py) * k;
+            let gp = if dp.abs() < 5.0 {
+                (-dp * dp).exp()
+            } else {
+                0.0
+            };
+            let gn = if dn.abs() < 5.0 {
+                (-dn * dn).exp()
+            } else {
+                0.0
+            };
+            let wy = (gp + gn) * *weight;
+            if wy > 1e-9 {
+                for col in 0..w_us {
+                    acc_row[col] = wy.mul_add(row_cov[col], acc_row[col]);
+                }
+            }
+        }
+        let dst = &mut texels[row * w_us..(row + 1) * w_us];
+        for col in 0..w_us {
+            let encoded = (acc_row[col].clamp(0.0, 1.0).sqrt() * 255.0).round() as u8;
+            dst[col] = encoded;
+        }
+    }
+    (w, h, texels)
+}
+
 /// An [`OutlinePen`] collecting a glyph outline into a `kurbo::BezPath`.
 struct PathPen {
     path: kurbo::BezPath,
@@ -3820,7 +4139,9 @@ impl PendingRaster {
     /// count for diagnostics.
     pub fn cell_count(&self) -> usize {
         match self {
-            Self::Glyph { w, .. } | Self::Mask { w, .. } => usize::from(*w > 0),
+            Self::Glyph { w, .. } | Self::Mask { w, .. } | Self::ShadowMask { w, .. } => {
+                usize::from(*w > 0)
+            }
             Self::Path { cells, .. } => cells.len(),
             Self::MaskTexture { .. }
             | Self::GlyphOutline { .. }
@@ -3887,6 +4208,17 @@ pub enum PendingRaster {
         /// Cell height.
         h: u32,
         /// `w` × `h` coverage texels.
+        texels: Vec<u8>,
+    },
+    /// A scale-invariant 1-quadrant `sqrt(cov)` rounded-box shadow mask.
+    ShadowMask {
+        /// Quantized dimensionless shape key.
+        key: ShadowMaskKey,
+        /// Tile width in texels.
+        w: u32,
+        /// Tile height in texels.
+        h: u32,
+        /// `w` × `h` `sqrt(cov)` R8 texels.
         texels: Vec<u8>,
     },
     /// A path-clip mask too large for the atlas, stored on its own

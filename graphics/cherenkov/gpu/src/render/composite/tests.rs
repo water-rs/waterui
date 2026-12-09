@@ -28,7 +28,7 @@ fn pass(target: Target, clear: bool, source: Option<Source>, instance: u32) -> P
         has_opaque_interior: true,
         has_analytic_path: false,
         vertex_flags: 0,
-        hoisted_shadow_count: 0,
+        hoisted_waves: Vec::new(),
     }
 }
 

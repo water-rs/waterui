@@ -239,13 +239,29 @@ pub struct Pass {
     /// Bitmask of 8-vertex strip needs in coverage order: bit 0 = outset hull
     /// (`vs_partial_analytic`), bit 1 = >4-vertex opaque polygon (`vs_opaque`).
     pub vertex_flags: u8,
-    /// When nonzero, all `ShaderVariant::Shadow` ranges in this coverage-order
-    /// pass are pairwise disjoint from every earlier `ShaderVariant::Simple`
-    /// range, so upload emits all `hoisted_shadow_count` shadow instances first
-    /// followed by all simple instances and `encode_surface` draws the partial
-    /// phase in 2 dispatches (pure Shadow + pure Simple) instead of switching
-    /// per card.
-    pub hoisted_shadow_count: u32,
+    /// When non-empty, the pass's interleaved `ShaderVariant::Shadow` and
+    /// `ShaderVariant::Simple` ranges partition into greedy disjoint waves:
+    /// within each wave, every `Shadow` range is disjoint from every earlier
+    /// `Simple` range in that wave, so upload emits the wave's `Shadow`
+    /// instances first followed by its `Simple` instances, and `encode_surface`
+    /// draws the wave's partial phase in at most 2 dispatches.
+    pub hoisted_waves: Vec<HoistedWave>,
+}
+
+/// One wave of hoisted `ShaderVariant::Shadow` + `ShaderVariant::Simple` ranges
+/// within a coverage-order pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HoistedWave {
+    /// Start index into `Pass::ranges`.
+    pub range_start: u32,
+    /// Exclusive end index into `Pass::ranges`.
+    pub range_end: u32,
+    /// First instance index in this wave (`ranges[range_start].instances.start`).
+    pub inst_start: u32,
+    /// Total `ShaderVariant::Shadow` instances emitted at the start of this wave.
+    pub shadow_count: u32,
+    /// Total `ShaderVariant::Simple` instances emitted immediately after `shadow_count`.
+    pub simple_count: u32,
 }
 
 pub const PASS_OUTSET_HULL: u8 = 1;
@@ -1061,7 +1077,7 @@ pub struct Frame {
     /// coverage order. One buffer for the frame: passes close in
     /// emission order, so an entry always belongs to the open pass.
     tier_scratch: Vec<u32>,
-    /// Reusable scratch buffer for `compute_hoisted_shadow_count` so shadow
+    /// Reusable scratch buffer for `compute_hoisted_waves` so shadow
     /// hoisting never allocates per frame.
     hoist_simple_bboxes: Vec<[f32; 4]>,
     /// Recycled `Pass::ranges` buffers so steady-state frames avoid per-pass
@@ -1703,7 +1719,7 @@ fn variant_of(inst: &Instance, stops: &[Stop]) -> ShaderVariant {
         }
         return ShaderVariant::Full;
     }
-    if inst.meta[0] == KIND_SHADOW {
+    if inst.meta[0] == KIND_SHADOW && inst.params[0] > 0.0 {
         return ShaderVariant::Shadow;
     }
     ShaderVariant::Simple
@@ -3407,6 +3423,8 @@ pub(super) struct AnchorScratch {
     /// Glyph keys admitted during the current lowering, before atlas commit,
     /// so repeated misses within the same frame reuse one pending raster.
     pending_glyphs: FxHashMap<glyph::GlyphKey, u32>,
+    /// Shadow mask keys admitted during the current lowering, before atlas commit.
+    pending_shadow_masks: FxHashMap<glyph::ShadowMaskKey, u32>,
     /// Reusable device-space segment buffer for long analytic polylines so
     /// validation and emission run in a single transform/sqrt pass.
     polyline_segs: Vec<PolylineSeg>,
@@ -3424,6 +3442,7 @@ impl AnchorScratch {
         self.links.clear();
         self.hidden.clear();
         self.pending_glyphs.clear();
+        self.pending_shadow_masks.clear();
         self.polyline_segs.clear();
     }
 
@@ -3449,6 +3468,7 @@ impl AnchorScratch {
             + self.members.capacity() * size_of::<(u64, Option<LayerId>, usize)>()
             + self.links.capacity() * size_of::<(LayerId, u64)>()
             + self.pending_glyphs.capacity() * size_of::<(glyph::GlyphKey, u32)>()
+            + self.pending_shadow_masks.capacity() * size_of::<(glyph::ShadowMaskKey, u32)>()
             + self.polyline_segs.capacity() * size_of::<PolylineSeg>()) as u64
             + self.hidden.heap_bytes()
             + emit_worker_bytes
@@ -4783,17 +4803,17 @@ impl<'a> Lowering<'a> {
                     .reduces
                     .push((self.frame.passes.len(), capture.levels));
             }
-            let hoisted_shadow_count = if use_coverage_order
+            let hoisted_waves = if use_coverage_order
                 && open.ranges.len() >= 4
                 && matches!(open.target, Target::Part(_))
             {
-                compute_hoisted_shadow_count(
+                compute_hoisted_waves(
                     &open.ranges,
                     &self.frame.instances,
                     &mut self.frame.hoist_simple_bboxes,
                 )
             } else {
-                0
+                Vec::new()
             };
             self.frame.passes.push(Pass {
                 color_range: open.color_range,
@@ -4808,7 +4828,7 @@ impl<'a> Lowering<'a> {
                 has_opaque_interior: use_coverage_order,
                 has_analytic_path: open.has_analytic_path,
                 vertex_flags: open.vertex_flags,
-                hoisted_shadow_count,
+                hoisted_waves,
             });
         }
     }
@@ -5585,7 +5605,7 @@ impl<'a> Lowering<'a> {
                 has_opaque_interior: open.has_opaque_interior,
                 has_analytic_path: open.has_analytic_path,
                 vertex_flags: open.vertex_flags,
-                hoisted_shadow_count: 0,
+                hoisted_waves: Vec::new(),
             });
         }
         self.begin_pass(outer_target, None);
@@ -7193,8 +7213,14 @@ impl<'a> Lowering<'a> {
                         open.maybe_coverage = maybe_cov;
                     }
                     for raster in &self.pending[prev_pending..] {
-                        if let glyph::PendingRaster::Glyph { key, .. } = raster {
-                            self.anchor_scratch.pending_glyphs.remove(key);
+                        match raster {
+                            glyph::PendingRaster::Glyph { key, .. } => {
+                                self.anchor_scratch.pending_glyphs.remove(key);
+                            }
+                            glyph::PendingRaster::ShadowMask { key, .. } => {
+                                self.anchor_scratch.pending_shadow_masks.remove(key);
+                            }
+                            _ => {}
                         }
                     }
                     self.pending.truncate(prev_pending);
@@ -9470,13 +9496,9 @@ impl<'a> Lowering<'a> {
                         f32_f64(device_b.y1),
                     ];
                 }
-                let mut inst = self.base(KIND_SHADOW, affine(to_device), self.clip);
-                inst.bounds = [f32_f64(b.x0), f32_f64(b.y0), f32_f64(b.x1), f32_f64(b.y1)];
-                inst.shape = *shape;
-                inst.params[0] = f32_f64(*sigma_eff);
-                inst.color = *color;
-                inst.meta[1] = PAINT_SOLID;
-                self.push_shadow_quads(inst, b, cover);
+                self.emit_shadow(
+                    to_device, *shape, b, *sigma_eff, *color, cover, glyphs, false,
+                );
             }
             Op::Convex {
                 local,
@@ -10402,19 +10424,16 @@ impl<'a> Lowering<'a> {
                                         }
                                         _ => None,
                                     };
-                                    let mut inst =
-                                        self.base(KIND_SHADOW, affine(to_device), self.clip);
-                                    inst.bounds = [
-                                        f32_f64(inflated.x0),
-                                        f32_f64(inflated.y0),
-                                        f32_f64(inflated.x1),
-                                        f32_f64(inflated.y1),
-                                    ];
-                                    inst.shape = shadow_shape;
-                                    inst.params[0] = f32_f64(sigma_eff);
-                                    inst.color = color_rgba;
-                                    inst.meta[1] = PAINT_SOLID;
-                                    self.push_shadow_quads(inst, inflated, cover);
+                                    self.emit_shadow(
+                                        to_device,
+                                        shadow_shape,
+                                        inflated,
+                                        sigma_eff,
+                                        color_rgba,
+                                        cover,
+                                        glyphs,
+                                        true,
+                                    );
                                 }
                             }
                             Ok(())
@@ -10730,8 +10749,14 @@ impl<'a> Lowering<'a> {
                 self.frame.instances.truncate(first_instance);
             }
             for raster in &self.pending[prev_pending..] {
-                if let glyph::PendingRaster::Glyph { key, .. } = raster {
-                    self.anchor_scratch.pending_glyphs.remove(key);
+                match raster {
+                    glyph::PendingRaster::Glyph { key, .. } => {
+                        self.anchor_scratch.pending_glyphs.remove(key);
+                    }
+                    glyph::PendingRaster::ShadowMask { key, .. } => {
+                        self.anchor_scratch.pending_shadow_masks.remove(key);
+                    }
+                    _ => {}
                 }
             }
             self.pending.truncate(prev_pending);
@@ -12841,6 +12866,93 @@ impl Lowering<'_> {
             Rect::new(x0, y0, x1, y1),
             bounds.inflate(margin, margin),
         );
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::cast_precision_loss,
+        reason = "shared shadow emitter for Op::Shadow and Command::Shadow; tile dimensions <= 128 fit f32"
+    )]
+    fn emit_shadow(
+        &mut self,
+        to_device: Affine,
+        shape: Shape,
+        b: Rect,
+        sigma_eff: f64,
+        color: [f32; 4],
+        cover: Option<Cover>,
+        glyphs: &GlyphContext<'_>,
+        is_streaming: bool,
+    ) {
+        if sigma_eff < 0.25 {
+            let mut inst = self.base(KIND_FILL, affine(to_device), self.clip);
+            inst.bounds = [f32_f64(b.x0), f32_f64(b.y0), f32_f64(b.x1), f32_f64(b.y1)];
+            inst.shape = shape;
+            inst.color = color;
+            inst.meta[1] = PAINT_SOLID;
+            self.push_instance(&inst);
+            return;
+        }
+        let sigma_f32 = f32_f64(sigma_eff);
+        if let Some((key, flat_half)) = shadow_mask_key_and_flat(shape, sigma_f32) {
+            let (w, h, texels_per_sigma) = glyph::shadow_mask_dims(key);
+            if glyphs.atlas.can_ever_fit(w, h) {
+                let (uv, pending) = if let Some(entry) = glyphs.atlas.shadow_mask(&key) {
+                    if self.layer_volatile || is_streaming {
+                        self.has_volatile_glyphs = true;
+                    }
+                    ([f32::from(entry.x), f32::from(entry.y)], None)
+                } else if let Some(&pending_idx) =
+                    self.anchor_scratch.pending_shadow_masks.get(&key)
+                {
+                    ([0.0, 0.0], Some(pending_idx))
+                } else {
+                    let (rw, rh, texels) = glyph::rasterize_shadow_mask(key);
+                    let pending_idx =
+                        u32::try_from(self.pending.len()).expect("pending count fits u32");
+                    self.pending.push(glyph::PendingRaster::ShadowMask {
+                        key,
+                        w: rw,
+                        h: rh,
+                        texels,
+                    });
+                    self.anchor_scratch
+                        .pending_shadow_masks
+                        .insert(key, pending_idx);
+                    ([0.0, 0.0], Some(pending_idx))
+                };
+                let mut inst = self.base(KIND_SHADOW, affine(to_device), self.clip);
+                inst.bounds = [f32_f64(b.x0), f32_f64(b.y0), f32_f64(b.x1), f32_f64(b.y1)];
+                inst.shape = Shape {
+                    half: flat_half,
+                    aspect: texels_per_sigma / sigma_f32,
+                    exponent: 0.0,
+                    radii: [(w - 1) as f32, (h - 1) as f32, 0.0, 0.0],
+                };
+                inst.params[0] = 0.0;
+                inst.color = color;
+                inst.uv[0] = uv[0];
+                inst.uv[1] = uv[1];
+                inst.meta[1] = PAINT_SOLID;
+                let first = self.frame.instances.len();
+                self.push_shadow_quads(inst, b, cover);
+                if let Some(pending_idx) = pending {
+                    for idx in first..self.frame.instances.len() {
+                        let patch = (instance_index(idx), pending_idx, 0);
+                        self.emission_patches.push(patch);
+                        self.cell_patches.push(patch);
+                    }
+                }
+                return;
+            }
+        }
+        let mut inst = self.base(KIND_SHADOW, affine(to_device), self.clip);
+        inst.bounds = [f32_f64(b.x0), f32_f64(b.y0), f32_f64(b.x1), f32_f64(b.y1)];
+        inst.shape = shape;
+        inst.params[0] = sigma_f32;
+        inst.color = color;
+        inst.meta[1] = PAINT_SOLID;
+        self.push_shadow_quads(inst, b, cover);
     }
 
     /// Pushes `inst` either as one quad or, when the shadow's local
@@ -18100,6 +18212,13 @@ fn coverage_support_bbox(inst: &Instance, cached_alpha: &mut (u32, f32)) -> [f32
             let d = inst.affine[3];
             let cx = inst.affine[4];
             let cy = inst.affine[5];
+            let x0 = a * inst.bounds[0] + cx;
+            let x1 = a * inst.bounds[2] + cx;
+            let y0 = d * inst.bounds[1] + cy;
+            let y1 = d * inst.bounds[3] + cy;
+            if inst.params[0] == 0.0 {
+                return [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)];
+            }
             let intensity = shadow_tail_intensity(inst.color) * inst.params[1].abs();
             let bits = intensity.to_bits();
             let k = if bits == cached_alpha.0 {
@@ -18111,10 +18230,6 @@ fn coverage_support_bbox(inst: &Instance, cached_alpha: &mut (u32, f32)) -> [f32
             };
             let rx = a.abs() * (inst.params[0] * k + inst.shape.half[0]);
             let ry = d.abs() * (inst.params[0] * k + inst.shape.half[1]);
-            let x0 = a * inst.bounds[0] + cx;
-            let x1 = a * inst.bounds[2] + cx;
-            let y0 = d * inst.bounds[1] + cy;
-            let y1 = d * inst.bounds[3] + cy;
             return [
                 x0.min(x1).max(cx - rx),
                 y0.min(y1).max(cy - ry),
@@ -18126,20 +18241,89 @@ fn coverage_support_bbox(inst: &Instance, cached_alpha: &mut (u32, f32)) -> [f32
     device_bbox(inst)
 }
 
-/// Checks whether a coverage-order pass with interleaved `Shadow` and `Simple`
-/// ranges can hoist every `Shadow` range ahead of every `Simple` range without
-/// changing a single pixel's blend order (`∀ j < k: support(S_k) ∩ support(P_j) = ∅`).
-fn compute_hoisted_shadow_count(
+/// Computes the scale-invariant 1-quadrant shadow mask key and local flat-interior
+/// half-extents `(fx_local, fy_local)` for a uniform circular rounded box.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    clippy::float_cmp,
+    reason = "dimensionless shadow ratios are finite, non-negative, and bounded"
+)]
+fn shadow_mask_key_and_flat(shape: Shape, sigma: f32) -> Option<(glyph::ShadowMaskKey, [f32; 2])> {
+    if sigma < 0.25 || !sigma.is_finite() || shape.aspect != 1.0 || shape.exponent != 2.0 {
+        return None;
+    }
+    let hx = shape.half[0];
+    let hy = shape.half[1];
+    if !hx.is_finite() || !hy.is_finite() || hx < 0.0 || hy < 0.0 {
+        return None;
+    }
+    let radius = shape.radii[0];
+    if !radius.is_finite()
+        || radius < 0.0
+        || shape.radii[1] != radius
+        || shape.radii[2] != radius
+        || shape.radii[3] != radius
+    {
+        return None;
+    }
+    let r_clamped = radius.min(hx.min(hy));
+    let inv_sigma = 1.0 / sigma;
+    let r_norm = r_clamped * inv_sigma;
+    if r_norm < glyph::SHADOW_MASK_MIN_R_OVER_SIGMA || r_norm > glyph::SHADOW_MASK_MAX_R_OVER_SIGMA
+    {
+        return None;
+    }
+    let support = glyph::SHADOW_MASK_SUPPORT_SIGMAS;
+    let q_scale = glyph::SHADOW_MASK_KEY_SCALE;
+    let inv_q = 1.0 / q_scale;
+    let quant_axis = |half: f32| -> (u32, f32) {
+        let half_norm = half * inv_sigma;
+        let flat_norm = (half_norm - r_norm - support).max(0.0);
+        let edge_norm = half_norm - flat_norm;
+        let edge_q = (edge_norm * q_scale).round() as u32;
+        let flat_local = (edge_q as f32 * inv_q).mul_add(-sigma, half).max(0.0);
+        (edge_q, flat_local)
+    };
+    let (ex, flat_x) = quant_axis(hx);
+    let (ey, flat_y) = quant_axis(hy);
+    let radius_q = ((r_norm * q_scale).round() as u32).min(ex.min(ey));
+    Some((
+        glyph::ShadowMaskKey {
+            ex,
+            ey,
+            radius: radius_q,
+        },
+        [flat_x, flat_y],
+    ))
+}
+
+/// Greedily partitions a coverage-order pass's interleaved `Shadow` and
+/// `Simple` ranges into waves where every `Shadow` range in a wave is pairwise
+/// disjoint from every earlier `Simple` range in the same wave
+/// (`∀ j < k in wave: support(S_k) ∩ support(P_j) = ∅`).
+///
+/// Returns an empty vector if wave hoisting would not strictly reduce the
+/// number of partial-phase draws compared to `ranges.len()`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "greedy wave partition with fast union-box rejection"
+)]
+fn compute_hoisted_waves(
     ranges: &[DrawRange],
     instances: &[Instance],
     simple_bboxes: &mut Vec<[f32; 4]>,
-) -> u32 {
+) -> Vec<HoistedWave> {
     if ranges.len() < 4 || !ranges.iter().any(|r| r.variant == ShaderVariant::Shadow) {
-        return 0;
+        return Vec::new();
     }
     let mut expected_start = ranges[0].instances.start;
-    let mut shadow_count = 0_u32;
-    let mut simple_count = 0_u32;
+    let mut waves = Vec::new();
+    let mut wave_range_start = 0_u32;
+    let mut wave_inst_start = ranges[0].instances.start;
+    let mut wave_shadow = 0_u32;
+    let mut wave_simple = 0_u32;
     let mut simple_union = [
         f32::INFINITY,
         f32::INFINITY,
@@ -18148,7 +18332,7 @@ fn compute_hoisted_shadow_count(
     ];
     simple_bboxes.clear();
     let mut cached_alpha = (u32::MAX, 3.0_f32);
-    for r in ranges {
+    for (ri, r) in ranges.iter().enumerate() {
         if r.gpu.is_some()
             || r.source.is_some()
             || r.image.is_some()
@@ -18157,7 +18341,7 @@ fn compute_hoisted_shadow_count(
             || r.instances.start != expected_start
             || !matches!(r.variant, ShaderVariant::Simple | ShaderVariant::Shadow)
         {
-            return 0;
+            return Vec::new();
         }
         expected_start = r.instances.end;
         let slice = &instances[r.instances.start as usize..r.instances.end as usize];
@@ -18173,14 +18357,16 @@ fn compute_hoisted_shadow_count(
         for inst in slice {
             let b = coverage_support_bbox(inst, &mut cached_alpha);
             if !b.iter().all(|v| v.is_finite()) {
-                return 0;
+                return Vec::new();
             }
             bbox[0] = bbox[0].min(b[0]);
             bbox[1] = bbox[1].min(b[1]);
             bbox[2] = bbox[2].max(b[2]);
             bbox[3] = bbox[3].max(b[3]);
         }
+        let r_len = r.instances.end - r.instances.start;
         if r.variant == ShaderVariant::Shadow {
+            let mut overlaps = false;
             if bbox[0] < simple_union[2]
                 && bbox[2] > simple_union[0]
                 && bbox[1] < simple_union[3]
@@ -18188,24 +18374,58 @@ fn compute_hoisted_shadow_count(
             {
                 for sb in simple_bboxes.iter() {
                     if bbox[0] < sb[2] && bbox[2] > sb[0] && bbox[1] < sb[3] && bbox[3] > sb[1] {
-                        return 0;
+                        overlaps = true;
+                        break;
                     }
                 }
             }
-            shadow_count = shadow_count.saturating_add(r.instances.end - r.instances.start);
+            if overlaps {
+                let ri_u32 = u32::try_from(ri).expect("range index fits u32");
+                waves.push(HoistedWave {
+                    range_start: wave_range_start,
+                    range_end: ri_u32,
+                    inst_start: wave_inst_start,
+                    shadow_count: wave_shadow,
+                    simple_count: wave_simple,
+                });
+                wave_range_start = ri_u32;
+                wave_inst_start = r.instances.start;
+                wave_shadow = r_len;
+                wave_simple = 0;
+                simple_union = [
+                    f32::INFINITY,
+                    f32::INFINITY,
+                    f32::NEG_INFINITY,
+                    f32::NEG_INFINITY,
+                ];
+                simple_bboxes.clear();
+            } else {
+                wave_shadow = wave_shadow.saturating_add(r_len);
+            }
         } else {
             simple_union[0] = simple_union[0].min(bbox[0]);
             simple_union[1] = simple_union[1].min(bbox[1]);
             simple_union[2] = simple_union[2].max(bbox[2]);
             simple_union[3] = simple_union[3].max(bbox[3]);
             simple_bboxes.push(bbox);
-            simple_count = simple_count.saturating_add(r.instances.end - r.instances.start);
+            wave_simple = wave_simple.saturating_add(r_len);
         }
     }
-    if shadow_count > 0 && simple_count > 0 {
-        shadow_count
+    waves.push(HoistedWave {
+        range_start: wave_range_start,
+        range_end: u32::try_from(ranges.len()).expect("range count fits u32"),
+        inst_start: wave_inst_start,
+        shadow_count: wave_shadow,
+        simple_count: wave_simple,
+    });
+    let hoisted_draws: usize = waves
+        .iter()
+        .map(|w| usize::from(w.shadow_count > 0) + usize::from(w.simple_count > 0))
+        .sum();
+    if hoisted_draws < ranges.len() {
+        waves
     } else {
-        0
+        Vec::new()
     }
 }
 
@@ -19804,20 +20024,21 @@ mod tests {
         )
         .expect("shadow");
         assert_eq!(lowering.frame.instances.len(), 1);
-        assert!(
-            lowering.frame.instances[0]
-                .shape
-                .half
-                .iter()
-                .all(|h| *h > 0.0)
-        );
-        assert!(
-            lowering.frame.instances[0]
-                .shape
-                .radii
-                .iter()
-                .all(|r| *r >= 0.0)
-        );
+        let inst = &lowering.frame.instances[0];
+        assert!(inst.bounds[2] > inst.bounds[0] && inst.bounds[3] > inst.bounds[1]);
+        if inst.params[0] == 0.0 {
+            assert!(inst.shape.half.iter().all(|h| *h >= 0.0));
+            assert!(matches!(
+                lowering.pending.first(),
+                Some(glyph::PendingRaster::ShadowMask {
+                    key: glyph::ShadowMaskKey { ex, ey, .. },
+                    ..
+                }) if *ex > 0 && *ey > 0
+            ));
+        } else {
+            assert!(inst.shape.half.iter().all(|h| *h > 0.0));
+        }
+        assert!(inst.shape.radii.iter().all(|r| *r >= 0.0));
     }
 
     /// The strip tests' rects have integer coordinates, so every area and
@@ -20797,7 +21018,7 @@ mod tests {
             has_opaque_interior: false,
             has_analytic_path: false,
             vertex_flags: 0,
-            hoisted_shadow_count: 0,
+            hoisted_waves: Vec::new(),
         };
         let mut frame = Frame {
             instances: vec![
@@ -20922,7 +21143,7 @@ mod tests {
                     has_opaque_interior: false,
                     has_analytic_path: false,
                     vertex_flags: 0,
-                    hoisted_shadow_count: 0,
+                    hoisted_waves: Vec::new(),
                 },
                 Pass {
                     color_range: ColorRange::Standard,
@@ -20945,7 +21166,7 @@ mod tests {
                     has_opaque_interior: false,
                     has_analytic_path: false,
                     vertex_flags: 0,
-                    hoisted_shadow_count: 0,
+                    hoisted_waves: Vec::new(),
                 },
             ],
             filter_scopes: vec![FilterScope {
@@ -21121,7 +21342,7 @@ mod tests {
     }
 
     #[test]
-    fn hoisted_shadow_count_hoists_disjoint_cards_and_rejects_overlap() {
+    fn shadow_mask_batches_uniform_cards_and_waves_hoist_analytic_stacks() {
         use cherenkov::{Draw as _, Picture, Shadow};
         let Some((device, _queue)) = device_and_queue() else {
             return;
@@ -21132,8 +21353,9 @@ mod tests {
             spread: 0.0,
             color: WorkingColor::new([0.0, 0.0, 0.0, 0.22]),
         };
-        // Two well-separated cards: card 1's shadow is strictly below card 0.
-        let disjoint = ContentData::new(Picture::record(|c| {
+        // Uniform circular rounded-rect shadows sample the cached 1-quadrant atlas
+        // mask inside `ShaderVariant::Simple`, collapsing cards + shadows into 1 range.
+        let uniform = ContentData::new(Picture::record(|c| {
             for i in 0..3 {
                 let y = f64::from(i).mul_add(40.0, 10.0);
                 let card = kurbo::RoundedRect::new(8.0, y, 120.0, y + 28.0, 6.0);
@@ -21141,26 +21363,67 @@ mod tests {
                 c.fill(card, WorkingColor::WHITE);
             }
         }));
-        let frame = lower_clipped_root(&device, Rect::new(0.0, 0.0, 128.0, 128.0), disjoint);
-        assert!(
-            frame.passes[0].hoisted_shadow_count > 0,
-            "disjoint card stack must hoist shadow ranges"
+        let uniform_frame = lower_clipped_root(&device, Rect::new(0.0, 0.0, 128.0, 128.0), uniform);
+        assert_eq!(
+            uniform_frame.passes[0].ranges.len(),
+            1,
+            "cached uniform shadow masks must stay in a single Simple range"
+        );
+        assert_eq!(
+            uniform_frame.passes[0].ranges[0].variant,
+            ShaderVariant::Simple
         );
 
-        // Overlapping cards: card 1's shadow overlaps card 0, so hoisting must abort.
+        // Asymmetric corner radii fall back to analytic `ShaderVariant::Shadow`.
+        let asym = kurbo::RoundedRectRadii::new(6.0, 2.0, 6.0, 2.0);
+        // 1) Disjoint cards: all hoist into a single wave.
+        let disjoint = ContentData::new(Picture::record(|c| {
+            for i in 0..3 {
+                let y = f64::from(i).mul_add(40.0, 10.0);
+                let card = kurbo::RoundedRect::new(8.0, y, 120.0, y + 28.0, asym);
+                c.shadow(card, shadow);
+                c.fill(card, WorkingColor::WHITE);
+            }
+        }));
+        let frame = lower_clipped_root(&device, Rect::new(0.0, 0.0, 128.0, 128.0), disjoint);
+        assert_eq!(
+            frame.passes[0].hoisted_waves.len(),
+            1,
+            "disjoint analytic card stack must hoist into 1 wave"
+        );
+
+        // 2) Two stacked disjoint layers (k=2): partitions into 2 hoisted waves.
+        let stacked = ContentData::new(Picture::record(|c| {
+            for _layer in 0..2 {
+                for i in 0..3 {
+                    let y = f64::from(i).mul_add(40.0, 10.0);
+                    let card = kurbo::RoundedRect::new(8.0, y, 120.0, y + 28.0, asym);
+                    c.shadow(card, shadow);
+                    c.fill(card, WorkingColor::WHITE);
+                }
+            }
+        }));
+        let stacked_frame = lower_clipped_root(&device, Rect::new(0.0, 0.0, 128.0, 128.0), stacked);
+        assert_eq!(
+            stacked_frame.passes[0].hoisted_waves.len(),
+            2,
+            "two stacked analytic card layers must partition into 2 waves"
+        );
+
+        // 3) Strictly pairwise-overlapping cards: wave hoisting gives no win and stays off.
         let overlapping = ContentData::new(Picture::record(|c| {
             for i in 0..3 {
                 let y = f64::from(i).mul_add(16.0, 10.0);
-                let card = kurbo::RoundedRect::new(8.0, y, 120.0, y + 28.0, 6.0);
+                let card = kurbo::RoundedRect::new(8.0, y, 120.0, y + 28.0, asym);
                 c.shadow(card, shadow);
                 c.fill(card, WorkingColor::WHITE);
             }
         }));
         let overlap_frame =
             lower_clipped_root(&device, Rect::new(0.0, 0.0, 128.0, 128.0), overlapping);
-        assert_eq!(
-            overlap_frame.passes[0].hoisted_shadow_count, 0,
-            "overlapping shadow must never be hoisted ahead of earlier fills"
+        assert!(
+            overlap_frame.passes[0].hoisted_waves.is_empty(),
+            "strictly overlapping shadows must not hoist"
         );
     }
 

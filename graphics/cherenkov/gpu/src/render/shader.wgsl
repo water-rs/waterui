@@ -162,6 +162,9 @@ fn corner_pair(
 fn shadow(s: Shape, p: vec2<f32>, sigma: f32) -> f32 {
     let k = 1.0 / (sigma * 1.4142135624);
     let three_sigma = 3.0 * sigma;
+    if abs(p.x) >= s.half.x + three_sigma {
+        return 0.0;
+    }
     // Rows within ±3σ of p that intersect the box.
     let lo_clamped = p.y - three_sigma > -s.half.y;
     let hi_clamped = p.y + three_sigma < s.half.y;
@@ -227,11 +230,13 @@ fn shadow(s: Shape, p: vec2<f32>, sigma: f32) -> f32 {
         let far_right = valid_radii && (hx - rr - p.x) * k >= 3.0;
         let mid = 0.5 * (a + b);
         let hw = 0.5 * (b - a);
-        // Adaptive 4-, 6-, or 8-point Gauss–Legendre quadrature with
+        // Adaptive 2-, 4-, 6-, or 8-point Gauss–Legendre quadrature with
         // compile-time constants so mobile TBDR GPUs keep every node in
         // immediates instead of spilling a dynamically indexed `var` array.
         var sum = 0.0;
-        if hw <= sigma {
+        if hw <= 0.6 * sigma {
+            sum += corner_pair(hx, yl, yr, rl, rr, rl2, rr2, p, k, far_left, far_right, top, mid, hw, 0.5773502692, 1.0);
+        } else if hw <= sigma {
             sum += corner_pair(hx, yl, yr, rl, rr, rl2, rr2, p, k, far_left, far_right, top, mid, hw, 0.3399810436, 0.6521451549);
             sum += corner_pair(hx, yl, yr, rl, rr, rl2, rr2, p, k, far_left, far_right, top, mid, hw, 0.8611363116, 0.3478548451);
         } else if hw <= 2.0 * sigma {
@@ -1091,6 +1096,17 @@ fn read_composite_backdrop(coord: vec2<i32>) -> vec4<f32> {
 }
 
 // non-effect
+// Evaluates a cached scale-invariant 1-quadrant `sqrt(cov)` R8 shadow mask
+// packed into the coverage atlas. `shape_a.xy` holds `(fx_local, fy_local)`,
+// `shape_a.z` holds `texels_per_sigma / sigma`, `shape_radii.xy` holds
+// `(w - 1, h - 1)`, and `cell.zw` holds the atlas texel origin `(x, y)`.
+fn shadow_mask_coverage(in: VsOut) -> f32 {
+    let q = min(max(abs(in.local) - in.shape_a.xy, vec2<f32>(0.0)) * in.shape_a.z, in.shape_radii.xy);
+    let uv = (in.cell.zw + vec2<f32>(0.5) + q) / vec2<f32>(textureDimensions(atlas));
+    let s = textureSampleLevel(atlas, backdrop_sampler, uv, 0.0).r;
+    return s * s;
+}
+
 // Solid fill/span/glyph coverage: no clip, mask, inner, or paint()
 // evaluation, and no `instances` reads at all.
 fn fs_simple(in: VsOut, classified: bool) -> vec4<f32> {
@@ -1098,6 +1114,9 @@ fn fs_simple(in: VsOut, classified: bool) -> vec4<f32> {
     let m = array<vec4<f32>, 2>(in.affine0, in.affine1);
     var cov: f32;
     switch in.meta_.x {
+        case KIND_SHADOW: {
+            cov = shadow_mask_coverage(in);
+        }
         case KIND_GLYPH: {
             // cell-buffer
             if (in.meta_.w & 0x80000000u) != 0u {
@@ -1894,6 +1913,9 @@ fn partial_body(in: PartialOut) -> vec4<f32> {
         data.shape_a = vec4<f32>(s.half, s.aspect, s.exponent);
         data.shape_radii = s.radii;
         data.affine0 = instances[i].affine[0];
+        if data.meta_.x == KIND_SHADOW {
+            data.cell = vec4<f32>(0.0, 0.0, instances[i].uv.xy);
+        }
     } else if paint_kind == PAINT_TARGET_PREMULTIPLIED {
         data.shape_radii = raw_color;
     }
@@ -1913,6 +1935,9 @@ fn fs_partial(in: PartialOut) -> @location(0) vec4<f32> {
 fn fs_simple_rect_body(in: VsOut, classified: bool) -> vec4<f32> {
     var cov: f32;
     switch in.meta_.x {
+        case KIND_SHADOW: {
+            cov = shadow_mask_coverage(in);
+        }
         case KIND_GLYPH: {
             // cell-buffer
             if (in.meta_.w & 0x80000000u) != 0u {
@@ -1989,6 +2014,10 @@ fn partial_body_rect(in: PartialOut) -> vec4<f32> {
         let s = instances[i].shape;
         data.shape_a = vec4<f32>(s.half, s.aspect, s.exponent);
         data.affine0 = instances[i].affine[0];
+        if data.meta_.x == KIND_SHADOW {
+            data.shape_radii = s.radii;
+            data.cell = vec4<f32>(0.0, 0.0, instances[i].uv.xy);
+        }
     } else if paint_kind == PAINT_TARGET_PREMULTIPLIED {
         data.shape_radii = raw_color;
     }
@@ -2016,13 +2045,7 @@ fn fs_partial_analytic(in: PartialOut) -> @location(0) vec4<f32> {
     if VARIANT == VARIANT_SHADOW {
         let sigma = instances[i].params.x;
         let s = instances[i].shape;
-        var cov: f32;
-        if sigma < 0.25 {
-            cov = shape_coverage(s, in.local, instances[i].affine, false);
-        } else {
-            cov = shadow(s, in.local, sigma);
-        }
-        cov = clamp(cov, 0.0, 1.0) * instances[i].params.y;
+        let cov = clamp(shadow(s, in.local, sigma), 0.0, 1.0) * instances[i].params.y;
         return vec4<f32>(premultiplied_in_space(instances[i].color, globals.space) * ColorScalar(cov));
     }
     var kind = instances[i].meta_.x;
@@ -2040,15 +2063,7 @@ fn fs_partial_analytic(in: PartialOut) -> @location(0) vec4<f32> {
 // The shadow kernel plus the same opacity/solid-colour tail.
 fn fs_shadow(in: VsOut) -> vec4<f32> {
     let s = Shape(in.shape_a.xy, in.shape_a.z, in.shape_a.w, in.shape_radii);
-    let m = array<vec4<f32>, 2>(in.affine0, in.affine1);
-    let sigma = in.params.x;
-    var cov: f32;
-    if sigma < 0.25 {
-        cov = shape_coverage(s, in.local, m, false);
-    } else {
-        cov = shadow(s, in.local, sigma);
-    }
-    cov = clamp(cov, 0.0, 1.0) * in.params.y;
+    let cov = clamp(shadow(s, in.local, in.params.x), 0.0, 1.0) * in.params.y;
     return vec4<f32>(in.color * ColorScalar(cov));
 }
 
@@ -2121,7 +2136,10 @@ fn fs_full(fragment: VsOut) -> vec4<f32> {
         }
         case KIND_SHADOW: {
             let sigma = in.params.x;
-            if sigma < 0.25 {
+            if sigma == 0.0 {
+                cov = shadow_mask_coverage(in);
+                joint = false;
+            } else if sigma < 0.25 {
                 evaluate_shape = true;
             } else {
                 cov = shadow(s, in.local, sigma);
