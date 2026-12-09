@@ -1181,6 +1181,66 @@ impl Frame {
         self.compact_glyph_candidates = 0;
     }
 
+    /// Compacts a pure solid-glyph `instances` list into 32-byte
+    /// [`CompactGlyph`] records ahead of Frame 0 upload so text-only scenes
+    /// route directly to `glyph_fast` without compiling `engine0` on Frame 0.
+    ///
+    /// Returns `true` when compacted; returns `false` leaving `instances`
+    /// intact if any record cannot be represented losslessly as a
+    /// [`CompactGlyph`].
+    #[cfg(not(target_arch = "wasm32"))]
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "exact u16 range and integrality are checked before casting"
+    )]
+    pub fn compact_instances_to_glyphs(&mut self) -> bool {
+        if self.compact_glyphs.is_active() || self.instances.is_empty() {
+            return self.compact_glyphs.is_active();
+        }
+        let slice: &[Instance] = &self.instances;
+        let default_params = [0.0f32, 1.0, 0.0, 0.0].map(f32::to_bits);
+        for inst in slice {
+            if inst.meta != [KIND_GLYPH, PAINT_SOLID, 0, 0]
+                || inst.params.map(f32::to_bits) != default_params
+                || inst.uv[2] != 0.0
+                || inst.uv[3] != 0.0
+            {
+                return false;
+            }
+            let ax = inst.uv[0];
+            let ay = inst.uv[1];
+            let aw = inst.bounds[2] - inst.bounds[0];
+            let ah = inst.bounds[3] - inst.bounds[1];
+            if !(0.0..=f32::from(u16::MAX)).contains(&ax)
+                || !(0.0..=f32::from(u16::MAX)).contains(&ay)
+                || !(0.0..=f32::from(u16::MAX)).contains(&aw)
+                || !(0.0..=f32::from(u16::MAX)).contains(&ah)
+                || f32::from(ax as u16).to_bits() != ax.to_bits()
+                || f32::from(ay as u16).to_bits() != ay.to_bits()
+                || f32::from(aw as u16).to_bits() != aw.to_bits()
+                || f32::from(ah as u16).to_bits() != ah.to_bits()
+            {
+                return false;
+            }
+        }
+        self.compact_glyphs.activate_vec(slice.len());
+        for inst in slice {
+            let ax = u32::from(inst.uv[0] as u16);
+            let ay = u32::from(inst.uv[1] as u16);
+            let aw = u32::from((inst.bounds[2] - inst.bounds[0]) as u16);
+            let ah = u32::from((inst.bounds[3] - inst.bounds[1]) as u16);
+            self.compact_glyphs.push(CompactGlyph {
+                pos: [inst.bounds[0], inst.bounds[1]],
+                atlas_xy: ax | (ay << 16),
+                atlas_wh: aw | (ah << 16),
+                color: inst.color,
+            });
+        }
+        self.instances.clear();
+        true
+    }
+
     /// Captures the frame's emission state.
     fn snapshot(&self) -> FrameSnapshot {
         FrameSnapshot {

@@ -688,8 +688,19 @@ const TILE_FAMILIES: [(&str, usize); 5] = [
 /// union's. GPU ordinary paints retain the same cell-buffer reads with their
 /// simple, glyph or full paint specialization, without source conversion or
 /// long gradient code. Other variants drop the cell-buffer spans.
+/// The program table an engine variant serves. Only variants 0 (`Simple`),
+/// 1 (`Shadow`), and 5 (`Cell`) use coverage-order, analytic, or rect
+/// specialization entry points; every other variant draws strictly through the
+/// `vs_main` + `fs_main` painter entry pair.
+const fn engine_programs_for(variant: usize) -> &'static [programs::Program] {
+    match variant {
+        0 | 1 | 5 => programs::ENGINE,
+        _ => programs::MAIN,
+    }
+}
+
 fn engine_specs(m: &Modules<'_>) -> Vec<Spec> {
-    (0..13u32)
+    (0..13usize)
         .map(|variant| {
             let (cap, shared, shader, union) = match variant {
                 3 => (m.union_max, m.shared, m.shader_no_long, m.union),
@@ -729,7 +740,7 @@ fn engine_specs(m: &Modules<'_>) -> Vec<Spec> {
                     m.blend
                 )),
                 groups: bindings::ENGINE_GROUPS,
-                programs: programs::ENGINE,
+                programs: engine_programs_for(variant),
                 metal: true,
                 merge_pair: None,
                 attachment: false,
@@ -832,7 +843,7 @@ fn precise_engine_specs(specs: &[Spec]) -> Vec<Spec> {
                 .replace("alias ColorRgb = vec3<f16>;", "alias ColorRgb = vec3<f32>;")
                 .replace("alias ColorScalar = f16;", "alias ColorScalar = f32;"),
             groups: bindings::ENGINE_GROUPS,
-            programs: programs::ENGINE,
+            programs: engine_programs_for(index),
             metal: true,
             merge_pair: None,
             attachment: false,
@@ -1051,6 +1062,18 @@ fn compile(
                     || entry.name.starts_with("tile_") && entry.name != "tile_simple",
                     |name| entry.name == name,
                 )
+        });
+    } else if !spec.attachment && !spec.programs.is_empty() {
+        module.entry_points.retain(|entry| {
+            spec.programs.iter().any(|program| match *program {
+                programs::Program::Render { vertex, fragment } => {
+                    (entry.stage == naga::ShaderStage::Vertex && entry.name == vertex)
+                        || (entry.stage == naga::ShaderStage::Fragment && entry.name == fragment)
+                }
+                programs::Program::Compute { entry: name, .. } => {
+                    entry.stage == naga::ShaderStage::Compute && entry.name == name
+                }
+            })
         });
     }
     // Metal's attachment wrapper calls helper functions directly; its roots

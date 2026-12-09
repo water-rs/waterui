@@ -54,10 +54,11 @@ pub struct ComputeProgram {
     pub layout: ComputeLayout,
 }
 
-/// The engine module's programs, in `CoveragePass::program` order: the
-/// painter, opaque, partial, partial-analytic, painter-analytic, simple-rect,
-/// and painter-analytic-rect entries.
-pub type EnginePrograms = [RenderProgram; 7];
+/// The engine module's programs, in `CoveragePass::program` order: variants 0
+/// (`Simple`), 1 (`Shadow`), and 5 (`Cell`) carry all seven programs; every
+/// other variant carries only the `vs_main`/`fs_main` painter program at
+/// index 0.
+pub type EnginePrograms = Vec<RenderProgram>;
 
 /// The painter program of `module`, a checked WGSL effect module holding
 /// `vs_main` and `fs_main`.
@@ -611,7 +612,7 @@ const COVERAGE_NOWG_METALLIB: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/coverage_nowg.metallib"));
 
 macro_rules! precise_engine {
-    ($name:literal, $entry:ident) => {
+    ($name:literal, $entry:ident, $programs:expr) => {
         Fixed {
             wgsl: include_str!(concat!(env!("OUT_DIR"), "/", $name, ".wgsl")),
             #[cfg(cherenkov_spirv)]
@@ -622,7 +623,7 @@ macro_rules! precise_engine {
             metallib: &[],
             #[cfg(cherenkov_dxil)]
             dxil: dxil::$entry,
-            programs: programs::ENGINE,
+            programs: $programs,
             entries: entries::$entry,
         }
     };
@@ -630,19 +631,19 @@ macro_rules! precise_engine {
 
 /// The full-precision colour variants of `ENGINE`, for `Rgba32Float` targets.
 const ENGINE_F32: [Fixed; 13] = [
-    precise_engine!("engine0_f32", ENGINE0_F32),
-    precise_engine!("engine1_f32", ENGINE1_F32),
-    precise_engine!("engine2_f32", ENGINE2_F32),
-    precise_engine!("engine3_f32", ENGINE3_F32),
-    precise_engine!("engine4_f32", ENGINE4_F32),
-    precise_engine!("engine5_f32", ENGINE5_F32),
-    precise_engine!("engine6_f32", ENGINE6_F32),
-    precise_engine!("engine7_f32", ENGINE7_F32),
-    precise_engine!("engine8_f32", ENGINE8_F32),
-    precise_engine!("engine9_f32", ENGINE9_F32),
-    precise_engine!("engine10_f32", ENGINE10_F32),
-    precise_engine!("engine11_f32", ENGINE11_F32),
-    precise_engine!("engine12_f32", ENGINE12_F32),
+    precise_engine!("engine0_f32", ENGINE0_F32, programs::ENGINE),
+    precise_engine!("engine1_f32", ENGINE1_F32, programs::ENGINE),
+    precise_engine!("engine2_f32", ENGINE2_F32, programs::MAIN),
+    precise_engine!("engine3_f32", ENGINE3_F32, programs::MAIN),
+    precise_engine!("engine4_f32", ENGINE4_F32, programs::MAIN),
+    precise_engine!("engine5_f32", ENGINE5_F32, programs::ENGINE),
+    precise_engine!("engine6_f32", ENGINE6_F32, programs::MAIN),
+    precise_engine!("engine7_f32", ENGINE7_F32, programs::MAIN),
+    precise_engine!("engine8_f32", ENGINE8_F32, programs::MAIN),
+    precise_engine!("engine9_f32", ENGINE9_F32, programs::MAIN),
+    precise_engine!("engine10_f32", ENGINE10_F32, programs::MAIN),
+    precise_engine!("engine11_f32", ENGINE11_F32, programs::MAIN),
+    precise_engine!("engine12_f32", ENGINE12_F32, programs::MAIN),
 ];
 
 /// The paint/coverage specializations of `shader.wgsl`, indexed by
@@ -675,7 +676,7 @@ const ENGINE: [Fixed; 13] = [
         metallib: ENGINE_METALLIB[2],
         #[cfg(cherenkov_dxil)]
         dxil: dxil::ENGINE2,
-        programs: programs::ENGINE,
+        programs: programs::MAIN,
         entries: entries::ENGINE2,
     },
     Fixed {
@@ -685,7 +686,7 @@ const ENGINE: [Fixed; 13] = [
         metallib: ENGINE_METALLIB[3],
         #[cfg(cherenkov_dxil)]
         dxil: dxil::ENGINE3,
-        programs: programs::ENGINE,
+        programs: programs::MAIN,
         entries: entries::ENGINE3,
     },
     Fixed {
@@ -695,7 +696,7 @@ const ENGINE: [Fixed; 13] = [
         metallib: ENGINE_METALLIB[4],
         #[cfg(cherenkov_dxil)]
         dxil: dxil::ENGINE4,
-        programs: programs::ENGINE,
+        programs: programs::MAIN,
         entries: entries::ENGINE4,
     },
     Fixed {
@@ -715,7 +716,7 @@ const ENGINE: [Fixed; 13] = [
         metallib: ENGINE_METALLIB[6],
         #[cfg(cherenkov_dxil)]
         dxil: dxil::ENGINE6,
-        programs: programs::ENGINE,
+        programs: programs::MAIN,
         entries: entries::ENGINE6,
     },
     Fixed {
@@ -725,7 +726,7 @@ const ENGINE: [Fixed; 13] = [
         metallib: ENGINE_METALLIB[7],
         #[cfg(cherenkov_dxil)]
         dxil: dxil::ENGINE7,
-        programs: programs::ENGINE,
+        programs: programs::MAIN,
         entries: entries::ENGINE7,
     },
     Fixed {
@@ -735,7 +736,7 @@ const ENGINE: [Fixed; 13] = [
         metallib: ENGINE_METALLIB[8],
         #[cfg(cherenkov_dxil)]
         dxil: dxil::ENGINE8,
-        programs: programs::ENGINE,
+        programs: programs::MAIN,
         entries: entries::ENGINE8,
     },
     Fixed {
@@ -745,7 +746,7 @@ const ENGINE: [Fixed; 13] = [
         metallib: ENGINE_METALLIB[9],
         #[cfg(cherenkov_dxil)]
         dxil: dxil::ENGINE9,
-        programs: programs::ENGINE,
+        programs: programs::MAIN,
         entries: entries::ENGINE9,
     },
     Fixed {
@@ -755,7 +756,7 @@ const ENGINE: [Fixed; 13] = [
         metallib: ENGINE_METALLIB[10],
         #[cfg(cherenkov_dxil)]
         dxil: dxil::ENGINE10,
-        programs: programs::ENGINE,
+        programs: programs::MAIN,
         entries: entries::ENGINE10,
     },
     Fixed {
@@ -765,7 +766,7 @@ const ENGINE: [Fixed; 13] = [
         metallib: ENGINE_METALLIB[11],
         #[cfg(cherenkov_dxil)]
         dxil: dxil::ENGINE11,
-        programs: programs::ENGINE,
+        programs: programs::MAIN,
         entries: entries::ENGINE11,
     },
     Fixed {
@@ -775,7 +776,7 @@ const ENGINE: [Fixed; 13] = [
         metallib: ENGINE_METALLIB[12],
         #[cfg(cherenkov_dxil)]
         dxil: dxil::ENGINE12,
-        programs: programs::ENGINE,
+        programs: programs::MAIN,
         entries: entries::ENGINE12,
     },
 ];
@@ -1078,8 +1079,6 @@ impl ShaderDelivery {
             &ENGINE
         };
         self.render_programs(device, "cherenkov", &modules[variant])
-            .try_into()
-            .unwrap_or_else(|_| unreachable!("programs::ENGINE has seven programs"))
     }
 
     /// The present program.
