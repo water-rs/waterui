@@ -9,10 +9,8 @@ use rustc_hash::FxHashMap;
 use super::demand::is_persistent;
 use super::plan::TileOp;
 use crate::render::composition as report;
-use crate::render::instance::{FLAG_BLEND_SRC, FLAG_TEX_SRGB};
-use crate::render::lower::{
-    PASS_GENERAL_SHAPE, PASS_NON_RRECT_SHAPE, PipelineKind, ShaderVariant, Target,
-};
+use crate::render::instance::{FLAG_BLEND_SRC, FLAG_TEX_SRGB, Instance, KIND_FILL};
+use crate::render::lower::{PASS_GENERAL_SHAPE, PipelineKind, ShaderVariant, Target};
 use crate::render::repaint::intersection as intersect_region;
 use crate::render::{Bind1Key, ScratchTarget, SurfaceState, create_target, make_bind1};
 
@@ -602,7 +600,11 @@ pub fn encode(
                 ShaderVariant::Simple => {
                     if (canonical.vertex_flags & PASS_GENERAL_SHAPE) == 0 {
                         12
-                    } else if (canonical.vertex_flags & PASS_NON_RRECT_SHAPE) == 0 {
+                    } else if !surf.frame.instances
+                        [range.instances.start as usize..range.instances.end as usize]
+                        .iter()
+                        .any(is_non_rrect_fill)
+                    {
                         11
                     } else {
                         0
@@ -728,6 +730,28 @@ pub fn encode(
             stats.pipeline_switches += 1;
         }
     }
+}
+
+/// Whether a `KIND_FILL` instance requires full `shape_coverage` rather than
+/// the register-light axis-aligned circular rounded-rectangle path.
+#[expect(
+    clippy::float_cmp,
+    reason = "exact zero-skew, quadratic-exponent and unit-aspect fast-path check"
+)]
+fn is_non_rrect_fill(inst: &Instance) -> bool {
+    if inst.meta[0] != KIND_FILL {
+        return false;
+    }
+    if ((inst.affine[1].to_bits() | inst.affine[2].to_bits()) & 0x7fff_ffff) != 0 {
+        return true;
+    }
+    let has_radius = ((inst.shape.radii[0].to_bits()
+        | inst.shape.radii[1].to_bits()
+        | inst.shape.radii[2].to_bits()
+        | inst.shape.radii[3].to_bits())
+        & 0x7fff_ffff)
+        != 0;
+    has_radius && (inst.shape.exponent != 2.0 || inst.shape.aspect != 1.0)
 }
 
 const fn contains_region(outer: [u32; 4], inner: [u32; 4]) -> bool {

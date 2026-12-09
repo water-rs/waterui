@@ -1984,10 +1984,10 @@ fn fs_simple_rect(in: VsOut) -> @location(0) vec4<f32> {
     return fs_simple_rect_body(in, false);
 }
 
-// Register-light specialization of `fs_simple` for passes whose `KIND_FILL`
-// instances are axis-aligned sharp or circular rounded rectangles
-// (`PASS_NON_RRECT_SHAPE == 0`): excludes `lame_corner`, `corner_coverage`,
-// and `ShapePlanes` so tile GPUs compile with high occupancy and no spill.
+// Register-light specialization of `fs_simple` for ranges whose `KIND_FILL`
+// instances are axis-aligned sharp or circular rounded rectangles: excludes
+// `lame_corner`, `corner_coverage`, and `ShapePlanes` so tile GPUs compile
+// with high occupancy and no spill.
 fn fs_simple_rrect(in: VsOut) -> vec4<f32> {
     var cov: f32;
     switch in.meta_.x {
