@@ -401,11 +401,13 @@ pub const fn read_grad_stop(stops: &[Stop], idx: u32) -> ([f32; 4], [f32; 4]) {
     (s.color, [s.offset, s.pad[0], s.pad[1], s.pad[2]])
 }
 
-/// Compact 32-byte solid non-bilinear glyph quad mirroring `glyph_fast.wgsl`.
+/// Compact 32-byte solid unscaled glyph quad mirroring `glyph_fast.wgsl`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable, PartialEq)]
 pub struct CompactGlyph {
-    /// Device-space top-left origin `(x0, y0)`.
+    /// Device-space top-left origin plus optional bilinear subpixel shift
+    /// `(x0 + fx, y0 + fy)` where `x0, y0` are exact integers and
+    /// `fx, fy in [0, 255/256]` (`0.0` for discrete 4×4 subpixel-binned runs).
     pub pos: [f32; 2],
     /// Packed atlas texel origin: `x | (y << 16)`.
     pub atlas_xy: u32,

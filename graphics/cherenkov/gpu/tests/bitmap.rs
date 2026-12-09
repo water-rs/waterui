@@ -1022,3 +1022,115 @@ fn compact_glyph_retained_transform_and_partial_damage_match_instance()
     Ok(())
 }
 }
+
+split_test! {
+/// Multi-frame bilinear outline glyph runs (`size >= BILINEAR_GLYPH_MIN_PX`) at
+/// fractional subpixel offsets take the `CompactGlyph` + `glyph_fast` path and
+/// match full-instance rendering within 1 `f16` ULP (including partial-damage
+/// materialization).
+fn compact_glyph_bilinear_matches_instance_rendering() -> Result<(), Box<dyn std::error::Error>> {
+    let Some(engine) = wait!(engine()) else {
+        return Ok(());
+    };
+    let bytes = std::fs::read(OUTLINE_PATH)?;
+    let font = engine.font(FontSource::bytes(bytes.clone()))?;
+    let make_run = |text: &str, x0: f32, y: f32| GlyphRun {
+        font: font.id(),
+        size: 36.0,
+        coords: Vec::new().into(),
+        glyphs: text
+            .chars()
+            .enumerate()
+            .map(|(i, ch)| Glyph {
+                id: glyph_id(&bytes, ch),
+                x: f32::from(u16::try_from(i).expect("short string")).mul_add(21.37, x0),
+                y,
+                transform: None,
+            })
+            .collect::<Vec<_>>()
+            .into(),
+        style: GlyphStyle::Fill,
+    };
+    let run1 = make_run("Bilinear 36px", 12.37, 52.61);
+    let run2 = make_run("Subpixel shift", 14.83, 196.29);
+    let color = WorkingColor::new([0.85, 0.35, 0.2, 0.92]);
+    let surface = wait!(engine.surface(
+        Offscreen::new((420, 240), OffscreenFormat::LinearF16),
+        || {},
+    ))?;
+    surface.clear_color(WorkingColor::BLACK);
+    let layer_top = surface.layer();
+    let layer_bot = surface.layer();
+    surface.update(|tx| {
+        tx[surface.root()].push(&layer_top);
+        tx[surface.root()].push(&layer_bot);
+        tx[&layer_top].content(surface.record(|c| c.glyphs(run1.clone(), color)));
+        tx[&layer_bot].content(surface.record(|c| c.glyphs(run2.clone(), color)));
+    });
+
+    // Frame 1: full `Instance` rendering sets `compact_glyph_hint`.
+    wait!(engine.render(FrameTime::now()))?;
+    let frame1 = wait!(surface.readback())?.pixels;
+    assert!(frame1.iter().any(|p| p[3] > 0.0 && p[0] > 0.1));
+
+    // Frames 2–3: fractional transform moves retained layers through compact
+    // bilinear rendering, then returns to identity.
+    surface.update(|tx| {
+        tx[surface.root()].transform(Affine::translate((2.63, 1.41)));
+    });
+    wait!(engine.render(FrameTime::now()))?;
+    surface.update(|tx| {
+        tx[surface.root()].transform(Affine::IDENTITY);
+    });
+    wait!(engine.render(FrameTime::now()))?;
+    let frame3 = wait!(surface.readback())?.pixels;
+    for (idx, (a, b)) in frame3.iter().zip(&frame1).enumerate() {
+        for c in 0..4 {
+            assert!(
+                (a[c] - b[c]).abs() <= 5e-4,
+                "bilinear compact pixel ({}, {}) ch {c} differed ({a:?} vs {b:?})",
+                idx % 420,
+                idx / 420,
+            );
+        }
+    }
+
+    // Frame 4: move only the small bottom layer to verify partial-damage
+    // materialization of bilinear compact glyphs.
+    let partial_tx = Affine::translate((5.31, -1.73));
+    surface.update(|tx| {
+        tx[&layer_bot].transform(partial_tx);
+    });
+    wait!(engine.render(FrameTime::now()))?;
+    let frame4 = wait!(surface.readback())?.pixels;
+
+    let reference = wait!(engine.surface(
+        Offscreen::new((420, 240), OffscreenFormat::LinearF16),
+        || {},
+    ))?;
+    reference.clear_color(WorkingColor::BLACK);
+    let ref_top = reference.layer();
+    let ref_bot = reference.layer();
+    reference.update(|tx| {
+        tx[reference.root()].push(&ref_top);
+        tx[reference.root()].push(&ref_bot);
+        tx[&ref_top].content(reference.record(|c| c.glyphs(run1, color)));
+        tx[&ref_bot]
+            .transform(partial_tx)
+            .content(reference.record(|c| c.glyphs(run2, color)));
+    });
+    wait!(engine.render(FrameTime::now()))?;
+    let ref_pixels = wait!(reference.readback())?.pixels;
+    for (idx, (a, b)) in frame4.iter().zip(&ref_pixels).enumerate() {
+        for c in 0..4 {
+            assert!(
+                (a[c] - b[c]).abs() <= 5e-4,
+                "bilinear partial-damage compact pixel ({}, {}) ch {c} differed ({a:?} vs {b:?})",
+                idx % 420,
+                idx / 420,
+            );
+        }
+    }
+    Ok(())
+}
+}

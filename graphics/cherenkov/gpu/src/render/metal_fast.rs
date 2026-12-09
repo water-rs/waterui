@@ -524,7 +524,9 @@ impl MetalFastPass {
                         NonNull::new_unchecked(v_offs.as_ptr().cast_mut()),
                         NSRange::new(0, 2),
                     );
+                    enc.setVertexTexture_atIndex(Some(atlas_mtl), 0);
                     enc.setFragmentTexture_atIndex(Some(atlas_mtl), 0);
+                    enc.setFragmentSamplerState_atIndex(Some(&self.sampler), 0);
                     if instance_count > 0 {
                         enc.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
                             MTLPrimitiveType::TriangleStrip,
