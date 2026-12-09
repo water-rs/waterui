@@ -560,10 +560,12 @@ pub struct GpuPath {
     /// A stroke's subpaths as [`InputUnit`]s in the encoding frame, in
     /// record order; empty for a fill, whose units are its elements.
     subpaths: Arc<[InputUnit]>,
-    /// Conservative `(active_tiles, instance_cap)` deduplicated via a `16x4`
-    /// tile bitset for large unclipped placements whose ceiling scale ratio
-    /// stays in `[0.9985, 1.0]`.
-    pub(crate) tight_active: Option<(usize, usize)>,
+    /// Conservative `(active_tiles, instance_cap, dilated_active)` deduplicated
+    /// via a `16x4` tile bitset for large placements whose ceiling scale ratio
+    /// stays in `[0.9985, 1.0]`. `dilated_active` dilates each set bit across
+    /// its 2x2 neighborhood so clipped placements remain sound under arbitrary
+    /// tile-origin phase shifts.
+    pub(crate) tight_active: Option<(usize, usize, usize)>,
 }
 
 /// What a path's compute inputs, or a subset of them, add to a batch:
@@ -1388,15 +1390,17 @@ impl TileBitset {
         }
     }
 
-    /// Returns `(active_tiles, tight_instance_cap)`.
-    pub(crate) fn finish(self) -> (usize, usize) {
+    /// Returns `(active_tiles, tight_instance_cap, dilated_active)`.
+    pub(crate) fn finish(self) -> (usize, usize, usize) {
         let mut active = 0usize;
         let mut inst_cap = 0usize;
+        let mut dilated = 0usize;
         for r in 0..self.rows {
             let row_base = r * self.cols;
             let mut row_active = 0usize;
             let mut empty_runs = 0usize;
             let mut in_empty = false;
+            let mut prev_m = false;
             for c in 0..self.cols {
                 let idx = row_base + c;
                 let set = (self.bits[idx >> 6] & (1u64 << (idx & 63))) != 0;
@@ -1407,13 +1411,33 @@ impl TileBitset {
                     empty_runs += 1;
                     in_empty = true;
                 }
+                let above = r > 0 && {
+                    let pidx = idx - self.cols;
+                    (self.bits[pidx >> 6] & (1u64 << (pidx & 63))) != 0
+                };
+                let m = set | above;
+                dilated += usize::from(m | prev_m);
+                prev_m = m;
             }
+            dilated += usize::from(prev_m);
             active += row_active;
             // Each active tile emits at most 2 instances; each maximal run of
             // empty tiles emits at most 2 solid spans (for a 4-row strip).
             inst_cap += (2 * self.cols).min(2 * row_active + 2 * empty_runs);
         }
-        (active, inst_cap)
+        // Final extra row `r = self.rows` of the 2x2 dilation over `(0..=rows) x (0..=cols)`.
+        if self.rows > 0 {
+            let last_base = (self.rows - 1) * self.cols;
+            let mut prev_m = false;
+            for c in 0..self.cols {
+                let idx = last_base + c;
+                let m = (self.bits[idx >> 6] & (1u64 << (idx & 63))) != 0;
+                dilated += usize::from(m | prev_m);
+                prev_m = m;
+            }
+            dilated += usize::from(prev_m);
+        }
+        (active, inst_cap, dilated)
     }
 }
 
@@ -1422,7 +1446,7 @@ fn dedup_fill_tiles(
     raster: Affine,
     hull: Rect,
     additive_active: usize,
-) -> Option<(usize, usize)> {
+) -> Option<(usize, usize, usize)> {
     let mut set = TileBitset::new(hull, additive_active)?;
     for el in elements {
         let kind = el.head[0];
@@ -1480,7 +1504,8 @@ impl GpuPath {
     #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     pub fn bound_at(&self, translation: Vec2, surface: (f64, f64)) -> GpuBound {
         let (r, clipped) = clipped_grid(self.hull + (translation - self.origin), surface);
-        let mut bound = self.grid_bound_tight(r.width() as usize, r.height() as usize, !clipped);
+        let mut bound =
+            self.grid_bound_tight(r.width() as usize, r.height() as usize, clipped, true);
         bound.rect = [r.x0 as f32, r.y0 as f32, r.x1 as f32, r.y1 as f32];
         bound.clipped = clipped;
         bound
@@ -1499,21 +1524,28 @@ impl GpuPath {
         let mut bound = self.grid_bound_tight(
             r.width() as usize,
             r.height() as usize,
-            !clipped && scale >= 0.9985,
+            clipped,
+            scale >= 0.9985,
         );
         bound.rect = [r.x0 as f32, r.y0 as f32, r.x1 as f32, r.y1 as f32];
         bound.clipped = clipped;
         bound
     }
 
-    fn grid_bound_tight(&self, w: usize, h: usize, allow_tight: bool) -> GpuBound {
+    fn grid_bound_tight(&self, w: usize, h: usize, clipped: bool, scale_ok: bool) -> GpuBound {
         let mut base = self.bound;
-        if allow_tight && let Some((active, inst_cap)) = self.tight_active {
-            base.active_tiles = base.active_tiles.min(active);
-            let mut bound = sized(base, w, h);
-            bound.instance_cap = bound.instance_cap.min(inst_cap);
-            bound.cell_cap = bound.cell_cap.min(bound.instance_cap);
-            return bound;
+        if scale_ok && let Some((active, inst_cap, dilated_active)) = self.tight_active {
+            if !clipped {
+                base.active_tiles = base.active_tiles.min(active);
+                let mut bound = sized(base, w, h);
+                bound.instance_cap = bound.instance_cap.min(inst_cap);
+                bound.cell_cap = bound.cell_cap.min(bound.instance_cap);
+                return bound;
+            }
+            // Left-edge clamping can activate at most one extra tile (col 0) per strip.
+            let clipped_active = dilated_active.saturating_add(h.div_ceil(STRIP_H));
+            base.active_tiles = base.active_tiles.min(clipped_active);
+            return sized(base, w, h);
         }
         sized(base, w, h)
     }

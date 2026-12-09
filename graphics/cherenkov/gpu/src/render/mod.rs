@@ -13191,36 +13191,114 @@ impl GpuCore {
         // in this encoder ahead of the raster passes — whichever dirty
         // surface is encoded first records it (#2543).
         let prologue_recorded = self.gpu_cov.needs_prologue();
+        #[cfg(target_vendor = "apple")]
+        let mut direct_prologue = false;
+        #[cfg(target_vendor = "apple")]
+        let mut prologue_ts_slot: Option<usize> = None;
         if prologue_recorded {
             // Only a coverage miss records a compute pass: all-hit
             // frames need just the count-word copies (#3081).
             let misses = self.gpu_cov.has_misses();
-            let first_query = self.query_base + 2 * self.frame_pass_count;
-            let timestamp_writes = self.query_set.as_ref().filter(|_| misses).map(|query_set| {
-                wgpu::ComputePassTimestampWrites {
-                    query_set,
-                    beginning_of_pass_write_index: Some(first_query),
-                    end_of_pass_write_index: Some(first_query + 1),
-                }
-            });
-            if misses {
-                self.frame_pass_count += 1;
-                if self.timestamps {
-                    self.pass_meta.push(PassMeta {
-                        name: std::borrow::Cow::Borrowed("coverage"),
-                        width: 0,
-                        height: 0,
-                        format: "compute",
-                    });
+            #[cfg(target_vendor = "apple")]
+            let fast_cov_ready = allow_fast
+                && gpu_active
+                && buffers.is_empty()
+                && upload_buffer.is_none()
+                && !upload_inline
+                && surf.fast_pass == FastPassState::Ready
+                && surf.frame.passes.len() == 1
+                && surf.frame.external.is_empty()
+                && surf.composed.is_empty()
+                && surf.realized.is_empty()
+                && surf.frame.shadows.is_empty()
+                && surf.frame.reduces.is_empty()
+                && surf.frame.mips.is_empty()
+                && surf.composition.epochs().next().is_none()
+                && !surf.promotes
+                && surf.format != wgpu::TextureFormat::Rgba32Float
+                && !surf.draw_demand.pass(0).is_empty()
+                && !surf.frame.compact_glyphs.is_active()
+                && surf.repaint_clears.instance(0).is_none()
+                && {
+                    let pass = &surf.frame.passes[0];
+                    let full_rect = [0, 0, surf.size.0, surf.size.1];
+                    pass.target == Target::Part(0)
+                        && pass.region == full_rect
+                        && pass.capture.is_none()
+                        && pass.backdrop_copy.is_none()
+                        && resolve::of(pass).is_none()
+                        && pass.ranges.len() == 1
+                        && pass.ranges[0].gpu.is_some()
+                        && pass.ranges[0].module() == ShaderVariant::CellSimple
+                        && pass.ranges[0].pipeline == PipelineKind::SrcOver
+                        && pass.ranges[0].source.is_none()
+                        && pass.ranges[0].image.is_none()
+                        && pass.ranges[0].mask.is_none()
+                        && {
+                            let scissors = repaint::Scissors::new(
+                                surf.draw_demand.raster_pass(0),
+                                pass.region,
+                            );
+                            let mut rects = scissors.rectangles();
+                            matches!((rects.next(), rects.next()), (Some(rect), None) if rect == full_rect)
+                        }
+                };
+            #[cfg(target_vendor = "apple")]
+            if let Some(fast) = self.metal_fast.as_mut() {
+                match self.gpu_cov.record_prologue_metal(
+                    fast,
+                    &mut encoder,
+                    self.timestamps && fast_cov_ready,
+                ) {
+                    FastEncode::Skipped => {}
+                    FastEncode::Untimed => {
+                        direct_prologue = true;
+                        if !fast_cov_ready {
+                            buffers.push(split_encoder(&mut encoder, &self.device));
+                        }
+                    }
+                    FastEncode::Timed(slot) => {
+                        direct_prologue = true;
+                        prologue_ts_slot = Some(slot as usize);
+                        if !fast_cov_ready {
+                            buffers.push(split_encoder(&mut encoder, &self.device));
+                        }
+                    }
                 }
             }
-            self.gpu_cov.record_prologue(
-                &self.device,
-                &self.queue,
-                &mut encoder,
-                self.shader_delivery,
-                timestamp_writes,
-            );
+            #[cfg(target_vendor = "apple")]
+            let run_wgpu_prologue = !direct_prologue;
+            #[cfg(not(target_vendor = "apple"))]
+            let run_wgpu_prologue = true;
+            if run_wgpu_prologue {
+                let first_query = self.query_base + 2 * self.frame_pass_count;
+                let timestamp_writes =
+                    self.query_set.as_ref().filter(|_| misses).map(|query_set| {
+                        wgpu::ComputePassTimestampWrites {
+                            query_set,
+                            beginning_of_pass_write_index: Some(first_query),
+                            end_of_pass_write_index: Some(first_query + 1),
+                        }
+                    });
+                if misses {
+                    self.frame_pass_count += 1;
+                    if self.timestamps {
+                        self.pass_meta.push(PassMeta {
+                            name: std::borrow::Cow::Borrowed("coverage"),
+                            width: 0,
+                            height: 0,
+                            format: "compute",
+                        });
+                    }
+                }
+                self.gpu_cov.record_prologue(
+                    &self.device,
+                    &self.queue,
+                    &mut encoder,
+                    self.shader_delivery,
+                    timestamp_writes,
+                );
+            }
         }
         let mut i = 0;
         // The pyramid steps' globals-slot index within this surface:
@@ -13628,7 +13706,7 @@ impl GpuCore {
         if !fast_encoded
             && allow_fast
             && gpu_active
-            && buffers.is_empty()
+            && (buffers.is_empty() || (direct_prologue && buffers.len() == 1))
             && upload_buffer.is_none()
             && !upload_inline
             && surf.frame.passes.len() == 1
@@ -13700,7 +13778,7 @@ impl GpuCore {
                     buffers.push(split_encoder(&mut encoder, &self.device));
                     None
                 } else {
-                    if prologue_recorded {
+                    if prologue_recorded && !direct_prologue {
                         buffers.push(split_encoder(&mut encoder, &self.device));
                     }
                     pass.clear
@@ -13722,7 +13800,8 @@ impl GpuCore {
                     arena_mtl,
                     draws_mtl,
                     indirect_offset,
-                    self.timestamps && !prologue_recorded,
+                    self.timestamps && (!prologue_recorded || direct_prologue),
+                    prologue_ts_slot,
                 );
                 match fast_res {
                     FastEncode::Skipped => {}
@@ -13746,6 +13825,10 @@ impl GpuCore {
         }
         #[cfg(not(target_arch = "wasm32"))]
         if !fast_encoded {
+            #[cfg(target_vendor = "apple")]
+            if direct_prologue && buffers.is_empty() {
+                buffers.push(split_encoder(&mut encoder, &self.device));
+            }
             if !self.direct_bindings_synced {
                 self.sync_direct_bindings();
             }
@@ -16124,6 +16207,12 @@ impl GpuCore {
             // entries it generated are replayable and a pending
             // compaction's copies have executed (water-rs/waterui#3081).
             self.gpu_cov.submitted();
+            #[cfg(target_vendor = "apple")]
+            if self.gpu_cov.scratch_idle_released()
+                && let Some(fast) = self.metal_fast.as_mut()
+            {
+                fast.release_cov_staging();
+            }
             #[cfg(not(target_arch = "wasm32"))]
             let tracked_by_direct = self
                 .direct_uploads

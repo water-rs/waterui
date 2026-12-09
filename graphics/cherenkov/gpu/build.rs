@@ -1025,6 +1025,10 @@ fn compile_specs(out_dir: &Path, specs: &[Spec], cell_fast: &str) {
             &mut entries,
             None,
         );
+        let cov_simd = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap())
+            .join("src/render/cov_simd.metal");
+        println!("cargo::rerun-if-changed={}", cov_simd.display());
+        metal::compile_metal(out_dir, "cov_simd", &cov_simd, apple, (2, 3), None, &[]);
     }
 }
 

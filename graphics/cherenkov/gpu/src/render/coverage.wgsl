@@ -21,9 +21,10 @@ const FLATTEN: f32 = 0.02;
 const F_INF: f32 = 3.4e38;
 const F_NINF: f32 = -3.4e38;
 
-const NODE_WORDS: u32 = 6u;
+const NODE_WORDS: u32 = 4u;
 const ACTIVE_TILE_WORDS: u32 = 6u;
 const COMPLEX_PIX_WORDS: u32 = 4u;
+const COMPLEX_DIRECT_MAX: u32 = 16u;
 const SEG_MASK: u32 = 0x00ffffffu;
 // Complex-node flags (bits 24..31). Unmodified k<=2 nodes carry crossing_code
 // in bits 30..31 (0, 1, or 2 — never 3), so `COMPLEX_TAG` uniquely identifies
@@ -318,6 +319,12 @@ fn row_col_range(piece: vec4<f32>, max_col: u32) -> vec2<u32> {
 
 // ---- Pass 2: batched per-16x4-tile linked-list fragment emission -----------
 
+fn pack_local_2x16(v: vec2<f32>) -> u32 {
+    let qx = select(max(1u, u32(round(clamp(v.x, 0.0, 1.0) * 65535.0))), 0u, v.x <= 0.0);
+    let qy = select(max(1u, u32(round(clamp(v.y, 0.0, 1.0) * 65535.0))), 0u, v.y <= 0.0);
+    return qx | (qy << 16u);
+}
+
 fn push_tile_fragment(
     slot: u32,
     pi: u32,
@@ -342,10 +349,8 @@ fn push_tile_fragment(
         | (select(0u, crossing_code, owns) << 30u);
     coverage[dst] = old;
     coverage[dst + 1u] = packed;
-    coverage[dst + 2u] = bitcast<u32>(local.x);
-    coverage[dst + 3u] = bitcast<u32>(local.y);
-    coverage[dst + 4u] = bitcast<u32>(local.z);
-    coverage[dst + 5u] = bitcast<u32>(local.w);
+    coverage[dst + 2u] = pack_local_2x16(local.xy);
+    coverage[dst + 3u] = pack_local_2x16(local.zw);
     if owns {
         atomicAdd(&work.words[params.tile_delta_base + t * 4u + row_bits], crossing);
     }
@@ -354,6 +359,64 @@ fn push_tile_fragment(
     if (atomicLoad(&work.words[nw]) & nb) == 0u {
         atomicOr(&work.words[nw], nb);
     }
+}
+
+fn emit_row_cols(
+    pi: u32,
+    si: u32,
+    tiles_per_strip: u32,
+    strip: u32,
+    row_bits: u32,
+    y: f32,
+    piece: vec4<f32>,
+    rng: vec2<u32>,
+    crossing: u32,
+    crossing_code: u32,
+    slot_in: u32,
+    claimed_in: bool,
+) -> vec2<u32> {
+    var slot = slot_in;
+    var claimed = claimed_in;
+    if rng.x == rng.y {
+        let col = rng.x;
+        let origin = vec2<f32>(f32(col), y);
+        var clipped: vec4<f32>;
+        if min(piece.x, piece.z) >= origin.x && max(piece.x, piece.z) <= origin.x + 1.0 {
+            clipped = piece;
+        } else {
+            clipped = clip_piece(piece, origin, origin + vec2<f32>(1.0));
+        }
+        if clipped.x != -2.0 {
+            let local = clipped - vec4<f32>(origin, origin);
+            let owns = !claimed && local.y != local.w && (local.y == 0.0 || local.w == 0.0);
+            claimed = claimed || owns;
+            push_tile_fragment(slot, pi, tiles_per_strip, si, strip, row_bits, col, local, owns, crossing, crossing_code);
+            slot += 1u;
+        }
+        return vec2<u32>(slot, u32(claimed));
+    }
+    let reverse = piece.x > piece.z || (piece.x == piece.z && piece.y > piece.w);
+    let fwd = select(piece, piece.zwxy, reverse);
+    let fdx = fwd.z - fwd.x;
+    let fdy = fwd.w - fwd.y;
+    let inv_fdx = 1.0 / fdx;
+    let y_hi = y + 1.0;
+    for (var col = rng.x; col <= rng.y; col += 1u) {
+        let cx0 = f32(col);
+        let cx1 = cx0 + 1.0;
+        let x0 = max(fwd.x, cx0);
+        let x1 = min(fwd.z, cx1);
+        if x1 <= x0 { continue; }
+        let y0 = select(clamp(fwd.y + fdy * ((x0 - fwd.x) * inv_fdx), y, y_hi), fwd.y, x0 == fwd.x);
+        let y1 = select(clamp(fwd.y + fdy * ((x1 - fwd.x) * inv_fdx), y, y_hi), fwd.w, x1 == fwd.z);
+        let clipped = select(vec4<f32>(x0, y0, x1, y1), vec4<f32>(x1, y1, x0, y0), reverse);
+        let local = clipped - vec4<f32>(cx0, y, cx0, y);
+        let owns = !claimed && local.y != local.w && (local.y == 0.0 || local.w == 0.0);
+        claimed = claimed || owns;
+        push_tile_fragment(slot, pi, tiles_per_strip, si, strip, row_bits, col, local, owns, crossing, crossing_code);
+        slot += 1u;
+    }
+    return vec2<u32>(slot, u32(claimed));
 }
 
 fn emit_segment_rows(pi: u32, si: u32, rect: vec4<f32>, row_start: u32, row_end: u32) {
@@ -379,46 +442,13 @@ fn emit_segment_rows(pi: u32, si: u32, rect: vec4<f32>, row_start: u32, row_end:
         let piece = clip_piece(ab, vec2<f32>(0.0, y), vec2<f32>(rect.z, y + 1.0));
         if piece.x != -2.0 {
             let rng = row_col_range(piece, max_col);
-            let strip = row >> 2u;
-            let row_bits = row & 3u;
-            if rng.x == rng.y {
-                let col = rng.x;
-                let origin = vec2<f32>(f32(col), y);
-                var clipped: vec4<f32>;
-                if min(piece.x, piece.z) >= origin.x && max(piece.x, piece.z) <= origin.x + 1.0 {
-                    clipped = piece;
-                } else {
-                    clipped = clip_piece(piece, origin, origin + vec2<f32>(1.0));
-                }
-                if clipped.x != -2.0 {
-                    let local = clipped - vec4<f32>(origin, origin);
-                    let owns = !claimed && local.y != local.w && (local.y == 0.0 || local.w == 0.0);
-                    claimed = claimed || owns;
-                    let slot = atomicAdd(&work.fragment_count, 1u);
-                    push_tile_fragment(slot, pi, tiles_per_strip, si, strip, row_bits, col, local, owns, crossing, crossing_code);
-                }
-            } else {
-                var n = 0u;
-                for (var col = rng.x; col <= rng.y; col += 1u) {
-                    let origin = vec2<f32>(f32(col), y);
-                    if clip_piece(piece, origin, origin + vec2<f32>(1.0)).x != -2.0 {
-                        n += 1u;
-                    }
-                }
-                if n > 0u {
-                    var slot = atomicAdd(&work.fragment_count, n);
-                    for (var col = rng.x; col <= rng.y; col += 1u) {
-                        let origin = vec2<f32>(f32(col), y);
-                        let clipped = clip_piece(piece, origin, origin + vec2<f32>(1.0));
-                        if clipped.x == -2.0 { continue; }
-                        let local = clipped - vec4<f32>(origin, origin);
-                        let owns = !claimed && local.y != local.w && (local.y == 0.0 || local.w == 0.0);
-                        claimed = claimed || owns;
-                        push_tile_fragment(slot, pi, tiles_per_strip, si, strip, row_bits, col, local, owns, crossing, crossing_code);
-                        slot += 1u;
-                    }
-                }
-            }
+            let n = rng.y - rng.x + 1u;
+            let slot = atomicAdd(&work.fragment_count, n);
+            let res = emit_row_cols(
+                pi, si, tiles_per_strip, row >> 2u, row & 3u, y, piece, rng,
+                crossing, crossing_code, slot, claimed,
+            );
+            claimed = res.y != 0u;
         }
         if !claimed {
             let reverse = a.x > b.x || (a.x == b.x && a.y > b.y);
@@ -432,7 +462,8 @@ fn emit_segment_rows(pi: u32, si: u32, rect: vec4<f32>, row_start: u32, row_end:
         return;
     }
 
-    // Multi-row path: batch one `atomicAdd(&work.fragment_count, total)` per segment.
+    // Multi-row path: count fragments in O(rows) without inner per-column clips,
+    // then batch one `atomicAdd(&work.fragment_count, total)` per segment.
     var total = 0u;
     for (var row = row_start; row < row_end; row += 1u) {
         let y = f32(row);
@@ -440,20 +471,7 @@ fn emit_segment_rows(pi: u32, si: u32, rect: vec4<f32>, row_start: u32, row_end:
         let piece = clip_piece(ab, vec2<f32>(0.0, y), vec2<f32>(rect.z, y + 1.0));
         if piece.x == -2.0 { continue; }
         let rng = row_col_range(piece, max_col);
-        if rng.x == rng.y {
-            let origin = vec2<f32>(f32(rng.x), y);
-            if (min(piece.x, piece.z) >= origin.x && max(piece.x, piece.z) <= origin.x + 1.0)
-                || clip_piece(piece, origin, origin + vec2<f32>(1.0)).x != -2.0 {
-                total += 1u;
-            }
-        } else {
-            for (var col = rng.x; col <= rng.y; col += 1u) {
-                let origin = vec2<f32>(f32(col), y);
-                if clip_piece(piece, origin, origin + vec2<f32>(1.0)).x != -2.0 {
-                    total += 1u;
-                }
-            }
-        }
+        total += rng.y - rng.x + 1u;
     }
 
     var slot = 0u;
@@ -471,36 +489,12 @@ fn emit_segment_rows(pi: u32, si: u32, rect: vec4<f32>, row_start: u32, row_end:
             piece = clip_piece(ab, vec2<f32>(0.0, y), vec2<f32>(rect.z, y + 1.0));
             if piece.x != -2.0 {
                 let rng = row_col_range(piece, max_col);
-                let strip = row >> 2u;
-                let row_bits = row & 3u;
-                if rng.x == rng.y {
-                    let col = rng.x;
-                    let origin = vec2<f32>(f32(col), y);
-                    var clipped: vec4<f32>;
-                    if min(piece.x, piece.z) >= origin.x && max(piece.x, piece.z) <= origin.x + 1.0 {
-                        clipped = piece;
-                    } else {
-                        clipped = clip_piece(piece, origin, origin + vec2<f32>(1.0));
-                    }
-                    if clipped.x != -2.0 {
-                        let local = clipped - vec4<f32>(origin, origin);
-                        let owns = !claimed && local.y != local.w && (local.y == 0.0 || local.w == 0.0);
-                        claimed = claimed || owns;
-                        push_tile_fragment(slot, pi, tiles_per_strip, si, strip, row_bits, col, local, owns, crossing, crossing_code);
-                        slot += 1u;
-                    }
-                } else {
-                    for (var col = rng.x; col <= rng.y; col += 1u) {
-                        let origin = vec2<f32>(f32(col), y);
-                        let clipped = clip_piece(piece, origin, origin + vec2<f32>(1.0));
-                        if clipped.x == -2.0 { continue; }
-                        let local = clipped - vec4<f32>(origin, origin);
-                        let owns = !claimed && local.y != local.w && (local.y == 0.0 || local.w == 0.0);
-                        claimed = claimed || owns;
-                        push_tile_fragment(slot, pi, tiles_per_strip, si, strip, row_bits, col, local, owns, crossing, crossing_code);
-                        slot += 1u;
-                    }
-                }
+                let res = emit_row_cols(
+                    pi, si, tiles_per_strip, row >> 2u, row & 3u, y, piece, rng,
+                    crossing, crossing_code, slot, claimed,
+                );
+                slot = res.x;
+                claimed = res.y != 0u;
             }
         }
         if !claimed {
@@ -652,7 +646,8 @@ fn prepare_tiles(@builtin(local_invocation_index) lane: u32) {
 fn prepare_complex(@builtin(local_invocation_index) lane: u32) {
     if lane != 0u { return; }
     let cx_pix = atomicLoad(&work.complex_pix_count);
-    let edge_threads = select(0u, atomicLoad(&work.fragment_count), cx_pix > 0u);
+    let has_huge = atomicLoad(&work.complex_edge_count) != 0u;
+    let edge_threads = select(0u, atomicLoad(&work.fragment_count), cx_pix > 0u && has_huge);
     write_dispatch_args(0u, edge_threads);
     write_dispatch_args(6u, cx_pix);
 }
@@ -849,10 +844,8 @@ fn prefix_strips(@builtin(global_invocation_id) gid: vec3<u32>) {
 fn load_node_local(u: u32) -> vec4<f32> {
     let base = params.nodes_base + u * NODE_WORDS + 2u;
     return vec4<f32>(
-        bitcast<f32>(coverage[base]),
-        bitcast<f32>(coverage[base + 1u]),
-        bitcast<f32>(coverage[base + 2u]),
-        bitcast<f32>(coverage[base + 3u]),
+        unpack2x16unorm(coverage[base]),
+        unpack2x16unorm(coverage[base + 1u]),
     );
 }
 
@@ -958,8 +951,11 @@ fn edge_contrib_2(
     }
     let o_wind = select(-1i, 1i, o.w > o.y);
     var area = 0.0;
-    {
-        let mid = a + d * (0.5 * split_t);
+    let pieces = select(1u, 2u, split_t < 1.0);
+    for (var pi_seg = 0u; pi_seg < pieces; pi_seg += 1u) {
+        let t0 = select(0.0, split_t, pi_seg != 0u);
+        let t1 = select(split_t, 1.0, pi_seg != 0u);
+        let mid = a + d * (0.5 * (t0 + t1));
         var w = seed;
         if e.x == 0.0 && e.y > 0.0 && e.y <= mid.y { w -= 1i; }
         if e.z == 0.0 && e.w > 0.0 && e.w <= mid.y { w += 1i; }
@@ -971,22 +967,7 @@ fn edge_contrib_2(
             }
         }
         let change = inside(w + transition, rule) - inside(w, rule);
-        area += change * (1.0 - mid.x) * abs(d.y) * split_t;
-    }
-    if split_t < 1.0 {
-        let mid = a + d * (0.5 * (split_t + 1.0));
-        var w = seed;
-        if e.x == 0.0 && e.y > 0.0 && e.y <= mid.y { w -= 1i; }
-        if e.z == 0.0 && e.w > 0.0 && e.w <= mid.y { w += 1i; }
-        if o.x == 0.0 && o.y > 0.0 && o.y <= mid.y { w -= 1i; }
-        if o.z == 0.0 && o.w > 0.0 && o.w <= mid.y { w += 1i; }
-        if has_ord && mid.y >= o_min_y && mid.y < o_max_y {
-            if select(ord.below, ord.above, mid.y < ord.swap) != 0u {
-                w += o_wind;
-            }
-        }
-        let change = inside(w + transition, rule) - inside(w, rule);
-        area += change * (1.0 - mid.x) * abs(d.y) * (1.0 - split_t);
+        area += change * (1.0 - mid.x) * abs(d.y) * (t1 - t0);
     }
     return area;
 }
@@ -1170,6 +1151,9 @@ fn tile_solve_and_emit(@builtin(global_invocation_id) gid: vec3<u32>) {
             for (var r = 0u; r < sh; r += 1u) {
                 if (cx_row_mask & (1u << r)) == 0u { continue; }
                 let cnt = counts[r];
+                if cnt > COMPLEX_DIRECT_MAX {
+                    atomicStore(&work.complex_edge_count, 1u);
+                }
                 var has_left = false;
                 var pcur = pix_head[r];
                 while pcur != 0u {
@@ -1177,37 +1161,21 @@ fn tile_solve_and_emit(@builtin(global_invocation_id) gid: vec3<u32>) {
                     let nbase = params.nodes_base + u * NODE_WORDS;
                     let next = coverage[nbase];
                     let seg = coverage[nbase + 1u] & SEG_MASK;
-                    let loc = vec4<f32>(
-                        bitcast<f32>(coverage[nbase + 2u]),
-                        bitcast<f32>(coverage[nbase + 3u]),
-                        bitcast<f32>(coverage[nbase + 4u]),
-                        bitcast<f32>(coverage[nbase + 5u]),
-                    );
+                    let loc = load_node_local(u);
                     var flags = seg | COMPLEX_TAG;
                     let li = loc.x == 0.0 && loc.y > 0.0;
                     let lo = loc.z == 0.0 && loc.w > 0.0;
                     if li { flags |= LEFT_IN_BIT; has_left = true; }
                     if lo { flags |= LEFT_OUT_BIT; has_left = true; }
-                    var kx: f32;
-                    var ky: f32;
                     if loc.y == loc.w {
                         flags |= HORIZ_BIT;
-                        kx = min(loc.x, loc.z);
-                        ky = max(loc.x, loc.z);
-                    } else {
-                        if loc.w > loc.y { flags |= UP_BIT; }
-                        let lk = line_key(loc);
-                        kx = lk.x;
-                        ky = lk.y;
+                    } else if loc.w > loc.y {
+                        flags |= UP_BIT;
                     }
                     if next == 0u {
                         coverage[nbase] = 0x80000000u | pslot;
                     }
                     coverage[nbase + 1u] = flags;
-                    coverage[nbase + 2u] = bitcast<u32>(loc.y);
-                    coverage[nbase + 3u] = bitcast<u32>(loc.w);
-                    coverage[nbase + 4u] = bitcast<u32>(kx);
-                    coverage[nbase + 5u] = bitcast<u32>(ky);
                     pcur = next;
                 }
 
@@ -1279,6 +1247,7 @@ fn tile_solve_and_emit(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     // Pass 1: count instances and texel words -> 1 atomicAdd pair per active tile.
+    // Fold F+P, P+F, and P+F+P runs into a single quad with omitted full interior.
     let active_cols = is_full | is_partial;
     if active_cols == 0u { return; }
     var tile_insts = 0u;
@@ -1290,21 +1259,31 @@ fn tile_solve_and_emit(@builtin(global_invocation_id) gid: vec3<u32>) {
         x += countTrailingZeros(rem_active);
         let x0 = x;
         if (is_partial & (1u << x0)) == 0u {
-            // Full run.
-            let run_len = countTrailingZeros(~(is_full >> x0));
-            tile_insts += 1u;
-            x = x0 + run_len;
+            // Full run: fold into following partial run (F+P) when adjacent.
+            let full_len = countTrailingZeros(~(is_full >> x0));
+            let full_end = x0 + full_len;
+            if full_end < tile_w && (is_partial & (1u << full_end)) != 0u {
+                let p_len = countTrailingZeros(~(is_partial >> full_end));
+                tile_insts += 1u;
+                tile_words += (p_len * sh + 3u) >> 2u;
+                x = full_end + p_len;
+            } else {
+                tile_insts += 1u;
+                x = full_end;
+            }
             continue;
         }
-        // Partial run (possibly absorbing a middle full run between two partials).
+        // Partial run: fold adjacent full run (P+F or P+F+P).
         var end = x0 + countTrailingZeros(~(is_partial >> x0));
         var interior_len = 0u;
         if end < tile_w && (is_full & (1u << end)) != 0u {
             let full_len = countTrailingZeros(~(is_full >> end));
             let full_end = end + full_len;
+            interior_len = full_len;
             if full_end < tile_w && (is_partial & (1u << full_end)) != 0u {
-                interior_len = full_len;
                 end = full_end + countTrailingZeros(~(is_partial >> full_end));
+            } else {
+                end = full_end;
             }
         }
         tile_insts += 1u;
@@ -1326,32 +1305,44 @@ fn tile_solve_and_emit(@builtin(global_invocation_id) gid: vec3<u32>) {
         if rem_active == 0u { break; }
         x += countTrailingZeros(rem_active);
         let x0 = x;
-        if (is_partial & (1u << x0)) == 0u {
-            let end = x0 + countTrailingZeros(~(is_full >> x0));
-            let b = vec4<f32>(
-                rect.x + f32(tile_x0 + x0),
-                rect.y + f32(sy),
-                rect.x + f32(tile_x0 + end),
-                rect.y + f32(sy + sh),
-            );
-            emit_geometry(pi, slot, b, 0xffffffffu, 0u);
-            slot += 1u;
-            x = end;
-            continue;
-        }
-        var end = x0 + countTrailingZeros(~(is_partial >> x0));
+        var end = 0u;
         var interior = 0u;
         var interior_start = 0u;
         var interior_len = 0u;
-        if end < tile_w && (is_full & (1u << end)) != 0u {
-            let full_start = end;
-            let full_len = countTrailingZeros(~(is_full >> full_start));
-            let full_end = full_start + full_len;
+        if (is_partial & (1u << x0)) == 0u {
+            let full_len = countTrailingZeros(~(is_full >> x0));
+            let full_end = x0 + full_len;
             if full_end < tile_w && (is_partial & (1u << full_end)) != 0u {
+                interior_start = 0u;
+                interior_len = full_len;
+                interior = full_len << 16u;
+                end = full_end + countTrailingZeros(~(is_partial >> full_end));
+            } else {
+                let b = vec4<f32>(
+                    rect.x + f32(tile_x0 + x0),
+                    rect.y + f32(sy),
+                    rect.x + f32(tile_x0 + full_end),
+                    rect.y + f32(sy + sh),
+                );
+                emit_geometry(pi, slot, b, 0xffffffffu, 0u);
+                slot += 1u;
+                x = full_end;
+                continue;
+            }
+        } else {
+            end = x0 + countTrailingZeros(~(is_partial >> x0));
+            if end < tile_w && (is_full & (1u << end)) != 0u {
+                let full_start = end;
+                let full_len = countTrailingZeros(~(is_full >> full_start));
+                let full_end = full_start + full_len;
                 interior_start = full_start - x0;
                 interior_len = full_len;
                 interior = interior_start | ((full_end - x0) << 16u);
-                end = full_end + countTrailingZeros(~(is_partial >> full_end));
+                if full_end < tile_w && (is_partial & (1u << full_end)) != 0u {
+                    end = full_end + countTrailingZeros(~(is_partial >> full_end));
+                } else {
+                    end = full_end;
+                }
             }
         }
         let b = vec4<f32>(
@@ -1423,12 +1414,10 @@ fn integrate_one_edge(u: u32, head: u32, edge_count: u32, seed: i32, rule: u32) 
     let flags = coverage[nbase + 1u];
     if (flags & HORIZ_BIT) != 0u { return 0.0; }
 
-    let y0 = bitcast<f32>(coverage[nbase + 2u]);
-    let y1 = bitcast<f32>(coverage[nbase + 3u]);
-    let lkey = vec2<f32>(
-        bitcast<f32>(coverage[nbase + 4u]),
-        bitcast<f32>(coverage[nbase + 5u]),
-    );
+    let eloc = load_node_local(u);
+    let y0 = eloc.y;
+    let y1 = eloc.w;
+    let lkey = line_key(eloc);
     let dy = y1 - y0;
     let inv_dy = 1.0 / dy;
     let abs_dy = abs(dy);
@@ -1453,20 +1442,17 @@ fn integrate_one_edge(u: u32, head: u32, edge_count: u32, seed: i32, rule: u32) 
         cur = coverage[vbase];
         if v == u { continue; }
         let vfl = coverage[vbase + 1u];
-        let vy0 = bitcast<f32>(coverage[vbase + 2u]);
-        let vy1 = bitcast<f32>(coverage[vbase + 3u]);
+        let vloc = load_node_local(v);
+        let vy0 = vloc.y;
+        let vy1 = vloc.w;
         if (vfl & LEFT_IN_BIT) != 0u && vy0 <= mid_half_y { w_half -= 1i; }
         if (vfl & LEFT_OUT_BIT) != 0u && vy1 <= mid_half_y { w_half += 1i; }
         let v_lo = min(vy0, vy1);
         let v_hi = max(vy0, vy1);
         if v_hi <= e_min_y || v_lo >= e_max_y { continue; }
-        let vkey = vec2<f32>(
-            bitcast<f32>(coverage[vbase + 4u]),
-            bitcast<f32>(coverage[vbase + 5u]),
-        );
         if (vfl & HORIZ_BIT) != 0u {
             let x = lkey.x + (lkey.y - lkey.x) * vy0;
-            if x >= vkey.x && x <= vkey.y {
+            if x >= min(vloc.x, vloc.z) && x <= max(vloc.x, vloc.z) {
                 let hit = (vy0 - y0) * inv_dy;
                 if hit > 0.0 && hit < 1.0 {
                     if split_count == 0u {
@@ -1479,7 +1465,7 @@ fn integrate_one_edge(u: u32, head: u32, edge_count: u32, seed: i32, rule: u32) 
                 }
             }
         } else {
-            let o = order_seg(seg, lkey, vfl & SEG_MASK, vkey);
+            let o = order_seg(seg, lkey, vfl & SEG_MASK, line_key(vloc));
             if o.swap != F_INF {
                 let hit = (o.swap - y0) * inv_dy;
                 if hit > 0.0 && hit < 1.0 {
@@ -1518,8 +1504,9 @@ fn integrate_one_edge(u: u32, head: u32, edge_count: u32, seed: i32, rule: u32) 
             let vbase = params.nodes_base + v * NODE_WORDS;
             cur = coverage[vbase];
             let vfl = coverage[vbase + 1u];
-            let vy0 = bitcast<f32>(coverage[vbase + 2u]);
-            let vy1 = bitcast<f32>(coverage[vbase + 3u]);
+            let vloc = load_node_local(v);
+            let vy0 = vloc.y;
+            let vy1 = vloc.w;
             if (vfl & LEFT_IN_BIT) != 0u {
                 if vy0 <= mid0_y { w0 -= 1i; }
                 if vy0 <= mid1_y { w1 -= 1i; }
@@ -1534,11 +1521,7 @@ fn integrate_one_edge(u: u32, head: u32, edge_count: u32, seed: i32, rule: u32) 
                 let in0 = mid0_y >= v_lo && mid0_y < v_hi;
                 let in1 = mid1_y >= v_lo && mid1_y < v_hi;
                 if in0 || in1 {
-                    let vkey = vec2<f32>(
-                        bitcast<f32>(coverage[vbase + 4u]),
-                        bitcast<f32>(coverage[vbase + 5u]),
-                    );
-                    let o = order_seg(seg, lkey, vfl & SEG_MASK, vkey);
+                    let o = order_seg(seg, lkey, vfl & SEG_MASK, line_key(vloc));
                     let vw = select(-1i, 1i, (vfl & UP_BIT) != 0u);
                     if in0 && select(o.below, o.above, mid0_y < o.swap) != 0u { w0 += vw; }
                     if in1 && select(o.below, o.above, mid1_y < o.swap) != 0u { w1 += vw; }
@@ -1566,21 +1549,18 @@ fn integrate_one_edge(u: u32, head: u32, edge_count: u32, seed: i32, rule: u32) 
             cur = coverage[vbase];
             if v == u { continue; }
             let vfl = coverage[vbase + 1u];
-            let vy0 = bitcast<f32>(coverage[vbase + 2u]);
-            let vy1 = bitcast<f32>(coverage[vbase + 3u]);
+            let vloc = load_node_local(v);
+            let vy0 = vloc.y;
+            let vy1 = vloc.w;
             if max(vy0, vy1) <= e_min_y || min(vy0, vy1) >= e_max_y { continue; }
-            let vkey = vec2<f32>(
-                bitcast<f32>(coverage[vbase + 4u]),
-                bitcast<f32>(coverage[vbase + 5u]),
-            );
             var hit = F_INF;
             if (vfl & HORIZ_BIT) != 0u {
                 let x = lkey.x + (lkey.y - lkey.x) * vy0;
-                if x >= vkey.x && x <= vkey.y {
+                if x >= min(vloc.x, vloc.z) && x <= max(vloc.x, vloc.z) {
                     hit = (vy0 - y0) * inv_dy;
                 }
             } else {
-                let swap = order_seg(seg, lkey, vfl & SEG_MASK, vkey).swap;
+                let swap = order_seg(seg, lkey, vfl & SEG_MASK, line_key(vloc)).swap;
                 if swap != F_INF { hit = (swap - y0) * inv_dy; }
             }
             if hit > t && hit < t_end { t_end = hit; }
@@ -1595,16 +1575,13 @@ fn integrate_one_edge(u: u32, head: u32, edge_count: u32, seed: i32, rule: u32) 
             let vbase = params.nodes_base + v * NODE_WORDS;
             cur = coverage[vbase];
             let vfl = coverage[vbase + 1u];
-            let vy0 = bitcast<f32>(coverage[vbase + 2u]);
-            let vy1 = bitcast<f32>(coverage[vbase + 3u]);
+            let vloc = load_node_local(v);
+            let vy0 = vloc.y;
+            let vy1 = vloc.w;
             if (vfl & LEFT_IN_BIT) != 0u && vy0 <= mid_y { winding -= 1i; }
             if (vfl & LEFT_OUT_BIT) != 0u && vy1 <= mid_y { winding += 1i; }
             if v != u && (vfl & HORIZ_BIT) == 0u && mid_y >= min(vy0, vy1) && mid_y < max(vy0, vy1) {
-                let vkey = vec2<f32>(
-                    bitcast<f32>(coverage[vbase + 4u]),
-                    bitcast<f32>(coverage[vbase + 5u]),
-                );
-                let o = order_seg(seg, lkey, vfl & SEG_MASK, vkey);
+                let o = order_seg(seg, lkey, vfl & SEG_MASK, line_key(vloc));
                 if select(o.below, o.above, mid_y < o.swap) != 0u {
                     winding += select(-1i, 1i, (vfl & UP_BIT) != 0u);
                 }
@@ -1643,6 +1620,7 @@ fn integrate_complex_edges(@builtin(global_invocation_id) gid: vec3<u32>) {
     let seed = bitcast<i32>(coverage[pbase + 2u]);
     let rule = rmeta & 1u;
     let edge_count = rmeta >> 2u;
+    if edge_count <= COMPLEX_DIRECT_MAX { return; }
 
     let contrib = integrate_one_edge(u, head, edge_count, seed, rule);
     let fixed = i32(round(contrib * AREA_SCALE));
@@ -1685,8 +1663,9 @@ fn finalize_complex_pixels(@builtin(global_invocation_id) gid: vec3<u32>) {
                 cur = coverage[nbase];
                 let fl = coverage[nbase + 1u];
                 if (fl & (LEFT_IN_BIT | LEFT_OUT_BIT)) == 0u { continue; }
-                let y0 = bitcast<f32>(coverage[nbase + 2u]);
-                let y1 = bitcast<f32>(coverage[nbase + 3u]);
+                let loc = load_node_local(u);
+                let y0 = loc.y;
+                let y1 = loc.w;
                 if (fl & LEFT_IN_BIT) != 0u && y0 > y { y_end = min(y_end, y0); }
                 if (fl & LEFT_OUT_BIT) != 0u && y1 > y { y_end = min(y_end, y1); }
             }
@@ -1701,8 +1680,9 @@ fn finalize_complex_pixels(@builtin(global_invocation_id) gid: vec3<u32>) {
                 cur = coverage[nbase];
                 let fl = coverage[nbase + 1u];
                 if (fl & (LEFT_IN_BIT | LEFT_OUT_BIT)) == 0u { continue; }
-                let y0 = bitcast<f32>(coverage[nbase + 2u]);
-                let y1 = bitcast<f32>(coverage[nbase + 3u]);
+                let loc = load_node_local(u);
+                let y0 = loc.y;
+                let y1 = loc.w;
                 if (fl & LEFT_IN_BIT) != 0u && y0 <= mid_y { w -= 1i; }
                 if (fl & LEFT_OUT_BIT) != 0u && y1 <= mid_y { w += 1i; }
             }
@@ -1711,8 +1691,21 @@ fn finalize_complex_pixels(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    let fixed = bitcast<i32>(atomicExchange(&work.words[params.complex_area_base + pslot], 0u));
-    let area = left_area + f32(fixed) * AREA_INV_SCALE;
+    var edge_area = 0.0;
+    if edge_count <= COMPLEX_DIRECT_MAX {
+        var cur = head;
+        var seen = 0u;
+        while (cur & 0x80000000u) == 0u && seen < edge_count {
+            seen += 1u;
+            let u = cur - 1u;
+            cur = coverage[params.nodes_base + u * NODE_WORDS];
+            edge_area += integrate_one_edge(u, head, edge_count, pix_seed, rule);
+        }
+    } else {
+        let fixed = bitcast<i32>(atomicExchange(&work.words[params.complex_area_base + pslot], 0u));
+        edge_area = f32(fixed) * AREA_INV_SCALE;
+    }
+    let area = left_area + edge_area;
     let q = u32(clamp(area, 0.0, 1.0) * 255.0 + 0.5);
     if q != 0u && (dst_raw & PATCHED_BIT) != 0u {
         let dst_packed = dst_raw & 0x7fffffffu;
