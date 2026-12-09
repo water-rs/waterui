@@ -612,18 +612,341 @@ impl ScratchTarget {
     }
 }
 
-/// Resident bytes of a transient depth texture. Metal exposes its actual
-/// backing allocation; memoryless attachments have no persistent backing.
-fn coverage_depth_bytes(texture: &wgpu::Texture) -> u64 {
-    #[cfg(target_vendor = "apple")]
+/// Returns freed Android Bionic Scudo pages (e.g. after Mali SPIR-V pipeline
+/// compilation or `trim()`) to the kernel so transient compiler arenas do not
+/// stay resident in process PSS.
+#[cfg(all(unix, not(target_vendor = "apple")))]
+#[cfg_attr(not(target_os = "android"), allow(clippy::missing_const_for_fn))]
+pub fn purge_android_allocator() {
+    #[cfg(target_os = "android")]
     {
-        use objc2_metal::MTLResource;
-        // SAFETY: the native texture is only inspected while its guard lives.
-        if let Some(native) = unsafe { texture.as_hal::<wgpu::hal::api::Metal>() } {
-            return native.raw_handle().allocatedSize() as u64;
+        unsafe extern "C" {
+            fn mallopt(param: libc::c_int, value: libc::c_int) -> libc::c_int;
+        }
+        const M_PURGE: libc::c_int = -101;
+        const M_PURGE_ALL: libc::c_int = -104;
+        // SAFETY: `mallopt` is a standard Bionic allocator hint taking two ints.
+        unsafe {
+            if mallopt(M_PURGE_ALL, 0) == 0 {
+                let _ = mallopt(M_PURGE, 0);
+            }
         }
     }
-    u64::from(texture.width()) * u64::from(texture.height()) * 4
+}
+
+/// Transient `Depth32Float` coverage-order depth buffer.
+///
+/// On Metal this is a memoryless attachment whose `allocatedSize()` is zero.
+/// On Vulkan tile GPUs that expose `LAZILY_ALLOCATED` memory, it is backed by
+/// a dedicated lazy allocation wrapped via `create_texture_from_hal` so
+/// `gpu-allocator` never reserves an ~8–9 MiB RAM block for a render-pass-only
+/// depth buffer, and `resident_bytes()` reports `vkGetDeviceMemoryCommitment`.
+struct CoverageDepth {
+    #[cfg_attr(
+        not(target_vendor = "apple"),
+        expect(
+            dead_code,
+            reason = "owns the wgpu texture and dedicated lazy Vulkan memory while view is live"
+        )
+    )]
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    width: u32,
+    height: u32,
+    /// Dedicated `LAZILY_ALLOCATED` handle owned by `texture`
+    /// (`TextureMemory::Dedicated`); queried only while `texture` is live.
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    lazy_mem: Option<(ash::Device, ash::vk::DeviceMemory)>,
+}
+
+impl CoverageDepth {
+    fn resident_bytes(&self) -> u64 {
+        #[cfg(target_vendor = "apple")]
+        {
+            use objc2_metal::MTLResource;
+            // SAFETY: the native texture is only inspected while its guard lives.
+            if let Some(native) = unsafe { self.texture.as_hal::<wgpu::hal::api::Metal>() } {
+                return native.raw_handle().allocatedSize() as u64;
+            }
+        }
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        if let Some((vk_device, memory)) = &self.lazy_mem {
+            // SAFETY: `memory` is owned by `self.texture` and alive for `&self`.
+            return unsafe { vk_device.get_device_memory_commitment(*memory) };
+        }
+        u64::from(self.width) * u64::from(self.height) * 4
+    }
+}
+
+fn create_coverage_depth(device: &wgpu::Device, size: (u32, u32)) -> CoverageDepth {
+    let extent = wgpu::Extent3d {
+        width: size.0,
+        height: size.1,
+        depth_or_array_layers: 1,
+    };
+    let usages = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TRANSIENT_ATTACHMENT;
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    if let Some(depth) = create_vulkan_lazy_coverage_depth(device, extent, usages) {
+        return depth;
+    }
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("coverage depth"),
+        size: extent,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth32Float,
+        usage: usages,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    CoverageDepth {
+        texture,
+        view,
+        width: size.0,
+        height: size.1,
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        lazy_mem: None,
+    }
+}
+
+#[cfg(all(unix, not(target_vendor = "apple")))]
+#[expect(
+    clippy::too_many_lines,
+    reason = "creates a dedicated LAZILY_ALLOCATED Vulkan D32_SFLOAT image and hands ownership to wgpu-hal with rollback"
+)]
+fn create_vulkan_lazy_coverage_depth(
+    device: &wgpu::Device,
+    extent: wgpu::Extent3d,
+    usages: wgpu::TextureUsages,
+) -> Option<CoverageDepth> {
+    use ash::vk;
+    // SAFETY: `device` is a live wgpu device; when backed by Vulkan, the raw
+    // image and dedicated `LAZILY_ALLOCATED` memory are transferred into
+    // wgpu-hal's `TextureMemory::Dedicated`, which frees both on drop.
+    let (texture, vk_device, memory) = unsafe {
+        let hal_device = device.as_hal::<wgpu::hal::vulkan::Api>()?;
+        let raw_inst = hal_device.shared_instance().raw_instance();
+        let phys = hal_device.raw_physical_device();
+        let raw_device = hal_device.raw_device();
+        let image_info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(vk::Format::D32_SFLOAT)
+            .extent(vk::Extent3D {
+                width: extent.width,
+                height: extent.height,
+                depth: 1,
+            })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(
+                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                    | vk::ImageUsageFlags::TRANSIENT_ATTACHMENT,
+            )
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        let image = raw_device.create_image(&image_info, None).ok()?;
+        let reqs = raw_device.get_image_memory_requirements(image);
+        let mem_props = raw_inst.get_physical_device_memory_properties(phys);
+        let count = usize::try_from(mem_props.memory_type_count).expect("memory type count");
+        let mem_type = mem_props.memory_types[..count]
+            .iter()
+            .enumerate()
+            .find(|(idx, ty)| {
+                (reqs.memory_type_bits & (1 << idx)) != 0
+                    && ty.property_flags.contains(
+                        vk::MemoryPropertyFlags::DEVICE_LOCAL
+                            | vk::MemoryPropertyFlags::LAZILY_ALLOCATED,
+                    )
+            })
+            .or_else(|| {
+                mem_props.memory_types[..count]
+                    .iter()
+                    .enumerate()
+                    .find(|(idx, ty)| {
+                        (reqs.memory_type_bits & (1 << idx)) != 0
+                            && ty
+                                .property_flags
+                                .contains(vk::MemoryPropertyFlags::LAZILY_ALLOCATED)
+                    })
+            })
+            .map(|(idx, _)| u32::try_from(idx).expect("memory type index fits u32"));
+        let Some(memory_type_index) = mem_type else {
+            raw_device.destroy_image(image, None);
+            return None;
+        };
+        let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+        let alloc_info = vk::MemoryAllocateInfo::default()
+            .allocation_size(reqs.size)
+            .memory_type_index(memory_type_index)
+            .push_next(&mut dedicated);
+        let Ok(memory) = raw_device.allocate_memory(&alloc_info, None) else {
+            raw_device.destroy_image(image, None);
+            return None;
+        };
+        if raw_device.bind_image_memory(image, memory, 0).is_err() {
+            raw_device.free_memory(memory, None);
+            raw_device.destroy_image(image, None);
+            return None;
+        }
+        let vk_device = raw_device.clone();
+        let hal_tex = hal_device.texture_from_raw(
+            image,
+            &wgpu::hal::TextureDescriptor {
+                label: Some("coverage depth"),
+                size: extent,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Depth32Float,
+                usage: wgpu::wgt::TextureUses::DEPTH_STENCIL_WRITE
+                    | wgpu::wgt::TextureUses::DEPTH_STENCIL_READ,
+                memory_flags: wgpu::hal::MemoryFlags::TRANSIENT,
+                view_formats: Vec::new(),
+            },
+            None,
+            wgpu::hal::vulkan::TextureMemory::Dedicated(memory),
+        );
+        drop(hal_device);
+        let texture = device.create_texture_from_hal::<wgpu::hal::vulkan::Api>(
+            hal_tex,
+            &wgpu::TextureDescriptor {
+                label: Some("coverage depth"),
+                size: extent,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Depth32Float,
+                usage: usages,
+                view_formats: &[],
+            },
+            wgpu::wgt::TextureUses::UNINITIALIZED,
+        );
+        (texture, vk_device, memory)
+    };
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    Some(CoverageDepth {
+        texture,
+        view,
+        width: extent.width,
+        height: extent.height,
+        lazy_mem: Some((vk_device, memory)),
+    })
+}
+
+#[cfg(all(unix, not(target_vendor = "apple")))]
+fn prepare_vulkan_fast_textures(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    surf: &mut SurfaceState,
+    atlas: &mut Atlas,
+    dummy: &wgpu::Texture,
+    dummy_view: &wgpu::TextureView,
+    dummy_state: &mut FastPassState,
+) {
+    let need_color = surf.fast_pass == FastPassState::NeedsSetup;
+    let need_dummy = *dummy_state == FastPassState::NeedsSetup;
+    let need_atlas_clear = atlas.needs_clear_init();
+    let need_atlas_transition = !atlas.is_texture_initialized();
+    if !(need_color || need_dummy || need_atlas_clear || need_atlas_transition) {
+        return;
+    }
+    let mut setup = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("vulkan fast setup"),
+    });
+    if need_color {
+        let _pass = setup.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("vulkan fast target init"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &surf.view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        surf.fast_pass = FastPassState::Ready;
+    }
+    if need_dummy {
+        {
+            let _pass = setup.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("vulkan fast dummy init"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: dummy_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+        }
+        setup.transition_resources(
+            std::iter::empty(),
+            std::iter::once(wgpu::TextureTransition {
+                texture: dummy,
+                selector: None,
+                state: wgpu::TextureUses::RESOURCE,
+            }),
+        );
+        *dummy_state = FastPassState::Ready;
+    }
+    if need_atlas_clear {
+        {
+            let _pass = setup.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("vulkan fast atlas init"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: atlas.view(),
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+        }
+        setup.transition_resources(
+            std::iter::empty(),
+            std::iter::once(wgpu::TextureTransition {
+                texture: atlas.texture(),
+                selector: None,
+                state: wgpu::TextureUses::RESOURCE,
+            }),
+        );
+        atlas.mark_texture_initialized();
+    } else if need_atlas_transition {
+        setup.transition_resources(
+            std::iter::empty(),
+            std::iter::once(wgpu::TextureTransition {
+                texture: atlas.texture(),
+                selector: None,
+                state: wgpu::TextureUses::RESOURCE,
+            }),
+        );
+        atlas.mark_texture_initialized();
+    }
+    queue.submit([setup.finish()]);
+    // Recycle this one-time CommandEncoder before the frame's encoder is
+    // created so wgpu-core reuses a single VkCommandPool (~1 MiB PSS each).
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
 }
 
 /// A GPU-resident image registered with the engine.
@@ -771,9 +1094,7 @@ struct SurfaceState {
     /// Scratch textures keyed by the planner's reusable physical slots.
     scratch: FxHashMap<usize, ScratchTarget>,
     /// Transient depth for opaque regions; cleared and discarded in one pass.
-    coverage_depth: Option<ScratchTarget>,
-    #[cfg(all(unix, not(target_vendor = "apple")))]
-    coverage_depth_state: FastPassState,
+    coverage_depth: Option<CoverageDepth>,
     /// Backdrop copies for blend composites, by the [`format_slot`] of the
     /// target they copy.
     backdrop: [Option<ScratchTarget>; RENDER_FORMATS.len()],
@@ -991,8 +1312,6 @@ impl SurfaceState {
             view,
             scratch: FxHashMap::default(),
             coverage_depth: None,
-            #[cfg(all(unix, not(target_vendor = "apple")))]
-            coverage_depth_state: FastPassState::NeedsSetup,
             backdrop: Default::default(),
             backdrop_cleared: Default::default(),
             staging: Default::default(),
@@ -1279,7 +1598,7 @@ impl SurfaceState {
             + self
                 .coverage_depth
                 .as_ref()
-                .map_or(0, |depth| coverage_depth_bytes(&depth.texture))
+                .map_or(0, CoverageDepth::resident_bytes)
             + scratch_bytes
             + backdrop_bytes
             + self.staging_bytes()
@@ -1963,6 +2282,10 @@ pub struct GpuCore {
     /// view (#2191).
     #[cfg(all(unix, not(target_vendor = "apple")))]
     dummy: wgpu::Texture,
+    /// Whether `dummy` has been initialized and transitioned into
+    /// `SHADER_READ_ONLY_OPTIMAL` on Vulkan.
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    dummy_state: FastPassState,
     /// A dummy 1×1 `u32` view for unused external-frame plane slots.
     dummy_uint_view: wgpu::TextureView,
     /// The external-frame group-1 layout, `None` until a surface first
@@ -3557,6 +3880,8 @@ fn compile_pipeline(
     if let Some(error) = pollster::block_on(error_scope.pop()) {
         return Err(EngineError::Backend(format!("{error}")));
     }
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    purge_android_allocator();
     Ok(pipeline)
 }
 
@@ -4129,6 +4454,16 @@ pub fn init(config: GpuConfig) -> Result<(GpuCore, GpuInfo), EngineError> {
             },
             &atlas,
         );
+        let dummy_usages = {
+            #[cfg(all(unix, not(target_vendor = "apple")))]
+            {
+                wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT
+            }
+            #[cfg(not(all(unix, not(target_vendor = "apple"))))]
+            {
+                wgpu::TextureUsages::TEXTURE_BINDING
+            }
+        };
         #[cfg_attr(
             not(all(unix, not(target_vendor = "apple"))),
             expect(
@@ -4140,7 +4475,7 @@ pub fn init(config: GpuConfig) -> Result<(GpuCore, GpuInfo), EngineError> {
             &device,
             "dummy source",
             (1, 1),
-            wgpu::TextureUsages::TEXTURE_BINDING,
+            dummy_usages,
             WORKING_FORMAT,
         );
         diag::create(&device, "dummy source", 8);
@@ -4164,7 +4499,20 @@ pub fn init(config: GpuConfig) -> Result<(GpuCore, GpuInfo), EngineError> {
             && device
                 .features()
                 .contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
-        let (query_set, query_buffer) = if timestamps {
+        // On Vulkan with `vulkan_fast` (`Spirv`), steady fast-pass frames use
+        // `VulkanFastPass`'s own `vk::QueryPool`, so defer wgpu's query set and
+        // resolve buffer until a non-fast pass actually needs them.
+        let defer_wgpu_queries = {
+            #[cfg(all(unix, not(target_vendor = "apple"), cherenkov_spirv))]
+            {
+                shader_delivery == shaders::ShaderDelivery::Spirv
+            }
+            #[cfg(not(all(unix, not(target_vendor = "apple"), cherenkov_spirv)))]
+            {
+                false
+            }
+        };
+        let (query_set, query_buffer) = if timestamps && !defer_wgpu_queries {
             (
                 Some(device.create_query_set(&wgpu::QuerySetDescriptor {
                     label: Some("frame timestamps"),
@@ -4328,6 +4676,8 @@ pub fn init(config: GpuConfig) -> Result<(GpuCore, GpuInfo), EngineError> {
             dummy_view,
             #[cfg(all(unix, not(target_vendor = "apple")))]
             dummy,
+            #[cfg(all(unix, not(target_vendor = "apple")))]
+            dummy_state: FastPassState::NeedsSetup,
             dummy_uint_view,
             ext_layout: None,
             external_pipes: Default::default(),
@@ -5163,7 +5513,7 @@ impl Renderer for GpuRenderer {
                 state
                     .coverage_depth
                     .as_ref()
-                    .map_or(0, |depth| coverage_depth_bytes(&depth.texture)),
+                    .map_or(0, CoverageDepth::resident_bytes),
             ),
         ] {
             if bytes > 0 {
@@ -5207,10 +5557,6 @@ impl Renderer for GpuRenderer {
             export.resize(size);
         }
         state.coverage_depth = None;
-        #[cfg(all(unix, not(target_vendor = "apple")))]
-        {
-            state.coverage_depth_state = FastPassState::NeedsSetup;
-        }
         state.scratch.clear();
         #[cfg(target_vendor = "apple")]
         state.tile_targets.clear();
@@ -5641,7 +5987,7 @@ impl Renderer for GpuRenderer {
                     "coverage depth",
                     surf.coverage_depth
                         .as_ref()
-                        .map_or(0, |depth| coverage_depth_bytes(&depth.texture)),
+                        .map_or(0, CoverageDepth::resident_bytes),
                 ),
             ] {
                 if bytes > 0 {
@@ -5663,10 +6009,6 @@ impl Renderer for GpuRenderer {
             #[cfg(target_vendor = "apple")]
             surf.tile_targets.clear();
             surf.coverage_depth = None;
-            #[cfg(all(unix, not(target_vendor = "apple")))]
-            {
-                surf.coverage_depth_state = FastPassState::NeedsSetup;
-            }
             surf.backdrop = Default::default();
             surf.backdrop_cleared = Default::default();
             surf.staging = Default::default();
@@ -5728,6 +6070,8 @@ impl Renderer for GpuRenderer {
         // capacity, and the next commit regrows them as needed (#2711).
         core.commit_writes = glyph::CellWrites::default();
         if pressure != Pressure::Critical {
+            #[cfg(all(unix, not(target_vendor = "apple")))]
+            purge_android_allocator();
             return;
         }
         core.atlas.clear();
@@ -5833,6 +6177,8 @@ impl Renderer for GpuRenderer {
         core.bound_atlas = atlas.generation();
         core.bound_arena_gen = core.gpu_cov.arena_generation();
         core.glyph_fast_bind0 = None;
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        purge_android_allocator();
         diag::set_phase("render");
     }
 
@@ -7155,6 +7501,43 @@ impl GpuCore {
         }
         results.clear();
         self.results_scratch = results;
+        // On a pure solid-glyph single-pass frame (e.g. Frame 0 before
+        // `compact_glyph_hint` is primed), compact `instances` into 32-byte
+        // `CompactGlyph` records before upload so `glyph_fast` runs on Frame 0
+        // instead of compiling `engine0` once and discarding it on Frame 1.
+        if result.is_ok()
+            && dirty.len() == 1
+            && self.instances.is_storage()
+            && let Some(surf) = self.surfaces.get_mut(&dirty[0].id)
+            && !surf.frame.compact_glyphs.is_active()
+        {
+            let len = surf.frame.instances.len();
+            if len > 0
+                && surf.frame.compact_glyph_candidates == len
+                && !surf.promotes
+                && surf.format != wgpu::TextureFormat::Rgba32Float
+                && surf.frame.passes.len() == 1
+                && surf.frame.shadows.is_empty()
+                && surf.frame.filters.is_empty()
+                && surf.frame.reduces.is_empty()
+                && surf.frame.mips.is_empty()
+                && surf.frame.external.is_empty()
+                && surf.composed.is_empty()
+                && surf.realized.is_empty()
+                && surf.composition.epochs().next().is_none()
+                && surf.frame.passes[0].target == lower::Target::Part(0)
+                && surf.frame.passes[0].clear.is_some()
+                && surf.frame.passes[0].space == cherenkov::BlendSpace::Linear
+                && !coverage_order(&surf.frame.passes[0])
+                && surf.frame.passes[0].capture.is_none()
+                && surf.frame.passes[0].backdrop_copy.is_none()
+                && resolve::of(&surf.frame.passes[0]).is_none()
+                && self.config.damage_diag.is_none()
+                && surf.direct_read_cooldown == 0
+            {
+                surf.frame.compact_instances_to_glyphs();
+            }
+        }
         result = result.and_then(|()| self.upload_frame(dirty, stats));
         for sf in dirty {
             if let Some(surf) = self.surfaces.get_mut(&sf.id) {
@@ -12231,7 +12614,21 @@ impl GpuCore {
         if instance_bytes == 0 && stop_bytes == 0 && global_bytes == 0 {
             return Ok(());
         }
-        if self.timestamps && passes > 0 {
+        let defer_bindings = dirty.len() == 1
+            && self.surfaces.get(&dirty[0].id).is_some_and(|surf| {
+                let fast_ready = surf.fast_pass == FastPassState::Ready || {
+                    #[cfg(all(unix, not(target_vendor = "apple")))]
+                    {
+                        self.vulkan_fast.is_some()
+                    }
+                    #[cfg(not(all(unix, not(target_vendor = "apple"))))]
+                    {
+                        false
+                    }
+                };
+                fast_ready && surf.frame.passes.len() == 1 && !surf.promotes
+            });
+        if self.timestamps && passes > 0 && !defer_bindings {
             let coverage_passes = u32::from(self.gpu_cov.has_misses());
             self.ensure_query_capacity(
                 2 * (u32::try_from(passes).expect("frame pass count fits u32") + coverage_passes),
@@ -12309,12 +12706,6 @@ impl GpuCore {
         );
         diag::upload(&self.device, "frame direct", uploaded, None);
         self.direct_uploads = Some(direct);
-        let defer_bindings = dirty.len() == 1
-            && self.surfaces.get(&dirty[0].id).is_some_and(|surf| {
-                surf.fast_pass == FastPassState::Ready
-                    && surf.frame.passes.len() == 1
-                    && !surf.promotes
-            });
         self.direct_bindings_synced = false;
         if !defer_bindings {
             self.sync_direct_bindings();
@@ -12528,6 +12919,19 @@ impl GpuCore {
             self.gpu_cov.ensure(&self.device)?;
         }
         self.rebind_coverage_arena();
+        let surf_passes: u32 = self.surfaces.get(&id).map_or(0, |surf| {
+            u32::try_from(surf.frame.passes.len())
+                .unwrap_or(u32::MAX)
+                .saturating_add(surf.frame.reduce_slots())
+        });
+        if self.timestamps && self.gpu_cov.needs_prologue() && self.gpu_cov.has_misses() {
+            self.ensure_query_capacity(
+                2 * self
+                    .frame_pass_count
+                    .saturating_add(surf_passes)
+                    .saturating_add(1),
+            );
+        }
         let Some(surf) = self.surfaces.get_mut(&id) else {
             return Ok(());
         };
@@ -12577,6 +12981,36 @@ impl GpuCore {
         }
         #[cfg(all(unix, not(target_vendor = "apple")))]
         let inline_atlas_copies = self.atlas.take_inline_copies();
+        // Run any one-time Vulkan fast-pass texture initialization BEFORE
+        // creating the frame's CommandEncoder so wgpu-core recycles a single
+        // VkCommandPool instead of retaining multiple ~1 MiB pools permanently.
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        if allow_fast
+            && self.vulkan_fast.is_some()
+            && buffers.is_empty()
+            && !gpu_active
+            && surf.frame.passes.len() == 1
+            && surf.frame.external.is_empty()
+            && surf.composed.is_empty()
+            && surf.realized.is_empty()
+            && surf.frame.shadows.is_empty()
+            && surf.frame.reduces.is_empty()
+            && surf.frame.mips.is_empty()
+            && surf.composition.epochs().next().is_none()
+            && !surf.promotes
+            && surf.format != wgpu::TextureFormat::Rgba32Float
+            && !surf.draw_demand.pass(0).is_empty()
+        {
+            prepare_vulkan_fast_textures(
+                &self.device,
+                &self.queue,
+                surf,
+                &mut self.atlas,
+                &self.dummy,
+                &self.dummy_view,
+                &mut self.dummy_state,
+            );
+        }
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -13114,35 +13548,44 @@ impl GpuCore {
             }
             #[cfg(all(unix, not(target_vendor = "apple")))]
             if !fast_encoded
-                && coverage_order(pass)
-                && surf.coverage_depth_state == FastPassState::Ready
+                && coverage_order(&surf.frame.passes[0])
                 && inline_clear.is_none()
                 && !surf.frame.compact_glyphs.is_active()
-                && pass.target == Target::Part(0)
-                && pass.region == full_rect
-                && pass.capture.is_none()
-                && pass.backdrop_copy.is_none()
-                && resolve::of(pass).is_none()
-                && let Some(depth) = surf.coverage_depth.as_ref()
-                && let Some(fast) = &mut self.vulkan_fast
-                && let Some((glob, inst, stops)) = self
+                && surf.frame.passes[0].target == Target::Part(0)
+                && surf.frame.passes[0].region == full_rect
+                && surf.frame.passes[0].capture.is_none()
+                && surf.frame.passes[0].backdrop_copy.is_none()
+                && resolve::of(&surf.frame.passes[0]).is_none()
+                && self.vulkan_fast.is_some()
+                && self
                     .direct_uploads
                     .as_ref()
                     .and_then(upload::DirectUploads::active_raw_vk)
-                && let Some(arena) = self.gpu_cov.arena().or(self.arena_placeholder.as_ref())
+                    .is_some()
+                && self
+                    .gpu_cov
+                    .arena()
+                    .or(self.arena_placeholder.as_ref())
+                    .is_some()
             {
-                let scissors = repaint::Scissors::new(surf.draw_demand.raster_pass(0), pass.region);
-                let mut rects = scissors.rectangles();
-                let cov_scissor = match (rects.next(), rects.next()) {
-                    (Some(rect), None)
-                        if rect[2] > 0
-                            && rect[3] > 0
-                            && (rect == full_rect || pass.clear.is_none()) =>
-                    {
-                        Some(rect)
+                let cov_scissor = {
+                    let scissors = repaint::Scissors::new(
+                        surf.draw_demand.raster_pass(0),
+                        surf.frame.passes[0].region,
+                    );
+                    let mut rects = scissors.rectangles();
+                    match (rects.next(), rects.next()) {
+                        (Some(rect), None)
+                            if rect[2] > 0
+                                && rect[3] > 0
+                                && (rect == full_rect || surf.frame.passes[0].clear.is_none()) =>
+                        {
+                            Some(rect)
+                        }
+                        _ => None,
                     }
-                    _ => None,
                 };
+                let pass = &surf.frame.passes[0];
                 if let Some(scissor) = cov_scissor
                     && pass.ranges.iter().all(|r| {
                         r.pipeline == PipelineKind::SrcOver
@@ -13267,7 +13710,39 @@ impl GpuCore {
                             );
                         }
                     }
+                    let pass_clear = pass.clear;
                     if cov_ok {
+                        if surf
+                            .coverage_depth
+                            .as_ref()
+                            .is_none_or(|depth| (depth.width, depth.height) != surf.size)
+                        {
+                            let depth = create_coverage_depth(&self.device, surf.size);
+                            tracing::debug!(
+                                nominal_bytes = u64::from(surf.size.0) * u64::from(surf.size.1) * 4,
+                                resident_bytes = depth.resident_bytes(),
+                                "transient coverage depth allocated"
+                            );
+                            surf.coverage_depth = Some(depth);
+                            if let Some(fast) = &mut self.vulkan_fast {
+                                fast.invalidate_target(id);
+                            }
+                        }
+                        let depth = surf
+                            .coverage_depth
+                            .as_ref()
+                            .expect("coverage depth allocated");
+                        let fast = self.vulkan_fast.as_mut().expect("checked above");
+                        let (glob, inst, stops) = self
+                            .direct_uploads
+                            .as_ref()
+                            .and_then(upload::DirectUploads::active_raw_vk)
+                            .expect("checked above");
+                        let arena = self
+                            .gpu_cov
+                            .arena()
+                            .or(self.arena_placeholder.as_ref())
+                            .expect("checked above");
                         let globals_offset = surf.globals_base * 256;
                         let format_i = format_slot(surf.format);
                         let fast_res = fast.encode_coverage(
@@ -13279,7 +13754,7 @@ impl GpuCore {
                             surf.size.1,
                             surf.format,
                             format_i,
-                            pass.clear,
+                            pass_clear,
                             scissor,
                             glob,
                             globals_offset,
@@ -13319,8 +13794,13 @@ impl GpuCore {
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if !fast_encoded && !self.direct_bindings_synced {
-            self.sync_direct_bindings();
+        if !fast_encoded {
+            if !self.direct_bindings_synced {
+                self.sync_direct_bindings();
+            }
+            if self.timestamps && surf_passes > 0 {
+                self.ensure_query_capacity(2 * self.frame_pass_count.saturating_add(surf_passes));
+            }
         }
         #[cfg(all(unix, not(target_vendor = "apple")))]
         if !fast_encoded && !inline_atlas_copies.is_empty() {
@@ -13413,6 +13893,8 @@ impl GpuCore {
                         cache: self.pipeline_cache.handle.as_ref(),
                     },
                 ));
+                #[cfg(all(unix, not(target_vendor = "apple")))]
+                purge_android_allocator();
             }
             if self.glyph_fast_bind0.is_none() {
                 self.glyph_fast_bind0 =
@@ -13726,33 +14208,17 @@ impl GpuCore {
                     .as_ref()
                     .is_none_or(|depth| (depth.width, depth.height) != surf.size)
             {
-                let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some("coverage depth"),
-                    size: wgpu::Extent3d {
-                        width: surf.size.0,
-                        height: surf.size.1,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Depth32Float,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                        | wgpu::TextureUsages::TRANSIENT_ATTACHMENT,
-                    view_formats: &[],
-                });
-                let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                let depth = create_coverage_depth(&self.device, surf.size);
                 tracing::debug!(
                     nominal_bytes = u64::from(surf.size.0) * u64::from(surf.size.1) * 4,
-                    resident_bytes = coverage_depth_bytes(&texture),
+                    resident_bytes = depth.resident_bytes(),
                     "transient coverage depth allocated"
                 );
-                surf.coverage_depth = Some(ScratchTarget {
-                    texture,
-                    view,
-                    width: surf.size.0,
-                    height: surf.size.1,
-                });
+                surf.coverage_depth = Some(depth);
+                #[cfg(all(unix, not(target_vendor = "apple")))]
+                if let Some(fast) = &mut self.vulkan_fast {
+                    fast.invalidate_target(id);
+                }
             }
             #[cfg(target_os = "android")]
             if surf.promotes
@@ -15409,10 +15875,10 @@ impl GpuCore {
         }
         if !fast_encoded {
             if stats.passes > 0 {
-                self.atlas.mark_texture_initialized();
                 #[cfg(all(unix, not(target_vendor = "apple")))]
-                if surf.coverage_depth.is_some() && surf.frame.passes.iter().any(coverage_order) {
-                    surf.coverage_depth_state = FastPassState::Ready;
+                {
+                    self.atlas.mark_texture_initialized();
+                    self.dummy_state = FastPassState::Ready;
                 }
             }
             surf.fast_pass = if surf.frame.passes.len() == 1
