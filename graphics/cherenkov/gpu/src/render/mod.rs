@@ -616,6 +616,7 @@ impl ScratchTarget {
 /// compilation or `trim()`) to the kernel so transient compiler arenas do not
 /// stay resident in process PSS.
 #[cfg(all(unix, not(target_vendor = "apple")))]
+#[cfg_attr(not(target_os = "android"), allow(clippy::missing_const_for_fn))]
 pub fn purge_android_allocator() {
     #[cfg(target_os = "android")]
     {
