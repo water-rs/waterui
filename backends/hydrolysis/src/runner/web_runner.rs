@@ -50,6 +50,28 @@ use crate::runner::{
 use crate::text::ParleyEngine;
 use crate::time::Instant;
 
+/// Yields to the browser event loop via `setTimeout(..., 0)` so one-time
+/// first-frame startup phases execute in separate macrotasks instead of
+/// combining into a single >50 ms long task.
+#[expect(
+    clippy::future_not_send,
+    reason = "the future runs on the browser main thread via spawn_local; wasm32 is single-threaded so !Send state never crosses a thread"
+)]
+pub async fn yield_browser_macrotask() {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let promise = js_sys::Promise::new(&mut |resolve, _reject| {
+        if window
+            .set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, 0)
+            .is_err()
+        {
+            let _ = resolve.call0(&wasm_bindgen::JsValue::UNDEFINED);
+        }
+    });
+    let _ = JsFuture::from(promise).await;
+}
+
 const WEB_FONT_MANIFEST_PATH: &str = "fonts/waterui-fonts.json";
 
 #[derive(Debug, Deserialize)]

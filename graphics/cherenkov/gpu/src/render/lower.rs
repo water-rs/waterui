@@ -69,6 +69,9 @@ pub enum Source {
     Backdrop { group: u64, region: u32 },
     /// A projective layer's local image with its mips (#84).
     Projected(LocalKey),
+    /// A rendered `WORKING_FORMAT` GPU producer's current ring texture,
+    /// composited directly without copying through an isolation scratch target.
+    Producer(ProducerId),
 }
 
 /// The blend pipeline a draw range uses.
@@ -98,9 +101,10 @@ pub enum PipelineKind {
         /// Write the fragment result unblended.
         replace: bool,
     },
-    /// The projective composite (#84): source-over, or `replace` for a
-    /// blended composite that reads the backdrop copy itself.
-    Projective { replace: bool },
+    /// The projective composite (#84): source-over, `replace` for a
+    /// blended composite that reads the backdrop copy itself, or the
+    /// register-light isotropic 2D-affine fast path (`affine && !replace`).
+    Projective { replace: bool, affine: bool },
 }
 
 /// The specialised fragment pipeline a range draws with.
@@ -3592,6 +3596,8 @@ pub struct PictureInputs<'a> {
     pub realize: Vec<super::projective::Realize>,
     /// Picture images this walk composes.
     pub composed: Vec<LocalKey>,
+    /// O(1) membership index mirroring [`Self::composed`].
+    pub(super) composed_set: FxHashSet<LocalKey>,
 }
 
 /// The lowering walk state for one surface frame.
@@ -6404,7 +6410,8 @@ impl<'a> Lowering<'a> {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "the layer walk's fixed context, not real complexity"
+        clippy::too_many_lines,
+        reason = "the layer walk's fixed context and isolation branches"
     )]
     fn layer_body(
         &mut self,
@@ -6448,6 +6455,17 @@ impl<'a> Lowering<'a> {
                 filter,
             ),
             None if isolates && node.filter.is_none() && !blend.is_destructive() => {
+                if self.try_direct_producer_composite(
+                    id,
+                    node,
+                    caches,
+                    glyphs,
+                    clip,
+                    content_space,
+                    (opacity, blend, declared_space),
+                ) {
+                    return Ok(());
+                }
                 // The layer clip applies inside the scratch only; the composite
                 // runs under the clip in force outside the layer. A member's
                 // sample is its canvas's bottom-most content: the layer's
@@ -6549,6 +6567,108 @@ impl<'a> Lowering<'a> {
                 )
             }
         }
+    }
+
+    /// Fast path for a pixel-aligned leaf `GpuContent` binding: its ring
+    /// buffer is already a `WORKING_FORMAT` linear texture of the exact layer
+    /// size, so compositing it directly skips both allocating an isolation
+    /// scratch target and copying into it.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors layer_body's fixed walk context"
+    )]
+    fn try_direct_producer_composite(
+        &mut self,
+        id: LayerId,
+        node: &cherenkov::LayerNode,
+        caches: &FxHashMap<LayerId, ContentData>,
+        glyphs: &GlyphContext<'_>,
+        clip: Option<&ShapeData>,
+        content_space: Affine,
+        (opacity, blend, declared_space): (
+            f32,
+            cherenkov::BlendMode,
+            Option<cherenkov::BlendSpace>,
+        ),
+    ) -> bool {
+        if !self.isolations.is_empty()
+            || clip.is_some()
+            || node.backdrop.is_some()
+            || node.blends_within()
+            || !node.children.is_empty()
+            || self.promoted.contains(&id)
+            || caches.contains_key(&id)
+            || self.resolve_space(declared_space) != cherenkov::BlendSpace::Linear
+        {
+            return false;
+        }
+        let Some(binding) = glyphs.content.get(&id) else {
+            return false;
+        };
+        if !binding.direct || binding.size.0 == 0 || binding.size.1 == 0 {
+            return false;
+        }
+        let [sx, ky, kx, sy, tx, ty] = content_space.as_coeffs();
+        let w = f64::from(binding.size.0);
+        let h = f64::from(binding.size.1);
+        let rx = tx.round();
+        let ry = ty.round();
+        if (sx - 1.0).abs() * w > 1e-3
+            || ky.abs() * w > 1e-3
+            || kx.abs() * h > 1e-3
+            || (sy - 1.0).abs() * h > 1e-3
+            || (tx - rx).abs() > 1e-3
+            || (ty - ry).abs() > 1e-3
+            || rx < 0.0
+            || ry < 0.0
+            || rx + w > f64::from(self.width)
+            || ry + h > f64::from(self.height)
+        {
+            return false;
+        }
+        let pid = binding.producer();
+        self.frame.content.push((pid, binding.size));
+        self.frame.external.push(pid);
+        if self.frame.compact_glyphs.is_active() {
+            self.frame.materialize_compact_glyphs();
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "checked non-negative integer origin within surface bounds"
+        )]
+        let region = [rx as u32, ry as u32, binding.size.0, binding.size.1];
+        let needs_backdrop_copy = blend != cherenkov::BlendMode::Normal
+            || cherenkov::BlendSpace::Linear != self.current_space();
+        if needs_backdrop_copy {
+            let target = self.current_target();
+            let reuse_empty_clear = self.frame.open.as_ref().is_some_and(|open| {
+                open.target == target
+                    && open.ranges.is_empty()
+                    && open.clear.is_some()
+                    && open.backdrop_copy.is_none()
+            }) && !self.frame.passes.iter().any(|p| p.target == target);
+            if !reuse_empty_clear {
+                self.begin_pass(target, None);
+            }
+            if let Some(open) = &mut self.frame.open {
+                open.backdrop_copy = Some(region);
+            }
+        }
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "region origin fits surface bounds"
+        )]
+        let origin = [region[0] as f32, region[1] as f32];
+        self.emit_composite(
+            Source::Producer(pid),
+            origin,
+            opacity,
+            region,
+            blend,
+            cherenkov::BlendSpace::Linear,
+        );
+        true
     }
 
     /// Isolates a layer carrying a content effect shader, renders its items
@@ -7084,16 +7204,58 @@ impl<'a> Lowering<'a> {
         inst.bounds = [x0 as f32, y0 as f32, x1 as f32, y1 as f32];
         inst.meta[1] = PAINT_PROJECTIVE;
         inst.params[1] = opacity;
-        // The homography's evaluation origin and the backdrop's texel
-        // origin.
-        let grad_stop = push_grad_stop(
-            &mut self.frame.stops,
-            [x0 as f32, y0 as f32, 0.0, 0.0],
-            [0.0; 4],
-        );
-        inst.set_grad_stop(grad_stop);
-        inst.meta[2] = self.frame.stops.len() as u32;
-        self.frame.stops.extend(placement.record());
+        let records = placement.record();
+        let affine_fast = code == 0
+            && ((inst.meta[3] >> 24) & (FLAG_HAS_CLIP | FLAG_HAS_MASK)) == 0
+            && records[2].pad[0] != 0.0;
+        if affine_fast {
+            let inv_z = records[2].pad[1];
+            let mut r0 = [
+                records[0].color[0] * inv_z,
+                records[0].color[1] * inv_z,
+                records[0].color[2] * inv_z,
+            ];
+            let mut r1 = [
+                records[1].color[0] * inv_z,
+                records[1].color[1] * inv_z,
+                records[1].color[2] * inv_z,
+            ];
+            if placement.tile.is_none() {
+                let gx = x0 as f32;
+                let gy = y0 as f32;
+                r0[2] -= r0[0].mul_add(gx, r0[1] * gy);
+                r1[2] -= r1[0].mul_add(gx, r1[1] * gy);
+            }
+            inst.meta[2] = u32::MAX;
+            inst.affine = [
+                r0[0],
+                r0[1],
+                r0[2],
+                r1[0],
+                r1[1],
+                r1[2],
+                records[2].offset,
+                0.0,
+            ];
+            inst.color = [
+                records[0].offset,
+                records[0].pad[0],
+                records[0].pad[1],
+                records[0].pad[2],
+            ];
+            inst.uv = [records[1].offset, records[1].pad[0], 0.0, 0.0];
+        } else {
+            // The homography's evaluation origin and the backdrop's texel
+            // origin.
+            let grad_stop = push_grad_stop(
+                &mut self.frame.stops,
+                [x0 as f32, y0 as f32, 0.0, 0.0],
+                [0.0; 4],
+            );
+            inst.set_grad_stop(grad_stop);
+            inst.meta[2] = self.frame.stops.len() as u32;
+            self.frame.stops.extend(records);
+        }
         if placement.tile.is_some() {
             inst.meta[3] |= FLAG_PICTURE_TILE << 24;
         }
@@ -7103,7 +7265,10 @@ impl<'a> Lowering<'a> {
         if source_space == cherenkov::BlendSpace::SrgbEncoded {
             inst.meta[3] |= FLAG_TEX_SRGB << 24;
         }
-        self.set_pipeline(PipelineKind::Projective { replace: code != 0 });
+        self.set_pipeline(PipelineKind::Projective {
+            replace: code != 0,
+            affine: affine_fast,
+        });
         self.set_source(Some(Source::Projected(placement.key)));
         self.push_instance(&inst);
         self.set_source(None);

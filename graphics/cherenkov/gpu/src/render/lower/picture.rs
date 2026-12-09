@@ -16,6 +16,7 @@ pub(super) struct PreparedDomain {
     source: cherenkov::Picture,
     bucket: i32,
     source_bytes: u64,
+    has_nested_scope: bool,
     domain: Option<crate::render::planes::static_layer::Domain>,
     tiling: Option<Tiling>,
     versions: versions::Versions,
@@ -121,6 +122,7 @@ impl<'a> super::PictureInputs<'a> {
             selected,
             realize: Vec::new(),
             composed: Vec::new(),
+            composed_set: super::FxHashSet::default(),
         }
     }
 }
@@ -175,15 +177,6 @@ impl Lowering<'_> {
         {
             return Ok(None);
         }
-        // Destination-dependent scopes keep their existing lowering path.
-        if ops.iter().any(|op| {
-            matches!(
-                op,
-                Op::BeginPicture { .. } | Op::BeginIsolate { .. } | Op::BeginShadow { .. }
-            )
-        }) {
-            return Ok(None);
-        }
         let space = self.current_space();
         let to_parent = self.transform * local;
         let [a, b, c, d, _, _] = to_parent.as_coeffs();
@@ -196,34 +189,54 @@ impl Lowering<'_> {
         // Half-octave buckets bound excess texel area to 2x.
         let density = ((f64::from(scale as f32).log2() * 2.0).ceil() * 0.5).exp2();
         let bucket = crate::render::projective::bucket(density);
+        let has_nested = |ops: &[Op]| {
+            ops.iter().any(|op| {
+                matches!(
+                    op,
+                    Op::BeginPicture { .. } | Op::BeginIsolate { .. } | Op::BeginShadow { .. }
+                )
+            })
+        };
         let prepared = domains.entry(index).or_insert_with(|| PreparedDomain {
             source: picture.clone(),
             bucket,
             source_bytes: picture
                 .display_list()
                 .heap_bytes(cherenkov::lowering::memory::command_bytes),
+            has_nested_scope: has_nested(ops),
             domain: None,
             tiling: None,
             versions: versions::Versions::default(),
         });
-        if prepared.versions.revisions().is_empty() || !prepared.matches_source(picture) {
-            prepared.versions.update(ops, local.inverse(), index + 1);
-        }
         if !prepared.matches_source(picture) || prepared.bucket != bucket {
             if prepared.bucket != bucket {
                 prepared.tiling = None;
             }
+            let source_changed = !prepared.matches_source(picture);
             prepared.source = picture.clone();
-            prepared.source_bytes = picture
-                .display_list()
-                .heap_bytes(cherenkov::lowering::memory::command_bytes);
+            if source_changed {
+                prepared.source_bytes = picture
+                    .display_list()
+                    .heap_bytes(cherenkov::lowering::memory::command_bytes);
+                prepared.has_nested_scope = has_nested(ops);
+            }
             prepared.bucket = bucket;
             prepared.domain = None;
+            if source_changed {
+                prepared.versions.update(ops, Affine::IDENTITY, index + 1);
+            }
+        }
+        // Destination-dependent scopes keep their existing lowering path.
+        if prepared.has_nested_scope {
+            return Ok(None);
+        }
+        if prepared.versions.revisions().is_empty() {
+            prepared.versions.update(ops, Affine::IDENTITY, index + 1);
         }
         if prepared.domain.is_none() {
             // Only individual textures obey the device dimension limit.
             prepared.domain = crate::render::planes::static_layer::domain_in(
-                local.inverse(),
+                Affine::IDENTITY,
                 ops,
                 source,
                 glyphs.fonts,
@@ -396,7 +409,7 @@ impl Lowering<'_> {
                 );
             }
             let bytes = tiling.committed;
-            if !context.composed.contains(&key) {
+            if !context.composed_set.contains(&key) {
                 required = required.saturating_add(bytes);
             }
             // A newly exposed cell has no prior admission ranking. The
@@ -437,7 +450,7 @@ impl Lowering<'_> {
         let context = self.pictures.as_mut().expect("picture inputs");
         context.available -= required;
         for plan in &plans {
-            if !context.composed.contains(&plan.key) {
+            if context.composed_set.insert(plan.key) {
                 context.composed.push(plan.key);
             }
         }
@@ -482,7 +495,10 @@ impl Lowering<'_> {
         )? {
             return Ok((next, realized));
         }
+        let saved = self.transform;
+        self.transform = saved * *local;
         let changed = self.ops(source, ops, emissions, storage, (layer, body), glyphs)?;
+        self.transform = saved;
         Ok((next, changed))
     }
 
@@ -516,7 +532,6 @@ impl Lowering<'_> {
         for plan in plans {
             changed |= self.realize_picture_tile(
                 picture,
-                local,
                 source,
                 ops,
                 emissions,
@@ -536,7 +551,6 @@ impl Lowering<'_> {
     fn realize_picture_tile(
         &mut self,
         picture: &cherenkov::Picture,
-        local: Affine,
         source: &cherenkov::DisplayList,
         ops: &[Op],
         emissions: &mut [Realization<Emission>],
@@ -577,7 +591,7 @@ impl Lowering<'_> {
             self.root_target = Target::Projected(key);
             self.root_space = cache.space;
             self.semantic_target = self.root_target;
-            self.transform = image.local_to_texel * local.inverse();
+            self.transform = image.local_to_texel;
             self.animating = false;
             self.raster(image.size);
             self.begin_pass(self.root_target, Some([0.0; 4]));

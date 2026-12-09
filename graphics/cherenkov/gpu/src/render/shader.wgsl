@@ -2241,6 +2241,14 @@ fn fs_full(fragment: VsOut) -> vec4<f32> {
         if mode == 0u && (flags & FLAG_BLEND_SRC) == 0u {
             return plain_composite(in, cov);
         }
+        if mode == 0u {
+            let cs = read_composite_source(coord) * cov;
+            if cs.a == 1.0 {
+                return move_space(cs, tspace, globals.space);
+            }
+            let cb = read_composite_backdrop(coord);
+            return composite_space(0u, tspace, cb, cs);
+        }
         let cb = read_composite_backdrop(coord);
         if blend_is_destructive(mode) {
             // Destructive operators composite over the whole region: a

@@ -256,12 +256,6 @@ fn every_fixed_pipeline_matches_the_embedded_hlsl() {
             programs::EXTERNAL[0],
         ),
         (
-            "projective",
-            bindings::PROJECTIVE_GROUPS,
-            wgsl.projective_program(device),
-            programs::PROJECTIVE[0],
-        ),
-        (
             "mip",
             bindings::MIP_GROUPS,
             wgsl.mip_program(device),
@@ -288,6 +282,10 @@ fn every_fixed_pipeline_matches_the_embedded_hlsl() {
     ];
     for (name, groups, program, spec) in &single {
         harness.render(name, groups, program, *spec);
+    }
+    let projective = wgsl.projective_programs(device);
+    for (program, spec) in projective.iter().zip(programs::PROJECTIVE) {
+        harness.render("projective", bindings::PROJECTIVE_GROUPS, program, *spec);
     }
     let conversions = wgsl.space_convert_programs(device);
     for (program, spec) in conversions.iter().zip(programs::SPACE_CONVERT) {

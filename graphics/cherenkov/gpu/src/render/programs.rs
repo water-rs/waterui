@@ -73,8 +73,12 @@ pub const MAIN: &[Program] = &[render("vs_main", "fs_main")];
 /// The external-frame module.
 pub const EXTERNAL: &[Program] = &[render("vs_main", "fs_external")];
 
-/// The projective composite module.
-pub const PROJECTIVE: &[Program] = &[render("vs_main", "fs_projective")];
+/// The projective composite module: general projective, then unclipped
+/// isotropic 2D-affine fast path.
+pub const PROJECTIVE: &[Program] = &[
+    render("vs_main", "fs_projective"),
+    render("vs_projective_affine", "fs_projective_affine"),
+];
 
 /// The silhouette convolution module.
 pub const SHADOW: &[Program] = &[render("vs", "fs")];

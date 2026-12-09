@@ -233,6 +233,13 @@ pub fn required_media_features(adapter: &wgpu::Adapter) -> Result<wgpu::Features
             | wgpu::Features::PASSTHROUGH_SHADERS
             | wgpu::Features::SHADER_F16
             | wgpu::Features::INDIRECT_FIRST_INSTANCE);
+    let adapter_info = adapter.get_info();
+    if adapter_info.device_type == wgpu::DeviceType::IntegratedGpu
+        && adapter_info.backend == wgpu::Backend::Vulkan
+        && adapter_features.contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS)
+    {
+        required |= wgpu::Features::MAPPABLE_PRIMARY_BUFFERS;
+    }
     if adapter_features.contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM) {
         required |= wgpu::Features::TEXTURE_FORMAT_16BIT_NORM;
     }

@@ -108,6 +108,19 @@ pub trait WindowRoot<E: crate::text::TextEngine> {
         built: &mut dyn FnMut(),
     );
 
+    /// Builds the window's content, calls `built`, then constructs the initial
+    /// retained render tree without running layout or scene emission yet.
+    #[cfg(all(target_arch = "wasm32", feature = "web"))]
+    fn build_initial_tree(
+        &self,
+        renderer: &mut HydrolysisRenderer<E>,
+        env: &Environment,
+        bounds: kurbo::Rect,
+        transform: kurbo::Affine,
+        hit_transform: kurbo::Affine,
+        built: &mut dyn FnMut(),
+    ) -> crate::renderer::InitialWindowTree<E>;
+
     /// Builds the window's tree into `core` for its semantics only.
     #[cfg(hydrolysis_cherenkov)]
     fn capture_semantics(&self, core: &mut SemanticCore<E>, env: &Environment);
@@ -126,6 +139,21 @@ impl<E: crate::text::TextEngine, C: ViewBuilder> WindowRoot<E> for C {
         let content = self.build();
         built();
         renderer.capture_window_tree(content, env, bounds, transform, hit_transform);
+    }
+
+    #[cfg(all(target_arch = "wasm32", feature = "web"))]
+    fn build_initial_tree(
+        &self,
+        renderer: &mut HydrolysisRenderer<E>,
+        env: &Environment,
+        bounds: kurbo::Rect,
+        transform: kurbo::Affine,
+        hit_transform: kurbo::Affine,
+        built: &mut dyn FnMut(),
+    ) -> crate::renderer::InitialWindowTree<E> {
+        let content = self.build();
+        built();
+        renderer.build_initial_window_tree(content, env, bounds, transform, hit_transform)
     }
 
     #[cfg(hydrolysis_cherenkov)]
@@ -2091,6 +2119,166 @@ pub(super) fn pump_window_scene<P: PlatformWindow, E: crate::text::TextEngine>(
     ScenePumpOutcome { built, phases }
 }
 
+#[cfg(all(target_arch = "wasm32", feature = "web"))]
+struct WebInitialSceneBuild<'a, P: PlatformWindow> {
+    runtime: &'a mut RuntimeWindow<P, crate::text::ParleyEngine>,
+    env: &'a Environment,
+    bounds: kurbo::Rect,
+    root_transform: kurbo::Affine,
+    drain_local_tasks: &'a mut dyn FnMut() -> bool,
+    phases: FramePhases,
+    staged: Option<crate::renderer::InitialWindowTree<crate::text::ParleyEngine>>,
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "web"))]
+#[inline(never)]
+fn web_initial_stage_build<P: PlatformWindow>(state: &mut WebInitialSceneBuild<'_, P>) {
+    state.runtime.renderer.reset_scene();
+    state.runtime.renderer.begin_rebuild_frame();
+    let build_content_started_at = Instant::now();
+    let mut scene_dispatch_started_at = build_content_started_at;
+    let staged = state.runtime.window.content().build_initial_tree(
+        &mut state.runtime.renderer,
+        state.env,
+        state.bounds,
+        state.root_transform,
+        kurbo::Affine::IDENTITY,
+        &mut || {
+            state.phases.build_content += build_content_started_at.elapsed();
+            let _ = (state.drain_local_tasks)();
+            scene_dispatch_started_at = Instant::now();
+        },
+    );
+    state.phases.scene_dispatch += scene_dispatch_started_at.elapsed();
+    state.staged = Some(staged);
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "web"))]
+#[inline(never)]
+fn web_initial_stage_layout<P: PlatformWindow>(state: &mut WebInitialSceneBuild<'_, P>) {
+    let layout_started_at = Instant::now();
+    let staged = state
+        .staged
+        .as_mut()
+        .expect("hydrolysis web runner: initial tree must be built before layout");
+    state
+        .runtime
+        .renderer
+        .layout_initial_window_tree(staged, state.env);
+    state.phases.scene_dispatch += layout_started_at.elapsed();
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "web"))]
+#[inline(never)]
+fn web_initial_stage_flush<P: PlatformWindow>(state: &mut WebInitialSceneBuild<'_, P>) {
+    let flush_started_at = Instant::now();
+    let staged = state
+        .staged
+        .take()
+        .expect("hydrolysis web runner: initial tree must be laid out before flush");
+    state
+        .runtime
+        .renderer
+        .flush_initial_window_tree(staged, state.env);
+    state.phases.scene_dispatch += flush_started_at.elapsed();
+    let scene_finish_started_at = Instant::now();
+    state.runtime.renderer.finish_rebuild_frame();
+    state
+        .runtime
+        .renderer
+        .sync_active_interactions_after_layout(state.runtime.pointer_position);
+    state.phases.scene_finish += scene_finish_started_at.elapsed();
+}
+
+/// Runs the one-time initial window scene build on the browser runner across
+/// three separate macrotasks (`build`, `layout`, `flush`) so cold WASM
+/// compilation, initial text shaping/layout, and scene recording stay well
+/// under the browser's 50 ms long-task threshold.
+#[cfg(all(target_arch = "wasm32", feature = "web"))]
+#[expect(
+    clippy::future_not_send,
+    reason = "the future runs on the browser main thread via spawn_local; wasm32 is single-threaded so !Send state never crosses a thread"
+)]
+async fn pump_initial_window_scene_web<P: PlatformWindow>(
+    runtime: &mut RuntimeWindow<P, crate::text::ParleyEngine>,
+    env: &Environment,
+    drain_local_tasks: &mut dyn FnMut() -> bool,
+) -> ScenePumpOutcome {
+    let scale_factor = runtime.platform.scale_factor();
+    let (width, height) = runtime.platform.content_size();
+    let bounds = create_bounds(width, height, scale_factor);
+    let root_transform = kurbo::Affine::scale(scale_factor);
+
+    let pump_started_at = Instant::now();
+    let animations_active = runtime.renderer.advance_animations();
+    schedule_animation_update(runtime, animations_active);
+    runtime.renderer.drain_producer_wakes();
+    if runtime.renderer.has_structure_marks() {
+        runtime.request_refresh();
+    }
+
+    let mut state = WebInitialSceneBuild {
+        runtime,
+        env,
+        bounds,
+        root_transform,
+        drain_local_tasks,
+        phases: FramePhases::default(),
+        staged: None,
+    };
+    let stages: [fn(&mut WebInitialSceneBuild<'_, P>); 3] = [
+        web_initial_stage_build,
+        web_initial_stage_layout,
+        web_initial_stage_flush,
+    ];
+    for stage in stages {
+        stage(&mut state);
+        crate::runner::yield_browser_macrotask().await;
+    }
+
+    let mut phases = state.phases;
+    let runtime = state.runtime;
+    runtime.clear_frame_mode();
+    let mut refresh_after_build = false;
+    if let Some((x, y)) = runtime.pointer_position
+        && runtime.renderer.sync_pointer_hover_state(x, y, env)
+    {
+        if runtime.renderer.has_structure_marks() {
+            refresh_after_build = true;
+        } else {
+            runtime.renderer.request_redraw();
+        }
+    }
+    if runtime.renderer.has_structure_marks() {
+        refresh_after_build = true;
+    }
+    if refresh_after_build {
+        refresh_window_scene(runtime, env, &mut phases);
+    }
+    runtime.renderer.frame_registries();
+    runtime.renderer.record_platform_views();
+    if runtime.renderer.has_structure_marks() {
+        runtime.request_refresh();
+        runtime.request_redraw();
+        runtime.renderer.frame_work_counters_mut().host_wakeups += 1;
+    } else if (runtime.renderer.animations_active()
+        || runtime
+            .renderer
+            .scene_frames_requested(crate::animation::PerpetualAnimation::Counts)
+        || runtime.renderer.has_due_scene_frames())
+        && !runtime.mode.is_pending()
+    {
+        schedule_animation_update(runtime, true);
+        runtime.request_redraw();
+        runtime.renderer.frame_work_counters_mut().host_wakeups += 1;
+    }
+    phases.rebuild = pump_started_at.elapsed();
+    ScenePumpOutcome {
+        built: true,
+        phases,
+    }
+}
+
 /// What one scene pump did: whether the retained tree was built for the first
 /// time. An idle pump leaves it false.
 pub(super) struct ScenePumpOutcome {
@@ -2501,9 +2689,19 @@ impl PaintedFrame for crate::platform::BrowserSurface {
         }
         let (target, root, primary_canvas, color_space, window_slot) =
             self.render_targets(display_scale, crate::renderer::working_color(clear_color));
-        renderer
-            .render_dom_frame(&target, root, primary_canvas, color_space, window_slot)
-            .await?;
+        // Box the DOM frame future behind a trait object so `wasm-opt` cannot
+        // merge `render_dom_frame` and `BrowserRunner::frame` into one giant
+        // state-machine function that stalls cold V8 Liftoff compilation.
+        let render_fut: std::pin::Pin<
+            Box<dyn Future<Output = Result<(), crate::renderer::FrameError>> + '_>,
+        > = Box::pin(renderer.render_dom_frame(
+            &target,
+            root,
+            primary_canvas,
+            color_space,
+            window_slot,
+        ));
+        render_fut.await?;
         self.device_loss().note_frame_presented();
         Ok(SurfaceRenderResult {
             presented: true,
@@ -2759,6 +2957,24 @@ crate::engine::cfg_async_fn! {
         // The background applies before the pump: the flush mounts the
         // root over a within-window material backdrop.
         let clear_color = apply_window_background(runtime, env);
+        #[cfg(all(target_arch = "wasm32", feature = "web"))]
+        let pump_outcome = if !runtime.renderer.has_render_tree()
+            && matches!(runtime.mode, FrameMode::Refresh | FrameMode::Animate)
+        {
+            // Keep the one-time initial scene build behind a `dyn Future`
+            // boundary so `wasm-opt` does not merge startup stages into the
+            // steady-state frame poll state machine.
+            let initial_fut: std::pin::Pin<Box<dyn Future<Output = ScenePumpOutcome> + '_>> =
+                Box::pin(pump_initial_window_scene_web(
+                    runtime,
+                    env,
+                    drain_local_tasks,
+                ));
+            initial_fut.await
+        } else {
+            pump_window_scene(runtime, env, drain_local_tasks)
+        };
+        #[cfg(not(all(target_arch = "wasm32", feature = "web")))]
         let pump_outcome = pump_window_scene(runtime, env, drain_local_tasks);
         let rebuild_phases = pump_outcome.phases;
         rebuilt |= pump_outcome.built;

@@ -472,7 +472,7 @@ impl ExecutionPlan {
         index: usize,
         current: &mut Vec<(Target, LogicalImageId, Option<usize>)>,
     ) -> Option<Read> {
-        let target = source_target(range.source?);
+        let target = source_target(range.source?)?;
         let (image, writer) =
             if let Some((_, id, writer)) = current.iter().find(|(t, ..)| *t == target) {
                 (*id, *writer)
@@ -1664,11 +1664,12 @@ pub(super) fn corresponds(frame: &Frame, range: &DrawRange, region: [u32; 4]) ->
         })
 }
 
-const fn source_target(source: Source) -> Target {
+const fn source_target(source: Source) -> Option<Target> {
     match source {
-        Source::Scratch(i) => Target::Scratch(i),
-        Source::Backdrop { group, region } => Target::Backdrop { group, region },
-        Source::Projected(key) => Target::Projected(key),
+        Source::Scratch(i) => Some(Target::Scratch(i)),
+        Source::Backdrop { group, region } => Some(Target::Backdrop { group, region }),
+        Source::Projected(key) => Some(Target::Projected(key)),
+        Source::Producer(_) => None,
     }
 }
 
