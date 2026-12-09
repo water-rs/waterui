@@ -412,23 +412,37 @@ fn painter_analytic(pass: &lower::Pass) -> bool {
         })
 }
 
+/// Whether an instance samples a coverage cell from the R8 atlas via `uv[0..2]`.
+#[inline]
+const fn uses_atlas_cell(kind: u32, uv_x: f32) -> bool {
+    matches!(kind, instance::KIND_GLYPH | instance::KIND_REGION)
+        || (kind == instance::KIND_SHADOW && uv_x > 0.0)
+}
+
 /// Maps a local `Simple` instance index from `pass.ranges` to its post-hoist
-/// index after all `Shadow` ranges in that pass have been emitted first.
+/// index after each wave's `Shadow` ranges have been emitted ahead of that
+/// wave's `Simple` ranges.
 fn remap_hoisted_simple_index(
     src_index: u32,
     ranges: &[lower::DrawRange],
-    hoisted_shadow_count: u32,
+    waves: &[lower::HoistedWave],
 ) -> u32 {
-    let mut dst = ranges[0].instances.start + hoisted_shadow_count;
-    for range in ranges {
-        if range.variant != ShaderVariant::Simple {
-            continue;
+    for wave in waves {
+        let wave_end = wave.inst_start + wave.shadow_count + wave.simple_count;
+        if src_index < wave_end {
+            let mut dst = wave.inst_start + wave.shadow_count;
+            for range in &ranges[wave.range_start as usize..wave.range_end as usize] {
+                if range.variant != ShaderVariant::Simple {
+                    continue;
+                }
+                if src_index < range.instances.end {
+                    debug_assert!(src_index >= range.instances.start);
+                    return dst + (src_index - range.instances.start);
+                }
+                dst += range.instances.end - range.instances.start;
+            }
+            break;
         }
-        if src_index < range.instances.end {
-            debug_assert!(src_index >= range.instances.start);
-            return dst + (src_index - range.instances.start);
-        }
-        dst += range.instances.end - range.instances.start;
     }
     debug_assert!(
         false,
@@ -440,15 +454,19 @@ fn remap_hoisted_simple_index(
 fn emit_hoisted_pass_ranges(
     instances: &[instance::Instance],
     ranges: &[lower::DrawRange],
+    waves: &[lower::HoistedWave],
     put: &mut impl FnMut(&[u8]),
 ) {
-    for variant in [ShaderVariant::Shadow, ShaderVariant::Simple] {
-        for range in ranges {
-            if range.variant == variant {
-                let s = range.instances.start as usize;
-                let e = range.instances.end as usize;
-                if s < e {
-                    put(bytemuck::cast_slice(&instances[s..e]));
+    for wave in waves {
+        let slice = &ranges[wave.range_start as usize..wave.range_end as usize];
+        for variant in [ShaderVariant::Shadow, ShaderVariant::Simple] {
+            for range in slice {
+                if range.variant == variant {
+                    let s = range.instances.start as usize;
+                    let e = range.instances.end as usize;
+                    if s < e {
+                        put(bytemuck::cast_slice(&instances[s..e]));
+                    }
                 }
             }
         }
@@ -456,8 +474,8 @@ fn emit_hoisted_pass_ranges(
 }
 
 /// Streams a surface's instance table into `put`, reordering any pass with
-/// `hoisted_shadow_count > 0` on the fly so all `Shadow` ranges precede all
-/// `Simple` ranges without mutating `frame.instances`.
+/// non-empty `hoisted_waves` on the fly so each wave emits its `Shadow` ranges
+/// ahead of its `Simple` ranges without mutating `frame.instances`.
 fn write_surface_instances(frame: &lower::Frame, inst_base: u32, mut put: impl FnMut(&[u8])) {
     enum SpanKind {
         HoistedPass,
@@ -473,7 +491,7 @@ fn write_surface_instances(frame: &lower::Frame, inst_base: u32, mut put: impl F
     let mut hoisted_count = 0usize;
     let mut single_hoisted = 0usize;
     for (pi, pass) in frame.passes.iter().enumerate() {
-        if coverage_order(pass) && pass.hoisted_shadow_count > 0 {
+        if coverage_order(pass) && !pass.hoisted_waves.is_empty() {
             hoisted_count += 1;
             single_hoisted = pi;
         }
@@ -496,7 +514,12 @@ fn write_surface_instances(frame: &lower::Frame, inst_base: u32, mut put: impl F
         if start > 0 {
             put(bytemuck::cast_slice(&frame.instances[..start]));
         }
-        emit_hoisted_pass_ranges(&frame.instances, &pass.ranges, &mut put);
+        emit_hoisted_pass_ranges(
+            &frame.instances,
+            &pass.ranges,
+            &pass.hoisted_waves,
+            &mut put,
+        );
         if end < frame.instances.len() {
             put(bytemuck::cast_slice(&frame.instances[end..]));
         }
@@ -504,7 +527,7 @@ fn write_surface_instances(frame: &lower::Frame, inst_base: u32, mut put: impl F
     }
     let mut spans: Vec<(usize, usize, usize, SpanKind)> = Vec::new();
     for (pi, pass) in frame.passes.iter().enumerate() {
-        if !coverage_order(pass) || pass.hoisted_shadow_count == 0 {
+        if !coverage_order(pass) || pass.hoisted_waves.is_empty() {
             continue;
         }
         let pass_start = pass.ranges[0].instances.start as usize;
@@ -530,18 +553,19 @@ fn write_surface_instances(frame: &lower::Frame, inst_base: u32, mut put: impl F
         let pass = &frame.passes[pi];
         match kind {
             SpanKind::HoistedPass => {
-                emit_hoisted_pass_ranges(&frame.instances, &pass.ranges, &mut put);
+                emit_hoisted_pass_ranges(
+                    &frame.instances,
+                    &pass.ranges,
+                    &pass.hoisted_waves,
+                    &mut put,
+                );
             }
             SpanKind::TierRemap => {
                 for inst in &frame.instances[start..end] {
                     let mut remapped = *inst;
                     let local = inst.meta[2] - inst_base;
                     remapped.meta[2] = inst_base
-                        + remap_hoisted_simple_index(
-                            local,
-                            &pass.ranges,
-                            pass.hoisted_shadow_count,
-                        );
+                        + remap_hoisted_simple_index(local, &pass.ranges, &pass.hoisted_waves);
                     put(bytemuck::bytes_of(&remapped));
                 }
             }
@@ -668,6 +692,26 @@ struct FastDraw {
     instance_count: u32,
 }
 
+/// Depth-tested coverage-order phase supported by direct Vulkan fast passes.
+#[cfg(all(unix, not(target_vendor = "apple")))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FastCoveragePhase {
+    Opaque,
+    Partial,
+    PartialAnalytic,
+    PartialShadow,
+}
+
+/// One draw call in a direct Vulkan coverage-order fast pass.
+#[cfg(all(unix, not(target_vendor = "apple")))]
+#[derive(Clone, Copy)]
+struct FastCoverageDraw {
+    phase: FastCoveragePhase,
+    vertex_count: u32,
+    first_instance: u32,
+    instance_count: u32,
+}
+
 /// Whether `SurfaceState` has completed a normal wgpu pass on its current
 /// target/atlas/dummy layouts so steady frames may use direct native encoding.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -728,6 +772,8 @@ struct SurfaceState {
     scratch: FxHashMap<usize, ScratchTarget>,
     /// Transient depth for opaque regions; cleared and discarded in one pass.
     coverage_depth: Option<ScratchTarget>,
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    coverage_depth_state: FastPassState,
     /// Backdrop copies for blend composites, by the [`format_slot`] of the
     /// target they copy.
     backdrop: [Option<ScratchTarget>; RENDER_FORMATS.len()],
@@ -945,6 +991,8 @@ impl SurfaceState {
             view,
             scratch: FxHashMap::default(),
             coverage_depth: None,
+            #[cfg(all(unix, not(target_vendor = "apple")))]
+            coverage_depth_state: FastPassState::NeedsSetup,
             backdrop: Default::default(),
             backdrop_cleared: Default::default(),
             staging: Default::default(),
@@ -5159,6 +5207,10 @@ impl Renderer for GpuRenderer {
             export.resize(size);
         }
         state.coverage_depth = None;
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        {
+            state.coverage_depth_state = FastPassState::NeedsSetup;
+        }
         state.scratch.clear();
         #[cfg(target_vendor = "apple")]
         state.tile_targets.clear();
@@ -5562,6 +5614,10 @@ impl Renderer for GpuRenderer {
         if let Some(blur) = &mut core.shadow_blur {
             blur.trim();
         }
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        if let Some(fast) = &mut core.vulkan_fast {
+            fast.invalidate_all_depths();
+        }
         for surf in core.surfaces.values_mut() {
             let scratch_bytes: u64 = surf.scratch.values().map(ScratchTarget::bytes).sum();
             let backdrop_bytes: u64 = surf
@@ -5607,6 +5663,10 @@ impl Renderer for GpuRenderer {
             #[cfg(target_vendor = "apple")]
             surf.tile_targets.clear();
             surf.coverage_depth = None;
+            #[cfg(all(unix, not(target_vendor = "apple")))]
+            {
+                surf.coverage_depth_state = FastPassState::NeedsSetup;
+            }
             surf.backdrop = Default::default();
             surf.backdrop_cleared = Default::default();
             surf.staging = Default::default();
@@ -7104,7 +7164,7 @@ impl GpuCore {
                     .frame
                     .passes
                     .iter()
-                    .any(|p| coverage_order(p) && p.hoisted_shadow_count > 0);
+                    .any(|p| coverage_order(p) && !p.hoisted_waves.is_empty());
                 let direct_read =
                     surf.frame.instances.is_direct() && surf.frame.instances.was_direct_read();
                 if direct_read {
@@ -10280,7 +10340,7 @@ impl GpuCore {
                     .all(|surf| surf.layers.values().all(lower::ContentData::is_streaming))
             {
                 self.gpu_cov.settle(false);
-                self.atlas.begin_commit(&[]);
+                self.atlas.begin_empty_commit();
                 return;
             }
             check
@@ -10318,9 +10378,16 @@ impl GpuCore {
         // `plan` also decides whether a paged atlas may release pages (#211);
         // pace those shrink probes so steady-state paged frames still take the
         // strict fast path without scanning retained emissions every frame.
-        let plan_dbg = if !check_shrink && (rasters.is_empty() || self.atlas.fits_strict(&rasters))
+        let has_atlas_rasters = rasters
+            .iter()
+            .any(|r| !matches!(r, glyph::PendingRaster::GpuPath { .. }));
+        let plan_dbg = if !check_shrink && (!has_atlas_rasters || self.atlas.fits_strict(&rasters))
         {
-            self.atlas.begin_commit(&[]);
+            if has_atlas_rasters {
+                self.atlas.begin_commit(&[]);
+            } else {
+                self.atlas.begin_empty_commit();
+            }
             "fits"
         } else {
             let mut touches = std::mem::take(&mut self.commit_touches);
@@ -10552,7 +10619,7 @@ impl GpuCore {
                     .map(|i| (lowered.emission_patches[i].0 - emission.cell_inst_base()) as usize);
                 let instances = emission.instances.clone();
                 for inst in Self::placed(content.storage.instances[instances].iter_mut(), pending) {
-                    if matches!(inst.kind(), instance::KIND_GLYPH | instance::KIND_REGION) {
+                    if uses_atlas_cell(inst.kind(), inst.uv[0]) {
                         let loc = relocation
                             .cell(inst.uv[0] as u32, inst.uv[1] as u32)
                             .expect("a pinned emission's cells migrate with the repack");
@@ -10564,7 +10631,7 @@ impl GpuCore {
         }
         let cell_pending = lowered.cell_patches.iter().map(|&(i, ..)| i as usize);
         for inst in Self::placed(surf.frame.instances.iter_mut(), cell_pending) {
-            if matches!(inst.meta[0], instance::KIND_GLYPH | instance::KIND_REGION) {
+            if uses_atlas_cell(inst.meta[0], inst.uv[0]) {
                 let loc = relocation
                     .cell(inst.uv[0] as u32, inst.uv[1] as u32)
                     .expect("a pinned cell migrates with the repack");
@@ -10667,7 +10734,7 @@ impl GpuCore {
                     }
                 } else {
                     for inst in Self::placed(surf.frame.instances.iter(), cell_pending) {
-                        if matches!(inst.meta[0], instance::KIND_GLYPH | instance::KIND_REGION)
+                        if uses_atlas_cell(inst.meta[0], inst.uv[0])
                             && let Some(slot) =
                                 self.atlas.shelf_at_hint(inst.uv[0], inst.uv[1], &mut hint)
                         {
@@ -10732,7 +10799,7 @@ impl GpuCore {
     ) {
         let mut hint = None;
         for inst in instances {
-            if matches!(inst.kind(), instance::KIND_GLYPH | instance::KIND_REGION)
+            if uses_atlas_cell(inst.kind(), inst.uv[0])
                 && let Some(slot) = atlas.shelf_at_hint(inst.uv[0], inst.uv[1], &mut hint)
             {
                 f(slot);
@@ -10991,6 +11058,11 @@ impl GpuCore {
                     self.atlas.mask_origin(key).expect("just stored"),
                 ))
             }
+            PendingRaster::ShadowMask { key, w, h, texels } => self
+                .atlas
+                .place_shadow_mask(key, w, h, texels, writes)
+                .map(|(origin, shelf)| PendingOrigin::Glyph(origin, shelf))
+                .ok_or(RenderError::AtlasFull),
             PendingRaster::MaskTexture {
                 key,
                 mask,
@@ -12206,7 +12278,7 @@ impl GpuCore {
                         .frame
                         .passes
                         .iter()
-                        .all(|pass| !coverage_order(pass) || pass.hoisted_shadow_count == 0)
+                        .all(|pass| !coverage_order(pass) || pass.hoisted_waves.is_empty())
             });
         let uploaded = direct.write(
             &self.device,
@@ -13036,6 +13108,211 @@ impl GpuCore {
                             stats.draws += drawn_calls;
                             fast_encoded = true;
                             i = surf.frame.passes.len();
+                        }
+                    }
+                }
+            }
+            #[cfg(all(unix, not(target_vendor = "apple")))]
+            if !fast_encoded
+                && coverage_order(pass)
+                && surf.coverage_depth_state == FastPassState::Ready
+                && inline_clear.is_none()
+                && !surf.frame.compact_glyphs.is_active()
+                && pass.target == Target::Part(0)
+                && pass.region == full_rect
+                && pass.capture.is_none()
+                && pass.backdrop_copy.is_none()
+                && resolve::of(pass).is_none()
+                && let Some(depth) = surf.coverage_depth.as_ref()
+                && let Some(fast) = &mut self.vulkan_fast
+                && let Some((glob, inst, stops)) = self
+                    .direct_uploads
+                    .as_ref()
+                    .and_then(upload::DirectUploads::active_raw_vk)
+                && let Some(arena) = self.gpu_cov.arena().or(self.arena_placeholder.as_ref())
+            {
+                let scissors = repaint::Scissors::new(surf.draw_demand.raster_pass(0), pass.region);
+                let mut rects = scissors.rectangles();
+                let cov_scissor = match (rects.next(), rects.next()) {
+                    (Some(rect), None)
+                        if rect[2] > 0
+                            && rect[3] > 0
+                            && (rect == full_rect || pass.clear.is_none()) =>
+                    {
+                        Some(rect)
+                    }
+                    _ => None,
+                };
+                if let Some(scissor) = cov_scissor
+                    && pass.ranges.iter().all(|r| {
+                        r.pipeline == PipelineKind::SrcOver
+                            && r.source.is_none()
+                            && r.image.is_none()
+                            && r.mask.is_none()
+                            && r.gpu.is_none()
+                            && matches!(r.variant, ShaderVariant::Simple | ShaderVariant::Shadow)
+                    })
+                {
+                    let mut cov_draws = [FastCoverageDraw {
+                        phase: FastCoveragePhase::Opaque,
+                        vertex_count: 4,
+                        first_instance: 0,
+                        instance_count: 0,
+                    }; 32];
+                    let mut cov_len = 0usize;
+                    let mut cov_ok = true;
+                    let mut push_cov =
+                        |phase: FastCoveragePhase,
+                         vertex_count: u32,
+                         first_instance: u32,
+                         instance_count: u32| {
+                            if instance_count == 0 {
+                                return;
+                            }
+                            if cov_len > 0
+                                && cov_draws[cov_len - 1].phase == phase
+                                && cov_draws[cov_len - 1].vertex_count == vertex_count
+                                && cov_draws[cov_len - 1].first_instance
+                                    + cov_draws[cov_len - 1].instance_count
+                                    == first_instance
+                            {
+                                cov_draws[cov_len - 1].instance_count += instance_count;
+                            } else if cov_len < cov_draws.len() {
+                                cov_draws[cov_len] = FastCoverageDraw {
+                                    phase,
+                                    vertex_count,
+                                    first_instance,
+                                    instance_count,
+                                };
+                                cov_len += 1;
+                            } else {
+                                cov_ok = false;
+                            }
+                        };
+                    let opaque_verts = if pass.vertex_flags & lower::PASS_OPAQUE_POLYGON != 0 {
+                        8u32
+                    } else {
+                        4u32
+                    };
+                    if pass.hoisted_waves.is_empty() {
+                        for r in &pass.ranges {
+                            push_cov(
+                                FastCoveragePhase::Opaque,
+                                opaque_verts,
+                                inst_base + r.instances.start,
+                                r.instances.end.saturating_sub(r.instances.start),
+                            );
+                        }
+                    } else {
+                        for wave in &pass.hoisted_waves {
+                            push_cov(
+                                FastCoveragePhase::Opaque,
+                                opaque_verts,
+                                inst_base + wave.inst_start + wave.shadow_count,
+                                wave.simple_count,
+                            );
+                        }
+                    }
+                    for (tier_verts, tier) in
+                        [(16u32, &pass.tier_ranges[0]), (32u32, &pass.tier_ranges[1])]
+                    {
+                        if !tier.is_empty() {
+                            push_cov(
+                                FastCoveragePhase::Opaque,
+                                tier_verts,
+                                inst_base + tier.start,
+                                tier.end.saturating_sub(tier.start),
+                            );
+                        }
+                    }
+                    let simple_phase = if pass.has_analytic_path {
+                        FastCoveragePhase::PartialAnalytic
+                    } else {
+                        FastCoveragePhase::Partial
+                    };
+                    let simple_verts = if pass.has_analytic_path
+                        && pass.vertex_flags & lower::PASS_OUTSET_HULL != 0
+                    {
+                        8u32
+                    } else {
+                        4u32
+                    };
+                    if pass.hoisted_waves.is_empty() {
+                        for r in &pass.ranges {
+                            let (phase, verts) = if r.variant == ShaderVariant::Shadow {
+                                (FastCoveragePhase::PartialShadow, 4u32)
+                            } else {
+                                (simple_phase, simple_verts)
+                            };
+                            push_cov(
+                                phase,
+                                verts,
+                                inst_base + r.instances.start,
+                                r.instances.end.saturating_sub(r.instances.start),
+                            );
+                        }
+                    } else {
+                        for wave in &pass.hoisted_waves {
+                            push_cov(
+                                FastCoveragePhase::PartialShadow,
+                                4,
+                                inst_base + wave.inst_start,
+                                wave.shadow_count,
+                            );
+                            push_cov(
+                                simple_phase,
+                                simple_verts,
+                                inst_base + wave.inst_start + wave.shadow_count,
+                                wave.simple_count,
+                            );
+                        }
+                    }
+                    if cov_ok {
+                        let globals_offset = surf.globals_base * 256;
+                        let format_i = format_slot(surf.format);
+                        let fast_res = fast.encode_coverage(
+                            &mut encoder,
+                            id,
+                            &surf.view,
+                            &depth.view,
+                            surf.size.0,
+                            surf.size.1,
+                            surf.format,
+                            format_i,
+                            pass.clear,
+                            scissor,
+                            glob,
+                            globals_offset,
+                            inst,
+                            stops,
+                            arena,
+                            &self.image_decode,
+                            self.atlas.texture(),
+                            self.atlas.view(),
+                            &self.dummy_view,
+                            self.atlas.generation(),
+                            self.gpu_cov.arena_generation(),
+                            &inline_atlas_copies,
+                            &cov_draws[..cov_len],
+                            self.timestamps,
+                        );
+                        match fast_res {
+                            FastEncode::Skipped => {}
+                            FastEncode::Untimed | FastEncode::Timed(_) => {
+                                if let FastEncode::Timed(slot) = fast_res {
+                                    self.fast_ts = Some(FastTsRecord {
+                                        slot,
+                                        width: surf.size.0,
+                                        height: surf.size.1,
+                                        format: format_name(surf.format),
+                                    });
+                                }
+                                stats.passes += 1;
+                                stats.draws +=
+                                    u32::try_from(cov_len).expect("coverage draw count fits u32");
+                                fast_encoded = true;
+                                i = surf.frame.passes.len();
+                            }
                         }
                     }
                 }
@@ -13884,16 +14161,26 @@ impl GpuCore {
             } else {
                 CoveragePhase::Partial
             };
-            let initial_partial_phase = if pass.hoisted_shadow_count > 0
-                || pass
-                    .ranges
-                    .first()
-                    .is_some_and(|r| r.gpu.is_none() && r.variant == ShaderVariant::Shadow)
-            {
-                CoveragePhase::PartialShadow
-            } else {
-                simple_partial_phase
-            };
+            let initial_partial_phase = pass.hoisted_waves.first().map_or_else(
+                || {
+                    if pass
+                        .ranges
+                        .first()
+                        .is_some_and(|r| r.gpu.is_none() && r.variant == ShaderVariant::Shadow)
+                    {
+                        CoveragePhase::PartialShadow
+                    } else {
+                        simple_partial_phase
+                    }
+                },
+                |first_wave| {
+                    if first_wave.shadow_count > 0 {
+                        CoveragePhase::PartialShadow
+                    } else {
+                        simple_partial_phase
+                    }
+                },
+            );
             let initial_analytic_shadow = pass
                 .ranges
                 .first()
@@ -13929,23 +14216,7 @@ impl GpuCore {
                         )
                     });
                 render_pass.set_bind_group(1, &*bind, &[]);
-                if pass.hoisted_shadow_count > 0 {
-                    let pass_start = pass.ranges[0].instances.start;
-                    let pass_end = pass.ranges[pass.ranges.len() - 1].instances.end;
-                    let split = pass_start + pass.hoisted_shadow_count;
-                    let opaque_verts = if pass.vertex_flags & lower::PASS_OPAQUE_POLYGON != 0 {
-                        0..8
-                    } else {
-                        0..4
-                    };
-                    scissors.draw(&mut render_pass, |raster| {
-                        raster.draw(
-                            opaque_verts.clone(),
-                            (inst_base + split)..(inst_base + pass_end),
-                        );
-                    });
-                    stats.draws += raster_draws;
-                } else {
+                if pass.hoisted_waves.is_empty() {
                     let mut oi = 0;
                     while oi < pass.ranges.len() {
                         let range = &pass.ranges[oi];
@@ -13993,6 +14264,22 @@ impl GpuCore {
                         }
                         stats.draws += raster_draws;
                         oi += 1;
+                    }
+                } else {
+                    let opaque_verts = if pass.vertex_flags & lower::PASS_OPAQUE_POLYGON != 0 {
+                        0..8
+                    } else {
+                        0..4
+                    };
+                    for wave in &pass.hoisted_waves {
+                        if wave.simple_count > 0 {
+                            let start = inst_base + wave.inst_start + wave.shadow_count;
+                            let end = start + wave.simple_count;
+                            scissors.draw(&mut render_pass, |raster| {
+                                raster.draw(opaque_verts.clone(), start..end);
+                            });
+                            stats.draws += raster_draws;
+                        }
                     }
                 }
                 // The polygon tiers draw vertex indices past 8, which
@@ -14257,10 +14544,7 @@ impl GpuCore {
             }
             let mut ri = if replayable {
                 pass.ranges.len()
-            } else if coverage_order && pass.hoisted_shadow_count > 0 {
-                let pass_start = pass.ranges[0].instances.start;
-                let pass_end = pass.ranges[pass.ranges.len() - 1].instances.end;
-                let split = pass_start + pass.hoisted_shadow_count;
+            } else if coverage_order && !pass.hoisted_waves.is_empty() {
                 if bound_bind1 != Some((None, None, None, None)) {
                     let bind = surf
                         .binds1
@@ -14279,36 +14563,58 @@ impl GpuCore {
                         });
                     render_pass.set_bind_group(1, &*bind, &[]);
                 }
-                scissors.draw(&mut render_pass, |raster| {
-                    raster.draw(0..4, (inst_base + pass_start)..(inst_base + split));
-                });
-                stats.draws += raster_draws;
-                render_pass.set_pipeline(coverage_pipeline(
-                    &mut self.coverage_pipelines,
-                    &factory,
-                    target_format,
-                    simple_partial_phase,
-                    false,
-                )?);
-                stats.pipeline_switches += 1;
-                if matches!(simple_partial_phase, CoveragePhase::PartialAnalytic) {
-                    let analytic_verts = if pass.vertex_flags & lower::PASS_OUTSET_HULL != 0 {
-                        0..8
-                    } else {
-                        0..4
-                    };
-                    scissors.draw(&mut render_pass, |raster| {
-                        raster.draw(
-                            analytic_verts.clone(),
-                            (inst_base + split)..(inst_base + pass_end),
-                        );
-                    });
+                let analytic_verts = if pass.vertex_flags & lower::PASS_OUTSET_HULL != 0 {
+                    0..8
                 } else {
-                    scissors.draw(&mut render_pass, |raster| {
-                        raster.draw_indexed(0..6, 0, (inst_base + split)..(inst_base + pass_end));
-                    });
+                    0..4
+                };
+                let mut current_phase = initial_partial_phase;
+                for wave in &pass.hoisted_waves {
+                    if wave.shadow_count > 0 {
+                        if current_phase != CoveragePhase::PartialShadow {
+                            render_pass.set_pipeline(coverage_pipeline(
+                                &mut self.coverage_pipelines,
+                                &factory,
+                                target_format,
+                                CoveragePhase::PartialShadow,
+                                false,
+                            )?);
+                            stats.pipeline_switches += 1;
+                            current_phase = CoveragePhase::PartialShadow;
+                        }
+                        let start = inst_base + wave.inst_start;
+                        let end = start + wave.shadow_count;
+                        scissors.draw(&mut render_pass, |raster| {
+                            raster.draw(0..4, start..end);
+                        });
+                        stats.draws += raster_draws;
+                    }
+                    if wave.simple_count > 0 {
+                        if current_phase != simple_partial_phase {
+                            render_pass.set_pipeline(coverage_pipeline(
+                                &mut self.coverage_pipelines,
+                                &factory,
+                                target_format,
+                                simple_partial_phase,
+                                false,
+                            )?);
+                            stats.pipeline_switches += 1;
+                            current_phase = simple_partial_phase;
+                        }
+                        let start = inst_base + wave.inst_start + wave.shadow_count;
+                        let end = start + wave.simple_count;
+                        if matches!(simple_partial_phase, CoveragePhase::PartialAnalytic) {
+                            scissors.draw(&mut render_pass, |raster| {
+                                raster.draw(analytic_verts.clone(), start..end);
+                            });
+                        } else {
+                            scissors.draw(&mut render_pass, |raster| {
+                                raster.draw_indexed(0..6, 0, start..end);
+                            });
+                        }
+                        stats.draws += raster_draws;
+                    }
                 }
-                stats.draws += raster_draws;
                 pass.ranges.len()
             } else {
                 0
@@ -15104,6 +15410,10 @@ impl GpuCore {
         if !fast_encoded {
             if stats.passes > 0 {
                 self.atlas.mark_texture_initialized();
+                #[cfg(all(unix, not(target_vendor = "apple")))]
+                if surf.coverage_depth.is_some() && surf.frame.passes.iter().any(coverage_order) {
+                    surf.coverage_depth_state = FastPassState::Ready;
+                }
             }
             surf.fast_pass = if surf.frame.passes.len() == 1
                 && surf.frame.passes[0].target == Target::Part(0)
@@ -16268,20 +16578,35 @@ fn collect_lazy_coverage(
     } else {
         CoveragePhase::Partial
     };
-    let initial_partial = if pass.hoisted_shadow_count > 0
-        || pass
-            .ranges
-            .first()
-            .is_some_and(|r| r.gpu.is_none() && r.variant == ShaderVariant::Shadow)
-    {
-        CoveragePhase::PartialShadow
-    } else {
-        simple_partial
-    };
+    let initial_partial = pass.hoisted_waves.first().map_or_else(
+        || {
+            if pass
+                .ranges
+                .first()
+                .is_some_and(|r| r.gpu.is_none() && r.variant == ShaderVariant::Shadow)
+            {
+                CoveragePhase::PartialShadow
+            } else {
+                simple_partial
+            }
+        },
+        |first_wave| {
+            if first_wave.shadow_count > 0 {
+                CoveragePhase::PartialShadow
+            } else {
+                simple_partial
+            }
+        },
+    );
     coverage.insert((format_i, CoveragePhase::Opaque, false));
     coverage.insert((format_i, initial_partial, false));
-    if pass.hoisted_shadow_count > 0 {
-        coverage.insert((format_i, simple_partial, false));
+    for wave in &pass.hoisted_waves {
+        if wave.shadow_count > 0 {
+            coverage.insert((format_i, CoveragePhase::PartialShadow, false));
+        }
+        if wave.simple_count > 0 {
+            coverage.insert((format_i, simple_partial, false));
+        }
     }
     for range in &pass.ranges {
         if range.gpu.is_some() {
@@ -17042,7 +17367,7 @@ mod tests {
             has_opaque_interior: false,
             has_analytic_path: false,
             vertex_flags: 0,
-            hoisted_shadow_count: 0,
+            hoisted_waves: Vec::new(),
         });
         // Part(1) clears to transparent black ([0.0; 4]) and paints nothing:
         // painted region stays empty.
@@ -17059,7 +17384,7 @@ mod tests {
             has_opaque_interior: false,
             has_analytic_path: false,
             vertex_flags: 0,
-            hoisted_shadow_count: 0,
+            hoisted_waves: Vec::new(),
         });
         // Part(2) clears to transparent black and draws two disjoint items.
         frame.passes.push(lower::Pass {
@@ -17083,7 +17408,7 @@ mod tests {
             has_opaque_interior: false,
             has_analytic_path: false,
             vertex_flags: 0,
-            hoisted_shadow_count: 0,
+            hoisted_waves: Vec::new(),
         });
         let mut painted = vec![
             cherenkov::damage::Region::new((300, 400)),
@@ -17128,7 +17453,17 @@ mod tests {
             has_opaque_interior: true,
             has_analytic_path,
             vertex_flags: 0,
-            hoisted_shadow_count,
+            hoisted_waves: if hoisted_shadow_count > 0 {
+                vec![lower::HoistedWave {
+                    range_start: 0,
+                    range_end: 1,
+                    inst_start: 0,
+                    shadow_count: hoisted_shadow_count,
+                    simple_count: 1,
+                }]
+            } else {
+                Vec::new()
+            },
         }
     }
 
