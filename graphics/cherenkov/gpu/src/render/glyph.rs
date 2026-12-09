@@ -4671,24 +4671,76 @@ pub fn run_bounds(font: &FontData, run: &cherenkov::GlyphRun) -> Result<kurbo::R
     Ok(bounds.unwrap_or(kurbo::Rect::ZERO))
 }
 
+/// Minimum effective device-pixel glyph size that uses a single `(0, 0)` atlas
+/// cell with continuous hardware bilinear subpixel shifting instead of 4×4
+/// discrete subpixel-binned rasterizations. Keeps small/medium UI text (`<= 30px`)
+/// razor-sharp on the 4×4 discrete subpixel grid while eliminating synchronized
+/// subpixel-bin re-rasterization waves and atlas repacks on larger body/display
+/// runs (`>= 31px`).
+pub const BILINEAR_GLYPH_MIN_PX: f64 = 31.0;
+
+/// Minimum effective device-pixel glyph size that uses proportional geometric
+/// strike quantization (`2^(k/32)`) with GPU quad scaling `actual / cached`
+/// instead of fixed `1/64 px` quantization.
+const PROPORTIONAL_STRIKE_MIN_PX: f64 = 48.0;
+
+/// Proportional strike quantization density for large bilinear glyphs
+/// (`>= PROPORTIONAL_STRIKE_MIN_PX`): 32 steps per octave (`2^(1/32) ≈ 2.19%`),
+/// floored so `cached_size <= actual_size` (`inv_scale <= 1.0`).
+const BILINEAR_SCALE_STEPS_PER_OCTAVE: f64 = 32.0;
+
+/// Whether a glyph run at `(size, transform)` uses continuous hardware bilinear
+/// subpixel shifting instead of 4×4 discrete subpixel bins.
+#[inline]
+pub fn use_bilinear_glyph(size: f32, transform: Affine) -> bool {
+    let [sx, ky, kx, sy, _, _] = transform.as_coeffs();
+    let max_scale = if ky == 0.0 && kx == 0.0 {
+        sx.abs().max(sy.abs())
+    } else {
+        sx.hypot(ky).max(kx.hypot(sy))
+    };
+    f64::from(size) * max_scale >= BILINEAR_GLYPH_MIN_PX
+}
+
 /// Canonicalizes a glyph run's `(size, transform)` into a cache key's
-/// `(size_bits, matrix)` pair. Pure positive uniform scale (display DPR scale,
-/// uniform zoom) folds into `size_bits` at the existing 1/64th-pixel strike
-/// granularity with an identity 2×2, so `12pt @ 2×` shares one strike with
-/// `24pt @ 1×`.
+/// `(size_bits, matrix)` pair, the cached effective size, and the GPU quad
+/// scale factor `actual_size / cached_size` (`1.0` when exact).
+///
+/// Pure positive uniform scale (display DPR scale, uniform zoom) folds into
+/// `size_bits` with an identity 2×2, so `12pt @ 2×` shares one strike with
+/// `24pt @ 1×`. Glyphs below `PROPORTIONAL_STRIKE_MIN_PX` keep 1/64th-pixel
+/// granularity; large bilinear glyphs (`>= PROPORTIONAL_STRIKE_MIN_PX`) use
+/// proportional geometric buckets (`2^(k/32)`) floored to `<= actual_size` so
+/// small scale drift and smooth zoom reuse strikes without synchronized
+/// full-sheet re-rasterization while the GPU scales the quad by
+/// `actual_size / cached_size`.
 #[inline]
 #[expect(clippy::cast_possible_truncation)]
 #[expect(clippy::cast_sign_loss)]
-fn canonical_glyph_scale(size: f32, transform: Affine) -> (u32, [u32; 4], Option<f64>) {
+fn canonical_glyph_scale(size: f32, transform: Affine) -> (u32, [u32; 4], Option<f64>, f64) {
     let [a, b, c, d, ..] = transform.as_coeffs();
     if a.to_bits() == d.to_bits() && b == 0.0 && c == 0.0 && a > 0.0 && a.is_finite() {
-        let scaled = (f64::from(size) * a * 64.0).round();
+        let effective = f64::from(size) * a;
+        let (scaled, proportional) = if effective >= PROPORTIONAL_STRIKE_MIN_PX {
+            let step = (effective.log2() * BILINEAR_SCALE_STEPS_PER_OCTAVE).floor();
+            let quantized = (step / BILINEAR_SCALE_STEPS_PER_OCTAVE).exp2();
+            ((quantized * 64.0).floor(), true)
+        } else {
+            ((effective * 64.0).round(), false)
+        };
         if scaled >= 0.0 && scaled <= f64::from(u32::MAX) {
             let size_bits = scaled as u32;
+            let cached_size = f64::from(size_bits) / 64.0;
+            let quad_scale = if proportional && cached_size > 0.0 && effective > cached_size {
+                effective / cached_size
+            } else {
+                1.0
+            };
             return (
                 size_bits,
                 [1.0f32.to_bits(), 0, 0, 1.0f32.to_bits()],
-                Some(f64::from(size_bits) / 64.0),
+                Some(cached_size),
+                quad_scale,
             );
         }
     }
@@ -4701,6 +4753,7 @@ fn canonical_glyph_scale(size: f32, transform: Affine) -> (u32, [u32; 4], Option
             (d as f32).to_bits(),
         ],
         None,
+        1.0,
     )
 }
 
@@ -4708,7 +4761,7 @@ fn canonical_glyph_scale(size: f32, transform: Affine) -> (u32, [u32; 4], Option
 #[inline]
 fn glyph_outline_transform(size: f32, transform: Affine, units_per_em: u16) -> Affine {
     let upem = f64::from(units_per_em);
-    if let (_, _, Some(effective_size)) = canonical_glyph_scale(size, transform) {
+    if let (_, _, Some(effective_size), _) = canonical_glyph_scale(size, transform) {
         let scale = effective_size / upem;
         Affine::scale_non_uniform(scale, -scale)
     } else {
@@ -4718,13 +4771,9 @@ fn glyph_outline_transform(size: f32, transform: Affine, units_per_em: u16) -> A
     }
 }
 
-/// The cache key for a glyph at a quantized device position.
-pub fn glyph_key(
-    run: &cherenkov::GlyphRun,
-    glyph: u32,
-    subpixel: (f32, f32),
-    transform: Affine,
-) -> GlyphKey {
+/// The base cache key (`glyph = 0`, `subpixel = (0, 0)`) and GPU quad scale
+/// factor `actual_size / cached_size` for a glyph run.
+pub fn glyph_key_and_scale(run: &cherenkov::GlyphRun, transform: Affine) -> (GlyphKey, f64) {
     let coords_hash = if run.coords.is_empty() {
         0
     } else {
@@ -4732,15 +4781,29 @@ pub fn glyph_key(
         run.coords.hash(&mut hasher);
         hasher.finish()
     };
-    let (size_bits, matrix, _) = canonical_glyph_scale(run.size, transform);
-    GlyphKey {
-        font: run.font.raw(),
-        glyph,
-        size_bits,
-        subpixel: u64::from(subpixel.0.to_bits()) | (u64::from(subpixel.1.to_bits()) << 32),
-        matrix,
-        coords_hash,
-    }
+    let (size_bits, matrix, _, quad_scale) = canonical_glyph_scale(run.size, transform);
+    (
+        GlyphKey {
+            font: run.font.raw(),
+            glyph: 0,
+            size_bits,
+            subpixel: 0,
+            matrix,
+            coords_hash,
+        },
+        quad_scale,
+    )
+}
+
+/// The cache key for a glyph at a quantized device position.
+pub fn glyph_key(
+    run: &cherenkov::GlyphRun,
+    glyph: u32,
+    subpixel: (f32, f32),
+    transform: Affine,
+) -> GlyphKey {
+    let (base, _) = glyph_key_and_scale(run, transform);
+    base.at(glyph, subpixel)
 }
 
 /// The atlas's map lookup.
@@ -4841,6 +4904,49 @@ mod tests {
             glyph_key(&base_run(28.0), 42, (0.0, 0.0), Affine::IDENTITY),
             "non-uniform scale preserves its exact 2x2 matrix",
         );
+    }
+
+    #[test]
+    fn proportional_strike_quantization_reuses_large_bilinear_strikes() {
+        let base_run = |size: f32| cherenkov::GlyphRun {
+            font: cherenkov::FontId::new(7),
+            size,
+            coords: Vec::new().into(),
+            glyphs: Vec::new().into(),
+            style: cherenkov::GlyphStyle::Fill,
+        };
+        // Large bilinear strikes (>= PROPORTIONAL_STRIKE_MIN_PX) share a strike across
+        // small scale drift (e.g. 90px and 258px under 2^-20/frame content drift) and
+        // emit quad_scale = actual_size / cached_size >= 1.0.
+        for &(size, scale) in &[(30.0_f32, 3.0_f64), (48.0, 3.0), (30.0, 8.6)] {
+            let run = base_run(size);
+            let (k0, s0) = glyph_key_and_scale(&run, Affine::scale(scale));
+            assert!(
+                (1.0..=1.023).contains(&s0),
+                "quad_scale {s0} stays within one 1/32-octave step >= 1.0"
+            );
+            let drift_150 = scale * 150.0_f64.mul_add(f64::from(2.0f32.powi(-20)), 1.0);
+            let (k150, s150) = glyph_key_and_scale(&run, Affine::scale(drift_150));
+            assert_eq!(
+                k0, k150,
+                "150 frames of 2^-20 content_drift at {size}*{scale} must stay on one strike"
+            );
+            assert!(
+                s150 > s0,
+                "quad_scale tracks actual_size continuously ({s0} -> {s150})"
+            );
+        }
+        // Power-of-two large sizes land on exact bucket boundaries with quad_scale == 1.0.
+        let (k64, s64) = glyph_key_and_scale(&base_run(64.0), Affine::IDENTITY);
+        assert_eq!(s64, 1.0);
+        let (k64_2x, s64_2x) = glyph_key_and_scale(&base_run(32.0), Affine::scale(2.0));
+        assert_eq!(k64, k64_2x);
+        assert_eq!(s64_2x, 1.0);
+        // Medium bilinear sizes (< PROPORTIONAL_STRIKE_MIN_PX) keep exact 1/64-px strikes.
+        let (_, s34) = glyph_key_and_scale(&base_run(34.0), Affine::IDENTITY);
+        assert_eq!(s34, 1.0);
+        assert!(use_bilinear_glyph(34.0, Affine::IDENTITY));
+        assert!(!use_bilinear_glyph(30.0, Affine::IDENTITY));
     }
 
     /// An adapter plus device, or `None` where no GPU exists.

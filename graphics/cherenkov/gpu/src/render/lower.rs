@@ -25,7 +25,10 @@ use crate::names;
 use crate::render::GpuImage;
 use crate::render::filter::{FilterKey, Registry};
 
-use crate::render::glyph::{self, Atlas, FontData, MaskCell, PathEmit, PendingRaster, glyph_key};
+use crate::render::glyph::{
+    self, Atlas, FontData, MaskCell, PathEmit, PendingRaster, glyph_key, glyph_key_and_scale,
+    use_bilinear_glyph,
+};
 use crate::render::gpu_cov::CoverageLimit;
 use crate::render::instance::{
     BLEND_CODE_SHIFT, CompactGlyph, EFFECT_CONTENT, ELLIPSE_TIER16_MIN_AREA,
@@ -2137,6 +2140,7 @@ struct StreamGlyphCache<'a> {
     base_key: glyph::GlyphKey,
     strike: Option<&'a glyph::StrikeCache>,
     bilinear: bool,
+    quad_scale: f64,
 }
 
 struct StreamGlyphCacheTable<'a> {
@@ -3120,22 +3124,6 @@ enum GlyphVisibility {
     OriginBounds([f64; 4]),
 }
 
-/// Minimum effective device-pixel glyph size that uses a single `(0, 0)` atlas
-/// cell with continuous hardware bilinear subpixel shifting instead of 4×4
-/// discrete subpixel-binned rasterizations.
-const BILINEAR_GLYPH_MIN_PX: f64 = 48.0;
-
-#[inline]
-fn use_bilinear_glyph(size: f32, transform: Affine) -> bool {
-    let [sx, ky, kx, sy, _, _] = transform.as_coeffs();
-    let max_scale = if ky == 0.0 && kx == 0.0 {
-        sx.abs().max(sy.abs())
-    } else {
-        sx.hypot(ky).max(kx.hypot(sy))
-    };
-    f64::from(size) * max_scale >= BILINEAR_GLYPH_MIN_PX
-}
-
 #[inline]
 #[expect(
     clippy::cast_possible_truncation,
@@ -3157,6 +3145,31 @@ fn split_bilinear_origin(v: f64) -> (f64, f32) {
         let f = ((q - i * 256.0) as i64 & 255) as u8;
         (i, f32::from(f) * (1.0 / 256.0))
     }
+}
+
+/// Computes the device-space quad bounds `[x0, y0, x1, y1]` and fractional
+/// bilinear subpixel origin `[fx, fy]` for a glyph scaled from its cached
+/// strike by `quad_scale = actual_size / cached_size >= 1.0`.
+#[inline]
+#[expect(
+    clippy::suboptimal_flops,
+    reason = "avoid libm fma on baseline x86-64 in per-glyph quad emission"
+)]
+fn scaled_bilinear_quad(
+    ox: f64,
+    oy: f64,
+    entry: glyph::Entry,
+    quad_scale: f64,
+) -> ([f32; 4], [f32; 2]) {
+    let (ix, fx) = split_bilinear_origin(ox + f64::from(entry.left) * quad_scale);
+    let (iy, fy) = split_bilinear_origin(oy + f64::from(entry.top) * quad_scale);
+    let pad = 0.5 * quad_scale - 0.5;
+    let x1 = (ix + f64::from(fx) + f64::from(entry.w) * quad_scale + pad).ceil();
+    let y1 = (iy + f64::from(fy) + f64::from(entry.h) * quad_scale + pad).ceil();
+    (
+        [f32_f64(ix), f32_f64(iy), f32_f64(x1), f32_f64(y1)],
+        [fx, fy],
+    )
 }
 
 /// Producer bindings by layer.
@@ -7870,7 +7883,7 @@ impl<'a> Lowering<'a> {
                         let Some(font) = glyphs.fonts.get(&font_raw) else {
                             continue;
                         };
-                        let base_key = glyph_key(run, 0, (0.0, 0.0), cur_transform);
+                        let (base_key, quad_scale) = glyph_key_and_scale(run, cur_transform);
                         let strike = glyphs.atlas.strike(&base_key);
                         let bilinear = use_bilinear_glyph(run.size, cur_transform);
                         if run.coords.is_empty() {
@@ -7881,6 +7894,7 @@ impl<'a> Lowering<'a> {
                                 base_key,
                                 strike,
                                 bilinear,
+                                quad_scale,
                             });
                         }
                         (font, base_key, strike, bilinear)
@@ -13424,8 +13438,14 @@ impl Lowering<'_> {
         glyphs: &GlyphContext<'_>,
         font: &FontData,
     ) -> Result<(), RenderError> {
-        let base_key = glyph_key(run, 0, (0.0, 0.0), self.transform);
+        let (base_key, quad_scale) = glyph_key_and_scale(run, self.transform);
         let bilinear = use_bilinear_glyph(run.size, self.transform);
+        let scaled = bilinear && quad_scale > 1.0;
+        let inv_scale = if scaled {
+            f32_f64(1.0 / quad_scale).min(1.0)
+        } else {
+            1.0
+        };
         let mut entries = Vec::new();
         let mut bounds = None::<Rect>;
         for (idx, glyph) in run.glyphs.iter().enumerate() {
@@ -13452,13 +13472,25 @@ impl Lowering<'_> {
             if entry.w == 0 || entry.h == 0 {
                 continue;
             }
-            let rect = Rect::from_origin_size(
-                (x + f64::from(entry.left), y + f64::from(entry.top)),
+            let (rect, sub) = if scaled {
+                let ([x0, y0, x1, y1], sub) =
+                    scaled_bilinear_quad(origin.x, origin.y, entry, quad_scale);
                 (
-                    f64::from(entry.w) + f64::from(u8::from(sub[0] > 0.0)),
-                    f64::from(entry.h) + f64::from(u8::from(sub[1] > 0.0)),
-                ),
-            );
+                    Rect::new(f64::from(x0), f64::from(y0), f64::from(x1), f64::from(y1)),
+                    sub,
+                )
+            } else {
+                (
+                    Rect::from_origin_size(
+                        (x + f64::from(entry.left), y + f64::from(entry.top)),
+                        (
+                            f64::from(entry.w) + f64::from(u8::from(sub[0] > 0.0)),
+                            f64::from(entry.h) + f64::from(u8::from(sub[1] > 0.0)),
+                        ),
+                    ),
+                    sub,
+                )
+            };
             bounds = Some(bounds.map_or(rect, |bounds| bounds.union(rect)));
             entries.push((entry, pending, rect, sub));
         }
@@ -13471,6 +13503,7 @@ impl Lowering<'_> {
             self.transform,
         )?;
         let mut inst = self.base(KIND_GLYPH, affine(self.transform), self.clip);
+        inst.shape.aspect = inv_scale;
         self.apply_paint(&mut inst, &data);
         for (entry, pending, rect, sub) in entries {
             inst.bounds = [
@@ -13672,14 +13705,14 @@ impl Lowering<'_> {
         let font_raw = run.font.raw();
         let size_bits = run.size.to_bits();
         let cacheable = run.coords.is_empty();
-        let (font, base_key, strike, bilinear) = if let Some(table) = run_cache {
+        let (font, base_key, strike, bilinear, quad_scale) = if let Some(table) = run_cache {
             if cacheable && let Some(c) = table.get(font_raw, size_bits) {
-                (c.font, c.base_key, c.strike, c.bilinear)
+                (c.font, c.base_key, c.strike, c.bilinear, c.quad_scale)
             } else {
                 let font = glyphs.fonts.get(&font_raw).ok_or_else(|| {
                     RenderError::Font(format!("unregistered font {:?}", run.font))
                 })?;
-                let base_key = glyph_key(run, 0, (0.0, 0.0), self.transform);
+                let (base_key, quad_scale) = glyph_key_and_scale(run, self.transform);
                 let strike = glyphs.atlas.strike(&base_key);
                 let bilinear = use_bilinear_glyph(run.size, self.transform);
                 if cacheable {
@@ -13690,19 +13723,26 @@ impl Lowering<'_> {
                         base_key,
                         strike,
                         bilinear,
+                        quad_scale,
                     });
                 }
-                (font, base_key, strike, bilinear)
+                (font, base_key, strike, bilinear, quad_scale)
             }
         } else {
             let font = glyphs
                 .fonts
                 .get(&font_raw)
                 .ok_or_else(|| RenderError::Font(format!("unregistered font {:?}", run.font)))?;
-            let base_key = glyph_key(run, 0, (0.0, 0.0), self.transform);
+            let (base_key, quad_scale) = glyph_key_and_scale(run, self.transform);
             let strike = glyphs.atlas.strike(&base_key);
             let bilinear = use_bilinear_glyph(run.size, self.transform);
-            (font, base_key, strike, bilinear)
+            (font, base_key, strike, bilinear, quad_scale)
+        };
+        let scaled = bilinear && quad_scale > 1.0;
+        let inv_scale = if scaled {
+            f32_f64(1.0 / quad_scale).min(1.0)
+        } else {
+            1.0
         };
         let visible = self.is_surface_pass().then(|| self.visible_rect());
         let origin_cull = match Self::glyph_run_visibility(font, run, self.transform, visible) {
@@ -13752,6 +13792,7 @@ impl Lowering<'_> {
             affine(self.transform)
         };
         let mut inst = self.base(KIND_GLYPH, glyph_affine, self.clip);
+        inst.shape.aspect = inv_scale;
         let mut inst_ready = false;
         let mut min_x = f32::INFINITY;
         let mut min_y = f32::INFINITY;
@@ -13794,9 +13835,11 @@ impl Lowering<'_> {
                     let ox = sx * f64::from(glyph.x) + tx;
                     if glyph.y.to_bits() != last_gy.to_bits() {
                         cached_dev_y = sy * f64::from(glyph.y) + ty;
-                        let (iy, fy) = split_bilinear_origin(cached_dev_y);
-                        cached_int_y = iy;
-                        cached_fy_sub = fy;
+                        if !scaled {
+                            let (iy, fy) = split_bilinear_origin(cached_dev_y);
+                            cached_int_y = iy;
+                            cached_fy_sub = fy;
+                        }
                         last_gy = glyph.y;
                     }
                     if let Some([cx0, cx1, cy0, cy1]) = origin_cull
@@ -13805,7 +13848,6 @@ impl Lowering<'_> {
                         start_idx = idx + 1;
                         continue;
                     }
-                    let (ix, fx) = split_bilinear_origin(ox);
                     let Some(entry) = strike.get(glyph.id, 0).or_else(|| {
                         Self::strike_atlas_fallback(glyphs.atlas, &base_key, glyph.id, 0)
                     }) else {
@@ -13816,16 +13858,22 @@ impl Lowering<'_> {
                     if entry.w == 0 || entry.h == 0 {
                         continue;
                     }
-                    let x0 = f32_f64(ix + f64::from(entry.left));
-                    let y0 = f32_f64(cached_int_y + f64::from(entry.top));
-                    let x1 = x0 + f32::from(entry.w) + f32::from(u8::from(fx > 0.0));
-                    let y1 = y0 + f32::from(entry.h) + f32::from(u8::from(cached_fy_sub > 0.0));
-                    min_x = min_x.min(x0);
-                    min_y = min_y.min(y0);
-                    max_x = max_x.max(x1);
-                    max_y = max_y.max(y1);
-                    inst.bounds = [x0, y0, x1, y1];
-                    inst.shape.half = [fx, cached_fy_sub];
+                    let (bounds, sub) = if scaled {
+                        scaled_bilinear_quad(ox, cached_dev_y, entry, quad_scale)
+                    } else {
+                        let (ix, fx) = split_bilinear_origin(ox);
+                        let x0 = f32_f64(ix + f64::from(entry.left));
+                        let y0 = f32_f64(cached_int_y + f64::from(entry.top));
+                        let x1 = x0 + f32::from(entry.w) + f32::from(u8::from(fx > 0.0));
+                        let y1 = y0 + f32::from(entry.h) + f32::from(u8::from(cached_fy_sub > 0.0));
+                        ([x0, y0, x1, y1], [fx, cached_fy_sub])
+                    };
+                    min_x = min_x.min(bounds[0]);
+                    min_y = min_y.min(bounds[1]);
+                    max_x = max_x.max(bounds[2]);
+                    max_y = max_y.max(bounds[3]);
+                    inst.bounds = bounds;
+                    inst.shape.half = sub;
                     inst.uv[0] = f32::from(entry.x);
                     inst.uv[1] = f32::from(entry.y);
                     if want_first && out_n == 0 {
@@ -14272,26 +14320,34 @@ impl Lowering<'_> {
                 return Ok(());
             }
         }
+        let mut cached_dev_y = 0.0_f64;
         for (idx, glyph) in run.glyphs.iter().enumerate().skip(start_idx) {
             if stream_tail.is_some() && glyph.transform.is_some() {
                 self.stream_needs_retained = true;
                 return Ok(());
             }
-            let ((ix, iy), bin, sub) = if bilinear {
+            let ((ix, iy), bin, sub, raw_origin) = if bilinear {
                 if axis_aligned {
-                    let (ix, fx) = split_bilinear_origin(sx * f64::from(glyph.x) + tx);
+                    let ox = sx * f64::from(glyph.x) + tx;
                     if glyph.y.to_bits() != last_gy.to_bits() {
-                        let (iy, fy) = split_bilinear_origin(sy * f64::from(glyph.y) + ty);
+                        cached_dev_y = sy * f64::from(glyph.y) + ty;
+                        let (iy, fy) = split_bilinear_origin(cached_dev_y);
                         cached_int_y = iy;
                         cached_fy_sub = fy;
                         last_gy = glyph.y;
                     }
-                    ((ix, cached_int_y), 0_u8, [fx, cached_fy_sub])
+                    let (ix, fx) = split_bilinear_origin(ox);
+                    (
+                        (ix, cached_int_y),
+                        0_u8,
+                        [fx, cached_fy_sub],
+                        (ox, cached_dev_y),
+                    )
                 } else {
                     let o = self.transform * Point::new(f64::from(glyph.x), f64::from(glyph.y));
                     let (ix, fx) = split_bilinear_origin(o.x);
                     let (iy, fy) = split_bilinear_origin(o.y);
-                    ((ix, iy), 0_u8, [fx, fy])
+                    ((ix, iy), 0_u8, [fx, fy], (o.x, o.y))
                 }
             } else if axis_aligned {
                 let qx = (sx4 * f64::from(glyph.x) + tx4).floor();
@@ -14331,6 +14387,7 @@ impl Lowering<'_> {
                     (ix, cached_int_y),
                     (fx_bin << 2) | cached_fy_bin,
                     [0.0, 0.0],
+                    (0.0, 0.0),
                 )
             } else {
                 let o = self.transform * Point::new(f64::from(glyph.x), f64::from(glyph.y));
@@ -14341,7 +14398,7 @@ impl Lowering<'_> {
                     reason = "quantized subpixel fractions are in {0.0, 0.25, 0.5, 0.75}"
                 )]
                 let bin = (((fx * 4.0) as u8) << 2) | ((fy * 4.0) as u8);
-                (int_pos, bin, [0.0, 0.0])
+                (int_pos, bin, [0.0, 0.0], (0.0, 0.0))
             };
             if let Some([cmin_x, cmax_x, cmin_y, cmax_y]) = origin_cull
                 && (ix < cmin_x || ix > cmax_x || iy < cmin_y || iy > cmax_y)
@@ -14384,15 +14441,20 @@ impl Lowering<'_> {
                 self.record_instance_kind(&inst);
                 inst_ready = true;
             }
-            let x0 = f32_f64(ix + f64::from(entry.left));
-            let y0 = f32_f64(iy + f64::from(entry.top));
-            let x1 = x0 + f32::from(entry.w) + f32::from(u8::from(sub[0] > 0.0));
-            let y1 = y0 + f32::from(entry.h) + f32::from(u8::from(sub[1] > 0.0));
-            min_x = min_x.min(x0);
-            min_y = min_y.min(y0);
-            max_x = max_x.max(x1);
-            max_y = max_y.max(y1);
-            inst.bounds = [x0, y0, x1, y1];
+            let (bounds, sub) = if scaled {
+                scaled_bilinear_quad(raw_origin.0, raw_origin.1, entry, quad_scale)
+            } else {
+                let x0 = f32_f64(ix + f64::from(entry.left));
+                let y0 = f32_f64(iy + f64::from(entry.top));
+                let x1 = x0 + f32::from(entry.w) + f32::from(u8::from(sub[0] > 0.0));
+                let y1 = y0 + f32::from(entry.h) + f32::from(u8::from(sub[1] > 0.0));
+                ([x0, y0, x1, y1], sub)
+            };
+            min_x = min_x.min(bounds[0]);
+            min_y = min_y.min(bounds[1]);
+            max_x = max_x.max(bounds[2]);
+            max_y = max_y.max(bounds[3]);
+            inst.bounds = bounds;
             inst.shape.half = sub;
             inst.uv[0] = f32::from(entry.x);
             inst.uv[1] = f32::from(entry.y);
