@@ -237,7 +237,8 @@ fn every_fixed_pipeline_matches_the_embedded_hlsl() {
     let wgsl = ShaderDelivery::Wgsl;
     for variant in 0..ENGINE.len() {
         let programs = wgsl.engine_programs(device, variant, wgpu::TextureFormat::Rgba16Float);
-        for (program, spec) in programs.iter().zip(programs::ENGINE) {
+        assert_eq!(programs.len(), ENGINE[variant].programs.len());
+        for (program, spec) in programs.iter().zip(ENGINE[variant].programs) {
             let name = format!("engine{variant}");
             harness.render(&name, bindings::ENGINE_GROUPS, program, *spec);
         }

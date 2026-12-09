@@ -1293,6 +1293,7 @@ impl Mirror {
                 .create_graphics_pipelines(self.cache, std::slice::from_ref(&info), None)
         }
         .map_err(|(_, e)| MirrorError::Vulkan("vkCreateGraphicsPipelines", e))?;
+        crate::render::purge_android_allocator();
         Ok(pipelines[0])
     }
 

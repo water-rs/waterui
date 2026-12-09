@@ -742,7 +742,7 @@ fn compact_glyph_fast_path_matches_instance_rendering() -> Result<(), Box<dyn st
     ))?;
     surface.clear_color(WorkingColor::BLACK);
 
-    // Frame 1: `compact_glyph_hint` starts false, so rendering uses full `Instance`.
+    // Frame 1: pure solid glyphs promote to `CompactGlyph` + `glyph_fast` on Frame 0.
     surface.update(|tx| {
         tx[surface.root()].content(surface.record(|c| {
             c.glyphs(run1.clone(), color);
@@ -752,6 +752,33 @@ fn compact_glyph_fast_path_matches_instance_rendering() -> Result<(), Box<dyn st
     wait!(engine.render(FrameTime::now()))?;
     let frame1 = wait!(surface.readback())?.pixels;
     assert!(frame1.iter().any(|p| p[3] > 0.0 && p[2] > 0.1));
+    // Verify vertical orientation (guards against Vulkan negative-height viewport Y-flip):
+    // `run1` starts at baseline y=44 (above y=20 is empty) and `run2` sits at baseline y=72.
+    assert!(
+        frame1[..400 * 16].iter().all(|p| p[2] == 0.0),
+        "top margin above glyphs must remain clear (no vertical flip)"
+    );
+
+    // Explicit full-`Instance` reference surface: a 1×1 black rect matching the
+    // clear colour at the bottom-right corner forces `engine0` without altering
+    // any pixel.
+    let instance_ref = wait!(engine.surface(
+        Offscreen::new((400, 96), OffscreenFormat::LinearF16),
+        || {},
+    ))?;
+    instance_ref.clear_color(WorkingColor::BLACK);
+    instance_ref.update(|tx| {
+        tx[instance_ref.root()].content(instance_ref.record(|c| {
+            c.fill(
+                cherenkov::kurbo::Rect::new(399.0, 95.0, 400.0, 96.0),
+                WorkingColor::BLACK,
+            );
+            c.glyphs(run1.clone(), color);
+            c.glyphs(run2.clone(), color);
+        }));
+    });
+    wait!(engine.render(FrameTime::now()))?;
+    let instance_pixels = wait!(instance_ref.readback())?.pixels;
 
     // Frames 2–4: replace content each frame so streaming (`replace_streak >= 2`)
     // activates `CompactGlyph` + `glyph_fast` by frame 4.
@@ -788,11 +815,21 @@ fn compact_glyph_fast_path_matches_instance_rendering() -> Result<(), Box<dyn st
     // multiply across the `PAINT_TARGET_PREMULTIPLIED` branch, keeping all channels
     // bit-identical on strict `f16` targets and within 1 `f16` ULP (`2^-11 = 4.88e-4`)
     // on Metal.
-    for (idx, (a, b)) in frame5.iter().zip(&frame1).enumerate() {
+    for (idx, (a, b)) in frame1.iter().zip(&instance_pixels).enumerate() {
         for c in 0..4 {
             assert!(
                 (a[c] - b[c]).abs() <= 5e-4,
-                "pixel ({}, {}) ch {c} differed between compact glyph fast path ({a:?}) and instance path ({b:?})",
+                "pixel ({}, {}) ch {c} differed between Frame-0 compact glyph fast path ({a:?}) and instance path ({b:?})",
+                idx % 400,
+                idx / 400,
+            );
+        }
+    }
+    for (idx, (a, b)) in frame5.iter().zip(&instance_pixels).enumerate() {
+        for c in 0..4 {
+            assert!(
+                (a[c] - b[c]).abs() <= 5e-4,
+                "pixel ({}, {}) ch {c} differed between streaming compact glyph fast path ({a:?}) and instance path ({b:?})",
                 idx % 400,
                 idx / 400,
             );

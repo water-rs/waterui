@@ -38,10 +38,6 @@ type GlyphSetKey = (u64, u64, u64, u64);
 
 pub(super) struct VulkanFastPass {
     device: ash::Device,
-    /// Lazily created `engine0` SPIR-V module (`None` until first non-glyph fast pass).
-    module: Option<vk::ShaderModule>,
-    /// Shared raw Vulkan pipeline cache for all fast-pass pipelines, created lazily on first build.
-    pipeline_cache: Option<vk::PipelineCache>,
     set_layouts: [vk::DescriptorSetLayout; 2],
     layout: vk::PipelineLayout,
     sampler: vk::Sampler,
@@ -51,16 +47,13 @@ pub(super) struct VulkanFastPass {
     analytic: [[Option<vk::Pipeline>; 4]; 2],
     /// `[format_i]` for `engine0` `vs_main` + `fs_main` with `Replace` blend (`inline_clear`).
     simple_replace: [Option<vk::Pipeline>; 4],
-    /// Lazily created `engine1` (`Shadow`) SPIR-V module and pipelines.
-    shadow_module: Option<vk::ShaderModule>,
+    /// Lazily built `engine1` (`Shadow`) pipelines.
     shadow_pipes: [Option<vk::Pipeline>; 4],
-    /// Lazily created `engine12` (`Gradient`) SPIR-V module and pipelines.
-    gradient_module: Option<vk::ShaderModule>,
+    /// Lazily built `engine12` (`Gradient`) pipelines.
     gradient_pipes: [Option<vk::Pipeline>; 4],
     desc_pool: vk::DescriptorPool,
     recent_sets: [Option<(SetKey, [vk::DescriptorSet; 2])>; 2],
     cached_sets: FxHashMap<SetKey, [vk::DescriptorSet; 2]>,
-    glyph_module: Option<vk::ShaderModule>,
     glyph_set_layout: Option<vk::DescriptorSetLayout>,
     glyph_layout: Option<vk::PipelineLayout>,
     glyph_pipes: [Option<vk::Pipeline>; 4],
@@ -252,22 +245,17 @@ impl VulkanFastPass {
 
             Some(Self {
                 device: vk_device,
-                module: None,
-                pipeline_cache: None,
                 set_layouts,
                 layout,
                 sampler,
                 simple: [const { [None, None, None, None] }; 2],
                 analytic: [const { [None, None, None, None] }; 2],
                 simple_replace: [None, None, None, None],
-                shadow_module: None,
                 shadow_pipes: [None, None, None, None],
-                gradient_module: None,
                 gradient_pipes: [None, None, None, None],
                 desc_pool,
                 recent_sets: [None, None],
                 cached_sets: FxHashMap::default(),
-                glyph_module: None,
                 glyph_set_layout: None,
                 glyph_layout: None,
                 glyph_pipes: [None, None, None, None],
@@ -304,52 +292,27 @@ impl VulkanFastPass {
         self.pending.len()
     }
 
-    fn ensure_pipeline_cache(&mut self) -> vk::PipelineCache {
-        if let Some(cache) = self.pipeline_cache {
-            return cache;
+    #[cfg(cherenkov_spirv)]
+    fn create_transient_module(
+        device: &ash::Device,
+        spirv_bytes: &[u8],
+    ) -> Option<vk::ShaderModule> {
+        if spirv_bytes.is_empty() || !spirv_bytes.len().is_multiple_of(4) {
+            return None;
         }
-        // SAFETY: `self.device` is live; an empty initial cache is valid.
-        let cache = unsafe {
-            self.device
-                .create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)
-        }
-        .unwrap_or(vk::PipelineCache::null());
-        if cache != vk::PipelineCache::null() {
-            self.pipeline_cache = Some(cache);
-        }
-        cache
-    }
-
-    fn ensure_engine0_module(&mut self) -> Option<vk::ShaderModule> {
-        if let Some(module) = self.module {
-            return Some(module);
-        }
-        #[cfg(cherenkov_spirv)]
-        {
-            let spirv_bytes = shaders::engine0_spirv();
-            if spirv_bytes.is_empty() || !spirv_bytes.len().is_multiple_of(4) {
-                return None;
-            }
-            let words: Vec<u32> = spirv_bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|&c| u32::from_le_bytes(c))
-                .collect();
-            let module_info = vk::ShaderModuleCreateInfo::default().code(&words);
-            // SAFETY: `words` is valid SPIR-V compiled by build.rs and `self.device` is live.
-            let module = unsafe { self.device.create_shader_module(&module_info, None) }.ok()?;
-            self.module = Some(module);
-            Some(module)
-        }
-        #[cfg(not(cherenkov_spirv))]
-        {
-            None
-        }
+        let words: Vec<u32> = spirv_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| u32::from_le_bytes(c))
+            .collect();
+        let module_info = vk::ShaderModuleCreateInfo::default().code(&words);
+        // SAFETY: `words` is valid SPIR-V compiled by build.rs and `device` is live.
+        unsafe { device.create_shader_module(&module_info, None) }.ok()
     }
 
     fn ensure_glyph_fast_resources(&mut self) -> bool {
-        if self.glyph_module.is_some() {
+        if self.glyph_layout.is_some() {
             return true;
         }
         if self.glyph_init_failed {
@@ -357,10 +320,7 @@ impl VulkanFastPass {
         }
         #[cfg(cherenkov_spirv)]
         {
-            if let Some((module, set_layout, layout, pool)) =
-                create_glyph_fast_resources(&self.device)
-            {
-                self.glyph_module = Some(module);
+            if let Some((set_layout, layout, pool)) = create_glyph_fast_resources(&self.device) {
                 self.glyph_set_layout = Some(set_layout);
                 self.glyph_layout = Some(layout);
                 self.glyph_desc_pool = Some(pool);
@@ -377,7 +337,6 @@ impl VulkanFastPass {
         format: wgpu::TextureFormat,
         replace: bool,
     ) -> Option<vk::Pipeline> {
-        let cache = self.ensure_pipeline_cache();
         let color_format = [vk_format(format)?];
         let stages = [
             vk::PipelineShaderStageCreateInfo::default()
@@ -435,34 +394,14 @@ impl VulkanFastPass {
             .dynamic_state(&dynamic_state)
             .layout(self.layout);
         // SAFETY: `self.device`, `module`, and `self.layout` are live.
-        unsafe { self.device.create_graphics_pipelines(cache, &[info], None) }
-            .ok()
-            .map(|pipes| pipes[0])
-    }
-
-    #[cfg(cherenkov_spirv)]
-    fn ensure_spirv_module(
-        device: &ash::Device,
-        slot: &mut Option<vk::ShaderModule>,
-        spirv_bytes: &[u8],
-    ) -> Option<vk::ShaderModule> {
-        if let Some(m) = *slot {
-            return Some(m);
+        let pipe = unsafe {
+            self.device
+                .create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
         }
-        if spirv_bytes.is_empty() || !spirv_bytes.len().is_multiple_of(4) {
-            return None;
-        }
-        let words: Vec<u32> = spirv_bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&c| u32::from_le_bytes(c))
-            .collect();
-        let info = vk::ShaderModuleCreateInfo::default().code(&words);
-        // SAFETY: `device` is live and `words` is valid SPIR-V emitted by build.rs.
-        let module = unsafe { device.create_shader_module(&info, None) }.ok()?;
-        *slot = Some(module);
-        Some(module)
+        .ok()
+        .map(|pipes| pipes[0]);
+        super::purge_android_allocator();
+        pipe
     }
 
     fn variant_pipeline(
@@ -477,8 +416,14 @@ impl VulkanFastPass {
                 if let Some(p) = self.simple_replace[format_i] {
                     return Some(p);
                 }
-                let module = self.ensure_engine0_module()?;
-                let p = self.build_standard_pipeline(module, format, true)?;
+                #[cfg(cherenkov_spirv)]
+                let module = Self::create_transient_module(&self.device, shaders::engine0_spirv())?;
+                #[cfg(not(cherenkov_spirv))]
+                let module: vk::ShaderModule = return None;
+                let p = self.build_standard_pipeline(module, format, true);
+                // SAFETY: `module` was created above and is no longer needed once the pipeline exists.
+                unsafe { self.device.destroy_shader_module(module, None) };
+                let p = p?;
                 self.simple_replace[format_i] = Some(p);
                 Some(p)
             }
@@ -487,14 +432,13 @@ impl VulkanFastPass {
                     return Some(p);
                 }
                 #[cfg(cherenkov_spirv)]
-                let module = Self::ensure_spirv_module(
-                    &self.device,
-                    &mut self.shadow_module,
-                    shaders::engine1_spirv(),
-                )?;
+                let module = Self::create_transient_module(&self.device, shaders::engine1_spirv())?;
                 #[cfg(not(cherenkov_spirv))]
                 let module: vk::ShaderModule = return None;
-                let p = self.build_standard_pipeline(module, format, false)?;
+                let p = self.build_standard_pipeline(module, format, false);
+                // SAFETY: `module` was created above and is no longer needed once the pipeline exists.
+                unsafe { self.device.destroy_shader_module(module, None) };
+                let p = p?;
                 self.shadow_pipes[format_i] = Some(p);
                 Some(p)
             }
@@ -503,14 +447,14 @@ impl VulkanFastPass {
                     return Some(p);
                 }
                 #[cfg(cherenkov_spirv)]
-                let module = Self::ensure_spirv_module(
-                    &self.device,
-                    &mut self.gradient_module,
-                    shaders::engine12_spirv(),
-                )?;
+                let module =
+                    Self::create_transient_module(&self.device, shaders::engine12_spirv())?;
                 #[cfg(not(cherenkov_spirv))]
                 let module: vk::ShaderModule = return None;
-                let p = self.build_standard_pipeline(module, format, false)?;
+                let p = self.build_standard_pipeline(module, format, false);
+                // SAFETY: `module` was created above and is no longer needed once the pipeline exists.
+                unsafe { self.device.destroy_shader_module(module, None) };
+                let p = p?;
                 self.gradient_pipes[format_i] = Some(p);
                 Some(p)
             }
@@ -533,9 +477,11 @@ impl VulkanFastPass {
         if let Some(pipe) = existing {
             return Some(pipe);
         }
-        let module = self.ensure_engine0_module()?;
-        let cache = self.ensure_pipeline_cache();
         let color_format = [vk_format(format)?];
+        #[cfg(cherenkov_spirv)]
+        let module = Self::create_transient_module(&self.device, shaders::engine0_spirv())?;
+        #[cfg(not(cherenkov_spirv))]
+        let module: vk::ShaderModule = return None;
         let (vs_name, fs_name, topology) = match (analytic, rect_only) {
             (true, true) => (
                 c"vs_painter_analytic",
@@ -604,7 +550,16 @@ impl VulkanFastPass {
             .dynamic_state(&dynamic_state)
             .layout(self.layout);
         // SAFETY: `self.device`, `module`, and `self.layout` are live.
-        let pipe = unsafe { self.device.create_graphics_pipelines(cache, &[info], None) }.ok()?[0];
+        let pipe = unsafe {
+            self.device
+                .create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
+        }
+        .ok()
+        .map(|pipes| pipes[0]);
+        // SAFETY: `module` was created above and is no longer needed once the pipeline exists.
+        unsafe { self.device.destroy_shader_module(module, None) };
+        super::purge_android_allocator();
+        let pipe = pipe?;
         let _ = CStr::from_bytes_with_nul;
         if analytic {
             self.analytic[r][format_i] = Some(pipe);
@@ -772,10 +727,12 @@ impl VulkanFastPass {
         if !self.ensure_glyph_fast_resources() {
             return None;
         }
-        let module = self.glyph_module?;
         let layout = self.glyph_layout?;
-        let cache = self.ensure_pipeline_cache();
         let color_format = [vk_format(format)?];
+        #[cfg(cherenkov_spirv)]
+        let module = Self::create_transient_module(&self.device, shaders::glyph_fast_spirv())?;
+        #[cfg(not(cherenkov_spirv))]
+        let module: vk::ShaderModule = return None;
         let stages = [
             vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlags::VERTEX)
@@ -827,7 +784,16 @@ impl VulkanFastPass {
             .dynamic_state(&dynamic_state)
             .layout(layout);
         // SAFETY: `self.device`, `module`, and `layout` are live.
-        let pipe = unsafe { self.device.create_graphics_pipelines(cache, &[info], None) }.ok()?[0];
+        let pipe = unsafe {
+            self.device
+                .create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
+        }
+        .ok()
+        .map(|pipes| pipes[0]);
+        // SAFETY: `module` was created above and is no longer needed once the pipeline exists.
+        unsafe { self.device.destroy_shader_module(module, None) };
+        super::purge_android_allocator();
+        let pipe = pipe?;
         self.glyph_pipes[format_i] = Some(pipe);
         Some(pipe)
     }
@@ -1221,9 +1187,9 @@ impl VulkanFastPass {
                 device.cmd_begin_rendering(cb, &rendering);
                 let viewport = [vk::Viewport {
                     x: 0.0,
-                    y: 0.0,
+                    y: height as f32,
                     width: width as f32,
-                    height: height as f32,
+                    height: -(height as f32),
                     min_depth: 0.0,
                     max_depth: 1.0,
                 }];
@@ -1455,9 +1421,9 @@ impl VulkanFastPass {
                 device.cmd_begin_rendering(cb, &rendering);
                 let viewport = [vk::Viewport {
                     x: 0.0,
-                    y: 0.0,
+                    y: height as f32,
                     width: width as f32,
-                    height: height as f32,
+                    height: -(height as f32),
                     min_depth: 0.0,
                     max_depth: 1.0,
                 }];
@@ -1699,9 +1665,9 @@ impl VulkanFastPass {
                 device.cmd_begin_rendering(cb, &rendering);
                 let viewport = [vk::Viewport {
                     x: 0.0,
-                    y: 0.0,
+                    y: height as f32,
                     width: width as f32,
-                    height: height as f32,
+                    height: -(height as f32),
                     min_depth: 0.0,
                     max_depth: 1.0,
                 }];
@@ -1844,9 +1810,6 @@ impl Drop for VulkanFastPass {
             if let Some(sl) = self.glyph_set_layout {
                 self.device.destroy_descriptor_set_layout(sl, None);
             }
-            if let Some(module) = self.glyph_module {
-                self.device.destroy_shader_module(module, None);
-            }
             self.device.destroy_descriptor_pool(self.desc_pool, None);
             for pipe in self
                 .simple
@@ -1865,18 +1828,6 @@ impl Drop for VulkanFastPass {
             for sl in self.set_layouts {
                 self.device.destroy_descriptor_set_layout(sl, None);
             }
-            if let Some(cache) = self.pipeline_cache {
-                self.device.destroy_pipeline_cache(cache, None);
-            }
-            if let Some(module) = self.gradient_module {
-                self.device.destroy_shader_module(module, None);
-            }
-            if let Some(module) = self.shadow_module {
-                self.device.destroy_shader_module(module, None);
-            }
-            if let Some(module) = self.module {
-                self.device.destroy_shader_module(module, None);
-            }
         }
     }
 }
@@ -1885,7 +1836,6 @@ impl Drop for VulkanFastPass {
 fn create_glyph_fast_resources(
     vk_device: &ash::Device,
 ) -> Option<(
-    vk::ShaderModule,
     vk::DescriptorSetLayout,
     vk::PipelineLayout,
     vk::DescriptorPool,
@@ -1894,20 +1844,7 @@ fn create_glyph_fast_resources(
     if spirv.is_empty() || !spirv.len().is_multiple_of(4) {
         return None;
     }
-    let words: Vec<u32> = spirv
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|&chunk| u32::from_le_bytes(chunk))
-        .collect();
-    let module_info = vk::ShaderModuleCreateInfo::default().code(&words);
-    // SAFETY: `words` is valid SPIR-V compiled by build.rs and `vk_device` is live.
-    let module = unsafe { vk_device.create_shader_module(&module_info, None) }.ok()?;
-    let Ok(set_layout) = build_set_layout(vk_device, GLYPH_FAST_GROUP0) else {
-        // SAFETY: rollback shader module created on `vk_device` above.
-        unsafe { vk_device.destroy_shader_module(module, None) };
-        return None;
-    };
+    let set_layout = build_set_layout(vk_device, GLYPH_FAST_GROUP0).ok()?;
     let set_layouts = [set_layout];
     let layout_info = vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts);
     // SAFETY: `vk_device` and `set_layouts` are live.
@@ -1915,7 +1852,6 @@ fn create_glyph_fast_resources(
         // SAFETY: rollback glyph resources created on `vk_device` above.
         unsafe {
             vk_device.destroy_descriptor_set_layout(set_layout, None);
-            vk_device.destroy_shader_module(module, None);
         }
         return None;
     };
@@ -1947,9 +1883,8 @@ fn create_glyph_fast_resources(
         unsafe {
             vk_device.destroy_pipeline_layout(layout, None);
             vk_device.destroy_descriptor_set_layout(set_layout, None);
-            vk_device.destroy_shader_module(module, None);
         }
         return None;
     };
-    Some((module, set_layout, layout, pool))
+    Some((set_layout, layout, pool))
 }
