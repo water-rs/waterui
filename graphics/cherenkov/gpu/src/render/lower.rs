@@ -8843,15 +8843,20 @@ impl<'a> Lowering<'a> {
 
     /// Active visible rectangle in device space: the target viewport
     /// intersected with any active axis-aligned clip rectangle.
-    /// Whether the currently open pass targets a surface part directly (as
-    /// opposed to an offscreen scratch/filter/projected target whose filter
-    /// apron may read outside `[0, width] × [0, height]`).
+    /// Whether the currently open pass targets a surface part directly, or an
+    /// unprojected, filter-free isolation scratch whose extent is bounded by
+    /// `[0, width] × [0, height]` (unlike a filtered, silhouette,
+    /// content-shader, or projected scratch whose apron or local coordinates
+    /// may extend past the viewport).
     #[inline]
     fn is_surface_pass(&self) -> bool {
-        self.frame
-            .open
-            .as_ref()
-            .is_some_and(|o| matches!(o.target, Target::Part(_)))
+        self.frame.open.as_ref().is_some_and(|o| {
+            matches!(o.target, Target::Part(_))
+                || (matches!(o.target, Target::Scratch(_))
+                    && self.local.is_none()
+                    && self.depth == self.isolations.len()
+                    && self.isolations.iter().all(|iso| iso.filter.is_none()))
+        })
     }
 
     fn visible_rect(&self) -> Rect {
@@ -24152,5 +24157,46 @@ mod tests {
                 first_ptr = Some(ptr);
             }
         }
+    }
+
+    #[test]
+    fn surface_pass_culls_filter_free_isolation_scratch_only() {
+        let mut frame = Frame::default();
+        let mut anchors = AnchorScratch::default();
+        let mut raster = path::EmitScratch::new();
+        let mut lowering = Lowering::new(&mut frame, (400, 300), &mut anchors, &mut raster, None);
+        lowering.begin_pass(Target::Part(0), None);
+        assert!(lowering.is_surface_pass());
+
+        lowering.open_isolation(
+            None,
+            None,
+            0.8,
+            cherenkov::BlendMode::Normal,
+            cherenkov::BlendSpace::SrgbEncoded,
+        );
+        assert!(
+            lowering.is_surface_pass(),
+            "filter-free unprojected isolation scratch is bounded by the viewport"
+        );
+
+        lowering.open_isolation(
+            None,
+            Some(LayerFilter {
+                id: cherenkov::FilterId::new(1),
+                transform: None,
+            }),
+            1.0,
+            cherenkov::BlendMode::Normal,
+            cherenkov::BlendSpace::Linear,
+        );
+        assert!(
+            !lowering.is_surface_pass(),
+            "filtered isolation scratch must not cull off-viewport filter apron contributors"
+        );
+        lowering.close_isolation();
+        assert!(lowering.is_surface_pass());
+        lowering.close_isolation();
+        assert!(lowering.is_surface_pass());
     }
 }
