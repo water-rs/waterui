@@ -807,6 +807,20 @@ impl DirectTarget<'_> {
     }
 }
 
+/// Instance-buffer write parameters for [`DirectUploads::write`].
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug)]
+pub(super) struct DirectInstanceWrite {
+    /// Active instance bytes to copy/flush into the slot.
+    pub size: u64,
+    /// Minimum capacity in bytes to allocate when growing the slot (may exceed
+    /// `size` when an earlier direct slot overflowed on `reserve(...)`).
+    pub reserve_size: u64,
+    /// Whether `0..size` was already written directly into the persistent slot
+    /// during lowering.
+    pub prewritten: bool,
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 impl DirectUploads {
     pub fn new(device: &wgpu::Device, inst_size: u64, stop_size: u64, glob_size: u64) -> Self {
@@ -954,15 +968,14 @@ impl DirectUploads {
     pub fn write(
         &mut self,
         device: &wgpu::Device,
-        inst_size: u64,
-        instances_prewritten: bool,
+        inst: DirectInstanceWrite,
         stop_size: u64,
         fill_inst: impl FnOnce(&mut DirectTarget<'_>),
         fill_stop: impl FnOnce(&mut DirectTarget<'_>),
     ) -> u64 {
         let slot = &mut self.slots[self.current];
         let mut mapped = slot.mapped.load(Ordering::Acquire);
-        let need_inst = inst_size > 0;
+        let need_inst = inst.size > 0;
         let need_stop = stop_size > 0;
         let glob_bytes = self.globals_scratch.as_slice();
         let need_glob = !glob_bytes.is_empty() && slot.globals_shadow.as_slice() != glob_bytes;
@@ -970,32 +983,32 @@ impl DirectUploads {
         let mut rebind = false;
 
         if need_inst {
-            if instances_prewritten {
+            if inst.prewritten {
                 debug_assert!(slot.instances.is_persistent());
-                debug_assert!(inst_size <= slot.instances.size());
-                slot.instances.flush(inst_size);
+                debug_assert!(inst.size <= slot.instances.size());
+                slot.instances.flush(inst.size);
             } else {
                 if grow_direct_buffer(
                     device,
                     "instances",
                     "instances (direct)",
                     &mut slot.instances,
-                    inst_size,
+                    inst.size.max(inst.reserve_size),
                     (mapped & BIT_INSTANCES) != 0,
                     DirectSlot::make_storage,
                 ) {
                     rebind = true;
                 }
-                let len = usize::try_from(inst_size).expect("instance upload size fits usize");
+                let len = usize::try_from(inst.size).expect("instance upload size fits usize");
                 if let Some(dst) = slot.instances.as_mut_slice(len) {
                     let mut target = DirectTarget::Persistent(dst);
                     fill_inst(&mut target);
-                    slot.instances.flush(inst_size);
+                    slot.instances.flush(inst.size);
                 } else {
                     let view = slot
                         .instances
                         .buffer()
-                        .slice(..inst_size)
+                        .slice(..inst.size)
                         .get_mapped_range_mut()
                         .expect("direct instances buffer mapped");
                     let mut target = DirectTarget::Mapped(view);
@@ -1005,7 +1018,7 @@ impl DirectUploads {
                 }
             }
             mapped &= !BIT_INSTANCES;
-            uploaded += inst_size;
+            uploaded += inst.size;
         } else if !slot.instances.is_persistent() && (mapped & BIT_INSTANCES) != 0 {
             slot.instances.buffer().unmap();
             mapped &= !BIT_INSTANCES;
