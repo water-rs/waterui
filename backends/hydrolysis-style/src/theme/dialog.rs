@@ -1,11 +1,34 @@
 //! The dialog look of the theme contract: what a theme returns for a
 //! self-drawn modal dialog card ([`DialogLook`]).
 
+use waterui_controls::button::ButtonStyle;
 use waterui_core::Environment;
 use waterui_core::layout::Alignment;
 use waterui_graphics::color::Color;
 use waterui_graphics::color::token::{Accent, Error, Foreground, MutedForeground, Surface};
 use waterui_layout::padding::EdgeInsets;
+use waterui_shape::background::Glass;
+
+/// How a dialog card arranges its action buttons.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub enum DialogActionsLayout {
+    /// Buttons size to their labels in a single horizontal row aligned by
+    /// `alignment` (for example, trailing text actions).
+    Row {
+        /// Horizontal alignment of the action row inside the dialog card.
+        alignment: Alignment,
+    },
+    /// Equal-width full-row buttons: placed side-by-side when the dialog has at
+    /// most `max_horizontal` actions (typically 2), and stacked vertically at
+    /// full card width otherwise.
+    EqualSlots {
+        /// Maximum action count placed side-by-side before stacking vertically.
+        max_horizontal: usize,
+        /// Minimum height of each action button in logical points.
+        button_min_height: f32,
+    },
+}
 
 /// Visual and layout tokens used by Hydrolysis's self-drawn dialog card.
 ///
@@ -15,55 +38,100 @@ use waterui_layout::padding::EdgeInsets;
 /// baseline values built from standard theme color tokens.
 #[derive(Debug, Clone)]
 pub struct DialogLook {
-    /// Container surface fill color.
+    /// Container surface fill color when [`Self::background_glass`] is `None`.
     pub container_color: Color,
+    /// Optional glass backdrop replacing the solid [`Self::container_color`] fill.
+    pub background_glass: Option<Glass>,
     /// Headline text color.
     pub title_color: Color,
     /// Supporting message text color.
     pub message_color: Color,
-    /// Emphasis color for the primary confirmation action.
+    /// Label color for the emphasized confirmation action (or emphasized cancel
+    /// action when [`Self::emphasize_cancel_with_destructive`] applies).
     pub primary_action_color: Color,
-    /// Emphasis color for destructive actions.
+    /// Label color for destructive actions.
     pub destructive_action_color: Color,
-    /// Text color for non-primary, non-destructive actions (such as cancel).
+    /// Label color for non-primary, non-destructive actions (such as cancel).
     pub default_action_color: Color,
+    /// Button chrome style for the emphasized action.
+    pub primary_action_style: ButtonStyle,
+    /// Button chrome style for destructive actions.
+    pub destructive_action_style: ButtonStyle,
+    /// Button chrome style for non-primary, non-destructive actions.
+    pub default_action_style: ButtonStyle,
+    /// Whether the cancel action becomes the emphasized primary button when
+    /// paired with a destructive action.
+    pub emphasize_cancel_with_destructive: bool,
     /// Container corner radius in logical points.
     pub corner_radius: f32,
+    /// Outer margin kept between the dialog card and the viewport edges.
+    pub viewport_padding: EdgeInsets,
     /// Inner padding around the dialog contents.
     pub content_padding: EdgeInsets,
+    /// Additional horizontal inset applied to the title and message block
+    /// inside [`Self::content_padding`], allowing bottom capsule buttons to sit
+    /// concentrically closer to the card's outer corners.
+    pub header_horizontal_inset: f32,
     /// Minimum card width in logical points.
     pub min_width: f32,
     /// Maximum card width in logical points.
     pub max_width: f32,
-    /// Vertical spacing between headline, supporting text, and the action row.
+    /// Vertical spacing between headline and supporting message text.
     pub content_spacing: f32,
-    /// Extra top spacing above the action row.
+    /// Extra top spacing above the action area.
     pub actions_top_padding: f32,
-    /// Horizontal spacing between adjacent action buttons.
+    /// Spacing between adjacent action buttons.
     pub actions_spacing: f32,
-    /// Alignment of the action row inside the dialog card.
-    pub actions_alignment: Alignment,
+    /// Layout strategy for the action buttons inside the dialog card.
+    pub actions_layout: DialogActionsLayout,
+    /// Primary (key) drop shadow color.
+    pub shadow_color: Color,
+    /// Primary (key) drop shadow blur radius in logical points (`0.0` disables).
+    pub shadow_radius: f32,
+    /// Primary (key) drop shadow vertical offset in logical points.
+    pub shadow_offset_y: f32,
+    /// Secondary (ambient) drop shadow color.
+    pub ambient_shadow_color: Color,
+    /// Secondary (ambient) drop shadow blur radius in logical points (`0.0` disables).
+    pub ambient_shadow_radius: f32,
+    /// Secondary (ambient) drop shadow vertical offset in logical points.
+    pub ambient_shadow_offset_y: f32,
 }
 
 impl Default for DialogLook {
     fn default() -> Self {
         Self {
             container_color: Color::new(Surface),
+            background_glass: None,
             title_color: Color::new(Foreground),
             message_color: Color::new(MutedForeground),
             primary_action_color: Color::new(Accent),
             destructive_action_color: Color::new(Error),
             default_action_color: Color::new(Foreground),
+            primary_action_style: ButtonStyle::Plain,
+            destructive_action_style: ButtonStyle::Plain,
+            default_action_style: ButtonStyle::Plain,
+            emphasize_cancel_with_destructive: false,
             // Neutral defaults so a build without a style package still draws
             // a readable, well-proportioned dialog card.
             corner_radius: 12.0,
+            viewport_padding: EdgeInsets::all(24.0),
             content_padding: EdgeInsets::all(20.0),
+            header_horizontal_inset: 0.0,
             min_width: 260.0,
             max_width: 480.0,
             content_spacing: 12.0,
             actions_top_padding: 8.0,
             actions_spacing: 8.0,
-            actions_alignment: Alignment::Trailing,
+            actions_layout: DialogActionsLayout::Row {
+                alignment: Alignment::Trailing,
+            },
+            shadow_color: Color::srgb(0, 0, 0).with_opacity(0.0),
+            shadow_radius: 0.0,
+            shadow_offset_y: 0.0,
+            ambient_shadow_color: Color::srgb(0, 0, 0).with_opacity(0.0),
+            ambient_shadow_radius: 0.0,
+            ambient_shadow_offset_y: 0.0,
         }
     }
 }

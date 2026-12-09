@@ -31,7 +31,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use crate::theme::{DialogLook, ModalInteraction};
+use crate::theme::{DialogActionsLayout, DialogLook, ModalInteraction};
 use nami::{Computed, SignalExt as _};
 use waterui_accessibility::{AccessibilityHidden, AccessibilityLabel, AccessibilityRole};
 use waterui_controls::dialog::{Dialog, DialogAction};
@@ -43,10 +43,18 @@ use waterui_core::{Environment, Metadata, OneOf2, Str, View};
 use waterui_graphics::color::Color;
 use waterui_interaction::gesture::{GestureObserver, TapGesture};
 use waterui_layout::background::BackgroundView;
+use waterui_layout::container::FixedContainer;
 use waterui_layout::frame::Frame;
 use waterui_layout::padding::{EdgeInsets, Padding};
 use waterui_layout::stack::{HorizontalAlignment, hstack, vstack, zstack};
+use waterui_layout::{
+    Alignment, Layout, LayoutError, PlacementInput, Point, ProposalSize, Rect, Size, StretchAxis,
+    SubView, SubviewPlacement, UnitPoint,
+};
+use waterui_shape::background::IntoBackground as _;
+use waterui_shape::style::Shadow;
 use waterui_shape::{RoundedRectangle, ShapeExt as _};
+use waterui_text::font::FontWeight;
 use waterui_text::text::text;
 
 // glob import of the module vocabulary — the renderer internals are designed to be used wholesale
@@ -204,28 +212,191 @@ pub struct RegisteredDialog<E: crate::text::TextEngine> {
     pub(crate) content: Rc<RefCell<Option<RetainedSubview<E>>>>,
 }
 
+/// Resolves `(style, label_color, semibold)` for a dialog action button under `look`.
+fn resolve_action_presentation(
+    role: Option<ButtonRole>,
+    emphasized: bool,
+    look: &DialogLook,
+) -> (ButtonStyle, Color, bool) {
+    if emphasized {
+        let semibold = matches!(
+            look.primary_action_style,
+            ButtonStyle::BorderedProminent | ButtonStyle::GlassProminent
+        );
+        return (
+            look.primary_action_style,
+            look.primary_action_color.clone(),
+            semibold,
+        );
+    }
+    match role {
+        Some(ButtonRole::Destructive) => (
+            look.destructive_action_style,
+            look.destructive_action_color.clone(),
+            false,
+        ),
+        _ => (
+            look.default_action_style,
+            look.default_action_color.clone(),
+            false,
+        ),
+    }
+}
+
 /// One dialog action as a card button styled with `look`.
 fn action_button(
     action: DialogAction,
     dialog: &Dialog,
-    primary: bool,
+    emphasized: bool,
     look: &DialogLook,
 ) -> impl View + use<> {
     let title = text(action.title().clone());
     let role = action.role();
-    let color = match role {
-        Some(ButtonRole::Destructive) => look.destructive_action_color.clone(),
-        _ if primary => look.primary_action_color.clone(),
-        _ => look.default_action_color.clone(),
+    let (style, color, semibold) = resolve_action_presentation(role, emphasized, look);
+    let label = if semibold {
+        title.weight(FontWeight::SemiBold).color(color)
+    } else {
+        title.color(color)
     };
-    let label = title.color(color);
     let dialog = dialog.clone();
     let btn = button(label)
-        .style(ButtonStyle::Plain)
+        .style(style)
         .action(move |env: Environment| dialog.run_action(&action, &env));
     match role {
         Some(role) => btn.role(role),
         None => btn,
+    }
+}
+
+/// Equal-width action button layout: places up to `max_horizontal` actions
+/// side-by-side at equal slot width spanning the full card width, and stacks
+/// more actions vertically at full card width.
+#[derive(Debug, Clone, Copy)]
+struct EqualActionSlots {
+    spacing: f32,
+    max_horizontal: usize,
+    button_min_height: f32,
+}
+
+fn count_as_f32(count: usize) -> f32 {
+    f32::from(u16::try_from(count).unwrap_or(u16::MAX))
+}
+
+impl Layout for EqualActionSlots {
+    fn size_that_fits(&self, proposal: ProposalSize, children: &[&dyn SubView]) -> Size {
+        if children.is_empty() {
+            return Size::zero();
+        }
+        let count_f32 = count_as_f32(children.len());
+        let total_gap = self.spacing * (count_f32 - 1.0);
+        if children.len() <= self.max_horizontal {
+            if let Some(width) = proposal.width
+                && width.is_finite()
+                && width > 0.0
+            {
+                let slot_width = ((width - total_gap) / count_f32).max(0.0);
+                let height = children
+                    .iter()
+                    .map(|child| {
+                        child
+                            .measure(ProposalSize::new(Some(slot_width), None))
+                            .size
+                            .height
+                    })
+                    .fold(self.button_min_height, f32::max);
+                return Size::new(width, height);
+            }
+            let (max_w, max_h) =
+                children
+                    .iter()
+                    .fold((0.0_f32, self.button_min_height), |(w, h), child| {
+                        let measured = child.measure(ProposalSize::UNSPECIFIED).size;
+                        (w.max(measured.width), h.max(measured.height))
+                    });
+            return Size::new(max_w.mul_add(count_f32, total_gap), max_h);
+        }
+
+        if let Some(width) = proposal.width
+            && width.is_finite()
+            && width > 0.0
+        {
+            let total_height: f32 = children
+                .iter()
+                .map(|child| {
+                    child
+                        .measure(ProposalSize::new(Some(width), None))
+                        .size
+                        .height
+                        .max(self.button_min_height)
+                })
+                .sum();
+            return Size::new(width, total_height + total_gap);
+        }
+        let (max_w, total_h) = children.iter().fold((0.0_f32, 0.0_f32), |(w, h), child| {
+            let measured = child.measure(ProposalSize::UNSPECIFIED).size;
+            (
+                w.max(measured.width),
+                h + measured.height.max(self.button_min_height),
+            )
+        });
+        Size::new(max_w, total_h + total_gap)
+    }
+
+    fn resolve_extent(
+        &self,
+        input: PlacementInput,
+        _children: &[&dyn SubView],
+    ) -> Result<Rect, LayoutError> {
+        Ok(input.bounds.align(input.extent()?, UnitPoint::TOP_LEADING))
+    }
+
+    fn place(
+        &self,
+        bounds: Rect,
+        _proposal: ProposalSize,
+        children: &[&dyn SubView],
+    ) -> Vec<SubviewPlacement> {
+        if children.is_empty() {
+            return Vec::new();
+        }
+        let count_f32 = count_as_f32(children.len());
+        let total_gap = self.spacing * (count_f32 - 1.0);
+        if children.len() <= self.max_horizontal {
+            let slot_width = ((bounds.width() - total_gap) / count_f32).max(0.0);
+            let height = bounds.height().max(self.button_min_height);
+            let slot_proposal = ProposalSize::new(Some(slot_width), Some(height));
+            return (0..children.len())
+                .map(|index| {
+                    let index_f32 = count_as_f32(index);
+                    let x = index_f32.mul_add(slot_width + self.spacing, bounds.x());
+                    SubviewPlacement::new(
+                        Rect::new(Point::new(x, bounds.y()), Size::new(slot_width, height)),
+                        slot_proposal,
+                    )
+                })
+                .collect();
+        }
+
+        let width = bounds.width().max(0.0);
+        let mut cursor_y = bounds.y();
+        let mut placements = Vec::with_capacity(children.len());
+        for child in children {
+            let height = child
+                .measure(ProposalSize::new(Some(width), None))
+                .size
+                .height
+                .max(self.button_min_height);
+            placements.push(SubviewPlacement::new(
+                Rect::new(Point::new(bounds.x(), cursor_y), Size::new(width, height)),
+                ProposalSize::new(Some(width), Some(height)),
+            ));
+            cursor_y += height + self.spacing;
+        }
+        placements
+    }
+
+    fn stretch_axis(&self, _children: &[StretchAxis]) -> StretchAxis {
+        StretchAxis::Horizontal
     }
 }
 
@@ -252,47 +423,107 @@ impl View for DialogCard {
     }
 }
 
-fn dialog_card(dialog: &Dialog, label: Computed<Str>, look: &DialogLook) -> impl View + use<> {
+fn dialog_actions_area(dialog: &Dialog, look: &DialogLook) -> impl View + use<> {
     let actions = dialog.resolved_actions();
+    let has_destructive = actions
+        .iter()
+        .any(|action| action.role() == Some(ButtonRole::Destructive));
+    let promote_cancel = has_destructive && look.emphasize_cancel_with_destructive;
     let mut seen_default = false;
     let buttons: Vec<_> = actions
         .into_iter()
         .map(|action| {
-            let primary = action.role().is_none() && !seen_default;
-            seen_default |= action.role().is_none();
-            action_button(action, dialog, primary, look)
+            let emphasized = if promote_cancel {
+                action.role() == Some(ButtonRole::Cancel)
+            } else {
+                let primary = action.role().is_none() && !seen_default;
+                seen_default |= action.role().is_none();
+                primary
+            };
+            action_button(action, dialog, emphasized, look)
         })
         .collect();
+    match look.actions_layout {
+        DialogActionsLayout::EqualSlots {
+            max_horizontal,
+            button_min_height,
+        } => OneOf2::B(Padding::new(
+            EdgeInsets::new(look.actions_top_padding, 0.0, 0.0, 0.0),
+            FixedContainer::new(
+                EqualActionSlots {
+                    spacing: look.actions_spacing,
+                    max_horizontal,
+                    button_min_height,
+                },
+                buttons,
+            ),
+        )),
+        DialogActionsLayout::Row { alignment } => OneOf2::A(
+            Frame::new(Padding::new(
+                EdgeInsets::new(look.actions_top_padding, 0.0, 0.0, 0.0),
+                hstack(buttons).spacing(look.actions_spacing),
+            ))
+            .max_width(f32::INFINITY)
+            .alignment(alignment),
+        ),
+        _ => OneOf2::A(
+            Frame::new(Padding::new(
+                EdgeInsets::new(look.actions_top_padding, 0.0, 0.0, 0.0),
+                hstack(buttons).spacing(look.actions_spacing),
+            ))
+            .max_width(f32::INFINITY)
+            .alignment(Alignment::Trailing),
+        ),
+    }
+}
+
+fn dialog_card(dialog: &Dialog, label: Computed<Str>, look: &DialogLook) -> impl View + use<> {
     let headline = text(dialog.title().clone())
         .headline()
         .color(look.title_color.clone());
-    let actions_row = Frame::new(Padding::new(
-        EdgeInsets::new(look.actions_top_padding, 0.0, 0.0, 0.0),
-        hstack(buttons).spacing(look.actions_spacing),
-    ))
-    .max_width(f32::INFINITY)
-    .alignment(look.actions_alignment);
-    let contents = match dialog.message_text() {
-        Some(message) => OneOf2::A(
+    let header_insets = EdgeInsets::symmetric(0.0, look.header_horizontal_inset);
+    let header = match dialog.message_text() {
+        Some(message) => OneOf2::A(Padding::new(
+            header_insets,
             vstack((
                 headline,
                 text(message.clone()).color(look.message_color.clone()),
-                actions_row,
             ))
             .alignment(HorizontalAlignment::Leading)
             .spacing(look.content_spacing),
-        ),
-        None => OneOf2::B(
-            vstack((headline, actions_row))
-                .alignment(HorizontalAlignment::Leading)
-                .spacing(look.content_spacing),
-        ),
+        )),
+        None => OneOf2::B(Padding::new(header_insets, headline)),
     };
+    let contents = vstack((header, dialog_actions_area(dialog, look)))
+        .alignment(HorizontalAlignment::Leading)
+        .spacing(look.content_spacing);
 
-    let card = BackgroundView::new(
-        Padding::new(look.content_padding.clone(), contents),
-        RoundedRectangle::new(look.corner_radius).fill(look.container_color.clone()),
-    );
+    let shape = RoundedRectangle::new(look.corner_radius);
+    let padded_contents = Padding::new(look.content_padding.clone(), contents);
+    let surfaced = if let Some(glass) = &look.background_glass {
+        OneOf2::A(glass.clone().apply_background(padded_contents))
+    } else {
+        OneOf2::B(BackgroundView::new(
+            padded_contents,
+            shape.fill(look.container_color.clone()),
+        ))
+    };
+    let card = if look.shadow_radius > 0.0 || look.ambient_shadow_radius > 0.0 {
+        let key_shadow = Shadow::splat(look.shadow_radius)
+            .color(look.shadow_color.clone())
+            .offset(0.0, look.shadow_offset_y)
+            .silhouette(shape);
+        let ambient_shadow = Shadow::splat(look.ambient_shadow_radius)
+            .color(look.ambient_shadow_color.clone())
+            .offset(0.0, look.ambient_shadow_offset_y)
+            .silhouette(shape);
+        OneOf2::A(Metadata::new(
+            Metadata::new(surfaced, ambient_shadow),
+            key_shadow,
+        ))
+    } else {
+        OneOf2::B(surfaced)
+    };
     Frame::new(Metadata::new(
         Metadata::new(card, AccessibilityLabel::new(label)),
         AccessibilityRole::Dialog,
@@ -303,9 +534,10 @@ fn dialog_card(dialog: &Dialog, label: Computed<Str>, look: &DialogLook) -> impl
 
 /// Builds Hydrolysis's self-drawn modal layer for `dialog` styled with `look`:
 /// a full-window `Scrim` backdrop — tapping it runs the cancel path — with the
-/// alert card centered above it.
+/// alert card centered above it inside `look.viewport_padding`.
 pub fn dialog_modal_layer(dialog: &Dialog, look: DialogLook) -> impl View + use<> {
     let scrim_dialog = dialog.clone();
+    let viewport_padding = look.viewport_padding.clone();
     zstack((
         // The scrim is a pointer target only: the card's own cancel
         // action and Escape carry dismissal for assistive technology, so
@@ -319,10 +551,13 @@ pub fn dialog_modal_layer(dialog: &Dialog, look: DialogLook) -> impl View + use<
             ),
             AccessibilityHidden::new(true),
         ),
-        DialogCard {
-            dialog: dialog.clone(),
-            look,
-        },
+        Padding::new(
+            viewport_padding,
+            DialogCard {
+                dialog: dialog.clone(),
+                look,
+            },
+        ),
     ))
 }
 
@@ -434,5 +669,98 @@ mod tests {
             .size_that_fits(ProposalSize::new(100.0, 200.0), &[])
             .width;
         assert!((custom_min - 340.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn equal_action_slots_splits_pair_horizontally_and_stacks_three_vertically() {
+        use waterui_layout::{
+            Layout as _, LayoutError, Point, Rect, ResolvedExtent, Size, StretchAxis, SubView,
+            ViewDimensions,
+        };
+
+        struct FixedSubView(Size);
+        impl SubView for FixedSubView {
+            fn measure(&self, _proposal: ProposalSize) -> ViewDimensions {
+                ViewDimensions::new(self.0)
+            }
+            fn resolve_extent(
+                &self,
+                bounds: Rect,
+                proposal: ProposalSize,
+            ) -> Result<ResolvedExtent, LayoutError> {
+                ResolvedExtent::centred(bounds, self.measure(proposal).size)
+            }
+            fn stretch_axis(&self) -> StretchAxis {
+                StretchAxis::None
+            }
+            fn priority(&self) -> i32 {
+                0
+            }
+        }
+
+        let layout = super::EqualActionSlots {
+            spacing: 10.0,
+            max_horizontal: 2,
+            button_min_height: 44.0,
+        };
+        let a = FixedSubView(Size::new(60.0, 32.0));
+        let b = FixedSubView(Size::new(70.0, 32.0));
+        let c = FixedSubView(Size::new(80.0, 32.0));
+
+        let pair: [&dyn SubView; 2] = [&a, &b];
+        let pair_size = layout.size_that_fits(ProposalSize::new(Some(270.0), None), &pair);
+        assert!((pair_size.width - 270.0).abs() < f32::EPSILON);
+        assert!((pair_size.height - 44.0).abs() < f32::EPSILON);
+        let pair_rects = layout.place(
+            Rect::new(Point::zero(), pair_size),
+            ProposalSize::new(Some(270.0), None),
+            &pair,
+        );
+        assert_eq!(pair_rects.len(), 2);
+        assert!((pair_rects[0].frame.width() - 130.0).abs() < f32::EPSILON);
+        assert!((pair_rects[1].frame.x() - 140.0).abs() < f32::EPSILON);
+        assert!((pair_rects[1].frame.width() - 130.0).abs() < f32::EPSILON);
+
+        let triple: [&dyn SubView; 3] = [&a, &b, &c];
+        let triple_size = layout.size_that_fits(ProposalSize::new(Some(270.0), None), &triple);
+        assert!((triple_size.width - 270.0).abs() < f32::EPSILON);
+        assert!((triple_size.height - 44.0f32.mul_add(3.0, 20.0)).abs() < f32::EPSILON);
+        let triple_rects = layout.place(
+            Rect::new(Point::zero(), triple_size),
+            ProposalSize::new(Some(270.0), None),
+            &triple,
+        );
+        assert_eq!(triple_rects.len(), 3);
+        assert!((triple_rects[0].frame.width() - 270.0).abs() < f32::EPSILON);
+        assert!((triple_rects[1].frame.y() - 54.0).abs() < f32::EPSILON);
+        assert!((triple_rects[2].frame.y() - 108.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn resolve_action_presentation_maps_styles_and_semibold_emphasis() {
+        use waterui_controls::{ButtonRole, ButtonStyle};
+
+        let look = DialogLook {
+            primary_action_style: ButtonStyle::BorderedProminent,
+            destructive_action_style: ButtonStyle::Bordered,
+            default_action_style: ButtonStyle::Bordered,
+            emphasize_cancel_with_destructive: true,
+            ..DialogLook::default()
+        };
+
+        let (style, _, semibold) =
+            super::resolve_action_presentation(Some(ButtonRole::Cancel), true, &look);
+        assert_eq!(style, ButtonStyle::BorderedProminent);
+        assert!(semibold);
+
+        let (style, _, semibold) =
+            super::resolve_action_presentation(Some(ButtonRole::Destructive), false, &look);
+        assert_eq!(style, ButtonStyle::Bordered);
+        assert!(!semibold);
+
+        let (style, _, semibold) =
+            super::resolve_action_presentation(Some(ButtonRole::Cancel), false, &look);
+        assert_eq!(style, ButtonStyle::Bordered);
+        assert!(!semibold);
     }
 }

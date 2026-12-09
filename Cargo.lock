@@ -4593,7 +4593,7 @@ dependencies = [
 [[package]]
 name = "hydrolysis-m3"
 version = "0.3.1"
-source = "git+https://github.com/water-rs/hydrolysis-m3?branch=main#3ab06e369f33ab17362808a3c9474cf3cd8fa0d5"
+source = "git+https://github.com/water-rs/hydrolysis-m3?branch=main#a70326db74c440af1ed12ca314f3a489e57ff399"
 dependencies = [
  "executor-core",
  "hydrolysis-style",
