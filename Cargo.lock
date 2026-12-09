@@ -2160,6 +2160,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "compio-buf"
+version = "0.9.0-beta.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3b29552af7a7865d9a44f42ffd617ac5cb992296c47f8eb4754eee5d78d5d7f3"
+dependencies = [
+ "bytes",
+]
+
+[[package]]
 name = "concurrent-queue"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3042,6 +3051,21 @@ checksum = "6717164c227120ba9ddf3e2b32305fc0122741d3ee41a54968eae7573ee01933"
 dependencies = [
  "indexmap 2.14.2",
  "serde",
+]
+
+[[package]]
+name = "embedded-io"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9eb1aa714776b75c7e67e1da744b81a129b3ff919c8712b5e1b32252c1f07cc7"
+
+[[package]]
+name = "embedded-io-async"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2564b9f813c544241430e147d8bc454815ef9ac998878d30cc3055449f7fd4c0"
+dependencies = [
+ "embedded-io",
 ]
 
 [[package]]
@@ -4407,13 +4431,65 @@ dependencies = [
 ]
 
 [[package]]
+name = "http-kit"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e649ae86b6d0263265024a61b89b6ecb522988b2acbe4a87f58feb093417b3ac"
+dependencies = [
+ "bytes",
+ "bytestr",
+ "cookie",
+ "eyre",
+ "futures-lite",
+ "http",
+ "http-body",
+ "mime",
+ "pin-project-lite",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+]
+
+[[package]]
+name = "http-kit-h1"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7c765300e33c9d51379544f201cd2f21620de3d63bc6edb1f13682595d29d6fc"
+dependencies = [
+ "async-channel",
+ "bytes",
+ "futures-lite",
+ "http",
+ "http-kit 0.9.0",
+ "http-kit-io 0.9.0",
+ "httparse",
+ "httpdate",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
 name = "http-kit-io"
 version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c626295762e8c3a72d1aadd09e3c7884a1449069a5d140659a2b34d8f8440d2"
 dependencies = [
  "bytes",
- "compio-buf",
+ "compio-buf 0.8.3",
+ "futures-core",
+ "futures-io",
+ "futures-lite",
+ "libc",
+]
+
+[[package]]
+name = "http-kit-io"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cfd570175eb9f5e2515f68f8d3294bf452ec2bd0efc4d7c70da48c3fe6f23364"
+dependencies = [
+ "bytes",
+ "compio-buf 0.9.0-beta.2",
  "futures-core",
  "futures-io",
  "futures-lite",
@@ -11940,7 +12016,7 @@ dependencies = [
  "web-sys",
  "windows",
  "zbus 6.3.0",
- "zenwave",
+ "zenwave 0.12.0",
 ]
 
 [[package]]
@@ -12371,7 +12447,7 @@ dependencies = [
  "uuid",
  "waterkit-video-core",
  "windows",
- "zenwave",
+ "zenwave 0.12.0",
 ]
 
 [[package]]
@@ -12842,7 +12918,7 @@ dependencies = [
  "windows-sys 0.61.2",
  "x509-parser",
  "yuv",
- "zenwave",
+ "zenwave 0.14.0",
  "zip",
 ]
 
@@ -13329,7 +13405,7 @@ dependencies = [
  "waterui-text",
  "waterui-url",
  "web-time",
- "zenwave",
+ "zenwave 0.12.0",
 ]
 
 [[package]]
@@ -13443,7 +13519,7 @@ dependencies = [
  "waterui-url",
  "waterui-video",
  "waterui-watcher-set",
- "zenwave",
+ "zenwave 0.14.0",
 ]
 
 [[package]]
@@ -13672,7 +13748,7 @@ dependencies = [
  "waterui-ts-schema",
  "waterui-url",
  "windows-sys 0.61.2",
- "zenwave",
+ "zenwave 0.14.0",
 ]
 
 [[package]]
@@ -13730,7 +13806,7 @@ dependencies = [
  "suiteki",
  "tracing",
  "waterui-contract",
- "zenwave",
+ "zenwave 0.14.0",
 ]
 
 [[package]]
@@ -15064,6 +15140,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "zenpath"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9a50febd5e2a910d68cbc96ab1ae83b877b9f6392a8058ec6dcb6e50da29eb09"
+dependencies = [
+ "block2 0.6.2",
+ "bytes",
+ "compio-buf 0.9.0-beta.2",
+ "event-listener",
+ "futures-channel",
+ "futures-io",
+ "jni 0.22.4",
+ "jni-min-helper",
+ "libc",
+ "ndk-context",
+ "socket2",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
 name = "zenwave"
 version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -15091,8 +15188,8 @@ dependencies = [
  "hickory-resolver",
  "http",
  "http-body-util",
- "http-kit",
- "http-kit-io",
+ "http-kit 0.8.2",
+ "http-kit-io 0.6.2",
  "httpdate",
  "hyper",
  "hyper-util",
@@ -15119,6 +15216,58 @@ dependencies = [
  "wasm-streams",
  "web-sys",
  "webpki-root-certs",
+]
+
+[[package]]
+name = "zenwave"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "788d523e7110062d6f4933d0bb1e7736eb88ac48b34d568d7d42d31b35b4ccba"
+dependencies = [
+ "async-channel",
+ "async-fs",
+ "async-io",
+ "async-lock",
+ "async-net",
+ "base64 0.23.1",
+ "bytes",
+ "cfg_aliases",
+ "cookie_store",
+ "dns-lookup",
+ "embedded-io-async",
+ "executor-core",
+ "futures-channel",
+ "futures-io",
+ "futures-rustls",
+ "futures-util",
+ "gloo-timers",
+ "http",
+ "http-body-util",
+ "http-kit 0.9.0",
+ "http-kit-h1",
+ "http-kit-io 0.9.0",
+ "httpdate",
+ "hyper",
+ "hyper-util",
+ "js-sys",
+ "libc",
+ "native-tls",
+ "once_cell",
+ "rustls",
+ "rustls-pki-types",
+ "rustls-platform-verifier",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tracing",
+ "url",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "wasm-streams",
+ "web-sys",
+ "webpki-root-certs",
+ "webpki-roots",
+ "zenpath",
 ]
 
 [[package]]
