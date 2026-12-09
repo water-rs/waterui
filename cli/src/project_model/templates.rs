@@ -4026,6 +4026,209 @@ mod tests {
         );
     }
 
+    /// A downstream split-repo workspace that pins `waterui` and its members
+    /// via `[patch.crates-io]` `git = "https://github.com/water-rs/waterui"`
+    /// while `waterui_path` resolves to Cargo's checkout directory must not
+    /// overwrite the checkout's `path` patches with `git` patches (#5803).
+    /// Direct `path` dependencies on the checkout plus `git` `[patch.crates-io]`
+    /// entries produce two `waterui-core` packages and a `links = "waterui"`
+    /// conflict. Local `path` overrides for the split repo's own crates and
+    /// external `git` pins remain intact.
+    #[test]
+    fn hydrolysis_manifest_keeps_local_checkout_paths_over_project_git_patches() {
+        let tempdir = tempdir().expect("temporary workspace dir");
+        let checkout = tempdir.path().join("cargo-git-waterui");
+        std::fs::create_dir_all(checkout.join("core")).expect("core dir");
+        std::fs::create_dir_all(checkout.join("backends/hydrolysis")).expect("hydrolysis dir");
+        std::fs::create_dir_all(checkout.join("graphics/cherenkov/shader"))
+            .expect("cherenkov-shader dir");
+        std::fs::write(
+            checkout.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"core\", \"backends/hydrolysis\", \"graphics/cherenkov/shader\"]\n\n\
+             [package]\nname = \"waterui\"\nversion = \"0.5.2\"\n\n\
+             [workspace.dependencies]\n\
+             hydrolysis = { version = \"0.3.1\", path = \"backends/hydrolysis\", default-features = false }\n\
+             hydrolysis-m3 = \"0.3.1\"\n\n\
+             [patch.crates-io]\n\
+             waterui = { path = \".\" }\n\
+             waterui-core = { path = \"core\" }\n\
+             hydrolysis = { path = \"backends/hydrolysis\" }\n\
+             hydrolysis-m3 = { git = \"https://github.com/water-rs/hydrolysis-m3\", branch = \"main\" }\n\
+             waterui-canvas = { git = \"https://github.com/water-rs/canvas\", branch = \"main\" }\n",
+        )
+        .expect("checkout manifest");
+        std::fs::write(
+            checkout.join("core/Cargo.toml"),
+            "[package]\nname = \"waterui-core\"\nversion = \"0.5.1\"\n",
+        )
+        .expect("core manifest");
+        std::fs::write(
+            checkout.join("backends/hydrolysis/Cargo.toml"),
+            "[package]\nname = \"hydrolysis\"\nversion = \"0.3.1\"\n",
+        )
+        .expect("hydrolysis manifest");
+        std::fs::write(
+            checkout.join("graphics/cherenkov/shader/Cargo.toml"),
+            "[package]\nname = \"cherenkov-shader\"\nversion = \"0.1.0\"\n",
+        )
+        .expect("cherenkov-shader manifest");
+
+        let split_repo = tempdir.path().join("canvas");
+        std::fs::create_dir_all(split_repo.join("examples/canvas")).expect("example dir");
+        std::fs::write(
+            split_repo.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"examples/*\"]\n\n\
+             [package]\nname = \"waterui-canvas\"\nversion = \"0.2.0\"\n\n\
+             [patch.crates-io]\n\
+             waterui-canvas = { path = \".\" }\n\
+             waterui = { git = \"https://github.com/water-rs/waterui\", branch = \"main\" }\n\
+             waterui-core = { git = \"https://github.com/water-rs/waterui\", branch = \"main\" }\n\
+             hydrolysis = { git = \"https://github.com/water-rs/waterui\", branch = \"main\" }\n\
+             cherenkov-shader = { git = \"https://github.com/water-rs/waterui\", branch = \"main\" }\n\
+             suiteki = { git = \"https://github.com/water-rs/suiteki\", branch = \"main\" }\n",
+        )
+        .expect("split repo manifest");
+        std::fs::write(
+            split_repo.join("examples/canvas/Cargo.toml"),
+            "[package]\nname = \"canvas-example\"\nversion = \"0.1.0\"\n\n\
+             [dependencies]\nwaterui = \"0.5.2\"\nwaterui-canvas = { path = \"../..\" }\n",
+        )
+        .expect("example manifest");
+
+        let hydrolysis_ctx = ctx(
+            Some(checkout.clone()),
+            Some(PathBuf::from("managed_backends/hydrolysis")),
+            Some(split_repo.join("examples/canvas")),
+        );
+        let cargo_toml = crate::templates::hydrolysis::rendered_outputs_with_painters(
+            &hydrolysis_ctx,
+            "canvas-example-hydrolysis",
+        )
+        .expect("hydrolysis outputs should render")
+        .into_iter()
+        .find_map(|(path, content)| {
+            (path == std::path::Path::new("Cargo.toml"))
+                .then(|| String::from_utf8(content).expect("Cargo.toml must be UTF-8"))
+        })
+        .expect("hydrolysis Cargo.toml output should exist");
+        let manifest = cargo_toml
+            .parse::<toml::Table>()
+            .expect("hydrolysis Cargo.toml should parse");
+        let crates_io = &manifest["patch"]["crates-io"];
+
+        assert_eq!(
+            crates_io["waterui"]["path"].as_str(),
+            Some(normalize_path_for_config(&checkout.join(".")).as_str()),
+            "waterui must stay pinned to the local checkout path"
+        );
+        assert!(crates_io["waterui"].get("git").is_none());
+        assert_eq!(
+            crates_io["waterui-core"]["path"].as_str(),
+            Some(normalize_path_for_config(&checkout.join("core")).as_str()),
+            "waterui-core must stay pinned to the local checkout path"
+        );
+        assert!(crates_io["waterui-core"].get("git").is_none());
+        assert_eq!(
+            crates_io["hydrolysis"]["path"].as_str(),
+            Some(normalize_path_for_config(&checkout.join("backends/hydrolysis")).as_str()),
+            "hydrolysis must stay pinned to the local checkout path"
+        );
+        assert!(crates_io["hydrolysis"].get("git").is_none());
+        assert_eq!(
+            crates_io["cherenkov-shader"]["path"].as_str(),
+            Some(normalize_path_for_config(&checkout.join("graphics/cherenkov/shader")).as_str()),
+            "checkout workspace members patched via framework git URL must redirect to checkout path"
+        );
+        assert!(crates_io["cherenkov-shader"].get("git").is_none());
+        assert_eq!(
+            crates_io["waterui-canvas"]["path"].as_str(),
+            Some(normalize_path_for_config(&split_repo.join(".")).as_str()),
+            "the split repo's local path override must win over the framework's git pin"
+        );
+        assert_eq!(
+            crates_io["suiteki"]["git"].as_str(),
+            Some("https://github.com/water-rs/suiteki"),
+            "external git patches must still propagate"
+        );
+    }
+
+    #[test]
+    fn with_project_patches_preserves_framework_path_over_git_and_allows_local_path_override() {
+        let tempdir = tempdir().expect("temporary dir");
+        let checkout = tempdir.path().join("waterui");
+        std::fs::create_dir_all(checkout.join("core")).expect("core dir");
+        std::fs::create_dir_all(checkout.join("graphics/cherenkov/stroke"))
+            .expect("cherenkov-stroke dir");
+        std::fs::write(
+            checkout.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"core\", \"graphics/cherenkov/stroke\"]\n\n\
+             [package]\nname = \"waterui\"\nversion = \"0.5.2\"\n\n\
+             [patch.crates-io]\n\
+             waterui = { path = \".\" }\n\
+             waterui-core = { path = \"core\" }\n\
+             hydrolysis-m3 = { git = \"https://github.com/water-rs/hydrolysis-m3\", branch = \"main\" }\n",
+        )
+        .expect("checkout manifest");
+        std::fs::write(
+            checkout.join("core/Cargo.toml"),
+            "[package]\nname = \"waterui-core\"\nversion = \"0.5.1\"\n",
+        )
+        .expect("core manifest");
+        std::fs::write(
+            checkout.join("graphics/cherenkov/stroke/Cargo.toml"),
+            "[package]\nname = \"cherenkov-stroke\"\nversion = \"0.1.0\"\n",
+        )
+        .expect("stroke manifest");
+
+        let members =
+            crate::framework::checkout_member_packages(&checkout).expect("checkout members");
+        let framework = super::collect_framework_checkout_patches(&checkout, &members)
+            .expect("framework patches");
+
+        let project = tempdir.path().join("theme-repo");
+        std::fs::create_dir_all(&project).expect("project dir");
+        std::fs::write(
+            project.join("Cargo.toml"),
+            "[package]\nname = \"hydrolysis-m3\"\nversion = \"0.3.1\"\n\n\
+             [patch.crates-io]\n\
+             hydrolysis-m3 = { path = \".\" }\n\
+             waterui-core = { git = \"https://github.com/water-rs/waterui.git\", branch = \"main\" }\n\
+             cherenkov-stroke = { git = \"https://github.com/water-rs/waterui\", branch = \"main\" }\n",
+        )
+        .expect("project manifest");
+
+        let merged =
+            super::with_project_patches(framework, Some(&project), None).expect("merged patches");
+        let crates_io = &merged["crates-io"];
+
+        let cargo_toml::Dependency::Detailed(core) = &crates_io["waterui-core"] else {
+            panic!("expected detailed waterui-core patch");
+        };
+        assert_eq!(
+            core.path.as_deref(),
+            Some(normalize_path_for_config(&checkout.join("core")).as_str())
+        );
+        assert!(core.git.is_none());
+
+        let cargo_toml::Dependency::Detailed(stroke) = &crates_io["cherenkov-stroke"] else {
+            panic!("expected detailed cherenkov-stroke patch");
+        };
+        assert_eq!(
+            stroke.path.as_deref(),
+            Some(normalize_path_for_config(&checkout.join("graphics/cherenkov/stroke")).as_str())
+        );
+        assert!(stroke.git.is_none());
+
+        let cargo_toml::Dependency::Detailed(m3) = &crates_io["hydrolysis-m3"] else {
+            panic!("expected detailed hydrolysis-m3 patch");
+        };
+        assert_eq!(
+            m3.path.as_deref(),
+            Some(normalize_path_for_config(&project.join(".")).as_str())
+        );
+        assert!(m3.git.is_none());
+    }
+
     fn test_facts(base_dir: &Path) -> crate::project_model::facts::Facts {
         let root = base_dir.parent().unwrap_or(base_dir);
         crate::project_model::facts::Facts::new(
@@ -7722,7 +7925,7 @@ pub mod winui {
             .entry("crates-io".to_string())
             .or_default()
             .insert("gpu-allocator".to_string(), gpu_allocator_patch);
-        super::with_project_patches(patch, ctx.project_root_path.as_deref())
+        super::with_project_patches_for_context(ctx, patch)
     }
 }
 
@@ -8868,7 +9071,7 @@ pub mod tui {
                 });
             }
         }
-        super::with_project_patches(patch, ctx.project_root_path.as_deref())
+        super::with_project_patches_for_context(ctx, patch)
     }
 
     fn path_dependency_patch(path: &Path) -> Dependency {
@@ -9028,10 +9231,7 @@ fn local_project_crate_path(project_root: &Path, crate_name: &str) -> io::Result
 }
 
 fn generated_crate_patches(ctx: &TemplateContext) -> io::Result<cargo_toml::PatchSet> {
-    let mut patches = with_project_patches(
-        framework_crate_patches(ctx)?,
-        ctx.project_root_path.as_deref(),
-    )?;
+    let mut patches = with_project_patches_for_context(ctx, framework_crate_patches(ctx)?)?;
     if let Some(project_root) = ctx.project_root_path.as_deref() {
         for crate_name in ["hydrolysis-m3", "hydrolysis-glass"] {
             if let Some(local_path) = local_project_crate_path(project_root, crate_name)? {
@@ -9075,7 +9275,15 @@ fn framework_crate_patches(ctx: &TemplateContext) -> io::Result<cargo_toml::Patc
 /// Every source key the project patches is carried, and its `path` entries
 /// are made absolute, since the generated crate lives outside the project.
 /// A crate both sides patch takes the project's entry, as the project's own
-/// build does (see [`crate::patch_tables::merge`]).
+/// build does (see [`crate::patch_tables::merge`]), except when `framework`
+/// already resolves that crate to a local checkout `path` and the project's
+/// entry is non-`path` (for instance a downstream workspace's
+/// `[patch.crates-io]` pinning `waterui-*` to `git = "https://github.com/water-rs/waterui"`):
+/// generated manifests link the checkout by `path` directly, so replacing a
+/// checkout `path` patch with a `git` patch splits the graph into two copies
+/// and trips `links = "waterui"` (#5803). Any remaining project `git` patch
+/// targeting the framework repository for another member of that local
+/// checkout is redirected to the checkout member's `path` as well.
 ///
 /// # Errors
 ///
@@ -9083,12 +9291,119 @@ fn framework_crate_patches(ctx: &TemplateContext) -> io::Result<cargo_toml::Patc
 pub fn with_project_patches(
     framework: cargo_toml::PatchSet,
     project_root: Option<&Path>,
+    checkout: Option<(&Path, &[crate::framework::CheckoutMember])>,
 ) -> io::Result<cargo_toml::PatchSet> {
     let Some(project_root) = project_root else {
         return Ok(framework);
     };
     let project = collect_workspace_patches(project_root)?;
-    Ok(crate::patch_tables::merge(framework, project))
+    let reconciled = reconcile_project_patches(&framework, project, checkout);
+    Ok(crate::patch_tables::merge(framework, reconciled))
+}
+
+fn with_project_patches_for_context(
+    ctx: &TemplateContext,
+    framework: cargo_toml::PatchSet,
+) -> io::Result<cargo_toml::PatchSet> {
+    let checkout_root = ctx.waterui_workspace_root();
+    let checkout = checkout_root
+        .as_deref()
+        .map(|root| (root, ctx.local_sources.workspace_members()));
+    with_project_patches(framework, ctx.project_root_path.as_deref(), checkout)
+}
+
+fn is_path_patch(dependency: &cargo_toml::Dependency) -> bool {
+    matches!(
+        dependency,
+        cargo_toml::Dependency::Detailed(detail) if detail.path.is_some()
+    )
+}
+
+fn framework_checkout_root(framework: &cargo_toml::PatchSet) -> Option<PathBuf> {
+    let dependency = framework.get("crates-io")?.get("waterui")?;
+    let cargo_toml::Dependency::Detailed(detail) = dependency else {
+        return None;
+    };
+    detail
+        .path
+        .as_deref()
+        .map(|path| collapse_dotdot(Path::new(path)))
+}
+
+fn reconcile_project_patches(
+    framework: &cargo_toml::PatchSet,
+    project: cargo_toml::PatchSet,
+    checkout: Option<(&Path, &[crate::framework::CheckoutMember])>,
+) -> cargo_toml::PatchSet {
+    let framework_repo = framework_git_source();
+    let framework_repo_canonical =
+        crate::project_model::framework::canonical_git_url(&framework_repo);
+    let inferred_root = checkout
+        .map(|(root, _)| root.to_path_buf())
+        .or_else(|| framework_checkout_root(framework));
+    let mut loaded_members: Option<Vec<crate::framework::CheckoutMember>> = None;
+
+    let mut reconciled = cargo_toml::PatchSet::new();
+    for (registry, dependencies) in project {
+        let mut table = std::collections::BTreeMap::new();
+        for (name, dependency) in dependencies {
+            if !is_path_patch(&dependency)
+                && framework
+                    .get(&registry)
+                    .and_then(|existing| existing.get(&name))
+                    .is_some_and(is_path_patch)
+            {
+                tracing::debug!(
+                    source = %registry,
+                    package = %name,
+                    "keeping local framework path patch over non-path project patch"
+                );
+                continue;
+            }
+
+            let redirected = if !is_path_patch(&dependency)
+                && let cargo_toml::Dependency::Detailed(detail) = &dependency
+                && let Some(git) = detail.git.as_deref()
+                && crate::project_model::framework::canonical_git_url(git)
+                    == framework_repo_canonical
+                && let Some(root) = inferred_root.as_deref()
+            {
+                let members: &[crate::framework::CheckoutMember] =
+                    if let Some((_, members)) = checkout {
+                        members
+                    } else {
+                        loaded_members.get_or_insert_with(|| {
+                            crate::framework::checkout_member_packages(root).unwrap_or_default()
+                        })
+                    };
+                let package_name = detail.package.as_deref().unwrap_or(&name);
+                members
+                    .iter()
+                    .find(|member| member.name == package_name)
+                    .map(|member| {
+                        tracing::debug!(
+                            source = %registry,
+                            package = %name,
+                            checkout_member = %member.name,
+                            "redirecting framework git patch to local checkout member path"
+                        );
+                        cargo_toml::Dependency::Detailed(Box::new(cargo_toml::DependencyDetail {
+                            package: detail.package.clone(),
+                            path: Some(normalize_path_for_config(&root.join(&member.dir))),
+                            ..cargo_toml::DependencyDetail::default()
+                        }))
+                    })
+            } else {
+                None
+            };
+
+            table.insert(name, redirected.unwrap_or(dependency));
+        }
+        if !table.is_empty() {
+            reconciled.insert(registry, table);
+        }
+    }
+    reconciled
 }
 
 /// The stamp recording what a managed crate's `Cargo.lock` was last seeded
@@ -11249,10 +11564,8 @@ pub mod generic_preview {
         );
 
         manifest.workspace = Some(cargo_toml::Workspace::default());
-        let mut patch = super::with_project_patches(
-            super::framework_crate_patches(ctx)?,
-            ctx.project_root_path.as_deref(),
-        )?;
+        let mut patch =
+            super::with_project_patches_for_context(ctx, super::framework_crate_patches(ctx)?)?;
         if let Some(project_root) = ctx.project_root_path.as_deref()
             && let Some(local_path) =
                 super::local_project_crate_path(project_root, coordinates.crate_name.as_str())?
