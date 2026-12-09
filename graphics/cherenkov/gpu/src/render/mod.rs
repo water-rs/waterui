@@ -1613,13 +1613,112 @@ impl std::fmt::Debug for PendingGpuReadback {
     }
 }
 
+/// Lazily initialized rayon worker pool for parallel geometry, glyph, and
+/// tile-pipeline preparation. Validates the configured thread count eagerly at
+/// engine init while deferring OS thread creation until a parallel batch
+/// exceeds its inline threshold.
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+pub struct PreparationPool {
+    threads: std::num::NonZeroUsize,
+    pool: std::sync::OnceLock<Option<rayon::ThreadPool>>,
+}
+
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+impl PreparationPool {
+    const fn new(threads: std::num::NonZeroUsize) -> Self {
+        Self {
+            threads,
+            pool: std::sync::OnceLock::new(),
+        }
+    }
+
+    pub fn get(&self) -> Option<&rayon::ThreadPool> {
+        if self.threads.get() <= 1 {
+            return None;
+        }
+        self.pool
+            .get_or_init(|| {
+                match rayon::ThreadPoolBuilder::new()
+                    .num_threads(self.threads.get())
+                    .thread_name(|i| format!("cherenkov-geometry-{i}"))
+                    .build()
+                {
+                    Ok(pool) => Some(pool),
+                    Err(error) => {
+                        tracing::warn!(%error, "could not spawn geometry worker pool; continuing inline");
+                        None
+                    }
+                }
+            })
+            .as_ref()
+    }
+}
+
+/// Deferred Vulkan tile-composition mirror: eligibility is probed once at
+/// engine init, while the raw Vulkan layouts, cache, and lazy shader modules
+/// materialize on the first planned tile epoch.
+#[cfg(all(unix, not(target_vendor = "apple")))]
+enum TileMirror {
+    Declined(composite::vulkan::Declined),
+    Pending(composite::vulkan::Eligible),
+    Ready(Box<composite::vulkan::Mirror>),
+}
+
+#[cfg(all(unix, not(target_vendor = "apple")))]
+impl TileMirror {
+    const fn is_eligible(&self) -> bool {
+        !matches!(self, Self::Declined(_))
+    }
+
+    const fn ordering(&self) -> Result<composite::plan::Ordering, &composite::vulkan::Declined> {
+        match self {
+            Self::Declined(declined) => Err(declined),
+            Self::Pending(eligible) => Ok(eligible.ordering()),
+            Self::Ready(mirror) => Ok(mirror.ordering()),
+        }
+    }
+
+    fn ready(&self) -> Option<&composite::vulkan::Mirror> {
+        match self {
+            Self::Ready(mirror) => Some(mirror),
+            Self::Declined(_) | Self::Pending(_) => None,
+        }
+    }
+
+    fn ready_mut(&mut self) -> Option<&mut composite::vulkan::Mirror> {
+        match self {
+            Self::Ready(mirror) => Some(mirror),
+            Self::Declined(_) | Self::Pending(_) => None,
+        }
+    }
+
+    fn ensure_ready(
+        &mut self,
+        device: &wgpu::Device,
+        adapter: &wgpu::Adapter,
+        cache_path: Option<&std::path::Path>,
+    ) -> Result<Option<&mut composite::vulkan::Mirror>, RenderError> {
+        match self {
+            Self::Declined(_) => Ok(None),
+            Self::Pending(eligible) => {
+                let eligible = *eligible;
+                let mirror = composite::vulkan::Mirror::new(device, adapter, eligible, cache_path)
+                    .map_err(|e| RenderError::Render(format!("tile composition: {e}")))?;
+                *self = Self::Ready(Box::new(mirror));
+                Ok(self.ready_mut())
+            }
+            Self::Ready(mirror) => Ok(Some(mirror)),
+        }
+    }
+}
+
 /// The transferable GPU state constructed by [`init`] (potentially on a
 /// background thread) and dropped during teardown (on the blocking pool in
 /// windowed hosts so queue waits and driver destroys never block the UI
 /// thread).
 pub struct GpuCore {
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-    preparation: rayon::ThreadPool,
+    preparation: PreparationPool,
     instance: wgpu::Instance,
     adapter: wgpu::Adapter,
     presenter: Option<present::Presenter>,
@@ -1683,7 +1782,7 @@ pub struct GpuCore {
     /// to plan; the two answers come from this one field, so no frame
     /// can be planned for an executor that is not there.
     #[cfg(all(unix, not(target_vendor = "apple")))]
-    tile_mirror: Result<composite::vulkan::Mirror, composite::vulkan::Declined>,
+    tile_mirror: TileMirror,
     #[cfg(target_vendor = "apple")]
     metal_fast: Option<metal_fast::MetalFastPass>,
     #[cfg(all(unix, not(target_vendor = "apple")))]
@@ -1710,9 +1809,9 @@ pub struct GpuCore {
     pipelines: FormatCells<[[Option<wgpu::RenderPipeline>; 12]; 2]>,
     /// `[format slot][module][opaque, partial]` coverage pipelines, same cell policy
     /// as the core set: the simple module's pair is built at init under
-    /// `core_pipelines_eager()` (always, on wasm), else created at the
-    /// first coverage pass (#170 B3, #49); the cell module's pair, which
-    /// GPU-routed ranges draw with, at the first such range.
+    /// `core_pipelines_eager()` on non-Vulkan backends (and always on wasm), else
+    /// created at the first coverage pass (#170 B3, #49, #5798); the cell module's
+    /// pair, which GPU-routed ranges draw with, at the first such range.
     coverage_pipelines: FormatCells<[[Option<wgpu::RenderPipeline>; 4]; 2]>,
     /// `[format slot][slot]` no-depth analytic painter pipelines:
     /// `0` general, `1` shadow, `2` rect-only (`PASS_GENERAL_SHAPE == 0`).
@@ -3233,12 +3332,13 @@ const fn variant_index(variant: ShaderVariant) -> usize {
 /// modules array.
 const EAGER_CORE_VARIANTS: [usize; 4] = [0, 1, 2, 4];
 
-/// #170's measured pipeline policy (`CoreEager`): the deduplicated core
-/// set is built at creation. The Pixel A/B rejected demand-mode creation:
-/// the first drawn frame's encode phase paid 41–561 ms for the pipelines
-/// it missed (vs 3–16 ms steady). wasm is always eager — it has no demand
-/// call site at all, since its pipeline creation is async and cannot run
-/// inside the synchronous encode loop.
+/// #170's measured pipeline policy (`CoreEager`): on non-Vulkan backends the
+/// deduplicated core set is built at creation, while Vulkan builds core
+/// pipelines lazily on first use so idle engines and `vulkan_fast` frames do
+/// not retain ~35-40 MiB of Mali/Vulkan compiler arenas or an unused wgpu
+/// `Simple` pipeline (#5798). wasm is always eager — it has no demand call site
+/// at all, since its pipeline creation is async and cannot run inside the
+/// synchronous encode loop.
 #[cfg(not(target_arch = "wasm32"))]
 const fn core_pipelines_eager() -> bool {
     true
@@ -3803,7 +3903,8 @@ pub fn init(config: GpuConfig) -> Result<(GpuCore, GpuInfo), EngineError> {
                 "vulkan on-chip composition"
             );
         }
-        let modules = core_pipelines_eager().then(|| {
+        let eager_core = info.backend != wgpu::Backend::Vulkan && core_pipelines_eager();
+        let modules = eager_core.then(|| {
             EAGER_CORE_VARIANTS.map(|v| shader_delivery.engine_programs(&device, v, WORKING_FORMAT))
         });
         fire_probe(
@@ -3813,7 +3914,9 @@ pub fn init(config: GpuConfig) -> Result<(GpuCore, GpuInfo), EngineError> {
             Some(&device),
         )?;
         let pipeline_layout = create_pipeline_layout(&device, &layout0, &group1.layout);
-        let pipeline_cache = open_pipeline_cache(&device, &config);
+        let pipeline_cache = (eager_core || config.pipeline_cache.is_some())
+            .then(|| open_pipeline_cache(&device, &config))
+            .flatten();
         let mut pipelines = std::array::from_fn(|_| {
             std::array::from_fn(|_| std::array::from_fn(|_| None::<wgpu::RenderPipeline>))
         });
@@ -3823,9 +3926,11 @@ pub fn init(config: GpuConfig) -> Result<(GpuCore, GpuInfo), EngineError> {
         // working and scratch formats coincide every cell lands in one
         // slot and the later iteration's `is_none` skips its duplicates
         // (#170). A surface's own `Rgba32Float` slot is never built here.
-        // CoreDemand leaves the cells empty — `core_pipeline` fills each
-        // at the first draw that needs it (#170 B3). The coverage pair
-        // follows the same policy via `coverage_pipeline`.
+        // On Vulkan, eager SPIR-V compilation across 4 parallel threads
+        // retains ~35-40 MiB of driver compiler arenas and adds ~3 s startup
+        // (#5798), and even a single eager wgpu `Simple` pipeline costs ~7 MiB
+        // PSS unused by `vulkan_fast` frames; materialize every Vulkan wgpu
+        // pipeline on first use instead.
         if let Some(modules) = &modules {
             // Each shader family compiles independently. Keep formats and blend
             // modes within a family serial so they reuse the shared driver cache.
@@ -4044,12 +4149,10 @@ pub fn init(config: GpuConfig) -> Result<(GpuCore, GpuInfo), EngineError> {
             Some(&adapter),
             Some(&device),
         )?;
-        // The tile executor's mirror, built once for a device that can
-        // run an epoch. Its shader modules and layouts are the whole
-        // cost here — every pipeline is created on first use — and a
-        // device that cannot run an epoch builds none of it (#2191,
-        // #2689). Once the device is eligible, a mirror that fails to
-        // build is an engine failure.
+        // Probe tile-composition eligibility once at init, and defer creating
+        // the `Mirror` (and its shader modules) until the first planned tile
+        // epoch so single-pass scenes pay zero tile-mirror overhead (#2191,
+        // #5798).
         #[cfg(all(unix, not(target_vendor = "apple")))]
         let tile_mirror = {
             #[cfg(test)]
@@ -4061,16 +4164,10 @@ pub fn init(config: GpuConfig) -> Result<(GpuCore, GpuInfo), EngineError> {
             #[cfg(not(test))]
             let eligible = composite::vulkan::device_eligibility(&device, &adapter);
             match eligible {
-                Ok(eligible) => Ok(composite::vulkan::Mirror::new(
-                    &device,
-                    &adapter,
-                    eligible,
-                    config.pipeline_cache.as_deref(),
-                )
-                .map_err(|e| EngineError::Backend(format!("tile composition: {e}")))?),
+                Ok(eligible) => TileMirror::Pending(eligible),
                 Err(declined) => {
                     tracing::info!(?declined, "vulkan tile composition unavailable");
-                    Err(declined)
+                    TileMirror::Declined(declined)
                 }
             }
         };
@@ -4093,11 +4190,7 @@ pub fn init(config: GpuConfig) -> Result<(GpuCore, GpuInfo), EngineError> {
         let bound_stop_size = stops.size();
         let renderer = GpuCore {
             #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-            preparation: rayon::ThreadPoolBuilder::new()
-                .num_threads(cherenkov::workers::count(None)?.get())
-                .thread_name(|i| format!("cherenkov-geometry-{i}"))
-                .build()
-                .map_err(|e| EngineError::Backend(format!("geometry pool: {e}")))?,
+            preparation: PreparationPool::new(cherenkov::workers::count(None)?),
             instance,
             adapter,
             presenter: None,
@@ -8419,7 +8512,7 @@ impl GpuCore {
             None,
         );
         #[cfg(all(unix, not(target_vendor = "apple")))]
-        let (tile_reserved, tile_committed) = self.tile_mirror.as_ref().map_or((0, None), |m| {
+        let (tile_reserved, tile_committed) = self.tile_mirror.ready().map_or((0, None), |m| {
             (m.reserved_bytes(), Some(m.committed_total_bytes()))
         });
         #[cfg(not(unix))]
@@ -9741,7 +9834,7 @@ impl GpuCore {
     )]
     fn lower_content(
         #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-        preparation: &rayon::ThreadPool,
+        preparation: &PreparationPool,
         surf: &mut SurfaceState,
         frame: &SurfaceFrame<'_>,
         resources: GlyphResources<'_>,
@@ -10854,7 +10947,7 @@ impl GpuCore {
     const fn local_read_targets(&self) -> bool {
         #[cfg(all(unix, not(target_vendor = "apple")))]
         {
-            self.tile_mirror.is_ok()
+            self.tile_mirror.is_eligible()
         }
         #[cfg(not(all(unix, not(target_vendor = "apple"))))]
         {
@@ -10908,8 +11001,7 @@ impl GpuCore {
         let (slots, ordering) = (
             composite::vulkan::SLOTS,
             self.tile_mirror
-                .as_ref()
-                .map(composite::vulkan::Mirror::ordering)
+                .ordering()
                 .map_err(|declined| match declined {
                     composite::vulkan::Declined::Access(_) => {
                         composition::Materialization::DeviceAccess
@@ -12471,23 +12563,26 @@ impl GpuCore {
         // here. A surface with no epoch to record opens none, so an
         // unplanned frame costs nothing (#2191).
         #[cfg(all(unix, not(target_vendor = "apple")))]
-        let tile_frame = match self
-            .tile_mirror
-            .as_mut()
-            .ok()
-            .filter(|_| surf.composition.epochs().next().is_some())
-        {
-            Some(mirror) => {
-                mirror
-                    .begin_frame(composite::vulkan::mirror::Stamp {
-                        bind_gen: surf.bind_gen,
-                        images_gen: self.images_gen,
-                        mask_gen,
-                    })
-                    .map_err(|e| RenderError::Render(format!("tile composition: {e}")))?;
-                true
+        let tile_frame = if surf.composition.epochs().next().is_some() {
+            match self.tile_mirror.ensure_ready(
+                &self.device,
+                &self.adapter,
+                self.config.pipeline_cache.as_deref(),
+            )? {
+                Some(mirror) => {
+                    mirror
+                        .begin_frame(composite::vulkan::mirror::Stamp {
+                            bind_gen: surf.bind_gen,
+                            images_gen: self.images_gen,
+                            mask_gen,
+                        })
+                        .map_err(|e| RenderError::Render(format!("tile composition: {e}")))?;
+                    true
+                }
+                None => false,
             }
-            None => false,
+        } else {
+            false
         };
         #[cfg(unix)]
         let mut fast_encoded = false;
@@ -12987,7 +13082,9 @@ impl GpuCore {
                     )
                 };
                 composite::vulkan::exec::encode(
-                    self.tile_mirror.as_mut().expect("the epoch was planned"),
+                    self.tile_mirror
+                        .ready_mut()
+                        .expect("the epoch was planned and mirror initialized"),
                     &composite::vulkan::exec::Resources {
                         device: &self.device,
                         globals: &self.globals,
@@ -14782,8 +14879,7 @@ impl GpuCore {
             #[cfg(all(unix, not(target_vendor = "apple")))]
             let (peak_reserved_bytes, peak_committed_bytes) = self
                 .tile_mirror
-                .as_ref()
-                .ok()
+                .ready()
                 .filter(|_| tile_frame)
                 .map_or((0, None), |mirror| {
                     (mirror.memoryless_bytes(), Some(mirror.committed_bytes()))
@@ -14814,8 +14910,7 @@ impl GpuCore {
         #[cfg(all(unix, not(target_vendor = "apple")))]
         let tile_idle = self
             .tile_mirror
-            .as_mut()
-            .ok()
+            .ready_mut()
             .filter(|_| tile_frame)
             .and_then(|mirror| {
                 mirror.finish_frame();
