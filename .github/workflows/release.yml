@@ -18,10 +18,61 @@ env:
   DIST_VERSION: 0.30.2
 
 jobs:
+  # Publishing runs on `push` to `main` (crates.io OIDC rejects `workflow_run`),
+  # but only when a `release-plz-*` pull request actually landed in that push.
+  # Regular feature/fix merges into `main` must skip publishing so newly added
+  # crates whose initial Cargo.toml version exceeds a crates.io 0.0.0
+  # placeholder are not released before a certified release PR is merged.
+  detect:
+    name: Detect merged release PR
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: github.event_name == 'push'
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      should_release: ${{ steps.check.outputs.should_release }}
+    steps:
+      - name: Check whether this push landed a release-plz pull request
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.event.after }}
+        run: |
+          set -euo pipefail
+          sha="${AFTER}"
+          seen=0
+          should_release="false"
+          while [[ -n "${sha}" && "${sha}" != "${BEFORE}" && "${seen}" -lt 200 ]]; do
+            count="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${sha}/pulls" \
+              --jq '[.[] | select(.merged_at != null and (.head.ref | startswith("release-plz-")))] | length')"
+            if [[ "${count}" -gt 0 ]]; then
+              echo "Commit ${sha} landed a merged release-plz pull request."
+              should_release="true"
+              break
+            fi
+            seen=$((seen + 1))
+            if [[ "${BEFORE}" == "0000000000000000000000000000000000000000" ]]; then
+              break
+            fi
+            sha="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${sha}" --jq '.parents[0].sha // ""')"
+          done
+          if [[ "${should_release}" != "true" && "${seen}" -ge 200 && "${sha}" != "${BEFORE}" ]]; then
+            echo "::error::push ${BEFORE}..${AFTER} exceeded 200 first-parent commits without reaching BEFORE"
+            exit 1
+          fi
+          echo "should_release=${should_release}" >> "$GITHUB_OUTPUT"
+          if [[ "${should_release}" != "true" ]]; then
+            echo "No merged release-plz pull request in ${BEFORE}..${AFTER}; skipping release."
+          fi
+
   release:
     name: Release unpublished packages
+    needs: detect
     runs-on: ubuntu-latest
-    if: github.event_name == 'push'
+    if: needs.detect.outputs.should_release == 'true'
     concurrency:
       group: release-${{ github.ref_name }}
       cancel-in-progress: false

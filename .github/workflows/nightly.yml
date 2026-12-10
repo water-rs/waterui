@@ -1840,7 +1840,10 @@ jobs:
     needs: [target, promote]
     if: needs.promote.outputs.certified == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # Cold-building cargo-semver-checks and release-plz takes ~14 min before
+    # release-plz walks git history across all workspace crates; 20 min cut
+    # the job off before release-pr finished or saved its tool caches.
+    timeout-minutes: 60
     permissions:
       contents: write
       pull-requests: write
