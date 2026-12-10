@@ -698,6 +698,7 @@ fn create_coverage_depth(device: &wgpu::Device, size: (u32, u32)) -> CoverageDep
         format: wgpu::TextureFormat::Depth32Float,
         usage: usages,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
     CoverageDepth {
@@ -804,6 +805,7 @@ fn create_vulkan_lazy_coverage_depth(
                 usage: wgpu::wgt::TextureUses::DEPTH_STENCIL_WRITE
                     | wgpu::wgt::TextureUses::DEPTH_STENCIL_READ,
                 memory_flags: wgpu::hal::MemoryFlags::TRANSIENT,
+                texture_binding_view_dimension: None,
                 view_formats: Vec::new(),
             },
             None,
@@ -821,8 +823,10 @@ fn create_vulkan_lazy_coverage_depth(
                 format: wgpu::TextureFormat::Depth32Float,
                 usage: usages,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             },
             wgpu::wgt::TextureUses::UNINITIALIZED,
+            false,
         );
         (texture, vk_device, memory)
     };
@@ -2649,7 +2653,7 @@ fn timestamp_staging_from(
 /// samples even with an explicit GPU fence or event.
 struct PendingQueries {
     frame: FrameId,
-    submission: wgpu::SubmissionIndex,
+    submission: Option<wgpu::SubmissionIndex>,
     query_set: wgpu::QuerySet,
     base: u32,
     capacity: u32,
@@ -2682,7 +2686,7 @@ struct PendingTimestampSlice {
 /// reused until this readback completes.
 struct PendingTimestamps {
     /// The submission carrying the batched resolves into `staging`.
-    submission: wgpu::SubmissionIndex,
+    submission: Option<wgpu::SubmissionIndex>,
     staging: upload::TimestampBuffer,
     /// Total queries resolved across all slices in this batch.
     total_queries: u32,
@@ -2885,6 +2889,7 @@ fn create_device(
         label: Some("cherenkov-gpu"),
         required_features: required,
         required_limits: limits,
+        default_queue: wgpu::QueueDescriptor::default(),
         experimental_features: wgpu::ExperimentalFeatures::disabled(),
         memory_hints: crate::interop::memory_hints(info.backend),
         trace: wgpu::Trace::Off,
@@ -3147,6 +3152,7 @@ async fn create_device(
             // iOS Metal offers 15 inter-stage varyings (60 components)
             // where `Limits::default` asks for 16.
             required_limits: wgpu::Limits::default().or_worse_values_from(&adapter.limits()),
+            default_queue: wgpu::QueueDescriptor::default(),
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
             memory_hints: crate::interop::memory_hints(info.backend),
             trace: wgpu::Trace::Off,
@@ -3164,40 +3170,52 @@ async fn create_device(
 pub fn layout_entries(entries: &[bindings::Entry]) -> Vec<wgpu::BindGroupLayoutEntry> {
     entries
         .iter()
-        .map(|entry| wgpu::BindGroupLayoutEntry {
-            binding: entry.binding,
-            visibility: wgpu::ShaderStages::from_bits_retain(u32::from(entry.stages)),
-            ty: match entry.kind {
-                bindings::Kind::Uniform => wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: entry.dynamic_offset,
-                    min_binding_size: wgpu::BufferSize::new(entry.min_size),
+        .map(|entry| {
+            let mut visibility = wgpu::ShaderStages::NONE;
+            if entry.stages & bindings::VERTEX != 0 {
+                visibility |= wgpu::ShaderStages::VERTEX;
+            }
+            if entry.stages & bindings::FRAGMENT != 0 {
+                visibility |= wgpu::ShaderStages::FRAGMENT;
+            }
+            if entry.stages & bindings::COMPUTE != 0 {
+                visibility |= wgpu::ShaderStages::COMPUTE;
+            }
+            wgpu::BindGroupLayoutEntry {
+                binding: entry.binding,
+                visibility,
+                ty: match entry.kind {
+                    bindings::Kind::Uniform => wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: entry.dynamic_offset,
+                        min_binding_size: wgpu::BufferSize::new(entry.min_size),
+                    },
+                    bindings::Kind::StorageRead => wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: entry.dynamic_offset,
+                        min_binding_size: wgpu::BufferSize::new(entry.min_size),
+                    },
+                    bindings::Kind::Storage => wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: entry.dynamic_offset,
+                        min_binding_size: wgpu::BufferSize::new(entry.min_size),
+                    },
+                    bindings::Kind::Texture { filterable } => wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    bindings::Kind::TextureUint => wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Uint,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    bindings::Kind::Sampler => {
+                        wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)
+                    }
                 },
-                bindings::Kind::StorageRead => wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: entry.dynamic_offset,
-                    min_binding_size: wgpu::BufferSize::new(entry.min_size),
-                },
-                bindings::Kind::Storage => wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: false },
-                    has_dynamic_offset: entry.dynamic_offset,
-                    min_binding_size: wgpu::BufferSize::new(entry.min_size),
-                },
-                bindings::Kind::Texture { filterable } => wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                bindings::Kind::TextureUint => wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Uint,
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                bindings::Kind::Sampler => {
-                    wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)
-                }
-            },
-            count: None,
+                count: None,
+            }
         })
         .collect()
 }
@@ -3251,6 +3269,7 @@ impl FrameTable {
             format: wgpu::TextureFormat::Rgba32Uint,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         Self::Texture {
@@ -4153,6 +4172,7 @@ fn create_target(
         format,
         usage: usages,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
     (texture, view)
@@ -6283,7 +6303,11 @@ impl Renderer for GpuRenderer {
     #[cfg(not(target_arch = "wasm32"))]
     fn begin_finish_timings_draws(&mut self) -> Option<cherenkov::BlockingWait> {
         let mut waits: Vec<(wgpu::SubmissionIndex, &'static str)> = Vec::new();
-        if let Some(last) = self.pending_queries.back().map(|p| p.submission.clone()) {
+        if let Some(last) = self
+            .pending_queries
+            .back()
+            .and_then(|p| p.submission.clone())
+        {
             waits.push((last, "timestamp draws"));
         }
         #[cfg(target_vendor = "apple")]
@@ -6330,7 +6354,11 @@ impl Renderer for GpuRenderer {
                 "timestamp draws: the completion callback did not run after the wait".into(),
             ));
         }
-        let Some(last) = self.pending_timestamps.back().map(|p| p.submission.clone()) else {
+        let Some(last) = self
+            .pending_timestamps
+            .back()
+            .and_then(|p| p.submission.clone())
+        else {
             return Ok(None);
         };
         for pending in &mut self.pending_timestamps {
@@ -6454,7 +6482,10 @@ impl Renderer for GpuRenderer {
                 depth_or_array_layers: 1,
             },
         );
-        let submission = core.queue.submit([encoder.finish()]);
+        let submission = core
+            .queue
+            .submit([encoder.finish()])
+            .expect("non-empty native submission returns a SubmissionIndex");
         track_submission(&core.queue, &core.tracker);
         diag::submit(&core.device, &core.queue, "readback");
         tracing::trace!(?surface, ?submission, "readback submitted");
@@ -7152,7 +7183,7 @@ impl GpuCore {
                     .unwrap_or_else(|| Arc::new(AtomicU8::new(0)));
                 complete.store(0, Ordering::Relaxed);
                 let query_set = self.query_set.take().expect("a timed frame owns queries");
-                let submission = self.frame_submission.clone().expect("a timed frame drew");
+                let submission = self.frame_submission.clone();
                 self.pending_queries.push_back(PendingQueries {
                     frame: frame.id,
                     submission,
@@ -7720,7 +7751,7 @@ impl GpuCore {
                     .unwrap_or_else(|| Arc::new(AtomicU8::new(0)));
                 complete.store(0, Ordering::Relaxed);
                 let query_set = self.query_set.take().expect("a timed frame owns queries");
-                let submission = self.frame_submission.clone().expect("a timed frame drew");
+                let submission = self.frame_submission.clone();
                 self.pending_queries.push_back(PendingQueries {
                     frame: frame.id,
                     submission,
@@ -12005,6 +12036,7 @@ impl GpuCore {
                     format,
                     usage: TARGET_USAGES | wgpu::TextureUsages::COPY_DST,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 });
                 let view = texture.create_view(&wgpu::TextureViewDescriptor {
                     mip_level_count: Some(1),
@@ -16131,7 +16163,7 @@ impl GpuCore {
             // to avoid an extra queue submission and GPU queue bubble per frame.
             let mut upload_bundled = upload_inline;
             let upload_submission = if has_external_sync {
-                upload_buffer.map(|buffer| {
+                upload_buffer.and_then(|buffer| {
                     let submission = self.queue.submit([buffer]);
                     track_submission(&self.queue, &self.tracker);
                     diag::submit(&self.device, &self.queue, "upload staging");
@@ -16294,7 +16326,7 @@ impl GpuCore {
                 });
             }
             let upload_submission = if upload_bundled {
-                Some(submission.clone())
+                submission.clone()
             } else {
                 upload_submission
             };
@@ -16305,7 +16337,7 @@ impl GpuCore {
             self.uploads.submitted(upload_submission);
         }
         diag::submit(&self.device, &self.queue, "frame");
-        self.frame_submission = Some(submission.clone());
+        self.frame_submission = submission.clone();
         tracing::trace!(
             surface = ?id,
             passes = surf.frame.passes.len(),
@@ -16355,7 +16387,7 @@ impl GpuCore {
     )]
     async fn wait(
         &self,
-        _submission: wgpu::SubmissionIndex,
+        _submission: Option<wgpu::SubmissionIndex>,
         what: &'static str,
     ) -> Result<(), RenderError> {
         let (tx, rx) = futures_channel::oneshot::channel();
@@ -16373,7 +16405,7 @@ impl GpuCore {
     async fn map_read(
         &self,
         slice: wgpu::BufferSlice<'_>,
-        _submission: wgpu::SubmissionIndex,
+        _submission: Option<wgpu::SubmissionIndex>,
         what: &'static str,
     ) -> Result<(), RenderError> {
         let (tx, rx) = futures_channel::oneshot::channel();
@@ -17689,7 +17721,7 @@ impl GpuCore {
                 release.destroy(&shared);
             }
         });
-        Some(submission)
+        submission
     }
 }
 

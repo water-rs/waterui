@@ -613,6 +613,7 @@ impl CopyPath {
                 format,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         };
         let y = plane_texture(
@@ -795,6 +796,7 @@ impl TimedCopyPath {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let marker = marker_tex.create_view(&wgpu::TextureViewDescriptor::default());
         let chunks = query_chunks(device, query_count);
@@ -875,7 +877,7 @@ impl TimedCopyPath {
             shared
                 .device
                 .poll(wgpu::PollType::Wait {
-                    submission_index: Some(submission),
+                    submission_index: submission,
                     timeout: Some(COMPLETION_TIMEOUT),
                 })
                 .map_err(|e| BenchError::Gpu(format!("external-cost stamp wait: {e}")))?;

@@ -141,8 +141,8 @@ waterui-testing = { workspace = true, default-features = false, features = ["gal
 # software codecs so encoding uses only the host's hardware encoder and fails
 # fast where none exists.
 half = { version = "2.7", default-features = false }
-waterkit-codec = { version = "0.3.1", default-features = false }
-waterkit-video-container = { version = "0.3.1", default-features = false }
+waterkit-codec = { version = "0.4.0", default-features = false }
+waterkit-video-container = { version = "0.4.0", default-features = false }
 waterkit-video-core = { workspace = true, default-features = false }
 yuv = { version = "0.8.20", default-features = false, features = ["avx", "sse", "rdm"] }
 waterui-inspector-protocol.workspace = true

@@ -120,7 +120,7 @@ pub use chain::{
 };
 pub use emit::{msl, spirv, validate, wgsl};
 pub use errors::{ComposeError, EmitError, SnippetError};
-/// The naga version modules are built with; the same one wgpu 30 links.
+/// The naga version modules are built with; the same one wgpu 31 links.
 pub use naga;
 pub use parse::{LibrarySource, SampleCount, Snippet, SnippetSource, Variant};
 pub use spv_flags::SPIRV_WRITER_FLAGS;

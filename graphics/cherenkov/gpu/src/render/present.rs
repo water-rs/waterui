@@ -235,7 +235,7 @@ const fn required_format_order(
         Cs::ExtendedSrgbLinear | Cs::ExtendedSrgb | Cs::ExtendedDisplayP3 | Cs::DisplayP3 => {
             &[F::Rgba16Float]
         }
-        Cs::Auto | Cs::Srgb => &[],
+        Cs::Auto | Cs::Srgb | Cs::PassThrough => &[],
     }
 }
 
@@ -271,7 +271,9 @@ const fn space_characteristics(
             TransferEncoding::Hlg,
             HLG_HEADROOM,
         ),
-        Cs::Auto | Cs::Srgb => (DestinationPrimaries::Srgb, TransferEncoding::Srgb, 1.0),
+        Cs::Auto | Cs::Srgb | Cs::PassThrough => {
+            (DestinationPrimaries::Srgb, TransferEncoding::Srgb, 1.0)
+        }
     }
 }
 
@@ -298,7 +300,7 @@ impl ColorRange {
     pub const fn of(color_space: wgpu::SurfaceColorSpace) -> Self {
         use wgpu::SurfaceColorSpace as Cs;
         match color_space {
-            Cs::Auto | Cs::Srgb => Self::Standard,
+            Cs::Auto | Cs::Srgb | Cs::PassThrough => Self::Standard,
             Cs::DisplayP3 => Self::WideGamut,
             Cs::ExtendedSrgbLinear
             | Cs::ExtendedSrgb
@@ -1371,7 +1373,7 @@ impl Presenter {
                 | OutputColor::ExtendedSrgbLinear
                 | OutputColor::ExtendedSrgb
                 | OutputColor::ExtendedDisplayP3
-        ) && format.is_srgb()
+        ) && format.has_srgb_suffix()
         {
             contract_violation!(
                 "extended output requires a non-sRGB texture format, found {format:?}; the blit encodes as requested and the texture's hardware sRGB encode applies on top"
@@ -1381,9 +1383,9 @@ impl Presenter {
         // 2 linear P3, 3/4 Display P3 SDR (sw/hw), 5 scRGB linear,
         // 6 extended sRGB, 7 extended P3, 8 PQ, 9 HLG.
         let encode: u32 = match output.color {
-            OutputColor::Srgb => u32::from(!format.is_srgb()),
+            OutputColor::Srgb => u32::from(!format.has_srgb_suffix()),
             OutputColor::LinearDisplayP3 => 2,
-            OutputColor::DisplayP3 => 3 + u32::from(format.is_srgb()),
+            OutputColor::DisplayP3 => 3 + u32::from(format.has_srgb_suffix()),
             OutputColor::ExtendedSrgbLinear => 5,
             OutputColor::ExtendedSrgb => 6,
             OutputColor::ExtendedDisplayP3 => 7,

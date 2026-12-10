@@ -1249,6 +1249,7 @@ impl Atlas {
             #[cfg(not(all(unix, not(target_vendor = "apple"))))]
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = placeholder.create_view(&wgpu::TextureViewDescriptor::default());
         crate::diag::create(device, "glyph atlas placeholder", 1);
@@ -1356,6 +1357,7 @@ impl Atlas {
                 | wgpu::TextureUsages::COPY_DST
                 | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         (texture, view)
@@ -2545,6 +2547,7 @@ impl Atlas {
             format: wgpu::TextureFormat::R8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         crate::diag::create(device, "clip mask", u64::from(w) * u64::from(h));
         queue.write_texture(

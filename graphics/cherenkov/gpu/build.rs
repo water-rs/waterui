@@ -1117,7 +1117,7 @@ fn compile(
         .any(|(_, variable)| variable.space == naga::AddressSpace::WorkGroup);
     assert!(
         !(spec.metal && uses_workgroup),
-        "{}: declares `var<workgroup>`, which cannot use Metal passthrough on wgpu 30.0.2 (gfx-rs/wgpu#10673 / #10800)",
+        "{}: declares `var<workgroup>`, which cannot use Metal passthrough on wgpu 31.0.1 (gfx-rs/wgpu#10673 / #10800)",
         spec.name
     );
     if !spec.programs.is_empty() {
@@ -1202,6 +1202,7 @@ fn binding_map(spec: &Spec, module: &naga::Module) -> spv::BindingMap {
                     descriptor_set: br.group,
                     binding: slot,
                     binding_array_size: None,
+                    external_texture: false,
                 },
             )
         })

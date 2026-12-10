@@ -11,8 +11,8 @@ use std::collections::HashMap;
 
 use naga::{
     AddressSpace, Arena, ArraySize, BinaryOperator, Block, Expression, Function, GlobalVariable,
-    Handle, ImageQuery, Literal, LocalVariable, MathFunction, Module, SampleLevel, ScalarKind,
-    Statement, TypeInner, UnaryOperator,
+    Handle, ImageQuery, Literal, LocalVariable, MathFunction, Module, SampleLevel, Scalar,
+    ScalarKind, Statement, TypeInner, UnaryOperator,
 };
 
 use crate::SamplerFilter;
@@ -700,20 +700,24 @@ impl<'m> Eval<'m> {
             }
             Expression::As {
                 expr,
-                kind: ScalarKind::Float,
-                convert,
+                target:
+                    Scalar {
+                        kind: ScalarKind::Float,
+                        width,
+                    },
             } => {
                 let value = sub(expr, frame);
-                match convert {
-                    Some(2) => numeric(
+                if width == 2 {
+                    numeric(
                         &value,
                         value
                             .components()
                             .iter()
                             .map(|&component| half::f16::from_f32(component).to_f32())
                             .collect(),
-                    ),
-                    _ => value,
+                    )
+                } else {
+                    value
                 }
             }
             Expression::CallResult(_) => panic!("call result read before its call"),

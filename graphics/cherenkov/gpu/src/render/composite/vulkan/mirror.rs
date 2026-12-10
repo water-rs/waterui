@@ -1630,6 +1630,7 @@ pub fn create_local_read_target(
                 format,
                 usage: hal_usage,
                 memory_flags: wgpu::hal::MemoryFlags::empty(),
+                texture_binding_view_dimension: None,
                 view_formats: Vec::new(),
             },
             None,
@@ -1647,8 +1648,10 @@ pub fn create_local_read_target(
                 format,
                 usage: usages,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             },
             wgpu::wgt::TextureUses::UNINITIALIZED,
+            false,
         )
     };
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());

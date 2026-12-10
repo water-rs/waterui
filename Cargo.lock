@@ -303,7 +303,7 @@ dependencies = [
  "skrifa 0.48.0",
  "tracing",
  "tracing-subscriber",
- "wgpu",
+ "wgpu 31.0.1",
 ]
 
 [[package]]
@@ -437,7 +437,7 @@ dependencies = [
  "serde_json",
  "tracing",
  "tracing-subscriber",
- "wgpu",
+ "wgpu 31.0.1",
 ]
 
 [[package]]
@@ -1146,6 +1146,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "bit-set"
+version = "0.11.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "56d87354e4229f54a44f7bf2435906a4656dba36026ab6eaca629a2c436a691c"
+dependencies = [
+ "bit-vec 0.10.2",
+]
+
+[[package]]
 name = "bit-vec"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1159,6 +1168,12 @@ checksum = "b71798fca2c1fe1086445a7258a4bc81e6e49dcd24c8d0dd9a1e57395b603f51"
 dependencies = [
  "serde",
 ]
+
+[[package]]
+name = "bit-vec"
+version = "0.10.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72503af1e72be411d74ca45cd6b309878fcb35354e252fc2a3a8bda3a97082a0"
 
 [[package]]
 name = "bitflags"
@@ -1683,7 +1698,7 @@ dependencies = [
  "vello_cpu",
  "vello_gpu",
  "waterui-git-head",
- "wgpu",
+ "wgpu 31.0.1",
 ]
 
 [[package]]
@@ -1740,7 +1755,7 @@ dependencies = [
  "kurbo",
  "libc",
  "libtest-mimic",
- "naga",
+ "naga 31.0.1",
  "nami",
  "ndk",
  "ndk-sys",
@@ -1775,7 +1790,7 @@ dependencies = [
  "waterui-contract",
  "waterui-frame-rate",
  "web-sys",
- "wgpu",
+ "wgpu 31.0.1",
 ]
 
 [[package]]
@@ -1853,7 +1868,7 @@ version = "0.1.0"
 dependencies = [
  "cherenkov-shader",
  "half",
- "naga",
+ "naga 31.0.1",
  "thiserror 2.0.21",
 ]
 
@@ -2073,8 +2088,8 @@ dependencies = [
  "waterui-contract",
  "waterui-easing",
  "waterui-frame-rate",
- "wgpu",
- "wgpu-hal",
+ "wgpu 31.0.1",
+ "wgpu-hal 31.0.1",
 ]
 
 [[package]]
@@ -3466,11 +3481,11 @@ dependencies = [
  "pollster",
  "thiserror 2.0.21",
  "tracing",
- "waterkit-video-core",
+ "waterkit-video-core 0.4.0",
  "waterkit-video-processing",
  "waterui-contract",
  "web-time",
- "wgpu",
+ "wgpu 31.0.1",
 ]
 
 [[package]]
@@ -4017,7 +4032,7 @@ dependencies = [
 [[package]]
 name = "glifo"
 version = "0.4.0"
-source = "git+https://github.com/lexoliu/vello?branch=waterui%2Fv0.11#4b9cb3e7fb730984f0dbb3e8e785a29602cb0337"
+source = "git+https://github.com/lexoliu/vello?branch=waterui%2Fv0.11#d927620f5824eefca753a5c52d592b2b6efd3f10"
 dependencies = [
  "bytemuck",
  "foldhash 0.2.0",
@@ -4066,6 +4081,18 @@ name = "glow"
 version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29038e1c483364cc6bb3cf78feee1816002e127c331a1eec55a4d202b9e1adb5"
+dependencies = [
+ "js-sys",
+ "slotmap",
+ "wasm-bindgen",
+ "web-sys",
+]
+
+[[package]]
+name = "glow"
+version = "0.18.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "263218b0ba2b0715c3370fb04674f5f8aa331594b521c94ff0a8e4a8472d1386"
 dependencies = [
  "js-sys",
  "slotmap",
@@ -4517,7 +4544,7 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "web-sys",
- "wgpu",
+ "wgpu 31.0.1",
  "windows",
  "windows-core",
  "x11rb 0.14.0",
@@ -6093,6 +6120,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b0d28e293f2b8c9d2b2d1c0193bd3c1cbdc0d2cf396888dc01162f7cf9d6c3f3"
 
 [[package]]
+name = "macro_rules_attribute"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b3ae8f6d608c795738406608304d30a2dfbdc8e58e44f7ba43236da5208ded3c"
+dependencies = [
+ "macro_rules_attribute-proc_macro",
+ "pastey 0.2.3",
+]
+
+[[package]]
+name = "macro_rules_attribute-proc_macro"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fc04a4c58212d57930a24bf47d3fa87485264a3a054e9c10e042eb373573ad3c"
+
+[[package]]
 name = "macroific"
 version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6559,7 +6602,32 @@ dependencies = [
  "indexmap 2.14.2",
  "libm",
  "log",
- "naga-types",
+ "naga-types 30.0.2",
+ "num-traits",
+ "once_cell",
+ "rustc-hash 1.1.0",
+ "spirv",
+ "thiserror 2.0.21",
+ "unicode-ident",
+]
+
+[[package]]
+name = "naga"
+version = "31.0.1"
+source = "git+https://github.com/water-rs/wgpu?branch=fix%2Fios-sim-icb-v31#5df0d2db9d8cafa49d46e2c3e42b6b450fbb646d"
+dependencies = [
+ "arrayvec",
+ "bit-set 0.11.1",
+ "bitflags 2.13.2",
+ "cfg-if",
+ "cfg_aliases",
+ "codespan-reporting",
+ "half",
+ "hashbrown 0.17.1",
+ "indexmap 2.14.2",
+ "libm",
+ "log",
+ "naga-types 31.0.1",
  "num-traits",
  "once_cell",
  "rustc-hash 1.1.0",
@@ -6578,6 +6646,17 @@ dependencies = [
  "indexmap 2.14.2",
  "rustc-hash 1.1.0",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "naga-types"
+version = "31.0.1"
+source = "git+https://github.com/water-rs/wgpu?branch=fix%2Fios-sim-icb-v31#5df0d2db9d8cafa49d46e2c3e42b6b450fbb646d"
+dependencies = [
+ "bytemuck",
+ "hashbrown 0.17.1",
+ "indexmap 2.14.2",
+ "rustc-hash 1.1.0",
 ]
 
 [[package]]
@@ -9702,30 +9781,30 @@ version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a8c154d4b181547cb1f51464df6aefd0b002d8d5778fddc0311820122d790bc3"
 dependencies = [
- "naga",
+ "naga 30.0.2",
  "prettyplease 0.3.0",
  "proc-macro2 1.0.107",
  "quote 1.0.47",
  "serde",
  "syn 3.0.9",
  "toml 1.1.8+spec-1.1.0",
- "wgpu",
+ "wgpu 30.0.2",
 ]
 
 [[package]]
 name = "shaderloom"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac4410be4ce831632f8af5860f0b36212312f52a2448396870edd40ea5dc216f"
+checksum = "6ad4a383a96135f2798ab419525cb25923e5359cfa481746f8dc8a388be3e99a"
 dependencies = [
- "naga",
+ "naga 31.0.1",
  "prettyplease 0.3.0",
  "proc-macro2 1.0.107",
  "quote 1.0.47",
  "serde",
  "syn 3.0.9",
  "toml 1.1.8+spec-1.1.0",
- "wgpu",
+ "wgpu 31.0.1",
 ]
 
 [[package]]
@@ -11524,7 +11603,7 @@ checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 [[package]]
 name = "vello"
 version = "0.11.0"
-source = "git+https://github.com/lexoliu/vello?branch=waterui%2Fv0.11#4b9cb3e7fb730984f0dbb3e8e785a29602cb0337"
+source = "git+https://github.com/lexoliu/vello?branch=waterui%2Fv0.11#d927620f5824eefca753a5c52d592b2b6efd3f10"
 dependencies = [
  "bytemuck",
  "futures-intrusive",
@@ -11536,14 +11615,14 @@ dependencies = [
  "thiserror 2.0.21",
  "vello_encoding",
  "vello_shaders",
- "wgpu",
+ "wgpu 31.0.1",
  "wgpu-profiler",
 ]
 
 [[package]]
 name = "vello_common"
 version = "0.3.0"
-source = "git+https://github.com/lexoliu/vello?branch=waterui%2Fv0.11#4b9cb3e7fb730984f0dbb3e8e785a29602cb0337"
+source = "git+https://github.com/lexoliu/vello?branch=waterui%2Fv0.11#d927620f5824eefca753a5c52d592b2b6efd3f10"
 dependencies = [
  "bytemuck",
  "fearless_simd 0.7.0",
@@ -11575,7 +11654,7 @@ dependencies = [
 [[package]]
 name = "vello_encoding"
 version = "0.11.0"
-source = "git+https://github.com/lexoliu/vello?branch=waterui%2Fv0.11#4b9cb3e7fb730984f0dbb3e8e785a29602cb0337"
+source = "git+https://github.com/lexoliu/vello?branch=waterui%2Fv0.11#d927620f5824eefca753a5c52d592b2b6efd3f10"
 dependencies = [
  "bytemuck",
  "guillotiere",
@@ -11587,7 +11666,7 @@ dependencies = [
 [[package]]
 name = "vello_gpu"
 version = "0.3.0"
-source = "git+https://github.com/lexoliu/vello?branch=waterui%2Fv0.11#4b9cb3e7fb730984f0dbb3e8e785a29602cb0337"
+source = "git+https://github.com/lexoliu/vello?branch=waterui%2Fv0.11#d927620f5824eefca753a5c52d592b2b6efd3f10"
 dependencies = [
  "bytemuck",
  "glifo",
@@ -11596,15 +11675,15 @@ dependencies = [
  "thiserror 2.0.21",
  "vello_common",
  "vello_gpu_shaders",
- "wgpu",
+ "wgpu 31.0.1",
 ]
 
 [[package]]
 name = "vello_gpu_shaders"
 version = "0.3.0"
-source = "git+https://github.com/lexoliu/vello?branch=waterui%2Fv0.11#4b9cb3e7fb730984f0dbb3e8e785a29602cb0337"
+source = "git+https://github.com/lexoliu/vello?branch=waterui%2Fv0.11#d927620f5824eefca753a5c52d592b2b6efd3f10"
 dependencies = [
- "naga",
+ "naga 31.0.1",
  "wesl",
  "wesl-macros",
  "wgsl-parse",
@@ -11614,11 +11693,11 @@ dependencies = [
 [[package]]
 name = "vello_shaders"
 version = "0.11.0"
-source = "git+https://github.com/lexoliu/vello?branch=waterui%2Fv0.11#4b9cb3e7fb730984f0dbb3e8e785a29602cb0337"
+source = "git+https://github.com/lexoliu/vello?branch=waterui%2Fv0.11#d927620f5824eefca753a5c52d592b2b6efd3f10"
 dependencies = [
  "bytemuck",
  "log",
- "naga",
+ "naga 31.0.1",
  "thiserror 2.0.21",
  "vello_encoding",
 ]
@@ -11850,8 +11929,54 @@ dependencies = [
  "tracing",
  "url",
  "wasm-bindgen",
- "waterkit-build",
- "waterkit-core",
+ "waterkit-build 0.3.1",
+ "waterkit-core 0.3.1",
+ "web-sys",
+ "windows",
+ "zbus 6.3.0",
+ "zenwave",
+]
+
+[[package]]
+name = "waterkit-audio"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8aea5e05a100f3aff1286a0fa839503d83f7008171dda3d9258fa07ca07dde79"
+dependencies = [
+ "async-channel",
+ "block2 0.6.2",
+ "cpal",
+ "dispatch2",
+ "futures",
+ "jni 0.22.4",
+ "js-sys",
+ "lofty",
+ "mpris-server",
+ "ndk",
+ "ndk-context",
+ "ndk-sys",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-av-foundation",
+ "objc2-avf-audio",
+ "objc2-core-foundation",
+ "objc2-core-media",
+ "objc2-foundation 0.3.2",
+ "objc2-media-player",
+ "objc2-ui-kit 0.3.2",
+ "rodio",
+ "smallvec",
+ "smol",
+ "symphonia-codec-aac",
+ "symphonia-core 0.6.1",
+ "tempfile",
+ "thiserror 2.0.21",
+ "timestretch",
+ "tracing",
+ "url",
+ "wasm-bindgen",
+ "waterkit-build 0.4.0",
+ "waterkit-core 0.4.0",
  "web-sys",
  "windows",
  "zbus 6.3.0",
@@ -11871,10 +11996,22 @@ dependencies = [
 ]
 
 [[package]]
-name = "waterkit-camera"
-version = "0.3.1"
+name = "waterkit-build"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "747c8ec34be2b6a0bf7bc9c18ea4ca615e601060c0376f944f1418f69aaacb30"
+checksum = "0d59ed866766ed9f4c702da526adebc754f94dd1af62b39d0ad92849e923baf6"
+dependencies = [
+ "futures-channel",
+ "jni 0.22.4",
+ "ndk-context",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "waterkit-camera"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1f9828c93ba194f9dbba853cab3a90b47d2e154bb3af612a45ba2d5a1eda23c0"
 dependencies = [
  "async-channel",
  "core-graphics-types",
@@ -11893,16 +12030,16 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-io-surface",
  "objc2-ui-kit 0.3.2",
- "shaderloom 0.2.1",
+ "shaderloom 0.4.0",
  "thiserror 2.0.21",
  "tracing",
- "waterkit-build",
- "waterkit-codec",
- "waterkit-core",
- "waterkit-video-container",
- "waterkit-video-core",
- "wgpu",
- "wgpu-external-frame",
+ "waterkit-build 0.4.0",
+ "waterkit-codec 0.4.0",
+ "waterkit-core 0.4.0",
+ "waterkit-video-container 0.4.0",
+ "waterkit-video-core 0.4.0",
+ "wgpu 31.0.1",
+ "wgpu-external-frame 0.5.0",
  "windows",
  "yuv",
 ]
@@ -11913,18 +12050,18 @@ version = "0.1.0"
 dependencies = [
  "executor-core",
  "futures",
- "shaderloom 0.3.0",
+ "shaderloom 0.4.0",
  "waterkit-camera",
  "waterkit-permission",
  "waterui",
- "wgpu",
+ "wgpu 31.0.1",
 ]
 
 [[package]]
 name = "waterkit-clipboard"
-version = "0.3.1"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eecd55a2c788e202251b26b2325020a68d8c805cf920530dbbce13f8006bb50c"
+checksum = "32c2e07a10a62a533cc37df9473e429ef84385285737939e0a774b83a354aa66"
 dependencies = [
  "async-channel",
  "block2 0.6.2",
@@ -11946,8 +12083,8 @@ dependencies = [
  "tracing",
  "url",
  "wasm-bindgen-futures",
- "waterkit-build",
- "waterkit-core",
+ "waterkit-build 0.4.0",
+ "waterkit-core 0.4.0",
  "web-sys",
  "windows",
  "wl-clipboard-rs",
@@ -11959,6 +12096,45 @@ name = "waterkit-codec"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0ae7fdc3aaecf5ebcab6379f3f2bec47de4391cd141ee97a40cf26a3f75745ff"
+dependencies = [
+ "avif-parse",
+ "cfg_aliases",
+ "half",
+ "image",
+ "jni 0.22.4",
+ "libc",
+ "moxcms 0.9.2",
+ "ndk",
+ "ndk-sys",
+ "objc2 0.6.5",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-core-image 0.3.2",
+ "objc2-core-media",
+ "objc2-core-video",
+ "objc2-foundation 0.3.2",
+ "objc2-image-io",
+ "objc2-io-surface",
+ "objc2-metal 0.3.2",
+ "objc2-video-toolbox",
+ "rav1d",
+ "shaderloom 0.2.1",
+ "thiserror 2.0.21",
+ "tracing",
+ "waterkit-build 0.3.1",
+ "waterkit-core 0.3.1",
+ "waterkit-video-core 0.3.1",
+ "wgpu 30.0.2",
+ "wgpu-hal 30.0.2",
+ "windows",
+ "yuv",
+]
+
+[[package]]
+name = "waterkit-codec"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "12167c018467d797c57003de1188b74b024e7d7f0e69dec110b4c72789f2be24"
 dependencies = [
  "avif-parse",
  "cfg_aliases",
@@ -11983,14 +12159,14 @@ dependencies = [
  "objc2-video-toolbox",
  "rav1d",
  "rav1e",
- "shaderloom 0.2.1",
+ "shaderloom 0.4.0",
  "thiserror 2.0.21",
  "tracing",
- "waterkit-build",
- "waterkit-core",
- "waterkit-video-core",
- "wgpu",
- "wgpu-hal",
+ "waterkit-build 0.4.0",
+ "waterkit-core 0.4.0",
+ "waterkit-video-core 0.4.0",
+ "wgpu 31.0.1",
+ "wgpu-hal 31.0.1",
  "windows",
  "yuv",
 ]
@@ -12013,10 +12189,27 @@ dependencies = [
 ]
 
 [[package]]
-name = "waterkit-deeplink"
-version = "0.3.1"
+name = "waterkit-core"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0faa3f4450c16163a90832dab8a193c37976f6becf964ba309da087916ee3c52"
+checksum = "6793a7595734131ffb7b15001b6b1d64bce44c0513502c08e09dd047f1a63006"
+dependencies = [
+ "dispatch2",
+ "executor-core",
+ "futures",
+ "jiff 0.2.38",
+ "nami",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+ "thiserror 2.0.21",
+ "uuid",
+]
+
+[[package]]
+name = "waterkit-deeplink"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "76e387d8b3250d2407092e4c1bb2676d2eef4078e11c88d48b94ed0d51866ff7"
 dependencies = [
  "async-channel",
  "block2 0.6.2",
@@ -12031,17 +12224,17 @@ dependencies = [
  "objc2-ui-kit 0.3.2",
  "thiserror 2.0.21",
  "url",
- "waterkit-build",
- "waterkit-core",
+ "waterkit-build 0.4.0",
+ "waterkit-core 0.4.0",
  "windows",
  "zbus 6.3.0",
 ]
 
 [[package]]
 name = "waterkit-dialog"
-version = "0.3.1"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "16aca92c69a623777177af0aa4007c9d454c62dcf7f768fbbef195f8c4fe6bdf"
+checksum = "8f12f5800405fc3a91b004fd3932d36cb98b44c0175ca1794b573a013b779fcd"
 dependencies = [
  "block2 0.6.2",
  "dispatch2",
@@ -12056,9 +12249,9 @@ dependencies = [
  "rfd",
  "roxmltree 0.21.1",
  "thiserror 2.0.21",
- "waterkit-build",
- "waterkit-core",
- "waterkit-fs",
+ "waterkit-build 0.4.0",
+ "waterkit-core 0.4.0",
+ "waterkit-fs 0.4.0",
 ]
 
 [[package]]
@@ -12076,15 +12269,34 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tracing",
- "waterkit-build",
+ "waterkit-build 0.3.1",
+ "windows",
+]
+
+[[package]]
+name = "waterkit-fs"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d1ec9dd9aae29705da6c9beb6ae97e011f4adfbbd93d66fa04d4ec07124b123a"
+dependencies = [
+ "async-fs",
+ "dirs 7.0.0",
+ "indexed_db_futures",
+ "jni 0.22.4",
+ "objc2-foundation 0.3.2",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tracing",
+ "waterkit-build 0.4.0",
  "windows",
 ]
 
 [[package]]
 name = "waterkit-haptic"
-version = "0.3.1"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a3fca7980e849379c5b85a9e63d05c93bad92aa3b71a755cda753734dbee9fd2"
+checksum = "7207b2e255b071338a0d9b91186341f332065f63f6b8063d4497679ba90ad45d"
 dependencies = [
  "block2 0.6.2",
  "futures",
@@ -12096,17 +12308,17 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-ui-kit 0.3.2",
  "thiserror 2.0.21",
- "waterkit-build",
- "waterkit-core",
+ "waterkit-build 0.4.0",
+ "waterkit-core 0.4.0",
  "windows",
  "zbus 6.3.0",
 ]
 
 [[package]]
 name = "waterkit-hotkey"
-version = "0.3.1"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dbc569e7fde2374dbe915da32dcd16bb42945fb6ca963069588983dbe20ea42b"
+checksum = "4b63b21c4b1d108e653c74e641569a3ec0caf99d05cadc1bef05476365ba4f9b"
 dependencies = [
  "async-channel",
  "dispatch2",
@@ -12115,7 +12327,7 @@ dependencies = [
  "objc2 0.6.5",
  "rustix",
  "thiserror 2.0.21",
- "waterkit-core",
+ "waterkit-core 0.4.0",
  "windows",
  "x11rb 0.14.0",
  "zbus 6.3.0",
@@ -12123,9 +12335,9 @@ dependencies = [
 
 [[package]]
 name = "waterkit-location"
-version = "0.3.1"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "796dd7f90b11f34f98fb8fd67eb9b1cdca7839af056c51ffda6730bebbe41d3f"
+checksum = "64f8ce28d57c4d683157a78392637426a5a8666cea50619c526c478a4a47323d"
 dependencies = [
  "async-channel",
  "dispatch2",
@@ -12139,8 +12351,8 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "wasm-bindgen",
- "waterkit-build",
- "waterkit-core",
+ "waterkit-build 0.4.0",
+ "waterkit-core 0.4.0",
  "waterkit-permission",
  "web-sys",
  "windows",
@@ -12149,9 +12361,9 @@ dependencies = [
 
 [[package]]
 name = "waterkit-menu"
-version = "0.3.1"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "80e9f861a3459a5d6c5910a6eba84807a5ebe1603faa5f5c841a00e22b1e3b08"
+checksum = "a58c358ddd36a0ba00241019752e1607fc50df558298d5b0c342430d710ba94b"
 dependencies = [
  "async-channel",
  "futures",
@@ -12165,9 +12377,9 @@ dependencies = [
 
 [[package]]
 name = "waterkit-permission"
-version = "0.3.1"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "433c4d01a885f4f0c09ca3ef4aee2a4ad8294024aee4281a4e1e1dd82bd02775"
+checksum = "a99e95054b6b639a4fcb250616d32eebdc2e18d35c9ae2a0200080ced4bf409c"
 dependencies = [
  "async-channel",
  "async-io",
@@ -12195,8 +12407,8 @@ dependencies = [
  "tempfile",
  "wasm-bindgen",
  "wasm-bindgen-futures",
- "waterkit-build",
- "waterkit-core",
+ "waterkit-build 0.4.0",
+ "waterkit-core 0.4.0",
  "web-sys",
  "windows",
  "zbus 6.3.0",
@@ -12208,8 +12420,8 @@ version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "408627b888b7ceb43ce12fe559046eee206c7e2825695fe064b6d8081ab05bb2"
 dependencies = [
- "waterkit-video-container",
- "waterkit-video-core",
+ "waterkit-video-container 0.3.1",
+ "waterkit-video-core 0.3.1",
  "waterkit-video-player",
  "waterkit-video-streaming",
 ]
@@ -12227,7 +12439,23 @@ dependencies = [
  "quick-xml 0.42.0",
  "subtp",
  "transmux",
- "waterkit-video-core",
+ "waterkit-video-core 0.3.1",
+]
+
+[[package]]
+name = "waterkit-video-container"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f1de0a551fd76bf841253ae351c749d054f2b4b94a9fdc7a2c3686ddd9766ed6"
+dependencies = [
+ "broadcast-common",
+ "byteorder",
+ "bytes",
+ "mp4",
+ "quick-xml 0.42.0",
+ "subtp",
+ "transmux",
+ "waterkit-video-core 0.4.0",
 ]
 
 [[package]]
@@ -12235,6 +12463,15 @@ name = "waterkit-video-core"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5c80931202bca73461ad11452c50b8975c2c33573de25a75c24370393238b25c"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "waterkit-video-core"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "211a067e5fd26a01f1b17b6a2ba7618d23ab244df3e8df0180b901f571be2db3"
 dependencies = [
  "thiserror 2.0.21",
 ]
@@ -12266,23 +12503,23 @@ dependencies = [
  "objc2-metal 0.3.2",
  "objc2-quartz-core 0.3.2",
  "tracing",
- "waterkit-audio",
- "waterkit-build",
- "waterkit-codec",
- "waterkit-core",
- "waterkit-video-container",
- "waterkit-video-core",
+ "waterkit-audio 0.3.1",
+ "waterkit-build 0.3.1",
+ "waterkit-codec 0.3.1",
+ "waterkit-core 0.3.1",
+ "waterkit-video-container 0.3.1",
+ "waterkit-video-core 0.3.1",
  "waterkit-video-streaming",
 ]
 
 [[package]]
 name = "waterkit-video-processing"
-version = "0.2.1"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9bf82e3e0334bd12cc841a9683e385d28f28e1ac59f58d483438ba6208cdc290"
+checksum = "72f1a044bdf12e1953a30ca2511b493012d46d82b135d93ee8589eae40b896d4"
 dependencies = [
- "waterkit-video-core",
- "wgpu",
+ "waterkit-video-core 0.4.0",
+ "wgpu 31.0.1",
 ]
 
 [[package]]
@@ -12303,7 +12540,7 @@ dependencies = [
  "quick-m3u8",
  "url",
  "uuid",
- "waterkit-video-core",
+ "waterkit-video-core 0.3.1",
  "windows",
  "zenwave",
 ]
@@ -12383,8 +12620,8 @@ dependencies = [
  "tracing",
  "tracing-panic",
  "tracing-subscriber",
- "waterkit-audio",
- "waterkit-build",
+ "waterkit-audio 0.4.0",
+ "waterkit-build 0.4.0",
  "waterui",
  "waterui-accessibility",
  "waterui-animation",
@@ -12413,7 +12650,7 @@ dependencies = [
  "waterui-url",
  "waterui-video",
  "waterui-webview",
- "wgpu-hal",
+ "wgpu-hal 31.0.1",
 ]
 
 [[package]]
@@ -12579,8 +12816,8 @@ dependencies = [
  "waterui-url",
  "waterui-watcher-set",
  "waterui-webview",
- "wgpu",
- "wgpu-external-frame",
+ "wgpu 30.0.2",
+ "wgpu-external-frame 0.4.1",
 ]
 
 [[package]]
@@ -12606,8 +12843,8 @@ dependencies = [
  "waterui-url",
  "waterui-watcher-set",
  "waterui-webview",
- "wgpu",
- "wgpu-external-frame",
+ "wgpu 30.0.2",
+ "wgpu-external-frame 0.4.1",
  "xkeysym",
 ]
 
@@ -12757,9 +12994,9 @@ dependencies = [
  "url",
  "uuid",
  "walkdir",
- "waterkit-codec",
- "waterkit-video-container",
- "waterkit-video-core",
+ "waterkit-codec 0.4.0",
+ "waterkit-video-container 0.4.0",
+ "waterkit-video-core 0.4.0",
  "waterui-assets-core",
  "waterui-assets-planner",
  "waterui-git-head",
@@ -12925,7 +13162,7 @@ dependencies = [
  "objc2-metal 0.3.2",
  "pollster",
  "send_wrapper",
- "shaderloom 0.3.0",
+ "shaderloom 0.4.0",
  "thiserror 2.0.21",
  "tracing",
  "ttf-parser",
@@ -12941,8 +13178,8 @@ dependencies = [
  "waterui-structural-transition",
  "waterui-testing",
  "waterui-text",
- "wgpu",
- "wgpu-external-frame",
+ "wgpu 31.0.1",
+ "wgpu-external-frame 0.5.0",
 ]
 
 [[package]]
@@ -13019,7 +13256,7 @@ dependencies = [
  "mp4-atom",
  "num-traits",
  "thiserror 2.0.21",
- "waterkit-codec",
+ "waterkit-codec 0.3.1",
  "waterui-core",
  "waterui-graphics",
  "waterui-layout",
@@ -13354,9 +13591,9 @@ dependencies = [
  "lru",
  "tracing",
  "waterkit-camera",
- "waterkit-codec",
+ "waterkit-codec 0.4.0",
  "waterkit-dialog",
- "waterkit-fs",
+ "waterkit-fs 0.4.0",
  "waterui",
  "waterui-accessibility",
  "waterui-capture",
@@ -13580,7 +13817,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "url",
- "waterkit-fs",
+ "waterkit-fs 0.4.0",
  "waterui",
  "waterui-accessibility",
  "waterui-controls",
@@ -13692,10 +13929,10 @@ dependencies = [
  "shaderloom 0.2.1",
  "tracing",
  "uuid",
- "waterkit-audio",
- "waterkit-codec",
- "waterkit-core",
- "waterkit-fs",
+ "waterkit-audio 0.3.1",
+ "waterkit-codec 0.3.1",
+ "waterkit-core 0.3.1",
+ "waterkit-fs 0.3.1",
  "waterkit-video",
  "waterui-accessibility",
  "waterui-animation",
@@ -13751,7 +13988,7 @@ dependencies = [
  "serde_json",
  "suiteki",
  "tempfile",
- "waterkit-build",
+ "waterkit-build 0.4.0",
  "waterui-contract",
  "waterui-meta",
  "waterui-text",
@@ -13986,7 +14223,7 @@ dependencies = [
  "hashbrown 0.17.1",
  "js-sys",
  "log",
- "naga",
+ "naga 30.0.2",
  "parking_lot",
  "portable-atomic",
  "profiling",
@@ -13996,9 +14233,38 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
- "wgpu-core",
- "wgpu-hal",
- "wgpu-types",
+ "wgpu-core 30.0.2",
+ "wgpu-hal 30.0.2",
+ "wgpu-types 30.0.2",
+]
+
+[[package]]
+name = "wgpu"
+version = "31.0.1"
+source = "git+https://github.com/water-rs/wgpu?branch=fix%2Fios-sim-icb-v31#5df0d2db9d8cafa49d46e2c3e42b6b450fbb646d"
+dependencies = [
+ "arrayvec",
+ "bitflags 2.13.2",
+ "bytemuck",
+ "cfg-if",
+ "cfg_aliases",
+ "concurrent-queue",
+ "document-features",
+ "hashbrown 0.17.1",
+ "js-sys",
+ "log",
+ "naga 31.0.1",
+ "profiling",
+ "raw-window-handle",
+ "smallvec",
+ "static_assertions",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "wgpu-core 31.0.1",
+ "wgpu-hal 31.0.1",
+ "wgpu-sync",
+ "wgpu-types 31.0.1",
 ]
 
 [[package]]
@@ -14017,8 +14283,8 @@ dependencies = [
  "hashbrown 0.17.1",
  "indexmap 2.14.2",
  "log",
- "naga",
- "naga-types",
+ "naga 30.0.2",
+ "naga-types 30.0.2",
  "once_cell",
  "parking_lot",
  "portable-atomic",
@@ -14027,13 +14293,47 @@ dependencies = [
  "rustc-hash 1.1.0",
  "smallvec",
  "thiserror 2.0.21",
- "wgpu-core-deps-apple",
- "wgpu-core-deps-emscripten",
- "wgpu-core-deps-wasm",
+ "wgpu-core-deps-apple 30.0.2",
+ "wgpu-core-deps-emscripten 30.0.2",
  "wgpu-core-deps-windows-linux-android",
- "wgpu-hal",
- "wgpu-naga-bridge",
- "wgpu-types",
+ "wgpu-hal 30.0.2",
+ "wgpu-naga-bridge 30.0.2",
+ "wgpu-types 30.0.2",
+]
+
+[[package]]
+name = "wgpu-core"
+version = "31.0.1"
+source = "git+https://github.com/water-rs/wgpu?branch=fix%2Fios-sim-icb-v31#5df0d2db9d8cafa49d46e2c3e42b6b450fbb646d"
+dependencies = [
+ "arrayvec",
+ "bit-set 0.11.1",
+ "bit-vec 0.10.2",
+ "bitflags 2.13.2",
+ "bytemuck",
+ "cfg_aliases",
+ "document-features",
+ "hashbrown 0.17.1",
+ "indexmap 2.14.2",
+ "log",
+ "naga 31.0.1",
+ "naga-types 31.0.1",
+ "num-traits",
+ "profiling",
+ "raw-window-handle",
+ "rustc-hash 1.1.0",
+ "scopeguard",
+ "smallvec",
+ "thiserror 2.0.21",
+ "wgpu-core-deps-apple 31.0.1",
+ "wgpu-core-deps-emscripten 31.0.1",
+ "wgpu-core-deps-linux-android-bsd",
+ "wgpu-core-deps-wasm",
+ "wgpu-core-deps-windows",
+ "wgpu-hal 31.0.1",
+ "wgpu-naga-bridge 31.0.1",
+ "wgpu-sync",
+ "wgpu-types 31.0.1",
 ]
 
 [[package]]
@@ -14042,7 +14342,15 @@ version = "30.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d3f2f24aee039ffe9ef527300daf6b7428c58edeefdaa1700f4fa0fd754df16"
 dependencies = [
- "wgpu-hal",
+ "wgpu-hal 30.0.2",
+]
+
+[[package]]
+name = "wgpu-core-deps-apple"
+version = "31.0.1"
+source = "git+https://github.com/water-rs/wgpu?branch=fix%2Fios-sim-icb-v31#5df0d2db9d8cafa49d46e2c3e42b6b450fbb646d"
+dependencies = [
+ "wgpu-hal 31.0.1",
 ]
 
 [[package]]
@@ -14051,16 +14359,39 @@ version = "30.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "55ccf093bd215ae9dc4f96df293e675513ac1f2569f8293a2911cc34ca3505d1"
 dependencies = [
- "wgpu-hal",
+ "wgpu-hal 30.0.2",
+]
+
+[[package]]
+name = "wgpu-core-deps-emscripten"
+version = "31.0.1"
+source = "git+https://github.com/water-rs/wgpu?branch=fix%2Fios-sim-icb-v31#5df0d2db9d8cafa49d46e2c3e42b6b450fbb646d"
+dependencies = [
+ "wgpu-hal 31.0.1",
+]
+
+[[package]]
+name = "wgpu-core-deps-linux-android-bsd"
+version = "31.0.1"
+source = "git+https://github.com/water-rs/wgpu?branch=fix%2Fios-sim-icb-v31#5df0d2db9d8cafa49d46e2c3e42b6b450fbb646d"
+dependencies = [
+ "wgpu-hal 31.0.1",
 ]
 
 [[package]]
 name = "wgpu-core-deps-wasm"
-version = "30.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b20f43aeb9962d05e61e3ccb717e2e27ba1b04e979d4ca7e361384f8ee03db56"
+version = "31.0.1"
+source = "git+https://github.com/water-rs/wgpu?branch=fix%2Fios-sim-icb-v31#5df0d2db9d8cafa49d46e2c3e42b6b450fbb646d"
 dependencies = [
- "wgpu-hal",
+ "wgpu-hal 31.0.1",
+]
+
+[[package]]
+name = "wgpu-core-deps-windows"
+version = "31.0.1"
+source = "git+https://github.com/water-rs/wgpu?branch=fix%2Fios-sim-icb-v31#5df0d2db9d8cafa49d46e2c3e42b6b450fbb646d"
+dependencies = [
+ "wgpu-hal 31.0.1",
 ]
 
 [[package]]
@@ -14069,7 +14400,7 @@ version = "30.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1331b08fa2362c5d454eccc4448e6e4f01eccfea569a00e310adbfc4415f2bdc"
 dependencies = [
- "wgpu-hal",
+ "wgpu-hal 30.0.2",
 ]
 
 [[package]]
@@ -14087,7 +14418,26 @@ dependencies = [
  "objc2-metal 0.3.2",
  "sync_wrapper",
  "thiserror 2.0.21",
- "wgpu",
+ "wgpu 30.0.2",
+ "windows",
+]
+
+[[package]]
+name = "wgpu-external-frame"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "684e262afe03b3edf78668b67f0b748d35f0fc7a23502936803f58f44127d295"
+dependencies = [
+ "ash",
+ "libc",
+ "ndk",
+ "objc2 0.6.5",
+ "objc2-core-foundation",
+ "objc2-io-surface",
+ "objc2-metal 0.3.2",
+ "sync_wrapper",
+ "thiserror 2.0.21",
+ "wgpu 31.0.1",
  "windows",
 ]
 
@@ -14106,7 +14456,7 @@ dependencies = [
  "bytemuck",
  "cfg-if",
  "cfg_aliases",
- "glow",
+ "glow 0.17.0",
  "glutin_wgl_sys",
  "gpu-allocator",
  "hashbrown 0.17.1",
@@ -14115,8 +14465,8 @@ dependencies = [
  "libc",
  "libloading 0.8.9",
  "log",
- "naga",
- "naga-types",
+ "naga 30.0.2",
+ "naga-types 30.0.2",
  "ndk-sys",
  "objc2 0.6.5",
  "objc2-core-foundation",
@@ -14140,8 +14490,61 @@ dependencies = [
  "wasm-bindgen",
  "wayland-sys",
  "web-sys",
- "wgpu-naga-bridge",
- "wgpu-types",
+ "wgpu-naga-bridge 30.0.2",
+ "wgpu-types 30.0.2",
+ "windows",
+ "windows-core",
+ "windows-result",
+]
+
+[[package]]
+name = "wgpu-hal"
+version = "31.0.1"
+source = "git+https://github.com/water-rs/wgpu?branch=fix%2Fios-sim-icb-v31#5df0d2db9d8cafa49d46e2c3e42b6b450fbb646d"
+dependencies = [
+ "android_system_properties",
+ "arrayvec",
+ "ash",
+ "bit-set 0.11.1",
+ "bitflags 2.13.2",
+ "block2 0.6.2",
+ "bytemuck",
+ "cfg-if",
+ "cfg_aliases",
+ "glow 0.18.0",
+ "glutin_wgl_sys",
+ "gpu-allocator",
+ "hashbrown 0.17.1",
+ "js-sys",
+ "khronos-egl",
+ "libc",
+ "libloading 0.8.9",
+ "log",
+ "naga 31.0.1",
+ "naga-types 31.0.1",
+ "ndk-sys",
+ "objc2 0.6.5",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-foundation 0.3.2",
+ "objc2-metal 0.3.2",
+ "objc2-quartz-core 0.3.2",
+ "ordered-float",
+ "profiling",
+ "range-alloc",
+ "raw-window-handle",
+ "raw-window-metal",
+ "renderdoc-sys",
+ "scopeguard",
+ "smallvec",
+ "static_assertions",
+ "thiserror 2.0.21",
+ "wasm-bindgen",
+ "wayland-sys",
+ "web-sys",
+ "wgpu-naga-bridge 31.0.1",
+ "wgpu-sync",
+ "wgpu-types 31.0.1",
  "windows",
  "windows-core",
  "windows-result",
@@ -14153,19 +14556,40 @@ version = "30.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "44a62ead68aad7cd40ac9e2cd2b8ec64f32dfbad2765f429b9fb74b8b735869f"
 dependencies = [
- "naga",
- "wgpu-types",
+ "naga 30.0.2",
+ "wgpu-types 30.0.2",
+]
+
+[[package]]
+name = "wgpu-naga-bridge"
+version = "31.0.1"
+source = "git+https://github.com/water-rs/wgpu?branch=fix%2Fios-sim-icb-v31#5df0d2db9d8cafa49d46e2c3e42b6b450fbb646d"
+dependencies = [
+ "naga 31.0.1",
+ "wgpu-types 31.0.1",
 ]
 
 [[package]]
 name = "wgpu-profiler"
 version = "0.28.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a15a635a2a2ec0b9787589f17dbbffaa7960e779bcf0348a67f73c3e7665f9eb"
+source = "git+https://github.com/water-rs/wgpu-profiler?branch=wgpu-31#f29e890a7a9ecba57520b782fe70490ab2a50537"
 dependencies = [
  "parking_lot",
  "thiserror 2.0.21",
- "wgpu",
+ "wgpu 31.0.1",
+]
+
+[[package]]
+name = "wgpu-sync"
+version = "31.0.1"
+source = "git+https://github.com/water-rs/wgpu?branch=fix%2Fios-sim-icb-v31#5df0d2db9d8cafa49d46e2c3e42b6b450fbb646d"
+dependencies = [
+ "cfg-if",
+ "lock_api",
+ "once_cell",
+ "parking_lot",
+ "portable-atomic",
+ "portable-atomic-util",
 ]
 
 [[package]]
@@ -14178,7 +14602,23 @@ dependencies = [
  "bytemuck",
  "js-sys",
  "log",
- "naga-types",
+ "naga-types 30.0.2",
+ "raw-window-handle",
+ "static_assertions",
+ "web-sys",
+]
+
+[[package]]
+name = "wgpu-types"
+version = "31.0.1"
+source = "git+https://github.com/water-rs/wgpu?branch=fix%2Fios-sim-icb-v31#5df0d2db9d8cafa49d46e2c3e42b6b450fbb646d"
+dependencies = [
+ "bitflags 2.13.2",
+ "bytemuck",
+ "js-sys",
+ "log",
+ "macro_rules_attribute",
+ "naga-types 31.0.1",
  "raw-window-handle",
  "static_assertions",
  "web-sys",

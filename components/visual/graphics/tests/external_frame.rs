@@ -267,6 +267,7 @@ fn host_target(device: &wgpu::Device, (width, height): (usize, usize)) -> wgpu::
         format: wgpu::TextureFormat::Rgba16Float,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     })
 }
 

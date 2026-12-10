@@ -266,6 +266,7 @@ impl BrowserSurface {
                 label: Some("hydrolysis-web-device"),
                 required_features,
                 required_limits,
+                default_queue: wgpu::QueueDescriptor::default(),
                 memory_hints: cherenkov_gpu::interop::memory_hints(info.backend),
                 experimental_features: wgpu::ExperimentalFeatures::disabled(),
                 trace: wgpu::Trace::Off,

@@ -900,7 +900,8 @@ fn check_constructs(function: &Function, subgroups: bool) -> Result<(), &'static
             Expression::ArrayLength(_) => return Err("runtime-sized arrays"),
             Expression::RayQueryVertexPositions { .. }
             | Expression::RayQueryProceedResult
-            | Expression::RayQueryGetIntersection { .. } => return Err("ray queries"),
+            | Expression::RayQueryGetIntersection { .. }
+            | Expression::HitObjectQuery { .. } => return Err("ray queries"),
             Expression::CooperativeLoad { .. } | Expression::CooperativeMultiplyAdd { .. } => {
                 return Err("cooperative matrices");
             }
@@ -939,11 +940,15 @@ fn check_block(block: &Block, subgroups: bool) -> Result<(), &'static str> {
             Statement::ImageStore { .. } => return Err("image stores"),
             Statement::Atomic { .. } | Statement::ImageAtomic { .. } => return Err("atomics"),
             Statement::WorkGroupUniformLoad { .. } => return Err("workgroup memory"),
-            Statement::RayQuery { .. } | Statement::RayPipelineFunction(_) => {
+            Statement::RayQuery { .. }
+            | Statement::RayPipelineFunction(_)
+            | Statement::HitObject { .. } => {
                 return Err("ray tracing");
             }
             Statement::CooperativeStore { .. } => return Err("cooperative matrices"),
+            Statement::DebugPrintf { .. } => return Err("debug printf"),
             Statement::SubgroupBallot { .. }
+            | Statement::SubgroupBallotFindBit { .. }
             | Statement::SubgroupGather { .. }
             | Statement::SubgroupCollectiveOperation { .. }
                 if !subgroups =>
@@ -957,6 +962,7 @@ fn check_block(block: &Block, subgroups: bool) -> Result<(), &'static str> {
             | Statement::Store { .. }
             | Statement::Call { .. }
             | Statement::SubgroupBallot { .. }
+            | Statement::SubgroupBallotFindBit { .. }
             | Statement::SubgroupGather { .. }
             | Statement::SubgroupCollectiveOperation { .. } => {}
         }

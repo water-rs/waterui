@@ -385,7 +385,7 @@ impl PersistentBuffer {
         // SAFETY: `mtl` was created on this Metal device, has `size > 0`, and
         // Metal zero-initializes `newBufferWithLength_options` allocations.
         let buffer = unsafe {
-            let hal_buf = wgpu::hal::metal::Device::buffer_from_raw(mtl.clone(), size);
+            let hal_buf = wgpu::hal::metal::Device::buffer_from_raw(mtl.clone());
             device.create_buffer_from_hal::<wgpu::hal::metal::Api>(
                 hal_buf,
                 &wgpu::BufferDescriptor {

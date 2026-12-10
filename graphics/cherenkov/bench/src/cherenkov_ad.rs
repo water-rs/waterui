@@ -731,6 +731,7 @@ fn present_target(device: &wgpu::Device, size: (u32, u32), kind: PresentKind) ->
         format: present_format(kind),
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     })
 }
 
@@ -778,7 +779,7 @@ fn read_texture(
         });
     device
         .poll(wgpu::PollType::Wait {
-            submission_index: Some(submission),
+            submission_index: submission,
             timeout: Some(std::time::Duration::from_secs(30)),
         })
         .map_err(|e| BenchError::Gpu(format!("presentation readback wait: {e}")))?;

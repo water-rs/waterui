@@ -782,6 +782,7 @@ fn rgb_generation(
                     format: wgpu::TextureFormat::Rgba8Unorm,
                     usage: wgpu::wgt::TextureUses::RESOURCE,
                     memory_flags: wgpu::hal::MemoryFlags::empty(),
+                    texture_binding_view_dimension: None,
                     view_formats: Vec::new(),
                 },
                 Some(Box::new(|| {})),
@@ -811,8 +812,10 @@ fn rgb_generation(
                     format: wgpu::TextureFormat::Rgba8Unorm,
                     usage: wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 },
                 wgpu::wgt::TextureUses::RESOURCE,
+                true,
             )
     };
     Arc::new(vulkan::Generation {
