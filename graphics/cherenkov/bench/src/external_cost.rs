@@ -677,6 +677,10 @@ impl CopyPath {
     /// The buffer is `MAP_WRITE`: the bytes the GPU copies are the ones
     /// written here, not a `write_buffer` that would itself be an
     /// unmeasured upload. Padding past each tight row is zero.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "view is written by fill and copy_planes and drops at closure exit before unmap"
+    )]
     fn stage(
         &self,
         producer: &platform::Producer,

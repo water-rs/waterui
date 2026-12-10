@@ -1045,13 +1045,13 @@ impl DirectUploads {
                     fill_inst(&mut target);
                     slot.instances.flush(inst.size);
                 } else {
-                    let view = slot
-                        .instances
-                        .buffer()
-                        .slice(..inst.size)
-                        .get_mapped_range_mut()
-                        .expect("direct instances buffer mapped");
-                    let mut target = DirectTarget::Mapped(view);
+                    let mut target = DirectTarget::Mapped(
+                        slot.instances
+                            .buffer()
+                            .slice(..inst.size)
+                            .get_mapped_range_mut()
+                            .expect("direct instances buffer mapped"),
+                    );
                     fill_inst(&mut target);
                     drop(target);
                     slot.instances.buffer().unmap();
@@ -1082,13 +1082,13 @@ impl DirectUploads {
                 fill_stop(&mut target);
                 slot.stops.flush(stop_size);
             } else {
-                let view = slot
-                    .stops
-                    .buffer()
-                    .slice(..stop_size)
-                    .get_mapped_range_mut()
-                    .expect("direct stops buffer mapped");
-                let mut target = DirectTarget::Mapped(view);
+                let mut target = DirectTarget::Mapped(
+                    slot.stops
+                        .buffer()
+                        .slice(..stop_size)
+                        .get_mapped_range_mut()
+                        .expect("direct stops buffer mapped"),
+                );
                 fill_stop(&mut target);
                 drop(target);
                 slot.stops.buffer().unmap();

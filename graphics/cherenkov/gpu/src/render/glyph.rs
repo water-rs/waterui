@@ -1912,6 +1912,10 @@ impl Atlas {
     /// staging buffer and records one `copy_buffer_to_texture` pass, replacing
     /// dozens to hundreds of individual `queue.write_texture` staging buffer
     /// allocations with a single GPU buffer creation.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "view stays mapped across the nested upload loops and drops at scope exit before staging.unmap()"
+    )]
     fn upload_runs_staged(
         &self,
         device: &wgpu::Device,

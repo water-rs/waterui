@@ -180,7 +180,7 @@ impl CoveragePass {
         }
     }
 
-    fn depth(self) -> Option<wgpu::DepthStencilState> {
+    const fn depth(self) -> Option<wgpu::DepthStencilState> {
         match self {
             Self::Painter(_)
             | Self::PainterRect
@@ -16347,7 +16347,7 @@ impl GpuCore {
             self.uploads.submitted(upload_submission);
         }
         diag::submit(&self.device, &self.queue, "frame");
-        self.frame_submission = submission.clone();
+        self.frame_submission.clone_from(&submission);
         tracing::trace!(
             surface = ?id,
             passes = surf.frame.passes.len(),
@@ -16699,30 +16699,12 @@ impl GpuCore {
             };
             let byte_len = usize::try_from(u64::from(pending.total_queries) * 8)
                 .expect("timestamp readback size fits usize");
-            let slices_out = {
-                let mapped_guard = if pending.staging.is_persistent() {
-                    None
-                } else {
-                    Some(
-                        pending
-                            .staging
-                            .buffer()
-                            .slice(..u64::from(pending.total_queries) * 8)
-                            .get_mapped_range()
-                            .expect("buffer range is mapped and not overlapping"),
-                    )
-                };
-                let bytes: &[u8] = if let Some(guard) = mapped_guard.as_deref() {
-                    guard
-                } else {
-                    pending
-                        .staging
-                        .as_slice(byte_len)
-                        .expect("persistent timestamp buffer mapped")
-                };
+            let query_capacity = self.query_capacity;
+            let timings = &mut self.timings;
+            let mut collect_slices = |bytes: &[u8], slices: Vec<PendingTimestampSlice>| {
                 let all_ticks: &[u64] = bytemuck::cast_slice(bytes);
-                let mut recycled = Vec::with_capacity(pending.slices.len());
-                for slice in pending.slices {
+                let mut recycled = Vec::with_capacity(slices.len());
+                for slice in slices {
                     let start = slice.dst_offset as usize;
                     let end = start + slice.count as usize;
                     let ticks = &all_ticks[start..end];
@@ -16759,12 +16741,23 @@ impl GpuCore {
                         gpu_ms = timing.gpu_seconds.map(|s| s * 1e3),
                         "frame timed"
                     );
-                    self.timings.push(timing);
-                    if slice.query_capacity >= self.query_capacity {
+                    timings.push(timing);
+                    if slice.query_capacity >= query_capacity {
                         recycled.push((slice.query_set, slice.query_base, slice.query_capacity));
                     }
                 }
                 recycled
+            };
+            let slices_out = if let Some(bytes) = pending.staging.as_slice(byte_len) {
+                collect_slices(bytes, pending.slices)
+            } else {
+                let mapped_guard = pending
+                    .staging
+                    .buffer()
+                    .slice(..u64::from(pending.total_queries) * 8)
+                    .get_mapped_range()
+                    .expect("buffer range is mapped and not overlapping");
+                collect_slices(&mapped_guard, pending.slices)
             };
             self.query_pool.extend(slices_out);
             if !pending.staging.is_persistent() {
