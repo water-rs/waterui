@@ -116,7 +116,8 @@ fn oracle_present(color: OutputColor, headroom: f64, pixels: &[[f32; 4]]) -> Ima
 /// returns the stored values as f64.
 #[expect(
     clippy::too_many_arguments,
-    reason = "one helper runs the whole pass: device triple, source, output shape and the corpus row"
+    clippy::significant_drop_tightening,
+    reason = "one helper runs the whole pass: device triple, source, output shape, corpus row, and mapped readback until return"
 )]
 fn present_gpu(
     adapter: &wgpu::Adapter,

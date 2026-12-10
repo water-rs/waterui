@@ -62,6 +62,10 @@ fn expected_bytes(headroom: f64, p3: [f64; 3]) -> [u8; 4] {
 }
 
 split_test! {
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "bytes stays mapped while verifying every headroom row in the loop"
+)]
 fn present_gamut_map_matches_oracle() -> Result<(), Box<dyn std::error::Error>> {
     // Opaque premultiplied = straight pixels.
     let pixels: [[f32; 4]; 12] = [
