@@ -837,6 +837,46 @@ fn create_vulkan_lazy_coverage_depth(
 }
 
 #[cfg(all(unix, not(target_vendor = "apple")))]
+fn clear_texture_transparent(
+    encoder: &mut wgpu::CommandEncoder,
+    label: &str,
+    view: &wgpu::TextureView,
+) {
+    let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some(label),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+}
+
+#[cfg(all(unix, not(target_vendor = "apple")))]
+fn transition_texture_use(
+    encoder: &mut wgpu::CommandEncoder,
+    texture: &wgpu::Texture,
+    state: wgpu::TextureUses,
+) {
+    encoder.transition_resources(
+        std::iter::empty(),
+        std::iter::once(wgpu::TextureTransition {
+            texture,
+            selector: None,
+            state,
+        }),
+    );
+}
+
+#[cfg(all(unix, not(target_vendor = "apple")))]
 fn prepare_vulkan_fast_textures(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -859,103 +899,26 @@ fn prepare_vulkan_fast_textures(
         label: Some("vulkan fast setup"),
     });
     if need_color_init {
-        let _pass = setup.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("vulkan fast target init"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &surf.view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
+        clear_texture_transparent(&mut setup, "vulkan fast target init", &surf.view);
         surf.fast_pass = FastPassState::Ready;
     } else if need_color_transition {
         // The target is already initialized in wgpu-core and may hold retained
         // pixels that partial damage depends on; transition it back to
         // `COLOR_TARGET` without clearing its contents.
-        setup.transition_resources(
-            std::iter::empty(),
-            std::iter::once(wgpu::TextureTransition {
-                texture: &surf.target,
-                selector: None,
-                state: wgpu::TextureUses::COLOR_TARGET,
-            }),
-        );
+        transition_texture_use(&mut setup, &surf.target, wgpu::TextureUses::COLOR_TARGET);
         surf.fast_pass = FastPassState::Ready;
     }
     if need_dummy {
-        {
-            let _pass = setup.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("vulkan fast dummy init"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: dummy_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-        }
-        setup.transition_resources(
-            std::iter::empty(),
-            std::iter::once(wgpu::TextureTransition {
-                texture: dummy,
-                selector: None,
-                state: wgpu::TextureUses::RESOURCE,
-            }),
-        );
+        clear_texture_transparent(&mut setup, "vulkan fast dummy init", dummy_view);
+        transition_texture_use(&mut setup, dummy, wgpu::TextureUses::RESOURCE);
         *dummy_state = FastPassState::Ready;
     }
     if need_atlas_clear {
-        {
-            let _pass = setup.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("vulkan fast atlas init"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: atlas.view(),
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-        }
-        setup.transition_resources(
-            std::iter::empty(),
-            std::iter::once(wgpu::TextureTransition {
-                texture: atlas.texture(),
-                selector: None,
-                state: wgpu::TextureUses::RESOURCE,
-            }),
-        );
+        clear_texture_transparent(&mut setup, "vulkan fast atlas init", atlas.view());
+        transition_texture_use(&mut setup, atlas.texture(), wgpu::TextureUses::RESOURCE);
         atlas.mark_texture_initialized();
     } else if need_atlas_transition {
-        setup.transition_resources(
-            std::iter::empty(),
-            std::iter::once(wgpu::TextureTransition {
-                texture: atlas.texture(),
-                selector: None,
-                state: wgpu::TextureUses::RESOURCE,
-            }),
-        );
+        transition_texture_use(&mut setup, atlas.texture(), wgpu::TextureUses::RESOURCE);
         atlas.mark_texture_initialized();
     }
     queue.submit([setup.finish()]);
