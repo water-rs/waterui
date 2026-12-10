@@ -841,6 +841,46 @@ fn create_vulkan_lazy_coverage_depth(
 }
 
 #[cfg(all(unix, not(target_vendor = "apple")))]
+fn clear_texture_transparent(
+    encoder: &mut wgpu::CommandEncoder,
+    label: &str,
+    view: &wgpu::TextureView,
+) {
+    let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some(label),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+}
+
+#[cfg(all(unix, not(target_vendor = "apple")))]
+fn transition_texture_use(
+    encoder: &mut wgpu::CommandEncoder,
+    texture: &wgpu::Texture,
+    state: wgpu::TextureUses,
+) {
+    encoder.transition_resources(
+        std::iter::empty(),
+        std::iter::once(wgpu::TextureTransition {
+            texture,
+            selector: None,
+            state,
+        }),
+    );
+}
+
+#[cfg(all(unix, not(target_vendor = "apple")))]
 fn prepare_vulkan_fast_textures(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -850,107 +890,47 @@ fn prepare_vulkan_fast_textures(
     dummy_view: &wgpu::TextureView,
     dummy_state: &mut FastPassState,
 ) {
-    let need_color = surf.fast_pass == FastPassState::NeedsSetup;
-    let need_dummy = *dummy_state == FastPassState::NeedsSetup;
+    let need_color_init = surf.fast_pass == FastPassState::NeedsInit;
+    let need_color_transition = surf.fast_pass == FastPassState::NeedsTransition;
+    let need_dummy = *dummy_state == FastPassState::NeedsInit;
     let need_atlas_clear = atlas.needs_clear_init();
     let need_atlas_transition = !atlas.is_texture_initialized();
-    if !(need_color || need_dummy || need_atlas_clear || need_atlas_transition) {
+    let need_init = need_color_init || need_dummy || need_atlas_clear || need_atlas_transition;
+    if !(need_init || need_color_transition) {
         return;
     }
     let mut setup = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("vulkan fast setup"),
     });
-    if need_color {
-        let _pass = setup.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("vulkan fast target init"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &surf.view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
+    if need_color_init {
+        clear_texture_transparent(&mut setup, "vulkan fast target init", &surf.view);
+        surf.fast_pass = FastPassState::Ready;
+    } else if need_color_transition {
+        // The target is already initialized in wgpu-core and may hold retained
+        // pixels that partial damage depends on; transition it back to
+        // `COLOR_TARGET` without clearing its contents.
+        transition_texture_use(&mut setup, &surf.target, wgpu::TextureUses::COLOR_TARGET);
         surf.fast_pass = FastPassState::Ready;
     }
     if need_dummy {
-        {
-            let _pass = setup.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("vulkan fast dummy init"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: dummy_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-        }
-        setup.transition_resources(
-            std::iter::empty(),
-            std::iter::once(wgpu::TextureTransition {
-                texture: dummy,
-                selector: None,
-                state: wgpu::TextureUses::RESOURCE,
-            }),
-        );
+        clear_texture_transparent(&mut setup, "vulkan fast dummy init", dummy_view);
+        transition_texture_use(&mut setup, dummy, wgpu::TextureUses::RESOURCE);
         *dummy_state = FastPassState::Ready;
     }
     if need_atlas_clear {
-        {
-            let _pass = setup.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("vulkan fast atlas init"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: atlas.view(),
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-        }
-        setup.transition_resources(
-            std::iter::empty(),
-            std::iter::once(wgpu::TextureTransition {
-                texture: atlas.texture(),
-                selector: None,
-                state: wgpu::TextureUses::RESOURCE,
-            }),
-        );
+        clear_texture_transparent(&mut setup, "vulkan fast atlas init", atlas.view());
+        transition_texture_use(&mut setup, atlas.texture(), wgpu::TextureUses::RESOURCE);
         atlas.mark_texture_initialized();
     } else if need_atlas_transition {
-        setup.transition_resources(
-            std::iter::empty(),
-            std::iter::once(wgpu::TextureTransition {
-                texture: atlas.texture(),
-                selector: None,
-                state: wgpu::TextureUses::RESOURCE,
-            }),
-        );
+        transition_texture_use(&mut setup, atlas.texture(), wgpu::TextureUses::RESOURCE);
         atlas.mark_texture_initialized();
     }
     queue.submit([setup.finish()]);
-    // Recycle this one-time CommandEncoder before the frame's encoder is
-    // created so wgpu-core reuses a single VkCommandPool (~1 MiB PSS each).
-    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    if need_init {
+        // Recycle the one-time init CommandEncoder before the frame's encoder
+        // is created so wgpu-core reuses a single VkCommandPool (~1 MiB PSS each).
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    }
 }
 
 /// A GPU-resident image registered with the engine.
@@ -1019,11 +999,20 @@ struct FastDraw {
     instance_count: u32,
 }
 
-/// Whether `SurfaceState` has completed a normal wgpu pass on its current
-/// target/atlas/dummy layouts so steady frames may use direct native encoding.
+/// Tracks `SurfaceState::target` (and `dummy`) readiness for direct native
+/// single-pass encoding (`metal_fast` / `vulkan_fast`).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FastPassState {
-    NeedsSetup,
+    /// Texture has never been initialized through `wgpu-core` and needs a
+    /// one-time clear pass before direct native encoding.
+    NeedsInit,
+    /// Texture is initialized in `wgpu-core` (and may hold retained pixels
+    /// that partial damage must preserve), but may have left `COLOR_TARGET`
+    /// layout (e.g. after readback or presentation) and needs a
+    /// content-preserving layout transition back to `COLOR_TARGET`.
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    NeedsTransition,
+    /// Texture is initialized and in `COLOR_TARGET` layout.
     Ready,
 }
 
@@ -1256,7 +1245,7 @@ impl BackdropGroupState {
 impl SurfaceState {
     fn replace_target(&mut self, size: (u32, u32), target: wgpu::Texture, view: wgpu::TextureView) {
         self.command_damage.forget();
-        self.fast_pass = FastPassState::NeedsSetup;
+        self.fast_pass = FastPassState::NeedsInit;
         self.size = size;
         self.target = target;
         self.view = view;
@@ -1332,7 +1321,7 @@ impl SurfaceState {
             compact_glyph_hint: 0,
             direct_read_cooldown: 0,
             direct_read_backoff: 0,
-            fast_pass: FastPassState::NeedsSetup,
+            fast_pass: FastPassState::NeedsInit,
             bind_gen: 0,
             binds1: FxHashMap::default(),
             default_bind1: None,
@@ -4687,7 +4676,7 @@ pub fn init(config: GpuConfig) -> Result<(GpuCore, GpuInfo), EngineError> {
             #[cfg(all(unix, not(target_vendor = "apple")))]
             dummy,
             #[cfg(all(unix, not(target_vendor = "apple")))]
-            dummy_state: FastPassState::NeedsSetup,
+            dummy_state: FastPassState::NeedsInit,
             dummy_uint_view,
             ext_layout: None,
             external_pipes: Default::default(),
@@ -6439,8 +6428,8 @@ impl Renderer for GpuRenderer {
             return Err(RenderError::Readback("unknown surface".into()));
         };
         #[cfg(all(unix, not(target_vendor = "apple")))]
-        {
-            state.fast_pass = FastPassState::NeedsSetup;
+        if state.fast_pass == FastPassState::Ready {
+            state.fast_pass = FastPassState::NeedsTransition;
         }
         let state = &*state;
         let (w, h) = state.size;
@@ -9451,8 +9440,8 @@ impl GpuCore {
             }
             if surface.present_pending {
                 #[cfg(all(unix, not(target_vendor = "apple")))]
-                {
-                    surface.fast_pass = FastPassState::NeedsSetup;
+                if surface.fast_pass == FastPassState::Ready {
+                    surface.fast_pass = FastPassState::NeedsTransition;
                 }
                 // A dma-buf surface presents a fresh pool image per
                 // presented frame; `Retry` keeps `present_pending` for the
@@ -13784,7 +13773,7 @@ impl GpuCore {
                     .and_then(upload::DirectUploads::active_raw_mtl)
                 && let Some((arena_mtl, draws_mtl)) = self.gpu_cov.raw_mtl()
             {
-                let fast_clear = if surf.fast_pass == FastPassState::NeedsSetup {
+                let fast_clear = if surf.fast_pass == FastPassState::NeedsInit {
                     let [r, g_c, b, a] = pass.clear.expect("clear checked above");
                     drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("gpu cov target init"),
@@ -13868,6 +13857,8 @@ impl GpuCore {
                 self.ensure_query_capacity(2 * self.frame_pass_count.saturating_add(surf_passes));
             }
         }
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        let mut part0_rendered = false;
         #[cfg(all(unix, not(target_vendor = "apple")))]
         if !fast_encoded && !inline_atlas_copies.is_empty() {
             let src_buf = self.instances.storage_buffer();
@@ -14049,6 +14040,10 @@ impl GpuCore {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
+                #[cfg(all(unix, not(target_vendor = "apple")))]
+                {
+                    part0_rendered = true;
+                }
                 let offset = surf.globals_base * 256;
                 render_pass.set_pipeline(
                     self.glyph_fast_pipelines[format_i]
@@ -14118,6 +14113,9 @@ impl GpuCore {
             #[cfg(all(unix, not(target_vendor = "apple")))]
             if let Some(epoch) = surf.composition.epoch_at(i) {
                 let end = epoch.passes.end;
+                if surf.composition.images[epoch.output.0].target == Target::Part(0) {
+                    part0_rendered = true;
+                }
                 let pass_index = self.frame_pass_count;
                 self.frame_pass_count += 1;
                 if self.timestamps {
@@ -14318,7 +14316,13 @@ impl GpuCore {
                         .expect("capture source allocated before encode");
                     (view, texture)
                 }
-                Target::Part(n) => surf.part(n),
+                Target::Part(n) => {
+                    #[cfg(all(unix, not(target_vendor = "apple")))]
+                    if n == 0 {
+                        part0_rendered = true;
+                    }
+                    surf.part(n)
+                }
                 Target::Scratch(_) => {
                     let slot = surf.composition.scratch_slot(i, pass.target);
                     (&surf.scratch[&slot].view, &surf.scratch[&slot].texture)
@@ -15957,7 +15961,7 @@ impl GpuCore {
                     self.dummy_state = FastPassState::Ready;
                 }
             }
-            surf.fast_pass = if surf.frame.passes.len() == 1
+            if surf.frame.passes.len() == 1
                 && surf.frame.passes[0].target == Target::Part(0)
                 && !surf.draw_demand.pass(0).is_empty()
                 && surf.frame.external.is_empty()
@@ -15969,10 +15973,17 @@ impl GpuCore {
                 && surf.composition.epochs().next().is_none()
                 && !surf.promotes
             {
-                FastPassState::Ready
+                surf.fast_pass = FastPassState::Ready;
             } else {
-                FastPassState::NeedsSetup
-            };
+                #[cfg(all(unix, not(target_vendor = "apple")))]
+                if surf.fast_pass != FastPassState::NeedsInit || part0_rendered {
+                    surf.fast_pass = FastPassState::NeedsTransition;
+                }
+                #[cfg(not(all(unix, not(target_vendor = "apple"))))]
+                {
+                    surf.fast_pass = FastPassState::NeedsInit;
+                }
+            }
         }
         // Attribute every analyzed image, including materialized images
         // on targets without a native tile executor.
