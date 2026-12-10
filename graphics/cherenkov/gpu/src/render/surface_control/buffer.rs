@@ -295,7 +295,7 @@ fn wrap(
                     texture_binding_view_dimension: None,
                 },
                 wgpu::wgt::TextureUses::COLOR_TARGET,
-                false,
+                true,
             )
     }
 }
