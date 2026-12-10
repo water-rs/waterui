@@ -62,6 +62,10 @@ fn expected_bytes(headroom: f64, p3: [f64; 3]) -> [u8; 4] {
 }
 
 split_test! {
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "bytes stays mapped while verifying every headroom row in the loop"
+)]
 fn present_gamut_map_matches_oracle() -> Result<(), Box<dyn std::error::Error>> {
     // Opaque premultiplied = straight pixels.
     let pixels: [[f32; 4]; 12] = [
@@ -99,6 +103,7 @@ fn present_gamut_map_matches_oracle() -> Result<(), Box<dyn std::error::Error>> 
         format: wgpu::TextureFormat::Rgba16Float,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let mut data = Vec::new();
     for p in &pixels {
@@ -142,6 +147,7 @@ fn present_gamut_map_matches_oracle() -> Result<(), Box<dyn std::error::Error>> 
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         })
         .collect();
@@ -189,7 +195,7 @@ fn present_gamut_map_matches_oracle() -> Result<(), Box<dyn std::error::Error>> 
             let _ = send.send(result);
         });
     device.poll(wgpu::PollType::Wait {
-        submission_index: Some(submission),
+        submission_index: submission,
         timeout: Some(std::time::Duration::from_secs(30)),
     })?;
     receive.recv()??;

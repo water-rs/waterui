@@ -59,12 +59,9 @@ fn composed(variant: usize) -> (Module, naga::valid::ModuleInfo) {
     let module = wgsl::parse_str(source).unwrap_or_else(|e| panic!("variant {variant}: {e}"));
     // The capabilities `build.rs` validates every engine module with: the
     // image-source conversion rounds through `quantizeToF16`.
-    let info = Validator::new(
-        ValidationFlags::all(),
-        Capabilities::SHADER_FLOAT16_IN_FLOAT32.union(Capabilities::SHADER_FLOAT16),
-    )
-    .validate(&module)
-    .unwrap_or_else(|e| panic!("variant {variant}: {e:?}"));
+    let info = Validator::new(ValidationFlags::all(), Capabilities::SHADER_FLOAT16)
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("variant {variant}: {e:?}"));
     (module, info)
 }
 
@@ -127,20 +124,14 @@ fn effect_module(name: &str, user: &str) -> (Module, naga::valid::ModuleInfo) {
     let union_text = cherenkov_gpu::backdrop_effect_text(user, true);
     let union_module =
         wgsl::parse_str(&union_text).unwrap_or_else(|e| panic!("{name} (union): {e}"));
-    Validator::new(
-        ValidationFlags::all(),
-        Capabilities::SHADER_FLOAT16_IN_FLOAT32.union(Capabilities::SHADER_FLOAT16),
-    )
-    .validate(&union_module)
-    .unwrap_or_else(|e| panic!("{name} (union): {e:?}"));
+    Validator::new(ValidationFlags::all(), Capabilities::SHADER_FLOAT16)
+        .validate(&union_module)
+        .unwrap_or_else(|e| panic!("{name} (union): {e:?}"));
     let text = cherenkov_gpu::backdrop_effect_text(user, false);
     let module = wgsl::parse_str(&text).unwrap_or_else(|e| panic!("{name}: {e}"));
-    let info = Validator::new(
-        ValidationFlags::all(),
-        Capabilities::SHADER_FLOAT16_IN_FLOAT32.union(Capabilities::SHADER_FLOAT16),
-    )
-    .validate(&module)
-    .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+    let info = Validator::new(ValidationFlags::all(), Capabilities::SHADER_FLOAT16)
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("{name}: {e:?}"));
     (module, info)
 }
 
@@ -178,7 +169,7 @@ fn effect_emits(name: &str, module: &Module, info: &naga::valid::ModuleInfo) {
 split_test! {
 fn silhouette_shadow_emits() {
     let module = wgsl::parse_str(include_str!("../src/render/shadow.wgsl")).expect("silhouette WGSL");
-    let info = Validator::new(ValidationFlags::all(), Capabilities::SHADER_FLOAT16_IN_FLOAT32.union(Capabilities::SHADER_FLOAT16))
+    let info = Validator::new(ValidationFlags::all(), Capabilities::SHADER_FLOAT16)
         .validate(&module).expect("valid silhouette module");
     effect_emits("silhouette shadow", &module, &info);
 }
@@ -247,7 +238,7 @@ fn standalone_modules_emit() {
         ("resolve", RESOLVE.to_owned()),
     ] {
         let module = wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{name}: {e}"));
-        let info = Validator::new(ValidationFlags::all(), Capabilities::SHADER_FLOAT16_IN_FLOAT32.union(Capabilities::SHADER_FLOAT16))
+        let info = Validator::new(ValidationFlags::all(), Capabilities::SHADER_FLOAT16)
             .validate(&module)
             .unwrap_or_else(|e| panic!("{name}: {e:?}"));
         effect_emits(name, &module, &info);
@@ -300,7 +291,7 @@ fn specialized_effect_modules_strip_unused_stubs_and_emit() {
         let module = wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{label}: {e}"));
         let info = Validator::new(
             ValidationFlags::all(),
-            Capabilities::SHADER_FLOAT16_IN_FLOAT32,
+            Capabilities::empty(),
         )
         .validate(&module)
         .unwrap_or_else(|e| panic!("{label}: {e:?}"));
@@ -340,7 +331,7 @@ fn specialized_effect_modules_strip_unused_stubs_and_emit() {
     let module = wgsl::parse_str(&source).unwrap_or_else(|e| panic!("content-effect: {e}"));
     let info = Validator::new(
         ValidationFlags::all(),
-        Capabilities::SHADER_FLOAT16_IN_FLOAT32,
+        Capabilities::empty(),
     )
     .validate(&module)
     .unwrap_or_else(|e| panic!("content-effect: {e:?}"));

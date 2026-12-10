@@ -749,6 +749,66 @@ fn make_rgb(
     })
 }
 
+/// Wraps a raw `GENERAL`-layout `Rgba8Unorm` `vk::Image` into a `wgpu::Texture`
+/// whose initial HAL state matches `RESOURCE`.
+fn wrap_rgb_texture(shared: &SharedDevice, image: vk::Image, extent: (u32, u32)) -> wgpu::Texture {
+    let size = wgpu::Extent3d {
+        width: extent.0,
+        height: extent.1,
+        depth_or_array_layers: 1,
+    };
+    // SAFETY: `image` was created on this device's VkDevice with the
+    // format, extent and usage the descriptor declares; `TextureMemory::
+    // External` records that the memory stays owned by the producer.
+    let hal_tex = unsafe {
+        shared
+            .device
+            .as_hal::<wgpu::hal::vulkan::Api>()
+            .expect("vulkan device")
+            .texture_from_raw(
+                image,
+                &wgpu::hal::TextureDescriptor {
+                    label: Some("external frame (test)"),
+                    size,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::wgt::TextureUses::RESOURCE,
+                    memory_flags: wgpu::hal::MemoryFlags::empty(),
+                    texture_binding_view_dimension: None,
+                    view_formats: Vec::new(),
+                },
+                Some(Box::new(|| {})),
+                wgpu::hal::vulkan::TextureMemory::External,
+            )
+    };
+    // `RESOURCE` is wgpu-hal's GENERAL-layout state for color images —
+    // the image's actual state at wrap time, never UNINITIALIZED.
+    // SAFETY: `hal_tex` was created by `texture_from_raw` on this device
+    // above and the descriptor matches it field for field.
+    unsafe {
+        shared
+            .device
+            .create_texture_from_hal::<wgpu::hal::vulkan::Api>(
+                hal_tex,
+                &wgpu::TextureDescriptor {
+                    label: Some("external frame (test)"),
+                    size,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                    texture_binding_view_dimension: None,
+                },
+                wgpu::wgt::TextureUses::RESOURCE,
+                true,
+            )
+    }
+}
+
 /// The `Repr::Rgb` generation a single-plane dmabuf import would have
 /// produced — the wgpu wrap reports the image's real (GENERAL) state.
 fn rgb_generation(
@@ -759,62 +819,8 @@ fn rgb_generation(
     wait: Option<vulkan::Wait>,
     release: Option<vulkan::ReleaseSync>,
 ) -> Arc<vulkan::Generation> {
-    // SAFETY: `rgb.image` was created on this device's VkDevice with the
-    // format, extent and usage the descriptor declares; `TextureMemory::
-    // External` records that the memory stays owned by the producer.
-    let hal_tex = unsafe {
-        shared
-            .device
-            .as_hal::<wgpu::hal::vulkan::Api>()
-            .expect("vulkan device")
-            .texture_from_raw(
-                rgb.image,
-                &wgpu::hal::TextureDescriptor {
-                    label: Some("external frame (test)"),
-                    size: wgpu::Extent3d {
-                        width: extent.0,
-                        height: extent.1,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    usage: wgpu::wgt::TextureUses::RESOURCE,
-                    memory_flags: wgpu::hal::MemoryFlags::empty(),
-                    view_formats: Vec::new(),
-                },
-                Some(Box::new(|| {})),
-                wgpu::hal::vulkan::TextureMemory::External,
-            )
-    };
-    // `RESOURCE` is wgpu-hal's GENERAL-layout state for color images —
-    // the image's actual state at wrap time, never UNINITIALIZED.
+    let wrap = wrap_rgb_texture(shared, rgb.image, extent);
     let pool = Some(dmabuf::create_pool(&device.shared, false).expect("pool"));
-    // SAFETY: `hal_tex` was created by `texture_from_raw` on this device
-    // above and the descriptor matches it field for field.
-    let wrap = unsafe {
-        shared
-            .device
-            .create_texture_from_hal::<wgpu::hal::vulkan::Api>(
-                hal_tex,
-                &wgpu::TextureDescriptor {
-                    label: Some("external frame (test)"),
-                    size: wgpu::Extent3d {
-                        width: extent.0,
-                        height: extent.1,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                },
-                wgpu::wgt::TextureUses::RESOURCE,
-            )
-    };
     Arc::new(vulkan::Generation {
         shared: device.shared.clone(),
         size: extent,

@@ -448,6 +448,7 @@ fn color_space_name(space: wgpu::SurfaceColorSpace) -> Option<&'static str> {
         wgpu::SurfaceColorSpace::ExtendedSrgb => Some("EXTENDED_SRGB"),
         wgpu::SurfaceColorSpace::ExtendedSrgbLinear => Some("LINEAR_EXTENDED_SRGB"),
         wgpu::SurfaceColorSpace::Auto
+        | wgpu::SurfaceColorSpace::PassThrough
         | wgpu::SurfaceColorSpace::Bt2100Pq
         | wgpu::SurfaceColorSpace::Bt2100Hlg
         | wgpu::SurfaceColorSpace::ExtendedDisplayP3 => {

@@ -425,7 +425,7 @@ mod tests {
             let source = image(format, block);
             let native = Upload::new(&source, COMPRESSION_FEATURES).unwrap();
             assert!(matches!(native.bytes, Cow::Borrowed(_)));
-            assert!(!native.format.is_srgb());
+            assert!(!native.format.has_srgb_suffix());
             assert_eq!(storage_bytes(native.format, 3, 2), 16);
             assert_eq!(storage_bytes(native.format, 5, 7), 64);
             assert_eq!(limits(COMPRESSION_FEATURES).bytes(5, 7, format), 64);

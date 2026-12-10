@@ -107,6 +107,7 @@ impl ExternalFrameSource for Ramp {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let pixels: Vec<u8> = (0..RAMP.1)
             .flat_map(|_| {

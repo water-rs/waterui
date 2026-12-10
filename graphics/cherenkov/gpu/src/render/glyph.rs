@@ -1249,6 +1249,7 @@ impl Atlas {
             #[cfg(not(all(unix, not(target_vendor = "apple"))))]
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = placeholder.create_view(&wgpu::TextureViewDescriptor::default());
         crate::diag::create(device, "glyph atlas placeholder", 1);
@@ -1356,6 +1357,7 @@ impl Atlas {
                 | wgpu::TextureUsages::COPY_DST
                 | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         (texture, view)
@@ -1910,6 +1912,10 @@ impl Atlas {
     /// staging buffer and records one `copy_buffer_to_texture` pass, replacing
     /// dozens to hundreds of individual `queue.write_texture` staging buffer
     /// allocations with a single GPU buffer creation.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "view stays mapped across the nested upload loops and drops at scope exit before staging.unmap()"
+    )]
     fn upload_runs_staged(
         &self,
         device: &wgpu::Device,
@@ -2545,6 +2551,7 @@ impl Atlas {
             format: wgpu::TextureFormat::R8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         crate::diag::create(device, "clip mask", u64::from(w) * u64::from(h));
         queue.write_texture(

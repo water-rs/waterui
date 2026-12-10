@@ -206,7 +206,7 @@ fn hardware_and_shader_srgb_store_the_same_premultiplied_bytes()
                 let _ = send.send(result);
             });
         device.poll(wgpu::PollType::Wait {
-            submission_index: Some(submission),
+            submission_index: submission,
             timeout: Some(std::time::Duration::from_secs(30)),
         })?;
         receive.recv()??;
@@ -238,5 +238,6 @@ fn presentation_target(device: &wgpu::Device, format: wgpu::TextureFormat) -> wg
         format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     })
 }

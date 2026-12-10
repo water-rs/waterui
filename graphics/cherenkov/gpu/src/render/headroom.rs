@@ -86,6 +86,7 @@ impl Reducer {
                     | wgpu::TextureUsages::TEXTURE_BINDING
                     | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             let view = target.create_view(&wgpu::TextureViewDescriptor::default());
             let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -281,7 +282,7 @@ mod tests {
             let readback = reducer.encode(&device, &mut encoder, (&view, space), size)?;
             let submission = queue.submit([encoder.finish()]);
             device.poll(wgpu::PollType::Wait {
-                submission_index: Some(submission),
+                submission_index: submission,
                 timeout: Some(std::time::Duration::from_secs(30)),
             })?;
             // SAFETY: the wait above completed the submission that wrote

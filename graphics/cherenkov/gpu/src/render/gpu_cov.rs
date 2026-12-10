@@ -539,7 +539,7 @@ fn create_metal_private_buffer(
     if let Some(mtl) = mtl {
         // SAFETY: `mtl` was allocated on this Metal device with `size` bytes.
         let buffer = unsafe {
-            let hal_buf = wgpu::hal::metal::Device::buffer_from_raw(mtl.clone(), size);
+            let hal_buf = wgpu::hal::metal::Device::buffer_from_raw(mtl.clone());
             device.create_buffer_from_hal::<wgpu::hal::metal::Api>(
                 hal_buf,
                 &wgpu::BufferDescriptor {

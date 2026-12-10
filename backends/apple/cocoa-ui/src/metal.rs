@@ -123,6 +123,7 @@ pub unsafe fn import_texture(
         format,
         usage,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     };
     // SAFETY: the HAL texture above came from the same Metal device `device`
     // wraps, and the caller supplies its synchronized handoff state.
@@ -131,6 +132,7 @@ pub unsafe fn import_texture(
             hal_texture,
             &descriptor,
             initial_state,
+            initial_state != wgpu::TextureUses::UNINITIALIZED,
         )
     }
 }

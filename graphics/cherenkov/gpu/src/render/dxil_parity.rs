@@ -235,10 +235,10 @@ fn every_fixed_pipeline_matches_the_embedded_hlsl() {
     let harness = Harness::new();
     let device = &harness.device;
     let wgsl = ShaderDelivery::Wgsl;
-    for variant in 0..ENGINE.len() {
+    for (variant, engine) in ENGINE.iter().enumerate() {
         let programs = wgsl.engine_programs(device, variant, wgpu::TextureFormat::Rgba16Float);
-        assert_eq!(programs.len(), ENGINE[variant].programs.len());
-        for (program, spec) in programs.iter().zip(ENGINE[variant].programs) {
+        assert_eq!(programs.len(), engine.programs.len());
+        for (program, spec) in programs.iter().zip(engine.programs) {
             let name = format!("engine{variant}");
             harness.render(&name, bindings::ENGINE_GROUPS, program, *spec);
         }

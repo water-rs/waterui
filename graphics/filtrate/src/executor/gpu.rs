@@ -935,6 +935,7 @@ pub(super) fn intermediate_texture(
         format: INTERMEDIATE_FORMAT,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     })
 }
 
@@ -1109,6 +1110,7 @@ impl ImageVisitor for Uploader<'_, '_> {
             format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         self.ctx.queue.write_texture(
             wgpu::TexelCopyTextureInfo {

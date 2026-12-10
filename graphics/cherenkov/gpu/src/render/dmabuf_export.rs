@@ -343,6 +343,7 @@ fn create_slot(
                 format: negotiated.wgpu,
                 usage: wgpu::wgt::TextureUses::COLOR_TARGET,
                 memory_flags: wgpu::hal::MemoryFlags::empty(),
+                texture_binding_view_dimension: None,
                 view_formats: Vec::new(),
             },
             Some(Box::new(|| {})),
@@ -365,8 +366,10 @@ fn create_slot(
                     format: negotiated.wgpu,
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 },
                 wgpu::wgt::TextureUses::UNINITIALIZED,
+                false,
             )
     };
     Ok(Slot {

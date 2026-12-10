@@ -2383,6 +2383,7 @@ impl OffscreenGpuContext {
                 label: Some("hydrolysis-offscreen-device"),
                 required_features,
                 required_limits,
+                default_queue: wgpu::QueueDescriptor::default(),
                 memory_hints: cherenkov_gpu::interop::memory_hints(adapter.get_info().backend),
                 experimental_features: wgpu::ExperimentalFeatures::default(),
                 trace: wgpu::Trace::default(),
@@ -3129,6 +3130,7 @@ impl OffscreenSurface {
                         | wgpu::TextureUsages::STORAGE_BINDING
                         | wgpu::TextureUsages::RENDER_ATTACHMENT,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 })
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -4249,6 +4251,7 @@ impl EngineGpuContext {
                 label: Some("hydrolysis-engine-device"),
                 required_features,
                 required_limits,
+                default_queue: wgpu::QueueDescriptor::default(),
                 memory_hints: cherenkov_gpu::interop::memory_hints(adapter.get_info().backend),
                 experimental_features: wgpu::ExperimentalFeatures::default(),
                 trace: wgpu::Trace::default(),

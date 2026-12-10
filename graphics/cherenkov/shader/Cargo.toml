@@ -19,8 +19,8 @@ lanes = ["dep:half"]
 [dependencies]
 # naga's `Literal::F16` payload; the evaluator reads it.
 half = { version = "2.7.1", default-features = false, optional = true }
-# The same naga major version wgpu 30 links, so composed modules reach wgpu without conversion.
-naga = { version = "30.0.2", features = ["wgsl-in", "wgsl-out", "msl-out", "spv-out"] }
+# The same naga major version wgpu 31 links, so composed modules reach wgpu without conversion.
+naga = { version = "31.0.1", features = ["wgsl-in", "wgsl-out", "msl-out", "spv-out"] }
 thiserror = "2"
 
 [dev-dependencies]

@@ -314,8 +314,8 @@ kurbo = { version = "0.13" }
 # source into its target's colour with — the filter working space's own
 # definition, so the two cannot drift apart.
 filtrate-core = { workspace = true }
-wgpu = { version = "30.0.2", default-features = false, optional = true }
-wgpu-hal = { version = "30.0.2", default-features = false, features = [
+wgpu = { version = "31.0.1", default-features = false, optional = true }
+wgpu-hal = { version = "31.0.1", default-features = false, features = [
     "metal",
 ], optional = true }
 # `os_log` is a family of C macros; this crate compiles the one-line wrapper

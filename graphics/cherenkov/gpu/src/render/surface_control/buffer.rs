@@ -270,6 +270,7 @@ fn wrap(
                 format,
                 usage: wgpu::wgt::TextureUses::COLOR_TARGET,
                 memory_flags: wgpu::hal::MemoryFlags::empty(),
+                texture_binding_view_dimension: None,
                 view_formats: Vec::new(),
             },
             Some(drop_callback),
@@ -291,8 +292,10 @@ fn wrap(
                     format,
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 },
                 wgpu::wgt::TextureUses::COLOR_TARGET,
+                false,
             )
     }
 }

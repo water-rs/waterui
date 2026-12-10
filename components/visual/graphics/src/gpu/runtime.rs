@@ -1119,7 +1119,7 @@ pub fn preferred_surface_format(
     }
     formats
         .iter()
-        .find(|f| f.is_srgb())
+        .find(|f| f.has_srgb_suffix())
         .or_else(|| formats.first())
         .copied()
 }

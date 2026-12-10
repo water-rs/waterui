@@ -226,6 +226,7 @@ mod tests {
                 format,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             let timing = FrameTiming::new(Duration::from_secs(2), Duration::from_millis(16), 120);
             let mut processor = GpuEffectProcessor::new(

@@ -1612,8 +1612,10 @@ pub mod metal {
                     format,
                     usage,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 },
                 wgpu::wgt::TextureUses::RESOURCE,
+                true,
             )
         }
     }
@@ -1846,6 +1848,7 @@ pub mod web {
                 format,
                 usage: wgpu::TextureUsages::from_bits_retain(usage),
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             },
             Some(release.into_callback()),
         );
@@ -1891,6 +1894,7 @@ pub mod web {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             let mut encoder =
                 device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());

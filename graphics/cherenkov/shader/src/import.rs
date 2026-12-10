@@ -159,6 +159,10 @@ impl<'s> Importer<'s> {
                     .map(|&component| self.global_expression(dst, component))
                     .collect(),
             },
+            Expression::Bitcast { expr, ty } => Expression::Bitcast {
+                expr: self.global_expression(dst, expr),
+                ty: self.ty(dst, ty),
+            },
             ref other => crate::rewrite::map_expression(other, |operand| {
                 self.global_expression(dst, operand)
             }),
@@ -232,6 +236,7 @@ impl<'s> Importer<'s> {
             Expression::Constant(constant) => *constant = self.constant(dst, *constant),
             Expression::ZeroValue(ty)
             | Expression::Compose { ty, .. }
+            | Expression::Bitcast { ty, .. }
             | Expression::AtomicResult { ty, .. }
             | Expression::WorkGroupUniformLoadResult { ty }
             | Expression::SubgroupOperationResult { ty } => *ty = self.ty(dst, *ty),

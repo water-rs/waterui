@@ -168,6 +168,7 @@ fn nv12_planes(device: &wgpu::Device, queue: &wgpu::Queue) -> (wgpu::Texture, wg
         format: wgpu::TextureFormat::R8Uint,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     // BT.709 video-range mid grey: Y' = 126, Cb/Cr = 128.
     queue.write_texture(
@@ -197,6 +198,7 @@ fn nv12_planes(device: &wgpu::Device, queue: &wgpu::Queue) -> (wgpu::Texture, wg
         format: wgpu::TextureFormat::Rg8Uint,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     queue.write_texture(
         uv.as_image_copy(),

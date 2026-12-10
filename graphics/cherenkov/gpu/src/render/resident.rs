@@ -238,5 +238,6 @@ pub fn committed_bytes(_device: &wgpu::Device, texture: &wgpu::Texture) -> u64 {
         format: texture.format(),
         usage: texture.usage(),
         view_formats: &[],
+        texture_binding_view_dimension: None,
     })
 }

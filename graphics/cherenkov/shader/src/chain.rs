@@ -7,7 +7,7 @@ use std::{
 
 use naga::{
     BinaryOperator, Expression, Function, FunctionArgument, Handle, Literal, MathFunction, Module,
-    Scalar, ScalarKind, StructMember, Type, TypeInner, VectorSize,
+    Scalar, StructMember, Type, TypeInner, VectorSize,
     compact::{KeepUnused, compact},
     valid::{Capabilities, ModuleInfo, ValidationFlags, Validator},
 };
@@ -1171,14 +1171,12 @@ impl<'a> Composer<'a> {
         });
         let base_i32 = builder.expression(Expression::As {
             expr: base,
-            kind: ScalarKind::Sint,
-            convert: Some(4),
+            target: Scalar::I32,
         });
         // Pixel extents are whole numbers, so truncation loses nothing.
         let span = builder.expression(Expression::As {
             expr: size,
-            kind: ScalarKind::Sint,
-            convert: Some(4),
+            target: Scalar::I32,
         });
         let zero = builder.expression(Expression::Literal(Literal::I32(0)));
         let lo = builder.expression(Expression::Compose {
@@ -1330,7 +1328,7 @@ impl<'a> Composer<'a> {
     }
 
     fn finish(mut self, pieces: Vec<Piece>) -> Result<Composition, ComposeError> {
-        let invalid = |error: naga::WithSpan<naga::valid::ValidationError>| {
+        let invalid = |error: Box<naga::WithSpan<naga::valid::ValidationError>>| {
             ComposeError::Invalid(format!("{error}: {:?}", error.as_inner()))
         };
         Validator::new(ValidationFlags::all(), self.capabilities)

@@ -385,7 +385,7 @@ impl PersistentBuffer {
         // SAFETY: `mtl` was created on this Metal device, has `size > 0`, and
         // Metal zero-initializes `newBufferWithLength_options` allocations.
         let buffer = unsafe {
-            let hal_buf = wgpu::hal::metal::Device::buffer_from_raw(mtl.clone(), size);
+            let hal_buf = wgpu::hal::metal::Device::buffer_from_raw(mtl.clone());
             device.create_buffer_from_hal::<wgpu::hal::metal::Api>(
                 hal_buf,
                 &wgpu::BufferDescriptor {
@@ -1045,13 +1045,13 @@ impl DirectUploads {
                     fill_inst(&mut target);
                     slot.instances.flush(inst.size);
                 } else {
-                    let view = slot
-                        .instances
-                        .buffer()
-                        .slice(..inst.size)
-                        .get_mapped_range_mut()
-                        .expect("direct instances buffer mapped");
-                    let mut target = DirectTarget::Mapped(view);
+                    let mut target = DirectTarget::Mapped(
+                        slot.instances
+                            .buffer()
+                            .slice(..inst.size)
+                            .get_mapped_range_mut()
+                            .expect("direct instances buffer mapped"),
+                    );
                     fill_inst(&mut target);
                     drop(target);
                     slot.instances.buffer().unmap();
@@ -1082,13 +1082,13 @@ impl DirectUploads {
                 fill_stop(&mut target);
                 slot.stops.flush(stop_size);
             } else {
-                let view = slot
-                    .stops
-                    .buffer()
-                    .slice(..stop_size)
-                    .get_mapped_range_mut()
-                    .expect("direct stops buffer mapped");
-                let mut target = DirectTarget::Mapped(view);
+                let mut target = DirectTarget::Mapped(
+                    slot.stops
+                        .buffer()
+                        .slice(..stop_size)
+                        .get_mapped_range_mut()
+                        .expect("direct stops buffer mapped"),
+                );
                 fill_stop(&mut target);
                 drop(target);
                 slot.stops.buffer().unmap();
