@@ -825,7 +825,7 @@ fn create_vulkan_lazy_coverage_depth(
                 texture_binding_view_dimension: None,
             },
             wgpu::wgt::TextureUses::UNINITIALIZED,
-            false,
+            true,
         );
         (texture, vk_device, memory)
     };

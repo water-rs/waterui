@@ -175,7 +175,7 @@ impl Buffer {
                     texture_binding_view_dimension: None,
                 },
                 wgpu::wgt::TextureUses::UNINITIALIZED,
-                false,
+                true,
             )
         };
         Ok(Self {

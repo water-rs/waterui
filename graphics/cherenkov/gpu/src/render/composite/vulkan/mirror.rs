@@ -1651,7 +1651,7 @@ pub fn create_local_read_target(
                 texture_binding_view_dimension: None,
             },
             wgpu::wgt::TextureUses::UNINITIALIZED,
-            false,
+            true,
         )
     };
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
