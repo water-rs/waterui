@@ -64,6 +64,32 @@ fn reference_snapshot(env: Environment, builder: AnyViewBuilder<AnyView>) -> Vec
     snapshot_at(&mut reference, &mut at)
 }
 
+/// Incremental partial-damage redraws and fresh full-frame renders can differ
+/// by 1 LSB in 8-bit sRGB after `Rgba16Float` blending on Metal.
+fn assert_matches_reference(actual: &[u8], expected: &[u8]) {
+    assert_eq!(actual.len(), expected.len());
+    let mut worst = 0u8;
+    let mut worst_byte = 0usize;
+    let mut differing_bytes = 0usize;
+    for (idx, (&a, &b)) in actual.iter().zip(expected).enumerate() {
+        let delta = a.abs_diff(b);
+        if delta > 0 {
+            differing_bytes += 1;
+            if delta > worst {
+                worst = delta;
+                worst_byte = idx;
+            }
+        }
+    }
+    assert!(
+        worst <= 1,
+        "snapshot diverges from static reference: max_delta={worst} at byte {worst_byte} \
+         (got={}, expected={}), differing_bytes={differing_bytes}",
+        actual[worst_byte],
+        expected[worst_byte],
+    );
+}
+
 fn text_bounds(runtime: &mut HeadlessRuntime, label: &str) -> Rect {
     let updates: Vec<TreeUpdate> = runtime.accessibility_tree().into_iter().collect();
     updates
@@ -140,9 +166,9 @@ fn run_font_metric_signals_wake_relayout_and_redraw() {
     );
     let resized_pixels = snapshot_at(&mut runtime, &mut at);
     assert_ne!(resized_pixels, initial_pixels);
-    assert_eq!(
-        resized_pixels,
-        reference_snapshot(test_environment(), AnyViewBuilder::new(make_view.clone()))
+    assert_matches_reference(
+        &resized_pixels,
+        &reference_snapshot(test_environment(), AnyViewBuilder::new(make_view.clone())),
     );
 
     // Line height change wakes, re-layouts (taller), and matches static reference.
@@ -160,9 +186,9 @@ fn run_font_metric_signals_wake_relayout_and_redraw() {
         "line_height increase must grow text height: before={before_height_bounds:?}, after={after_height_bounds:?}"
     );
     let taller_pixels = snapshot_at(&mut runtime, &mut at);
-    assert_eq!(
-        taller_pixels,
-        reference_snapshot(test_environment(), AnyViewBuilder::new(make_view.clone()))
+    assert_matches_reference(
+        &taller_pixels,
+        &reference_snapshot(test_environment(), AnyViewBuilder::new(make_view.clone())),
     );
 
     // Letter spacing change wakes, re-layouts (wider), and matches static reference.
@@ -181,9 +207,9 @@ fn run_font_metric_signals_wake_relayout_and_redraw() {
     );
     let tracked_pixels = snapshot_at(&mut runtime, &mut at);
     assert_ne!(tracked_pixels, taller_pixels);
-    assert_eq!(
-        tracked_pixels,
-        reference_snapshot(test_environment(), AnyViewBuilder::new(make_view))
+    assert_matches_reference(
+        &tracked_pixels,
+        &reference_snapshot(test_environment(), AnyViewBuilder::new(make_view)),
     );
 }
 
@@ -225,9 +251,9 @@ fn run_font_face_signals_wake_relayout_and_redraw() {
     );
     let heavy_pixels = snapshot_at(&mut runtime, &mut at);
     assert_ne!(heavy_pixels, normal_pixels);
-    assert_eq!(
-        heavy_pixels,
-        reference_snapshot(test_environment(), AnyViewBuilder::new(make_view.clone()))
+    assert_matches_reference(
+        &heavy_pixels,
+        &reference_snapshot(test_environment(), AnyViewBuilder::new(make_view.clone())),
     );
 
     // Bold change (from Light base so bold trait shifts weight) wakes, re-layouts, and redraws.
@@ -243,9 +269,9 @@ fn run_font_face_signals_wake_relayout_and_redraw() {
     );
     let bold_pixels = snapshot_at(&mut runtime, &mut at);
     assert_ne!(bold_pixels, light_pixels);
-    assert_eq!(
-        bold_pixels,
-        reference_snapshot(test_environment(), AnyViewBuilder::new(make_view.clone()))
+    assert_matches_reference(
+        &bold_pixels,
+        &reference_snapshot(test_environment(), AnyViewBuilder::new(make_view.clone())),
     );
 
     // Family change (`Roboto` -> `Inter`) wakes, re-layouts, and redraws.
@@ -258,9 +284,9 @@ fn run_font_face_signals_wake_relayout_and_redraw() {
     );
     let mono_pixels = snapshot_at(&mut runtime, &mut at);
     assert_ne!(mono_pixels, bold_pixels);
-    assert_eq!(
-        mono_pixels,
-        reference_snapshot(test_environment(), AnyViewBuilder::new(make_view))
+    assert_matches_reference(
+        &mono_pixels,
+        &reference_snapshot(test_environment(), AnyViewBuilder::new(make_view)),
     );
 }
 
@@ -311,9 +337,9 @@ fn run_foreground_color_signal_wakes_and_redraws_without_relayout() {
 
     let after = snapshot_at(&mut runtime, &mut at);
     assert_ne!(after, before);
-    assert_eq!(
-        after,
-        reference_snapshot(test_environment(), AnyViewBuilder::new(make_view))
+    assert_matches_reference(
+        &after,
+        &reference_snapshot(test_environment(), AnyViewBuilder::new(make_view)),
     );
 }
 
@@ -364,9 +390,9 @@ fn run_background_color_signal_wakes_and_redraws_without_relayout() {
 
     let after = snapshot_at(&mut runtime, &mut at);
     assert_ne!(after, before);
-    assert_eq!(
-        after,
-        reference_snapshot(test_environment(), AnyViewBuilder::new(make_view))
+    assert_matches_reference(
+        &after,
+        &reference_snapshot(test_environment(), AnyViewBuilder::new(make_view)),
     );
 }
 
@@ -413,9 +439,9 @@ fn theme_body_font_slot_signal_wakes_relayouts_and_redraws() {
     );
     let after_pixels = snapshot_at(&mut runtime, &mut at);
     assert_ne!(after_pixels, before_pixels);
-    assert_eq!(
-        after_pixels,
-        reference_snapshot(make_env(), AnyViewBuilder::new(make_view))
+    assert_matches_reference(
+        &after_pixels,
+        &reference_snapshot(make_env(), AnyViewBuilder::new(make_view)),
     );
 }
 
@@ -460,9 +486,9 @@ fn theme_foreground_color_slot_signal_wakes_and_redraws_without_relayout() {
 
     let after = snapshot_at(&mut runtime, &mut at);
     assert_ne!(after, before);
-    assert_eq!(
-        after,
-        reference_snapshot(make_env(), AnyViewBuilder::new(make_view))
+    assert_matches_reference(
+        &after,
+        &reference_snapshot(make_env(), AnyViewBuilder::new(make_view)),
     );
 }
 
@@ -511,9 +537,9 @@ fn container_multi_run_text_observes_second_run_font_and_colors() {
     );
     let resized_pixels = snapshot_at(&mut runtime, &mut at);
     assert_ne!(resized_pixels, before_pixels);
-    assert_eq!(
-        resized_pixels,
-        reference_snapshot(test_environment(), AnyViewBuilder::new(make_view.clone()))
+    assert_matches_reference(
+        &resized_pixels,
+        &reference_snapshot(test_environment(), AnyViewBuilder::new(make_view.clone())),
     );
 
     // Changing the second run's colours wakes and repaints without re-layout.
@@ -534,9 +560,9 @@ fn container_multi_run_text_observes_second_run_font_and_colors() {
     assert_eq!(pump.profile().counters().frame_work().layout_calls, 0);
     let recolored_pixels = snapshot_at(&mut runtime, &mut at);
     assert_ne!(recolored_pixels, resized_pixels);
-    assert_eq!(
-        recolored_pixels,
-        reference_snapshot(test_environment(), AnyViewBuilder::new(make_view))
+    assert_matches_reference(
+        &recolored_pixels,
+        &reference_snapshot(test_environment(), AnyViewBuilder::new(make_view)),
     );
 }
 
@@ -588,8 +614,8 @@ fn locale_and_layout_direction_signals_wake_relayout_and_redraw() {
     assert!(pump.profile().counters().frame_work().layout_calls > 0);
     let rtl_pixels = snapshot_at(&mut runtime, &mut at);
     assert_ne!(rtl_pixels, ltr_pixels);
-    assert_eq!(
-        rtl_pixels,
-        reference_snapshot(make_env(), AnyViewBuilder::new(make_view))
+    assert_matches_reference(
+        &rtl_pixels,
+        &reference_snapshot(make_env(), AnyViewBuilder::new(make_view)),
     );
 }
