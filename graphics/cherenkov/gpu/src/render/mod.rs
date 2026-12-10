@@ -802,8 +802,7 @@ fn create_vulkan_lazy_coverage_depth(
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::Depth32Float,
-                usage: wgpu::wgt::TextureUses::DEPTH_STENCIL_WRITE
-                    | wgpu::wgt::TextureUses::DEPTH_STENCIL_READ,
+                usage: wgpu::wgt::TextureUses::DEPTH_WRITE | wgpu::wgt::TextureUses::DEPTH_READ,
                 memory_flags: wgpu::hal::MemoryFlags::TRANSIENT,
                 texture_binding_view_dimension: None,
                 view_formats: Vec::new(),
