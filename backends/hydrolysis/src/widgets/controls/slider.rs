@@ -562,15 +562,16 @@ fn knob_center(track: Rect, value: f64, direction: LayoutDirection) -> Point {
     )
 }
 
-/// The value a drag to `local` sets, normalized to the range, under
-/// `mapping`; `None` when the mapping needs a press point and there is none.
+/// The `(clamped_value, overscroll_pt)` a drag to `local` sets, normalized to
+/// `[0.0, 1.0]` plus signed pointer travel past `[0.0, 1.0]` in look-local
+/// logical points; `None` when the mapping needs a press point and there is none.
 fn dragged_value(
     mapping: DragMapping,
     track: Rect,
     direction: LayoutDirection,
     local: Point,
     press: Option<(Point, f64)>,
-) -> Option<f64> {
+) -> Option<(f64, f64)> {
     if track.width() <= 0.0 {
         // A collapsed track (reported when it was placed) has no positions to map to.
         return None;
@@ -586,7 +587,9 @@ fn dragged_value(
             value + toward_end((local.x - press.x) / track.width())
         }
     };
-    Some(value.clamp(0.0, 1.0))
+    let clamped = value.clamp(0.0, 1.0);
+    let overscroll_pt = (value - clamped) * track.width();
+    Some((clamped, overscroll_pt))
 }
 
 /// Binds the slider's interaction, lays its look out and lists it: the
@@ -983,12 +986,18 @@ pub fn render_slider_parts<E: crate::text::TextEngine>(
             let press = drag_chrome
                 .press_point()
                 .map(|press| (press, drag_chrome.press_value()));
-            let Some(along) = dragged_value(mapping, track, direction, local, press) else {
+            let Some((along, overscroll_x)) =
+                dragged_value(mapping, track, direction, local, press)
+            else {
                 return false;
             };
             let next = snap(span.mul_add(along, range_start), &drag_range, step);
             if let Some((press, _)) = press {
-                drag_chrome.set_drag(Some(local - press), renderer.frame_instant());
+                drag_chrome.set_drag(
+                    Some(local - press),
+                    kurbo::Vec2::new(overscroll_x, 0.0),
+                    renderer.frame_instant(),
+                );
             }
             if (drag_value.snapshot() - next).abs() <= value_epsilon {
                 return false;

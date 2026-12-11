@@ -154,12 +154,7 @@ fn resolve_look(theme: &Rc<dyn WidgetTheme>, spec: &ButtonSpec, env: &Environmen
     let look = theme.button(spec, env);
     #[cfg(feature = "menu")]
     if env.get::<MenuRowChrome>().is_some() {
-        return lower_menu_row(
-            &look,
-            crate::renderer::menu_look(theme, env)
-                .layout()
-                .horizontal_padding,
-        );
+        return lower_menu_row(&look, &crate::renderer::menu_look(theme, env));
     }
     match env.get::<FloatingScope>() {
         Some(scope) => lower_floating(&look, &scope.resolve(&**theme, env)),
@@ -178,11 +173,17 @@ pub struct MenuRowChrome;
 /// state layer is the foreground colour, inset by the theme's menu-item
 /// inset. A row shows keyboard focus through its state layer alone.
 #[cfg(feature = "menu")]
-fn lower_menu_row(look: &ButtonLook, horizontal_inset: f32) -> ButtonLook {
+fn lower_menu_row(look: &ButtonLook, menu: &crate::theme::MenuLook) -> ButtonLook {
+    let horizontal_inset = menu.layout().horizontal_padding;
     let theme_chrome = look.chrome();
     let layer = theme_chrome.state_layer();
-    let chrome = Chrome::new(
-        Surface::clear(CornerShape::radius(0.0)),
+    let row_shape = menu
+        .get_row_highlight_shape()
+        .cloned()
+        .unwrap_or_else(|| CornerShape::radius(0.0));
+    let row_inset = menu.get_row_highlight_inset();
+    let mut chrome = Chrome::new(
+        Surface::clear(row_shape),
         StateLayer::new(Color::new(waterui_controls::theme::color::Foreground)).opacities(
             layer.hover,
             layer.focus,
@@ -194,6 +195,9 @@ fn lower_menu_row(look: &ButtonLook, horizontal_inset: f32) -> ButtonLook {
         theme_chrome.motion().clone(),
     )
     .hit(*theme_chrome.get_hit());
+    if row_inset != kurbo::Vec2::ZERO {
+        chrome = chrome.inset(row_inset.x, row_inset.y);
+    }
     let mut label = LookLabel::new();
     if let Some(font) = look.label().get_font() {
         label = label.font(font.clone());
