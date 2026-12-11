@@ -5,9 +5,10 @@ use waterui_controls::button::ButtonStyle;
 use waterui_core::Environment;
 use waterui_core::layout::Alignment;
 use waterui_graphics::color::Color;
-use waterui_graphics::color::token::{Accent, Error, Foreground, MutedForeground, Surface};
+use waterui_graphics::color::token::{Accent, Error, Foreground, MutedForeground, Scrim, Surface};
 use waterui_layout::padding::EdgeInsets;
 use waterui_shape::background::Glass;
+use waterui_text::font::{Body, Font, FontWeight, Headline};
 
 /// How a dialog card arranges its action buttons.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -38,10 +39,22 @@ pub enum DialogActionsLayout {
 /// baseline values built from standard theme color tokens.
 #[derive(Debug, Clone)]
 pub struct DialogLook {
+    /// Full-window dimming backdrop color behind the dialog card.
+    pub scrim_color: Color,
     /// Container surface fill color when [`Self::background_glass`] is `None`.
     pub container_color: Color,
     /// Optional glass backdrop replacing the solid [`Self::container_color`] fill.
     pub background_glass: Option<Glass>,
+    /// Headline font used when a supporting message is present (and as the
+    /// fallback when [`Self::title_only_font`] is `None`).
+    pub title_font: Font,
+    /// Optional title font used when the dialog has no supporting message.
+    pub title_only_font: Option<Font>,
+    /// Supporting message font.
+    pub message_font: Font,
+    /// Whether a title-only dialog (no supporting message) centers its title
+    /// horizontally inside the header area.
+    pub center_title_only: bool,
     /// Headline text color.
     pub title_color: Color,
     /// Supporting message text color.
@@ -59,6 +72,8 @@ pub struct DialogLook {
     pub destructive_action_style: ButtonStyle,
     /// Button chrome style for non-primary, non-destructive actions.
     pub default_action_style: ButtonStyle,
+    /// Font weight for non-emphasized dialog action labels.
+    pub action_label_weight: FontWeight,
     /// Whether the cancel action becomes the emphasized primary button when
     /// paired with a destructive action.
     pub emphasize_cancel_with_destructive: bool,
@@ -101,8 +116,13 @@ pub struct DialogLook {
 impl Default for DialogLook {
     fn default() -> Self {
         Self {
+            scrim_color: Color::new(Scrim),
             container_color: Color::new(Surface),
             background_glass: None,
+            title_font: Font::from(Headline),
+            title_only_font: None,
+            message_font: Font::from(Body),
+            center_title_only: false,
             title_color: Color::new(Foreground),
             message_color: Color::new(MutedForeground),
             primary_action_color: Color::new(Accent),
@@ -111,6 +131,7 @@ impl Default for DialogLook {
             primary_action_style: ButtonStyle::Plain,
             destructive_action_style: ButtonStyle::Plain,
             default_action_style: ButtonStyle::Plain,
+            action_label_weight: FontWeight::Normal,
             emphasize_cancel_with_destructive: false,
             // Neutral defaults so a build without a style package still draws
             // a readable, well-proportioned dialog card.

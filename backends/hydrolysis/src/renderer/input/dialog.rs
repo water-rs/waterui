@@ -36,7 +36,6 @@ use crate::widgets::controls::button::FillSlotChrome;
 use nami::{Computed, SignalExt as _};
 use waterui_accessibility::{AccessibilityHidden, AccessibilityLabel, AccessibilityRole};
 use waterui_controls::dialog::{Dialog, DialogAction};
-use waterui_controls::theme::color::Scrim;
 use waterui_controls::{ButtonRole, ButtonStyle, Label, button};
 use waterui_core::env::with;
 use waterui_core::handler::shared_action;
@@ -256,12 +255,17 @@ fn action_button(
     let role = action.role();
     let (style, color, semibold) = resolve_action_presentation(role, emphasized, look);
     let label_title = title.clone();
+    let weight = if semibold {
+        FontWeight::SemiBold
+    } else {
+        look.action_label_weight
+    };
     let label = Label::new(text(title), move || {
         let view = text(label_title.clone()).color(color.clone());
-        if semibold {
-            view.weight(FontWeight::SemiBold)
-        } else {
+        if weight == FontWeight::Normal {
             view
+        } else {
+            view.weight(weight)
         }
     });
     let dialog = dialog.clone();
@@ -434,13 +438,20 @@ fn dialog_actions_area(dialog: &Dialog, look: &DialogLook) -> impl View + use<> 
     let has_destructive = actions
         .iter()
         .any(|action| action.role() == Some(ButtonRole::Destructive));
-    let promote_cancel = has_destructive && look.emphasize_cancel_with_destructive;
+    let stacked_equal_slots = matches!(
+        look.actions_layout,
+        DialogActionsLayout::EqualSlots { max_horizontal, .. } if actions.len() > max_horizontal
+    );
+    let promote_cancel =
+        has_destructive && look.emphasize_cancel_with_destructive && !stacked_equal_slots;
     let mut seen_default = false;
     let buttons: Vec<_> = actions
         .into_iter()
         .map(|action| {
             let emphasized = if promote_cancel {
                 action.role() == Some(ButtonRole::Cancel)
+            } else if stacked_equal_slots && has_destructive {
+                false
             } else {
                 let primary = action.role().is_none() && !seen_default;
                 seen_default |= action.role().is_none();
@@ -487,21 +498,38 @@ fn dialog_actions_area(dialog: &Dialog, look: &DialogLook) -> impl View + use<> 
 }
 
 fn dialog_card(dialog: &Dialog, label: Computed<Str>, look: &DialogLook) -> impl View + use<> {
-    let headline = text(dialog.title().clone())
-        .headline()
-        .color(look.title_color.clone());
     let header_insets = EdgeInsets::symmetric(0.0, look.header_horizontal_inset);
-    let header = match dialog.message_text() {
-        Some(message) => OneOf2::A(Padding::new(
+    let header = if let Some(message) = dialog.message_text() {
+        let headline = text(dialog.title().clone())
+            .font(look.title_font.clone())
+            .color(look.title_color.clone());
+        let body = text(message.clone())
+            .font(look.message_font.clone())
+            .color(look.message_color.clone());
+        OneOf2::A(Padding::new(
             header_insets,
-            vstack((
-                headline,
-                text(message.clone()).color(look.message_color.clone()),
-            ))
-            .alignment(HorizontalAlignment::Leading)
-            .spacing(look.content_spacing),
-        )),
-        None => OneOf2::B(Padding::new(header_insets, headline)),
+            vstack((headline, body))
+                .alignment(HorizontalAlignment::Leading)
+                .spacing(look.content_spacing),
+        ))
+    } else {
+        let title_font = look
+            .title_only_font
+            .clone()
+            .unwrap_or_else(|| look.title_font.clone());
+        let headline = text(dialog.title().clone())
+            .font(title_font)
+            .color(look.title_color.clone());
+        let aligned = if look.center_title_only {
+            OneOf2::A(
+                Frame::new(headline)
+                    .max_width(f32::INFINITY)
+                    .alignment(Alignment::Center),
+            )
+        } else {
+            OneOf2::B(headline)
+        };
+        OneOf2::B(Padding::new(header_insets, aligned))
     };
     let contents = vstack((header, dialog_actions_area(dialog, look)))
         .alignment(HorizontalAlignment::Leading)
@@ -546,6 +574,7 @@ fn dialog_card(dialog: &Dialog, label: Computed<Str>, look: &DialogLook) -> impl
 /// alert card centered above it inside `look.viewport_padding`.
 pub fn dialog_modal_layer(dialog: &Dialog, look: DialogLook) -> impl View + use<> {
     let scrim_dialog = dialog.clone();
+    let scrim_color = look.scrim_color.clone();
     let viewport_padding = look.viewport_padding.clone();
     zstack((
         // The scrim is a pointer target only: the card's own cancel
@@ -553,7 +582,7 @@ pub fn dialog_modal_layer(dialog: &Dialog, look: DialogLook) -> impl View + use<
         // the backdrop must not become a focusable element ahead of them.
         Metadata::new(
             Metadata::new(
-                Color::new(Scrim),
+                scrim_color,
                 GestureObserver::without_event(TapGesture::new(), move |env: Environment| {
                     scrim_dialog.run_cancel(&env);
                 }),
