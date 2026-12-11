@@ -68,8 +68,13 @@ pub struct LiveTabs {
     position: Cell<Option<f64>>,
     press_point: Cell<Option<Point>>,
     drag: Cell<Option<Vec2>>,
+    overscroll: Cell<Vec2>,
     dragged: Cell<bool>,
     velocity: RefCell<DragVelocity>,
+    /// Live foreground preview selection: follows the committed `selection`
+    /// at rest and tracks the tab currently beneath a dragged lens so icons
+    /// and labels switch to the selected foreground colour live during drag.
+    preview_selection: Binding<Id>,
     /// Each item's own hover, press and focus.
     states: Vec<Cell<InteractionState>>,
     bar: RealizedCustom<()>,
@@ -114,6 +119,7 @@ impl LiveTabs {
         frames: TabsFrames,
         tags: Vec<Id>,
         selected: Option<usize>,
+        preview_selection: Binding<Id>,
         flags: &[Computed<bool>],
         env: &Environment,
     ) -> Self {
@@ -190,8 +196,10 @@ impl LiveTabs {
             position: Cell::new(initial_position),
             press_point: Cell::new(None),
             drag: Cell::new(None),
+            overscroll: Cell::new(Vec2::ZERO),
             dragged: Cell::new(false),
             velocity: RefCell::new(DragVelocity::new()),
+            preview_selection,
             bar,
             divider,
             indicator,
@@ -295,6 +303,7 @@ impl LiveTabs {
             drag: self.drag.get(),
             press_point: self.press_point.get(),
             velocity: self.velocity.borrow().current(),
+            overscroll: self.overscroll.get(),
         })
     }
 
@@ -343,6 +352,7 @@ impl LiveTabs {
                 .get()
                 .filter(|_| state.contains(InteractionState::PRESSED)),
             velocity: None,
+            overscroll: Vec2::ZERO,
         })
     }
 
@@ -445,6 +455,11 @@ impl LiveTabs {
         let previous = self.selected.replace(Some(index));
         let target_pos = Some(tab_position(index));
         let prev_pos = self.position.replace(target_pos);
+        if let Some(&tag) = self.tags.get(index)
+            && self.preview_selection.snapshot() != tag
+        {
+            self.preview_selection.set(tag);
+        }
         if previous == Some(index) && prev_pos == target_pos {
             return;
         }
@@ -462,6 +477,11 @@ impl LiveTabs {
     /// Whether the bar's selection indicator follows a drag.
     pub(crate) const fn drags(&self) -> bool {
         self.look.get_drag().is_some()
+    }
+
+    /// Whether a drag is currently active on the bar's selection indicator.
+    pub(crate) const fn is_dragging(&self) -> bool {
+        self.dragged.get()
     }
 
     /// The index of the selected item the operands show.
@@ -493,9 +513,18 @@ impl LiveTabs {
             return;
         };
         self.drag.set(Some(offset));
+        self.overscroll
+            .set(drag.overscroll(selected, Some(offset), &self.items));
         self.velocity.borrow_mut().sample(offset, at);
         let pos = drag.position(selected, Some(offset), &self.items);
         self.position.set(Some(pos));
+        if !self.tags.is_empty() {
+            let hovered = drag.settles_on(pos, self.tags.len());
+            let hovered_tag = self.tags[hovered];
+            if self.preview_selection.snapshot() != hovered_tag {
+                self.preview_selection.set(hovered_tag);
+            }
+        }
         self.retarget_indicators(Change::Animated(None));
     }
 
@@ -519,8 +548,12 @@ impl LiveTabs {
         } else {
             let old = self.control_state();
             self.drag.set(None);
+            self.overscroll.set(Vec2::ZERO);
             self.dragged.set(false);
             self.velocity.borrow_mut().reset();
+            if self.preview_selection.snapshot() != tag {
+                self.preview_selection.set(tag);
+            }
             selection.set(tag);
             self.retarget_indicators(Change::Interaction {
                 old,
@@ -534,9 +567,17 @@ impl LiveTabs {
     pub(crate) fn cancel_drag(&self) {
         let old = self.control_state();
         self.drag.set(None);
+        self.overscroll.set(Vec2::ZERO);
         self.dragged.set(false);
         self.velocity.borrow_mut().reset();
-        self.position.set(self.selected.get().map(tab_position));
+        let selected = self.selected.get();
+        self.position.set(selected.map(tab_position));
+        if let Some(index) = selected
+            && let Some(&tag) = self.tags.get(index)
+            && self.preview_selection.snapshot() != tag
+        {
+            self.preview_selection.set(tag);
+        }
         self.retarget_indicators(Change::Value {
             change: &ChangeAnimation::Unspecified,
             motion: self.look.motion(),
@@ -653,7 +694,7 @@ impl LiveTabsParts {
         frames: TabsFrames,
         tags: &[Id],
         selected: Option<usize>,
-        selection: &Binding<Id>,
+        (selection, preview_selection): (&Binding<Id>, &Binding<Id>),
         env: &Environment,
     ) -> &'a Self {
         if !slot
@@ -676,6 +717,7 @@ impl LiveTabsParts {
                 frames,
                 tags.to_vec(),
                 selected,
+                preview_selection.clone(),
                 &flags,
                 env,
             ));

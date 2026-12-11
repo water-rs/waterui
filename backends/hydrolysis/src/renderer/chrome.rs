@@ -765,6 +765,8 @@ struct LiveSlider {
     press_value: Cell<f64>,
     /// The offset of an active drag from where it was pressed.
     drag: Cell<Option<Vec2>>,
+    /// Signed drag travel (pt) past the slider's normalized `[0, 1]` ends.
+    overscroll: Cell<Vec2>,
     /// Exponentially smoothed pointer drag velocity in logical points per
     /// second.
     velocity: RefCell<DragVelocity>,
@@ -790,6 +792,7 @@ impl LiveSlider {
             drag: None,
             press_point: None,
             velocity: None,
+            overscroll: Vec2::ZERO,
         };
         let parts = content
             .parts
@@ -809,6 +812,7 @@ impl LiveSlider {
             value: Cell::new(value),
             press_value: Cell::new(value),
             drag: Cell::new(None),
+            overscroll: Cell::new(Vec2::ZERO),
             velocity: RefCell::new(DragVelocity::new()),
             parts,
             indicator,
@@ -1203,6 +1207,7 @@ impl LiveChrome {
             drag: self.drag.get(),
             press_point: self.press_point.get(),
             velocity: self.velocity.borrow().current(),
+            overscroll: Vec2::ZERO,
         }
     }
 
@@ -1494,6 +1499,7 @@ impl LiveChrome {
                 drag: slider.drag.get(),
                 press_point: self.press_point.get(),
                 velocity: slider.velocity.borrow().current(),
+                overscroll: slider.overscroll.get(),
             },
             change,
         );
@@ -1535,14 +1541,15 @@ impl LiveChrome {
         self.move_value(value, None);
     }
 
-    /// The offset of an active drag from where it was pressed, `None`
-    /// between drags.
+    /// The offset and end-travel overscroll of an active drag from where it was
+    /// pressed (`None` / `Vec2::ZERO` between drags).
     #[cfg(feature = "slider")]
-    pub(crate) fn set_drag(&self, drag: Option<Vec2>, at: Instant) {
+    pub(crate) fn set_drag(&self, drag: Option<Vec2>, overscroll: Vec2, at: Instant) {
         let Some(slider) = &self.slider else {
             return;
         };
         let prev = slider.drag.replace(drag);
+        let prev_overscroll = slider.overscroll.replace(overscroll);
         match drag {
             Some(offset) => {
                 slider.velocity.borrow_mut().sample(offset, at);
@@ -1551,7 +1558,7 @@ impl LiveChrome {
                 slider.velocity.borrow_mut().reset();
             }
         }
-        if prev != drag {
+        if prev != drag || prev_overscroll != overscroll {
             for (driven, in_indicator) in slider.drivens() {
                 self.retarget_slider_driven(&*driven, in_indicator, Change::Animated(None));
             }
@@ -1710,6 +1717,7 @@ impl LiveChrome {
             self.velocity.borrow_mut().reset();
             if let Some(slider) = &self.slider {
                 slider.drag.set(None);
+                slider.overscroll.set(Vec2::ZERO);
                 slider.velocity.borrow_mut().reset();
             }
         }
