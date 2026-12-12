@@ -190,6 +190,26 @@ impl Steered {
         }
     }
 
+    fn end_press(&self) {
+        match self {
+            Self::Chrome(chrome) => chrome.end_press(),
+            #[cfg(any(feature = "toggle", feature = "picker", feature = "list"))]
+            Self::Toggle(toggle) => toggle.set_flag(InteractionState::PRESSED, false),
+            #[cfg(feature = "picker")]
+            Self::Segment(picker, index) => {
+                picker.set_flag(*index, InteractionState::PRESSED, false);
+            }
+            #[cfg(feature = "navigation")]
+            Self::Tab(tabs, index) => tabs.set_flag(*index, InteractionState::PRESSED, false),
+        }
+    }
+
+    fn end_drag(&self) {
+        if let Self::Chrome(chrome) = self {
+            chrome.set_flag(InteractionState::DRAGGED, false);
+        }
+    }
+
     fn move_press(&self, point: Point, at: Instant) {
         match self {
             Self::Chrome(chrome) => chrome.move_press(point, at),
@@ -532,10 +552,16 @@ impl InteractionLayerHandles {
             // instant, not from the next bind.
             self.press_progress
                 .apply_target(0.0, self.scalar(self.motion.press_shape()), now);
-            self.with_live(|live| live.set_flag(InteractionState::PRESSED, false));
+            self.with_live(Steered::end_press);
             self.flush_release(now);
         }
         changed
+    }
+
+    /// Clears a lingering drag flag on an engine-realized chrome whose
+    /// pointer drag ended without an active press wave.
+    pub(crate) fn end_drag(&self) {
+        self.with_live(Steered::end_drag);
     }
 
     /// Applies deferred press fade-outs once each wave's minimum press

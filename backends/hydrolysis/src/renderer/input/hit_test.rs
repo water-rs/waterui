@@ -489,6 +489,10 @@ pub struct HitTestState<E: crate::text::TextEngine> {
     pub(crate) active_pointer_drag_owner: std::rc::Weak<crate::renderer::NodeCell<E>>,
     pub(crate) active_pointer_drag_dirty: Option<Dirty>,
     pub(crate) active_pointer_drag_signature: Option<(usize, usize)>,
+    /// The interaction key of the target that captured the active pointer drag,
+    /// kept so ending or dropping the drag always clears its `DRAGGED` state
+    /// even after `pointer_targets` has been rebuilt.
+    pub(crate) active_pointer_drag_key: Option<InteractionKey>,
     /// System-back targets registered this frame, in paint order. The last
     /// entry is the frontmost stack. Cleared with the other per-frame target
     /// lists.
@@ -1321,6 +1325,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
             })
         {
             self.hit_test.pending_pointer_press = None;
+            self.cancel_tracked_press();
             self.hit_test.active_pointer_target = None;
             self.hit_test.active_press_bounds = None;
             self.hit_test.active_press_origin = None;
@@ -1981,13 +1986,13 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
             self.hit_test.active_pointer_drag_target = Some(Rc::clone(&target.action));
             self.hit_test.active_pointer_drag_owner = target.owner.clone();
             self.hit_test.active_pointer_drag_dirty = Some(target.action_dirty);
+            self.hit_test.active_pointer_drag_key =
+                target.press_slot.as_ref().map(|slot| slot.key.clone());
             return;
         }
         let Some(point) = pointer else {
-            self.hit_test.active_pointer_drag_target = None;
-            self.hit_test.active_pointer_drag_signature = None;
-            self.hit_test.active_pointer_drag_owner = Weak::new();
-            self.hit_test.active_pointer_drag_dirty = None;
+            let ended_drag = self.take_active_pointer_drag();
+            self.clear_drag_flag_for_key(ended_drag.as_ref());
             self.clear_scrollbar_drag();
             return;
         };
@@ -2008,15 +2013,19 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         });
         if let Some(index) = indices.first().copied() {
             let target = &self.hit_test.pointer_targets[index];
+            let next_key = target.press_slot.as_ref().map(|slot| slot.key.clone());
+            let prev_key =
+                core::mem::replace(&mut self.hit_test.active_pointer_drag_key, next_key.clone());
             self.hit_test.active_pointer_drag_target = Some(Rc::clone(&target.action));
             self.hit_test.active_pointer_drag_signature = Some((target.depth, target.order));
             self.hit_test.active_pointer_drag_owner = target.owner.clone();
             self.hit_test.active_pointer_drag_dirty = Some(target.action_dirty);
+            if prev_key != next_key {
+                self.clear_drag_flag_for_key(prev_key.as_ref());
+            }
         } else {
-            self.hit_test.active_pointer_drag_target = None;
-            self.hit_test.active_pointer_drag_signature = None;
-            self.hit_test.active_pointer_drag_owner = Weak::new();
-            self.hit_test.active_pointer_drag_dirty = None;
+            let ended_drag = self.take_active_pointer_drag();
+            self.clear_drag_flag_for_key(ended_drag.as_ref());
             self.clear_scrollbar_drag();
         }
     }
@@ -2090,11 +2099,9 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         }
         let mut refresh_requested = false;
         let mut visual_changed = false;
-        self.hit_test.active_pointer_drag_target = None;
-        self.hit_test.active_pointer_drag_owner = Weak::new();
-        self.hit_test.active_pointer_drag_dirty = None;
-        self.hit_test.active_pointer_drag_signature = None;
+        let ended_drag = self.take_active_pointer_drag();
         visual_changed |= self.clear_scrollbar_drag();
+        self.cancel_tracked_press();
         self.hit_test.active_pointer_target = None;
         self.hit_test.pending_pointer_press = None;
         #[cfg(feature = "menu")]
@@ -2106,6 +2113,7 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         self.hit_test.pointer_press_origin = None;
         refresh_requested |= self.cancel_active_drag(env);
         let press_clear = self.hit_test.interaction.clear_all_presses(at);
+        self.clear_drag_flag_for_key(ended_drag.as_ref());
         visual_changed |= press_clear.visual_changed;
         refresh_requested |= press_clear.chrome_changed;
         self.hit_test.interaction.mark_press_clear(&press_clear);
@@ -2578,6 +2586,8 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
                 self.hit_test.active_pointer_drag_signature = Some((target.depth, target.order));
                 self.hit_test.active_pointer_drag_owner = target.owner;
                 self.hit_test.active_pointer_drag_dirty = Some(target.action_dirty);
+                self.hit_test.active_pointer_drag_key =
+                    target.press_slot.as_ref().map(|slot| slot.key.clone());
                 return refresh_requested || visual_changed || changed;
             }
             if target.press_slot.is_some() {
@@ -2760,10 +2770,7 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
                 self.finish_interactive_navigation_pop(NavigationInteractivePopOutcome::ByProgress);
         }
         self.text_editing.active_text_selection_drag = None;
-        self.hit_test.active_pointer_drag_target = None;
-        self.hit_test.active_pointer_drag_owner = Weak::new();
-        self.hit_test.active_pointer_drag_dirty = None;
-        self.hit_test.active_pointer_drag_signature = None;
+        let ended_drag = self.take_active_pointer_drag();
         changed |= self.clear_scrollbar_drag();
         self.hit_test.active_pointer_target = None;
         #[cfg(feature = "menu")]
@@ -2776,6 +2783,7 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         self.hit_test.active_pointer = None;
         self.hit_test.active_pointer_button = None;
         let press_clear = self.hit_test.interaction.clear_all_presses(at);
+        self.clear_drag_flag_for_key(ended_drag.as_ref());
         self.hit_test.interaction.mark_press_clear(&press_clear);
         changed |= press_clear.visual_changed || press_clear.chrome_changed;
         // A fired gesture action marks what it changed itself; it adds
@@ -2838,6 +2846,7 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
                 })
         {
             self.hit_test.pending_pointer_press = None;
+            self.cancel_tracked_press();
             self.hit_test.active_pointer_target = None;
             self.hit_test.active_press_bounds = None;
             self.hit_test.active_press_origin = None;
@@ -4124,19 +4133,6 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         }
     }
 
-    /// Tells the active press's control, when it tracks its press, that the
-    /// press was taken away.
-    fn cancel_tracked_press(&self) {
-        if let Some(track) = self
-            .hit_test
-            .active_pointer_target
-            .as_ref()
-            .and_then(|target| target.track.clone())
-        {
-            (track.borrow_mut())(Track::Cancel);
-        }
-    }
-
     /// Consumes the press the active pointer sequence carries: the
     /// content's press is cancelled — never completed — pending recognizers
     /// are failed, and the press's visual state releases. The shared
@@ -4146,15 +4142,13 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         self.hit_test.pending_pointer_press = None;
         self.cancel_tracked_press();
         self.hit_test.active_pointer_target = None;
-        self.hit_test.active_pointer_drag_target = None;
-        self.hit_test.active_pointer_drag_owner = Weak::new();
-        self.hit_test.active_pointer_drag_dirty = None;
-        self.hit_test.active_pointer_drag_signature = None;
+        let ended_drag = self.take_active_pointer_drag();
         let _ = self.clear_scrollbar_drag();
         self.text_editing.active_text_selection_drag = None;
         self.hit_test.active_press_bounds = None;
         self.hit_test.active_press_origin = None;
         let press_clear = self.hit_test.interaction.clear_all_presses(at);
+        self.clear_drag_flag_for_key(ended_drag.as_ref());
         self.hit_test.interaction.mark_press_clear(&press_clear);
         let _ = self.gesture_engine.handle_pointer_cancel(at, env);
     }
@@ -4272,10 +4266,7 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         #[cfg(not(feature = "navigation"))]
         let mut refresh_requested = false;
         self.text_editing.active_text_selection_drag = None;
-        self.hit_test.active_pointer_drag_target = None;
-        self.hit_test.active_pointer_drag_owner = Weak::new();
-        self.hit_test.active_pointer_drag_dirty = None;
-        self.hit_test.active_pointer_drag_signature = None;
+        let ended_drag = self.take_active_pointer_drag();
         refresh_requested |= self.clear_scrollbar_drag();
         self.cancel_tracked_press();
         self.hit_test.active_pointer_target = None;
@@ -4293,6 +4284,7 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         refresh_requested |= self.abandon_touch_scroll(at);
         refresh_requested |= self.cancel_active_drag(env);
         let press_clear = self.hit_test.interaction.clear_all_presses(at);
+        self.clear_drag_flag_for_key(ended_drag.as_ref());
         self.hit_test.interaction.mark_press_clear(&press_clear);
         refresh_requested |= press_clear.chrome_changed;
         let frame_instant = self.core.frame_instant;
@@ -5486,15 +5478,51 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
 
 impl<E: crate::text::TextEngine> SemanticCore<E> {
     /// The `InteractionKey` of the pointer target currently owning the active
-    /// drag, resolved through the persisted drag signature so the answer
-    /// survives the target list being rebuilt between frames.
+    /// drag, resolved through the persisted drag signature or cached key so
+    /// the answer survives the target list being rebuilt between frames.
     fn active_pointer_drag_key(&self) -> Option<InteractionKey> {
+        if let Some(key) = &self.hit_test.active_pointer_drag_key {
+            return Some(key.clone());
+        }
         let (depth, order) = self.hit_test.active_pointer_drag_signature?;
         self.hit_test
             .pointer_targets
             .iter()
             .find(|target| target.captures_drag && target.depth == depth && target.order == order)
             .and_then(|target| target.press_slot.as_ref().map(|slot| slot.key.clone()))
+    }
+
+    /// Ends the active pointer drag capture and returns its `InteractionKey`,
+    /// if any, so callers can clear any lingering `DRAGGED` flag on its chrome.
+    fn take_active_pointer_drag(&mut self) -> Option<InteractionKey> {
+        let key = self.active_pointer_drag_key();
+        self.hit_test.active_pointer_drag_target = None;
+        self.hit_test.active_pointer_drag_owner = Weak::new();
+        self.hit_test.active_pointer_drag_dirty = None;
+        self.hit_test.active_pointer_drag_signature = None;
+        self.hit_test.active_pointer_drag_key = None;
+        key
+    }
+
+    /// Tells the active press's control, when it tracks its press, that the
+    /// press was taken away.
+    fn cancel_tracked_press(&self) {
+        if let Some(track) = self
+            .hit_test
+            .active_pointer_target
+            .as_ref()
+            .and_then(|target| target.track.clone())
+        {
+            (track.borrow_mut())(Track::Cancel);
+        }
+    }
+
+    /// Clears a lingering `DRAGGED` flag on `key`'s live chrome when a pointer
+    /// drag ends after its press wave was already cleared.
+    fn clear_drag_flag_for_key(&self, key: Option<&InteractionKey>) {
+        if let Some(handles) = key.and_then(|key| self.hit_test.interaction.handles_for_key(key)) {
+            handles.end_drag();
+        }
     }
 
     /// Resolves the full [`InteractionState`] `key` reports: the sampled
@@ -5719,12 +5747,12 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
             self.hit_test.active_pointer_drag_target = Some(Rc::clone(&target.action));
             self.hit_test.active_pointer_drag_owner = target.owner.clone();
             self.hit_test.active_pointer_drag_dirty = Some(target.action_dirty);
+            self.hit_test.active_pointer_drag_key =
+                target.press_slot.as_ref().map(|slot| slot.key.clone());
             return;
         }
-        self.hit_test.active_pointer_drag_target = None;
-        self.hit_test.active_pointer_drag_signature = None;
-        self.hit_test.active_pointer_drag_owner = Weak::new();
-        self.hit_test.active_pointer_drag_dirty = None;
+        let ended_drag = self.take_active_pointer_drag();
+        self.clear_drag_flag_for_key(ended_drag.as_ref());
         self.clear_scrollbar_drag();
     }
 
@@ -6056,6 +6084,7 @@ impl<E: crate::text::TextEngine> Default for HitTestState<E> {
             active_pointer_drag_owner: Weak::default(),
             active_pointer_drag_dirty: Option::default(),
             active_pointer_drag_signature: Option::default(),
+            active_pointer_drag_key: Option::default(),
             #[cfg(feature = "navigation")]
             back_targets: Vec::default(),
             #[cfg(feature = "navigation")]
