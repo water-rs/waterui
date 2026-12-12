@@ -6,9 +6,6 @@ rust-version.workspace = true
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/water-rs/waterui"
 readme = "README.md"
-# In-tree workspace crate — platform backend policy publishes nothing from
-# this repository; crates.io resolution stays on the standalone upstream.
-publish = false
 description = "A safe, idiomatic Rust API over AppKit and UIKit, built on objc2"
 keywords = ["appkit", "uikit", "objc2", "macos", "ios"]
 categories = ["gui", "os::macos-apis", "api-bindings"]
