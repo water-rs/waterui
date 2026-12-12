@@ -1857,13 +1857,18 @@ pub(super) fn apply_window_background<P: PaintedWindow, E: crate::text::TextEngi
     env: &Environment,
 ) -> peniko::Color {
     let background = SurfaceBackground::of(&runtime.window, env);
-    runtime.platform.set_transparent(background.transparent());
+    let transparent = background.transparent();
+    let clear_color = background.clear(env);
+    runtime.platform.set_transparent(transparent);
+    runtime
+        .platform
+        .set_background_color(transparent, clear_color);
     runtime.platform.set_blur_behind(background.behind_level());
     runtime.renderer.set_window_backdrop(background.backdrop());
-    background.clear(env)
+    clear_color
 }
 
-#[cfg(hydrolysis_desktop_host)]
+#[cfg(any(hydrolysis_linux, hydrolysis_win32, all(test, hydrolysis_desktop_host)))]
 pub fn window_requires_transparency<C, T>(window: &WindowParts<C, T>, env: &Environment) -> bool {
     SurfaceBackground::of(window, env).transparent()
 }

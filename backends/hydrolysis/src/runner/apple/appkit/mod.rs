@@ -604,6 +604,7 @@ impl FrameHost for AppKitFrameHost<'_> {
     }
 
     fn render(&mut self) -> bool {
+        self.runtime.platform.sync_appearance(&self.env);
         let executor = self.executor.clone();
         match render_window(self.runtime, &self.env, &mut || executor.drain()) {
             WindowFrame::Failed(error) => {

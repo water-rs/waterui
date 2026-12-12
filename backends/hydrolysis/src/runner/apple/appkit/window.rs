@@ -29,12 +29,13 @@ use cocoa_ui::objc2_app_kit::{
     NSWindowDidChangeBackingPropertiesNotification, NSWindowDidChangeScreenNotification,
     NSWindowStyleMask,
 };
-use cocoa_ui::{MainThreadMarker, Retained, Rgba};
+use cocoa_ui::{ColorScheme as KitColorScheme, MainThreadMarker, Retained, Rgba};
 use nami::{Binding, Signal as _};
 use waterui_backend_core::window::{
     Activation, PresentMode, UserAttention, WindowColorRange, WindowColorSpace, WindowLevel,
     WindowParts, WindowState, WindowStyle as WuiStyle,
 };
+use waterui_controls::theme::installed_color_scheme;
 use waterui_core::Environment;
 use waterui_core::layout::{Rect, Size};
 use waterui_frame_rate::FrameRate;
@@ -44,6 +45,7 @@ use waterui_layout::padding::EdgeInsets;
 
 #[cfg(feature = "accessibility")]
 use super::super::accessibility::AccessibilityBridge;
+use super::super::cocoa_scheme;
 use super::super::input::InputTranslator;
 use super::super::surface::{AppleViewHandle, AppleViewSurface};
 use super::super::text_input::{DocumentClient, ImeShared};
@@ -60,7 +62,7 @@ use crate::platform::{
 #[cfg(any(feature = "menu", feature = "color-picker"))]
 use crate::renderer::HydrolysisWindowOrigin;
 use crate::runner::host_executor::{UiThreadPoster, redraw_wake};
-use crate::runner::window::{FrameOutcome, FrameTransaction, RootWindow};
+use crate::runner::window::{FrameOutcome, FrameTransaction, RootWindow, SurfaceBackground};
 use crate::time::Instant;
 
 /// Maps a `WaterUI` [`WuiStyle`] + `closable` + `resizable` into the `cocoa-ui`
@@ -269,11 +271,67 @@ pub(super) struct WindowCallbacks {
     pub(super) state_changed: Rc<dyn Fn(WindowState)>,
 }
 
-/// Tracks whether a nullable window property has been applied to `AppKit` yet.
-#[derive(Clone, Copy, PartialEq)]
+/// Resolves the `AppKit` window appearance from the active `ColorScheme` in `env`.
+///
+/// Returns `None` (system default) only when no `ColorScheme` signal is installed in `env`.
+#[must_use]
+pub(super) fn resolve_window_appearance(env: &Environment) -> Option<KitColorScheme> {
+    installed_color_scheme(env).map(|scheme| cocoa_scheme(scheme.snapshot()))
+}
+
+/// Maps a window's transparency flag and resolved sRGB clear colour into the
+/// `NSWindow.backgroundColor` backing colour.
+///
+/// Transparent windows (translucent `WindowBackground::Color` or behind-window
+/// `WindowBackground::Material`) keep a clear backing colour so `AppKit` does
+/// not double-blend behind the transparent Metal surface; opaque windows
+/// (`WindowBackground::Opaque`, opaque `WindowBackground::Color`, and
+/// within-window `WindowBackground::Material`) sync their opaque sRGB colour
+/// so live resize and titlebar transitions match the surface without light
+/// system flashes.
+#[must_use]
+pub(super) fn resolve_window_background_color(
+    transparent: bool,
+    clear_color: peniko::Color,
+) -> Rgba {
+    if transparent {
+        return Rgba::new(0.0, 0.0, 0.0, 0.0);
+    }
+    let [red, green, blue, _] = clear_color.components;
+    Rgba::new(f64::from(red), f64::from(green), f64::from(blue), 1.0)
+}
+
+/// Resolves the initial transparency flag and `NSWindow.backgroundColor` for
+/// `window` in `env`.
+#[must_use]
+pub(super) fn resolve_initial_window_background<C, T>(
+    window: &WindowParts<C, T>,
+    env: &Environment,
+) -> (bool, Rgba) {
+    let background = SurfaceBackground::of(window, env);
+    let transparent = background.transparent();
+    let clear_color = background.clear(env);
+    (
+        transparent,
+        resolve_window_background_color(transparent, clear_color),
+    )
+}
+
+/// Tracks whether a window property has been applied to `AppKit` yet.
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Applied<T> {
     Unset,
     Value(T),
+}
+
+impl<T: Copy + PartialEq> Applied<T> {
+    fn update(&mut self, next: T) -> bool {
+        if *self == Self::Value(next) {
+            return false;
+        }
+        *self = Self::Value(next);
+        true
+    }
 }
 
 struct InitialKitWindow {
@@ -296,6 +354,7 @@ struct CreatedSurface {
     size_px: (u32, u32),
     scale: f64,
     transparent: bool,
+    background_color: Rgba,
 }
 
 /// One macOS `AppKit` window owned by Hydrolysis.
@@ -326,7 +385,9 @@ pub(super) struct AppKitHostWindow {
     applied_attention: Applied<Option<UserAttention>>,
     applied_resize_increments: Applied<Option<Size>>,
     applied_size_limits: Option<(Option<Size>, Option<Size>)>,
+    applied_appearance: Applied<Option<KitColorScheme>>,
     applied_transparent: Option<bool>,
+    applied_background_color: Applied<Rgba>,
     applied_cursor: Option<CursorStyle>,
     _occlusion_observer: NotificationObserver,
     _screen_observer: NotificationObserver,
@@ -650,12 +711,10 @@ fn create_window_surface(
         WindowPresentation::from_parts(declaration),
         Rc::clone(&display_moved),
     );
-    let transparent = crate::runner::window_requires_transparency(declaration, env);
+    let (transparent, background_color) = resolve_initial_window_background(declaration, env);
     surface.set_transparent(transparent);
     window.set_opaque(!transparent);
-    if transparent {
-        window.set_background_color(Rgba::new(0.0, 0.0, 0.0, 0.0));
-    }
+    window.set_background_color(background_color);
     apply_appkit_color_space(window, view, declaration.color_space());
     CreatedSurface {
         surface,
@@ -663,6 +722,7 @@ fn create_window_surface(
         size_px,
         scale,
         transparent,
+        background_color,
     }
 }
 
@@ -723,6 +783,8 @@ impl AppKitHostWindow {
             style: initial_style,
             nonactivating,
         } = create_kit_window(mtm, declaration, activates);
+        let initial_appearance = resolve_window_appearance(env);
+        window.set_appearance(initial_appearance);
 
         let (shared, initial_max_fps, request_frame) = create_window_shared(mtm, &window, &view);
 
@@ -769,6 +831,7 @@ impl AppKitHostWindow {
             size_px,
             scale,
             transparent,
+            background_color,
         } = create_window_surface(gpu, &view, &window, declaration, env, initial_max_fps);
 
         let safe_area = nami::binding(EdgeInsets::default());
@@ -799,7 +862,9 @@ impl AppKitHostWindow {
             applied_attention: Applied::Unset,
             applied_resize_increments: Applied::Unset,
             applied_size_limits: None,
+            applied_appearance: Applied::Value(initial_appearance),
             applied_transparent: Some(transparent),
+            applied_background_color: Applied::Value(background_color),
             applied_cursor: None,
             _occlusion_observer: observers.occlusion,
             _screen_observer: observers.screen,
@@ -886,9 +951,10 @@ impl AppKitHostWindow {
         self.size_px.0 > 0 && self.size_px.1 > 0 && self.shared.view.window().is_some()
     }
 
-    /// Reads screen, backing scale, content size, and titlebar safe area at the
-    /// head of a frame transaction.
+    /// Reads appearance, screen, backing scale, content size, and titlebar safe
+    /// area at the head of a frame transaction.
     pub(super) fn begin_frame(&mut self, env: &Environment) {
+        self.sync_appearance(env);
         if self.follow_screen() {
             self.display_moved.set(true);
             apply_appkit_color_space(&self.window, &self.shared.view, self.color_space);
@@ -899,6 +965,21 @@ impl AppKitHostWindow {
                 .queue_event(InputEvent::Resize { width, height });
         }
         self.sync_safe_area(env);
+    }
+
+    /// Syncs `NSWindow.appearance` to the active `ColorScheme` in `env` when it
+    /// has changed since the last update.
+    pub(super) fn sync_appearance(&mut self, env: &Environment) {
+        let appearance = resolve_window_appearance(env);
+        if self.applied_appearance.update(appearance) {
+            self.window.set_appearance(appearance);
+        }
+    }
+
+    fn apply_background_color(&mut self, color: Rgba) {
+        if self.applied_background_color.update(color) {
+            self.window.set_background_color(color);
+        }
     }
 
     /// The window's top-left logical screen origin for positioning child popups.
@@ -1248,8 +1329,7 @@ impl PlatformWindow for AppKitHostWindow {
         self.surface.set_transparent(transparent);
         self.window.set_opaque(!transparent);
         if transparent {
-            self.window
-                .set_background_color(Rgba::new(0.0, 0.0, 0.0, 0.0));
+            self.apply_background_color(Rgba::new(0.0, 0.0, 0.0, 0.0));
         }
     }
 
@@ -1310,6 +1390,10 @@ impl PaintedWindow for AppKitHostWindow {
         Some(crate::renderer::HostRedraw::new(self.content_redraw_wake()))
     }
 
+    fn set_background_color(&mut self, transparent: bool, clear_color: peniko::Color) {
+        self.apply_background_color(resolve_window_background_color(transparent, clear_color));
+    }
+
     fn set_blur_behind(&mut self, level: Option<BehindWindowLevel>) {
         if level.is_none() {
             if let Some(effect_view) = self.blur_effect_view.take() {
@@ -1331,9 +1415,35 @@ impl PaintedWindow for AppKitHostWindow {
 #[cfg(test)]
 mod tests {
     use cocoa_ui::appkit::WindowStyle as KitWindowStyle;
-    use waterui_backend_core::window::WindowStyle as WuiStyle;
+    use cocoa_ui::{ColorScheme as KitColorScheme, Rgba};
+    use nami::{Signal as _, binding, signal::IntoSignal};
+    use waterui_backend_core::window::{Window, WindowBackground, WindowStyle as WuiStyle};
+    use waterui_controls::theme::{ColorScheme, Theme, color::Background};
+    use waterui_core::{Environment, plugin::Plugin as _};
+    use waterui_graphics::{Color, color::working::to_srgb};
+    use waterui_shape::background::Material;
 
-    use super::kit_style_mask;
+    use super::{
+        Applied, kit_style_mask, resolve_initial_window_background, resolve_window_appearance,
+        resolve_window_background_color,
+    };
+
+    fn assert_rgba_approx(actual: Rgba, expected: Rgba) {
+        let eps = 1e-4;
+        assert!(
+            (actual.red - expected.red).abs() <= eps
+                && (actual.green - expected.green).abs() <= eps
+                && (actual.blue - expected.blue).abs() <= eps
+                && (actual.alpha - expected.alpha).abs() <= eps,
+            "expected {expected:?}, got {actual:?}"
+        );
+    }
+
+    fn themed_env(scheme: impl IntoSignal<ColorScheme>) -> Environment {
+        let mut env = Environment::new();
+        crate::theme::install_theme_tokens(&mut env, None, scheme);
+        env
+    }
 
     #[test]
     fn style_mask_maps_titled_borderless_and_full_size_content_view() {
@@ -1359,5 +1469,126 @@ mod tests {
             kit_style_mask(WuiStyle::Borderless, true, false),
             KitWindowStyle::empty()
         );
+    }
+
+    #[test]
+    fn appearance_resolves_installed_scheme_and_follows_reactive_changes() {
+        assert_eq!(resolve_window_appearance(&Environment::new()), None);
+
+        let scheme = binding(ColorScheme::Light);
+        let mut env = themed_env(scheme.clone());
+        assert_eq!(resolve_window_appearance(&env), Some(KitColorScheme::Light));
+
+        scheme.set(ColorScheme::Dark);
+        assert_eq!(resolve_window_appearance(&env), Some(KitColorScheme::Dark));
+
+        Theme::new()
+            .color_scheme(ColorScheme::Light)
+            .install(&mut env);
+        assert_eq!(resolve_window_appearance(&env), Some(KitColorScheme::Light));
+    }
+
+    #[test]
+    fn background_color_syncs_opaque_color_opaque_theme_and_transparent_transitions() {
+        let scheme = binding(ColorScheme::Dark);
+        let env = themed_env(scheme.clone());
+        let dark_bg = to_srgb(Color::new(Background).resolve(&env).snapshot());
+        let dark_rgba = Rgba::new(
+            f64::from(dark_bg.red),
+            f64::from(dark_bg.green),
+            f64::from(dark_bg.blue),
+            1.0,
+        );
+
+        let bg = binding(WindowBackground::Opaque);
+        let parts = Window::new("", || ())
+            .background(bg.clone())
+            .into_parts(&env);
+
+        // Opaque uses the active theme's Background colour.
+        let (transparent, color) = resolve_initial_window_background(&parts, &env);
+        assert!(!transparent);
+        assert_rgba_approx(color, dark_rgba);
+
+        // Explicit opaque WindowBackground::Color syncs to that exact sRGB colour.
+        bg.set(WindowBackground::Color(Color::srgb(0x1d, 0x1f, 0x21)));
+        let (transparent, color) = resolve_initial_window_background(&parts, &env);
+        assert!(!transparent);
+        assert_rgba_approx(
+            color,
+            Rgba::new(
+                f64::from(0x1d_u8) / 255.0,
+                f64::from(0x1f_u8) / 255.0,
+                f64::from(0x21_u8) / 255.0,
+                1.0,
+            ),
+        );
+
+        // Translucent WindowBackground::Color switches to transparent clear so AppKit
+        // does not double-blend behind the transparent Metal surface.
+        bg.set(WindowBackground::Color(
+            Color::srgb(0x1d, 0x1f, 0x21).with_opacity(0.5),
+        ));
+        let (transparent, color) = resolve_initial_window_background(&parts, &env);
+        assert!(transparent);
+        assert_eq!(color, Rgba::new(0.0, 0.0, 0.0, 0.0));
+
+        // Behind-window material also resolves to transparent clear.
+        bg.set(WindowBackground::Material(Material::Thin));
+        let (transparent, color) = resolve_initial_window_background(&parts, &env);
+        assert!(transparent);
+        assert_eq!(color, Rgba::new(0.0, 0.0, 0.0, 0.0));
+
+        // Within-window material stays opaque and syncs the theme background colour.
+        bg.set(WindowBackground::Material(Material::Regular));
+        let (transparent, color) = resolve_initial_window_background(&parts, &env);
+        assert!(!transparent);
+        assert_rgba_approx(color, dark_rgba);
+
+        // Switching back to Opaque restores the theme's Background colour rather
+        // than leaving a stale custom colour or transparent clear.
+        bg.set(WindowBackground::Opaque);
+        let (transparent, color) = resolve_initial_window_background(&parts, &env);
+        assert!(!transparent);
+        assert_rgba_approx(color, dark_rgba);
+
+        // Flipping the theme from Dark to Light re-resolves Opaque to the light
+        // theme's Background colour.
+        scheme.set(ColorScheme::Light);
+        let light_bg = to_srgb(Color::new(Background).resolve(&env).snapshot());
+        let light_rgba = Rgba::new(
+            f64::from(light_bg.red),
+            f64::from(light_bg.green),
+            f64::from(light_bg.blue),
+            1.0,
+        );
+        let (transparent, color) = resolve_initial_window_background(&parts, &env);
+        assert!(!transparent);
+        assert_rgba_approx(color, light_rgba);
+        assert_ne!(dark_rgba, light_rgba);
+    }
+
+    #[test]
+    fn applied_cache_diffs_appearance_and_background_updates() {
+        let mut appearance = Applied::Unset;
+        assert!(appearance.update(Some(KitColorScheme::Dark)));
+        assert!(!appearance.update(Some(KitColorScheme::Dark)));
+        assert!(appearance.update(Some(KitColorScheme::Light)));
+        assert!(!appearance.update(Some(KitColorScheme::Light)));
+        assert!(appearance.update(None));
+        assert!(!appearance.update(None));
+
+        let opaque =
+            resolve_window_background_color(false, peniko::Color::new([0.1, 0.2, 0.3, 1.0]));
+        let clear = resolve_window_background_color(true, peniko::Color::new([0.1, 0.2, 0.3, 0.4]));
+        assert_eq!(clear, Rgba::new(0.0, 0.0, 0.0, 0.0));
+
+        let mut background = Applied::Unset;
+        assert!(background.update(opaque));
+        assert!(!background.update(opaque));
+        assert!(background.update(clear));
+        assert!(!background.update(clear));
+        assert!(background.update(opaque));
+        assert!(!background.update(opaque));
     }
 }

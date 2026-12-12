@@ -1137,6 +1137,63 @@ fn a_behind_window_material_asks_the_platform_to_blur_behind() {
     }
 }
 
+/// Every frame dispatches the resolved transparency and sRGB clear colour to
+/// `PaintedWindow::set_background_color`, following reactive switches between
+/// `Opaque`, opaque `Color`, and translucent `Color`.
+#[test]
+fn window_background_dispatches_resolved_color_to_platform_window() {
+    use waterui::window::WindowBackground;
+
+    let env = test_environment();
+    let background = binding(WindowBackground::Color(waterui::Color::srgb(
+        0x1d, 0x1f, 0x21,
+    )));
+    let window = Window::new("", || ()).background(background.clone());
+    let mut runtime = runtime_window_for(window, &env);
+
+    render_window(&mut runtime, &env, &mut || false);
+    let (transparent, color) = runtime
+        .platform
+        .background_color()
+        .expect("render_window must dispatch set_background_color");
+    assert!(!transparent);
+    assert!((color.components[0] - f32::from(0x1d_u8) / 255.0).abs() <= 1e-4);
+    assert!((color.components[1] - f32::from(0x1f_u8) / 255.0).abs() <= 1e-4);
+    assert!((color.components[2] - f32::from(0x21_u8) / 255.0).abs() <= 1e-4);
+    assert!((color.components[3] - 1.0).abs() <= 1e-4);
+
+    background.set(WindowBackground::Color(
+        waterui::Color::srgb(0x1d, 0x1f, 0x21).with_opacity(0.5),
+    ));
+    runtime.request_refresh();
+    render_window(&mut runtime, &env, &mut || false);
+    let (transparent, color) = runtime
+        .platform
+        .background_color()
+        .expect("render_window must dispatch translucent background");
+    assert!(transparent);
+    assert!((color.components[3] - 0.5).abs() <= 1e-4);
+
+    background.set(WindowBackground::Opaque);
+    runtime.request_refresh();
+    render_window(&mut runtime, &env, &mut || false);
+    let (transparent, opaque_color) = runtime
+        .platform
+        .background_color()
+        .expect("render_window must dispatch opaque theme background");
+    assert!(!transparent);
+    assert!((opaque_color.components[3] - 1.0).abs() <= 1e-4);
+    assert_ne!(
+        opaque_color.components,
+        [
+            f32::from(0x1d_u8) / 255.0,
+            f32::from(0x1f_u8) / 255.0,
+            f32::from(0x21_u8) / 255.0,
+            1.0
+        ]
+    );
+}
+
 fn runtime_window_for(
     window: Window<impl ViewBuilder>,
     env: &Environment,
