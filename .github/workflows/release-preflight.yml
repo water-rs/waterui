@@ -357,41 +357,10 @@ jobs:
           margo init "$reg/index" --defaults --base-url "file://$reg/index/"
           margo add --registry "$reg/index" target/package/*.crate
           cargo local-registry "$reg" sync --no-delete "$scratch/probe/Cargo.lock"
-          shopt -s nullglob
-          cli_locks=("$staged"/waterui-cli-*/Cargo.lock)
-          shopt -u nullglob
-          if ((${#cli_locks[@]})); then
-            python3 - "$staged" "${cli_locks[0]}" "$scratch/cli.lock" <<'PY'
-          import glob, os, re, sys, tomllib
-
-          staged_dir, cli_lock, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
-          staged_names = set()
-          for d in glob.glob(os.path.join(staged_dir, "*")):
-              base = os.path.basename(d)
-              m = re.match(r"^(.*)-[0-9]+\.[0-9]+\.[0-9]+.*$", base)
-              if m:
-                  staged_names.add(m.group(1))
-          with open(cli_lock, "rb") as f:
-              lock = tomllib.load(f)
-          lines = ["version = 4", ""]
-          for pkg in lock.get("package", []):
-              if pkg.get("name") in staged_names:
-                  continue
-              src = pkg.get("source", "")
-              if src != "registry+https://github.com/rust-lang/crates.io-index":
-                  continue
-              lines.append("[[package]]")
-              lines.append(f'name = "{pkg["name"]}"')
-              lines.append(f'version = "{pkg["version"]}"')
-              lines.append(f'source = "{src}"')
-              if "checksum" in pkg:
-                  lines.append(f'checksum = "{pkg["checksum"]}"')
-              lines.append("")
-          with open(out_path, "w") as f:
-              f.write("\n".join(lines))
-          PY
-            cargo local-registry "$reg" sync --no-delete "$scratch/cli.lock"
-          fi
+          # Also sync the workspace Cargo.lock so every exact crates.io version
+          # embedded in packaged binary crates (such as `waterui-cli`'s Cargo.lock)
+          # exists in the local registry alongside `probe`'s fresh closure.
+          cargo local-registry "$reg" sync --no-delete "$GITHUB_WORKSPACE/Cargo.lock"
           # `margo` stores archives under `index/crates/`; a local-registry
           # source expects `<name>-<version>.crate` at the registry root.
           while IFS= read -r crate; do
