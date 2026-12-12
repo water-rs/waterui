@@ -1879,6 +1879,12 @@ pub struct Knob {
 
 #[cfg(waterui_feature = "slider")]
 impl Knob {
+    /// The knob's resting visual frame when centred on `center`.
+    #[must_use]
+    pub fn frame(&self, center: Point) -> Rect {
+        Rect::from_center_size(center, self.size)
+    }
+
     /// The knob's touch target when centred on `center`.
     #[must_use]
     pub fn target(&self, center: Point) -> Rect {
@@ -1898,7 +1904,7 @@ impl Knob {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[expect(
     clippy::exhaustive_enums,
-    reason = "closed: a drag sets the value from the pointer's position or from its movement"
+    reason = "closed: a drag sets the value from the pointer's position, from its movement, or seeks on the track while keeping knob grabs relative"
 )]
 #[cfg(waterui_feature = "slider")]
 pub enum DragMapping {
@@ -1913,6 +1919,43 @@ pub enum DragMapping {
         /// Whether only a press on the knob drags.
         knob_only: bool,
     },
+    /// A press outside the knob's resting visual frame ([`Knob::frame`]) moves
+    /// the value to the pointer's position along the track and tracks it
+    /// absolutely; a press inside the knob's visual frame moves nothing by
+    /// itself and tracks relatively from the press offset.
+    SeekOnTrack,
+}
+
+/// How a slider drag maps to its value for each pointer device kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(waterui_feature = "slider")]
+pub struct SliderDrag {
+    /// How a touch drag maps to the value.
+    pub touch: DragMapping,
+    /// How a mouse drag maps to the value.
+    pub mouse: DragMapping,
+    /// How a pen or stylus drag maps to the value.
+    pub pen: DragMapping,
+}
+
+#[cfg(waterui_feature = "slider")]
+impl SliderDrag {
+    /// Uses `mapping` for touch, mouse and pen input alike.
+    #[must_use]
+    pub const fn uniform(mapping: DragMapping) -> Self {
+        Self {
+            touch: mapping,
+            mouse: mapping,
+            pen: mapping,
+        }
+    }
+}
+
+#[cfg(waterui_feature = "slider")]
+impl From<DragMapping> for SliderDrag {
+    fn from(mapping: DragMapping) -> Self {
+        Self::uniform(mapping)
+    }
 }
 
 /// The value a slider shows above its knob while it is held: the bubble's
@@ -2048,7 +2091,7 @@ pub struct SliderLook {
     chrome: Chrome,
     layout: SliderLayout,
     knob: Knob,
-    drag: DragMapping,
+    drag: SliderDrag,
     parts: Vec<Rc<dyn CustomPart<f64>>>,
     indicator: Option<ValueIndicator>,
     group_opacity: Driven<f32>,
@@ -2077,7 +2120,12 @@ impl SliderLook {
     /// `motion` and dragged by `drag`; it draws nothing until parts are
     /// added.
     #[must_use]
-    pub fn new(layout: SliderLayout, knob: Knob, drag: DragMapping, motion: Motion) -> Self {
+    pub fn new(
+        layout: SliderLayout,
+        knob: Knob,
+        drag: impl Into<SliderDrag>,
+        motion: Motion,
+    ) -> Self {
         use waterui_graphics::color::token::Foreground;
 
         // The chrome carries what Hydrolysis binds interaction with — the
@@ -2095,7 +2143,7 @@ impl SliderLook {
             chrome,
             layout,
             knob,
-            drag,
+            drag: drag.into(),
             parts: Vec::new(),
             indicator: None,
             group_opacity: Driven::constant(1.0),
@@ -2151,9 +2199,9 @@ impl SliderLook {
         &self.knob
     }
 
-    /// How a drag maps to the value.
+    /// How a drag maps to the value for each pointer kind.
     #[must_use]
-    pub const fn get_drag(&self) -> DragMapping {
+    pub const fn get_drag(&self) -> SliderDrag {
         self.drag
     }
 
