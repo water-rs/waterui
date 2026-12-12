@@ -347,3 +347,7 @@ date,run_id,event,sha,platform,runner,image,rustc,status,cold_verified,cli_insta
 2026-12-12,48951825298,schedule,2cf0c93e1bcbf4a9aa5125f85c55e2f12038fc2f,windows,windows-latest,,rustc 1.100.1 (20ddd0171 2026-11-25),failure,True,1092,434,,0,,,,,,
 2026-12-12,48951825298,schedule,2cf0c93e1bcbf4a9aa5125f85c55e2f12038fc2f,linux,ubuntu-latest,ubuntu26 20261129.15.1,rustc 1.100.1 (20ddd0171 2026-11-25),failure,True,511,344,,0,,,,,,
 2026-12-12,48951825298,schedule,2cf0c93e1bcbf4a9aa5125f85c55e2f12038fc2f,android,ubuntu-latest,ubuntu26 20261129.15.1,rustc 1.100.1 (20ddd0171 2026-11-25),failure,True,511,346,46,0,,,,,,
+2026-12-12,48980755886,workflow_dispatch,ed755555c34e57de57a4731c822c01f320c7a835,macos,xcode-27,macos27 20261123.0387.2,rustc 1.100.1 (20ddd0171 2026-11-25),success,True,1124,398,,1,590,648,,,700,21
+2026-12-12,48980755886,workflow_dispatch,ed755555c34e57de57a4731c822c01f320c7a835,windows,windows-latest,,rustc 1.100.1 (20ddd0171 2026-11-25),success,True,871,522,,1,874,900,,,,4
+2026-12-12,48980755886,workflow_dispatch,ed755555c34e57de57a4731c822c01f320c7a835,linux,ubuntu-latest,ubuntu26 20261129.15.1,rustc 1.100.1 (20ddd0171 2026-11-25),success,True,617,282,,0,496,594,,,,8
+2026-12-12,48980755886,workflow_dispatch,ed755555c34e57de57a4731c822c01f320c7a835,android,ubuntu-latest,ubuntu26 20261129.15.1,rustc 1.100.1 (20ddd0171 2026-11-25),success,True,617,365,33,0,478,,643,512,,
