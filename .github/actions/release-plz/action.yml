@@ -27,7 +27,7 @@ runs:
       with:
         tool: release-plz
         git: https://github.com/water-rs/release-plz
-        rev: 550b641330ac7224b01e327efe97c96a131a8437
+        rev: cc74eecc97cb2c07c780711b1d605fc907bcfaed
         locked: true
     - uses: release-plz/git-config@v0.1.2
     # `-o json` puts the report on stdout and leaves the progress log on
