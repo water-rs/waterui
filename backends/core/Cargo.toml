@@ -1,6 +1,6 @@
 [package]
 name = "waterui-backend-core"
-version = "0.5.2"
+version = "0.6.0"
 edition.workspace = true
 authors = ["Lexo Liu"]
 license.workspace = true
