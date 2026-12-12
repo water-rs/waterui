@@ -427,7 +427,7 @@ cherenkov = { workspace = true, features = ["testing"] }
 # feature APIs — the headless runtimes' `new_for_tests` constructors, the
 # merged-tree queries and `testing::TestStyle` — and a dev-dependency on the
 # package itself is what turns them on for test builds (water-rs/waterui#1673).
-hydrolysis = { workspace = true, features = ["accessibility", "inspector", "testing", "all-controls"] }
+hydrolysis = { path = ".", features = ["accessibility", "inspector", "testing", "all-controls"] }
 # `runner::tests` exercises `SignalExt::debounce`, which lives behind `nami/timer`.
 nami = { workspace = true, features = ["timer"] }
 # The HWUI target's unit tests read font metrics on the host as well.
@@ -439,7 +439,7 @@ askama = { version = "0.16", default-features = false, features = ["derive", "st
 # crate does not re-export.
 cherenkov-record.workspace = true
 waterui-navigation.workspace = true
-waterui-icons-lucide.workspace = true
+waterui-icons-lucide = { path = "../../components/icon/lucide" }
 # The #210 regression test drives a real `ReactiveImage`: its handle's `set`
 # is the same call the decode pipeline makes when an image lands.
 waterui-image.workspace = true
@@ -451,7 +451,7 @@ getrandom.workspace = true
 toml.workspace = true
 jiff.workspace = true
 image = { version = "0.25", default-features = false, features = ["png"] }
-waterui = { workspace = true, default-features = true, features = ["canvas", "capture", "dialog", "effects", "flow-markdown", "gpu", "map", "snackbar", "video-gpu", "webview"] }
+waterui = { path = "../..", default-features = true, features = ["canvas", "capture", "dialog", "effects", "flow-markdown", "gpu", "map", "snackbar", "video-gpu", "webview"] }
 base64 = "0.23"
 # The font-collection tests stage a resource root of their own — a real
 # directory, since the loader reads one from the filesystem.
