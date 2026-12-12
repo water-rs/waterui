@@ -51,6 +51,28 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
             if !focus_is_live {
                 self.set_focused_text_input_key(None);
             }
+            let embedded_focus_is_live =
+                self.hit_test
+                    .focused_embedded_sink
+                    .as_ref()
+                    .is_none_or(|sink| {
+                        self.hit_test.embedded_input_targets.iter().any(|target| {
+                            target.sink.identity() == sink.identity()
+                                && self.embedded_target_is_modal_live(target)
+                        })
+                    });
+            if !embedded_focus_is_live {
+                self.hit_test.focus_dropped_this_frame = true;
+                self.set_focused_embedded_key(None);
+            }
+            if self
+                .hit_test
+                .active_embedded_target
+                .as_ref()
+                .is_some_and(|target| !self.embedded_target_is_modal_live(target))
+            {
+                self.hit_test.active_embedded_target = None;
+            }
         }
         // The semantic focus node must still be emitted and hittable: a node
         // that went hidden or disabled — itself or through an ancestor —

@@ -159,6 +159,7 @@ pub struct EmbeddedInputTarget<E: crate::text::TextEngine> {
     pub(crate) inverse_transform: kurbo::Affine,
     pub(crate) depth: usize,
     pub(crate) order: usize,
+    pub(crate) modal: bool,
     pub(crate) sink: Rc<dyn EmbeddedInputSink>,
     /// The `OnKeyPress` scopes enclosing the view this target was registered
     /// from, innermost first — the chain an unconsumed key bubbles through
@@ -496,10 +497,6 @@ impl<R: SurfaceInputReceiver + 'static> EmbeddedInputSink for SurfaceInputSink<R
     }
 }
 
-#[expect(
-    clippy::needless_pass_by_ref_mut,
-    reason = "the mutable borrow is required by the shared signature even though this implementation does not mutate it"
-)]
 impl<E: crate::text::TextEngine> SemanticCore<E> {
     /// Registers an embedded input target at a laid-out surface's bounds.
     ///
@@ -518,6 +515,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         local_bounds: kurbo::Rect,
         sink: Rc<dyn EmbeddedInputSink>,
         interaction_key: InteractionKey,
+        modal: bool,
         #[cfg(feature = "accessibility")] accessibility_node_id: Option<AccessibilityNodeId>,
     ) {
         let key_handlers = self.snapshot_key_handlers();
@@ -531,6 +529,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
                 inverse_transform: kurbo::Affine::IDENTITY,
                 depth: self.render_depth,
                 order: 0,
+                modal,
                 sink,
                 key_handlers,
                 focus_binding: None,
@@ -552,18 +551,64 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
     pub(crate) fn register_surface_input_target<R: SurfaceInputReceiver + 'static>(
         &mut self,
         local_bounds: kurbo::Rect,
+        env: &Environment,
         receiver: Rc<RefCell<R>>,
         #[cfg(feature = "accessibility")] focus_node: Option<AccessibilityNodeId>,
     ) {
+        let modal = env
+            .get::<crate::theme::ModalInteraction>()
+            .is_some_and(crate::theme::ModalInteraction::is_active);
+        if modal {
+            self.register_modal_scope(env);
+        }
         let interaction_key = InteractionKey::for_rc(&receiver, 0);
         let pastes = self.hit_test.paste_queue_of(Rc::as_ptr(&receiver).cast());
         self.register_embedded_input_target(
             local_bounds,
             Rc::new(SurfaceInputSink::new(receiver, pastes)),
             interaction_key,
+            modal,
             #[cfg(feature = "accessibility")]
             focus_node,
         );
+    }
+
+    /// Whether `target` is reachable under the current modal shield.
+    ///
+    /// While a modal shield is active, surfaces outside the modal layer are
+    /// inert. A `.dialog` stacks above any `.sheet` and carries only dialog
+    /// controls, so no embedded surface belongs to the frontmost layer while
+    /// a dialog is open.
+    pub(crate) fn embedded_target_is_modal_live(&self, target: &EmbeddedInputTarget<E>) -> bool {
+        if !self.modal_shield_active() {
+            return true;
+        }
+        #[cfg(waterui_feature = "dialog")]
+        if self.popup_menu.dialog_stack.front().is_some() {
+            return false;
+        }
+        target.modal
+    }
+
+    fn active_focused_embedded_sink(&self) -> Option<Rc<dyn EmbeddedInputSink>> {
+        let sink = self.hit_test.focused_embedded_sink.as_ref()?;
+        if self.modal_shield_active() {
+            let modal_live = self.hit_test.embedded_input_targets.iter().any(|target| {
+                target.sink.identity() == sink.identity()
+                    && self.embedded_target_is_modal_live(target)
+            });
+            if !modal_live {
+                return None;
+            }
+        }
+        Some(Rc::clone(sink))
+    }
+
+    /// The focused embedded sink allowed to receive input right now, after
+    /// materializing the latest modal-shield state.
+    pub(crate) fn focused_embedded_sink_for_input(&mut self) -> Option<Rc<dyn EmbeddedInputSink>> {
+        self.registries();
+        self.active_focused_embedded_sink()
     }
 
     pub(super) fn topmost_embedded_target_at(
@@ -574,6 +619,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
             .embedded_input_targets
             .iter()
             .enumerate()
+            .filter(|(_, target)| self.embedded_target_is_modal_live(target))
             .filter_map(|(index, target)| {
                 target
                     .local_position(point)
@@ -606,12 +652,13 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         Some((index, target.clone(), position))
     }
 
-    #[expect(
-        clippy::needless_pass_by_ref_mut,
-        reason = "the mutable borrow is required by the shared signature even though this implementation does not mutate it"
-    )]
     pub(crate) fn handle_embedded_pointer_move(&mut self, point: kurbo::Point) -> bool {
+        self.registries();
         if let Some(target) = self.hit_test.active_embedded_target.as_ref() {
+            if !self.embedded_target_is_modal_live(target) {
+                self.hit_test.active_embedded_target = None;
+                return false;
+            }
             target
                 .sink
                 .pointer_move(target.local_position_unclamped(point));
@@ -674,10 +721,6 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         true
     }
 
-    #[expect(
-        clippy::needless_pass_by_ref_mut,
-        reason = "the mutable borrow is required by the shared signature even though this implementation does not mutate it"
-    )]
     pub(crate) fn handle_embedded_key(&mut self, delivery: &KeyDelivery<'_>) -> bool {
         // GTK's text-view convention: while a surface holds keyboard focus,
         // Tab and Shift-Tab are surface input like any other key — a
@@ -688,7 +731,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         if matches!(delivery.logical, Key::Named(NamedKey::Tab)) && delivery.modifiers.control {
             return false;
         }
-        let Some(sink) = self.hit_test.focused_embedded_sink.as_ref() else {
+        let Some(sink) = self.focused_embedded_sink_for_input() else {
             return false;
         };
         sink.key(delivery);
@@ -696,7 +739,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
     }
 
     pub(crate) fn handle_embedded_text_input(&mut self, text: &str) -> bool {
-        let Some(sink) = self.hit_test.focused_embedded_sink.as_ref() else {
+        let Some(sink) = self.focused_embedded_sink_for_input() else {
             return false;
         };
         sink.text_input(text);
@@ -710,7 +753,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
     /// it. An empty pre-edit while composing is the platform abandoning the
     /// session.
     pub(crate) fn handle_embedded_ime_preedit(&mut self, text: &str, caret: Option<usize>) -> bool {
-        let Some(sink) = self.hit_test.focused_embedded_sink.clone() else {
+        let Some(sink) = self.focused_embedded_sink_for_input() else {
             return false;
         };
         if text.is_empty() {
@@ -729,7 +772,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
     }
 
     pub(crate) fn handle_embedded_ime_commit(&mut self, text: &str) -> bool {
-        let Some(sink) = self.hit_test.focused_embedded_sink.clone() else {
+        let Some(sink) = self.focused_embedded_sink_for_input() else {
             return false;
         };
         // A platform may commit without ever having sent a pre-edit (a dead
@@ -745,7 +788,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
     }
 
     pub(crate) fn handle_embedded_ime_disabled(&mut self) -> bool {
-        let Some(sink) = self.hit_test.focused_embedded_sink.clone() else {
+        let Some(sink) = self.focused_embedded_sink_for_input() else {
             return false;
         };
         if !self.hit_test.embedded_composing {
@@ -758,7 +801,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
 
     pub(crate) fn update_embedded_modifiers(&mut self, modifiers: Modifiers) {
         self.hit_test.modifiers = modifiers;
-        if let Some(sink) = self.hit_test.focused_embedded_sink.as_ref() {
+        if let Some(sink) = self.focused_embedded_sink_for_input() {
             sink.set_modifiers(modifiers);
         }
     }
@@ -778,7 +821,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
             return false;
         }
         self.hit_test.window_blurred = !focused;
-        let Some(sink) = self.hit_test.focused_embedded_sink.as_ref() else {
+        let Some(sink) = self.focused_embedded_sink_for_input() else {
             return false;
         };
         sink.set_focus(focused);
@@ -876,13 +919,11 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
     /// The focused embedded surface's stable sink identity and caret rectangle
     /// in window hit-test space.
     pub(crate) fn focused_embedded_ime_target(&self) -> Option<(usize, kurbo::Rect)> {
-        let sink = self.hit_test.focused_embedded_sink.as_ref()?;
+        let sink = self.active_focused_embedded_sink()?;
         let caret = sink.ime_caret()?;
-        let target = self
-            .hit_test
-            .embedded_input_targets
-            .iter()
-            .find(|target| target.sink.identity() == sink.identity())?;
+        let target = self.hit_test.embedded_input_targets.iter().find(|target| {
+            target.sink.identity() == sink.identity() && self.embedded_target_is_modal_live(target)
+        })?;
         Some((
             target.sink.identity() as usize,
             target.to_window_rect(caret),
@@ -901,6 +942,7 @@ impl<E: crate::text::TextEngine> Clone for EmbeddedInputTarget<E> {
             inverse_transform: self.inverse_transform,
             depth: self.depth,
             order: self.order,
+            modal: self.modal,
             sink: self.sink.clone(),
             key_handlers: self.key_handlers.clone(),
             focus_binding: self.focus_binding.clone(),
@@ -934,15 +976,8 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
     /// started, and a focused text input has its selection replaced.
     ///
     /// Returns whether focused content took the paste.
-    #[cfg_attr(
-        not(any(feature = "text-field", feature = "secure-field")),
-        expect(
-            clippy::needless_pass_by_ref_mut,
-            reason = "the text-input leg, which writes the focused selection, needs the mutable core"
-        )
-    )]
     pub(crate) fn paste_text(&mut self, text: &str) -> bool {
-        if let Some(sink) = self.hit_test.focused_embedded_sink.clone() {
+        if let Some(sink) = self.focused_embedded_sink_for_input() {
             let text = text.to_owned();
             let carried: ClipboardRead = Rc::new(move || {
                 let text = text.clone();
@@ -977,7 +1012,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
             self.hit_test.paste_shortcut_keys.remove(index);
             return true;
         }
-        let Some(sink) = self.hit_test.focused_embedded_sink.clone() else {
+        let Some(sink) = self.focused_embedded_sink_for_input() else {
             return false;
         };
         if !self

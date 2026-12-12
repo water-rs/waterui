@@ -1831,3 +1831,517 @@ fn gpu_view_on_frame_runs_on_producer_redraw_requests() {
         "on_frame must run after external RedrawHandle::request_redraw() ({after_external} <= {after_initial})"
     );
 }
+
+fn named_key_press_and_release(
+    runtime: &mut HeadlessRuntime,
+    name: &str,
+    logical: NamedKey,
+    code: Code,
+) {
+    for state in [KeyState::Pressed, KeyState::Released] {
+        runtime.push_input_event(InputEvent::Key {
+            key: KeyCode::Named(name.to_owned()),
+            logical_key: Key::Named(logical),
+            physical_code: code,
+            repeat: false,
+            state,
+            modifiers: Modifiers::default(),
+        });
+    }
+}
+
+fn click_surface(runtime: &mut HeadlessRuntime, local_x: f64, local_y: f64) {
+    let (x, y) = window_point(local_x, local_y);
+    for event in [
+        InputEvent::PointerDown {
+            id: POINTER_ID,
+            kind: PointerKind::Mouse,
+            x,
+            y,
+            button: PointerButton::Primary,
+        },
+        InputEvent::PointerUp {
+            id: POINTER_ID,
+            kind: PointerKind::Mouse,
+            x,
+            y,
+            button: PointerButton::Primary,
+        },
+    ] {
+        runtime.push_input_event(event);
+    }
+}
+
+fn push_modal_leak_probe_inputs(runtime: &mut HeadlessRuntime, start: Instant, wx: f32, wy: f32) {
+    // Keep IME in its own batch so `ime_owned` does not suppress the key/text
+    // events being tested.
+    for event in [
+        key_event("x", Code::KeyX, KeyState::Pressed),
+        InputEvent::KeyText {
+            text: "x".to_owned(),
+        },
+        key_event("x", Code::KeyX, KeyState::Released),
+        InputEvent::TextInput {
+            text: "typed".to_owned(),
+        },
+        paste_chord(KeyState::Pressed),
+        paste_chord(KeyState::Released),
+        InputEvent::Paste {
+            text: "clipboard".to_owned(),
+        },
+        InputEvent::PointerMove {
+            id: POINTER_ID,
+            kind: PointerKind::Mouse,
+            x: wx,
+            y: wy,
+        },
+        InputEvent::Scroll {
+            x: wx,
+            y: wy,
+            dx: 0.0,
+            dy: -24.0,
+            is_line_delta: false,
+        },
+    ] {
+        runtime.push_input_event(event);
+    }
+    let _ = runtime.pump_at(false, start + Duration::from_millis(110));
+    for event in [
+        InputEvent::ImePreedit {
+            text: "nihao".to_owned(),
+            caret: Some(5),
+        },
+        InputEvent::ImeCommit {
+            text: "中文日本語한국어".to_owned(),
+        },
+        InputEvent::ImeDisabled,
+    ] {
+        runtime.push_input_event(event);
+    }
+    let _ = runtime.pump_at(false, start + Duration::from_millis(120));
+}
+
+fn assert_character_key_delivered(events: &[SurfaceInputEvent], expected: &str, context: &str) {
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            SurfaceInputEvent::Key {
+                pressed: true,
+                key: Key::Character(ch),
+                ..
+            } if ch == expected
+        )),
+        "{context}"
+    );
+}
+
+/// Opening a modal `.dialog` over a focused embedded `GpuView` releases the
+/// surface's focus and routes `Escape`, `Return`, text input, IME, paste, and
+/// pointer/scroll events away from the background surface until the dialog
+/// closes (water-rs/waterui#5891).
+#[cfg(waterui_feature = "dialog")]
+#[test]
+fn dialog_over_focused_surface_takes_escape_return_and_blocks_leaked_input() {
+    use waterui::dialog::{Dialog, DialogAction};
+
+    let log = ProbeLog::default();
+    let presented = Binding::bool(false);
+    let confirmed = Binding::bool(false);
+    let cancelled = Binding::bool(false);
+
+    let view = probe_view(log.clone(), None).dialog({
+        let confirmed = confirmed.clone();
+        let cancelled = cancelled.clone();
+        Dialog::new(&presented, "Confirm action")
+            .action(DialogAction::new("Confirm", move || confirmed.set(true)))
+            .action(DialogAction::cancel("Cancel", move || cancelled.set(true)))
+    });
+
+    let mut runtime = runtime_with_running_tasks(view);
+    runtime.set_input_conventions(InputConventions::for_platform(ScrollPlatform::Apple));
+    let clipboard = GatedClipboard::default();
+    runtime
+        .renderer_mut()
+        .set_clipboard_read(clipboard.reader());
+    let start = Instant::now();
+    settled(&mut runtime, start);
+    let _ = log.drain();
+
+    // Focus the background embedded surface and verify it receives focus.
+    click_surface(&mut runtime, 10.0, 10.0);
+    let _ = runtime.pump_at(false, start + Duration::from_millis(80));
+    assert!(
+        log.drain()
+            .iter()
+            .any(|event| matches!(event, SurfaceInputEvent::Focus(true))),
+        "clicking the surface must focus it"
+    );
+
+    // Present the dialog while the surface holds focus.
+    presented.set(true);
+    let _ = runtime.pump_at(false, start + Duration::from_millis(100));
+    assert_eq!(
+        log.drain(),
+        vec![SurfaceInputEvent::Focus(false)],
+        "opening a modal dialog must blur the background embedded surface"
+    );
+
+    let (wx, wy) = window_point(10.0, 10.0);
+    push_modal_leak_probe_inputs(&mut runtime, start, wx, wy);
+    assert_eq!(
+        log.drain(),
+        vec![],
+        "no keyboard, text, IME, paste, pointer, or scroll input may leak to the background surface while a dialog is open"
+    );
+    assert_eq!(
+        clipboard.0.borrow().reads,
+        0,
+        "paste shortcut behind a modal dialog must not trigger a background surface paste"
+    );
+
+    // Escape cancels the dialog without leaking to the background surface.
+    named_key_press_and_release(&mut runtime, "Escape", NamedKey::Escape, Code::Escape);
+    let _ = runtime.pump_at(false, start + Duration::from_millis(140));
+    assert!(
+        cancelled.snapshot(),
+        "Escape must invoke the dialog's cancel action"
+    );
+    assert!(
+        !presented.snapshot(),
+        "Escape must dismiss the modal dialog"
+    );
+    assert!(
+        !log.drain()
+            .iter()
+            .any(|event| matches!(event, SurfaceInputEvent::Key { .. })),
+        "Escape must not be forwarded to the background surface"
+    );
+
+    // After dismissal, the surface accepts focus and keyboard input again.
+    let _ = runtime.pump_at(false, start + Duration::from_millis(160));
+    click_surface(&mut runtime, 12.0, 12.0);
+    let _ = runtime.pump_at(false, start + Duration::from_millis(180));
+    let _ = log.drain();
+    runtime.push_input_event(key_event("k", Code::KeyK, KeyState::Pressed));
+    runtime.push_input_event(key_event("k", Code::KeyK, KeyState::Released));
+    let _ = runtime.pump_at(false, start + Duration::from_millis(200));
+    assert_character_key_delivered(
+        &log.drain(),
+        "k",
+        "surface must receive keys again after the modal closes",
+    );
+
+    // Re-open the dialog while the surface is focused: Return confirms the primary action.
+    presented.set(true);
+    let _ = runtime.pump_at(false, start + Duration::from_millis(220));
+    assert_eq!(log.drain(), vec![SurfaceInputEvent::Focus(false)]);
+
+    named_key_press_and_release(&mut runtime, "Enter", NamedKey::Enter, Code::Enter);
+    let _ = runtime.pump_at(false, start + Duration::from_millis(240));
+    assert!(
+        confirmed.snapshot(),
+        "Return must invoke the dialog's primary action"
+    );
+    assert!(
+        !presented.snapshot(),
+        "Return must dismiss the modal dialog"
+    );
+    assert!(
+        !log.drain()
+            .iter()
+            .any(|event| matches!(event, SurfaceInputEvent::Key { .. })),
+        "Return must not be forwarded to the background surface"
+    );
+}
+
+/// Opening a modal `.sheet` over a focused embedded `Canvas` releases the
+/// canvas's focus, routes typing/IME to controls inside the sheet (never to
+/// the background canvas), and lets `Escape` dismiss the sheet
+/// (water-rs/waterui#5891).
+#[cfg(feature = "text-field")]
+#[test]
+fn sheet_over_focused_canvas_takes_escape_and_routes_text_and_ime_to_sheet() {
+    use waterui::sheet::Sheet;
+    use waterui_controls::text_field::TextField;
+    use waterui_core::Str;
+
+    let log = ProbeLog::default();
+    let sheet_open = Binding::bool(false);
+    let field_value = Binding::container(Str::new());
+
+    let canvas = Canvas::new(|_| {})
+        .on_input({
+            let log = log.clone();
+            move |event| log.0.borrow_mut().push(event.clone())
+        })
+        .sheet(Sheet::new(&sheet_open, {
+            let field_value = field_value.clone();
+            move || vstack((TextField::new("Input", &field_value),))
+        }));
+
+    let mut runtime = runtime_with(canvas);
+    let start = Instant::now();
+    settled(&mut runtime, start);
+    let _ = log.drain();
+
+    // Focus the background canvas.
+    click_surface(&mut runtime, 10.0, 10.0);
+    let _ = runtime.pump_at(false, start + Duration::from_millis(80));
+    assert!(
+        log.drain()
+            .iter()
+            .any(|event| matches!(event, SurfaceInputEvent::Focus(true))),
+        "clicking the canvas must focus it"
+    );
+
+    // Present the sheet: focus moves into the sheet's text field and leaves the canvas.
+    sheet_open.set(true);
+    let _ = runtime.pump_at(false, start + Duration::from_millis(100));
+    assert_eq!(
+        log.drain(),
+        vec![SurfaceInputEvent::Focus(false)],
+        "opening a modal sheet must blur the background canvas"
+    );
+
+    // Typed text and IME commits must land in the sheet's text field, not the canvas.
+    runtime.push_input_event(InputEvent::TextInput {
+        text: "abc".to_owned(),
+    });
+    let _ = runtime.pump_at(false, start + Duration::from_millis(110));
+    runtime.push_input_event(InputEvent::ImePreedit {
+        text: "pre".to_owned(),
+        caret: Some(3),
+    });
+    runtime.push_input_event(InputEvent::ImeCommit {
+        text: "中文日本語한국어".to_owned(),
+    });
+    let _ = runtime.pump_at(false, start + Duration::from_millis(120));
+    assert_eq!(
+        log.drain(),
+        vec![],
+        "text and IME events must not leak to the background canvas while a sheet is open"
+    );
+    assert_eq!(
+        field_value.snapshot().as_str(),
+        "abc中文日本語한국어",
+        "sheet's TextField must receive typed text and IME commits"
+    );
+
+    // Escape dismisses the sheet without reaching the background canvas.
+    named_key_press_and_release(&mut runtime, "Escape", NamedKey::Escape, Code::Escape);
+    let _ = runtime.pump_at(false, start + Duration::from_millis(140));
+    assert!(
+        !sheet_open.snapshot(),
+        "Escape must dismiss a dismissible modal sheet"
+    );
+    assert!(
+        !log.drain()
+            .iter()
+            .any(|event| matches!(event, SurfaceInputEvent::Key { .. })),
+        "Escape must not leak to the background canvas"
+    );
+
+    // After closing the sheet, clicking and typing on the canvas works again.
+    let _ = runtime.pump_at(false, start + Duration::from_millis(160));
+    click_surface(&mut runtime, 14.0, 14.0);
+    let _ = runtime.pump_at(false, start + Duration::from_millis(180));
+    let _ = log.drain();
+    runtime.push_input_event(key_event("z", Code::KeyZ, KeyState::Pressed));
+    runtime.push_input_event(key_event("z", Code::KeyZ, KeyState::Released));
+    let _ = runtime.pump_at(false, start + Duration::from_millis(200));
+    assert_character_key_delivered(
+        &log.drain(),
+        "z",
+        "canvas must receive keys again after the sheet closes",
+    );
+}
+
+/// An embedded surface rendered *inside* a modal `.sheet` receives input while
+/// that sheet is the active modal layer, and yields focus/Escape when a
+/// `.dialog` opens above the sheet.
+#[cfg(waterui_feature = "dialog")]
+#[test]
+fn surface_inside_sheet_receives_input_until_dialog_opens_above_it() {
+    use waterui::dialog::{Dialog, DialogAction};
+    use waterui::sheet::{Sheet, SheetDetent};
+
+    let bg_log = ProbeLog::default();
+    let sheet_log = ProbeLog::default();
+    let sheet_open = Binding::bool(false);
+    let dialog_open = Binding::bool(false);
+    let dialog_cancelled = Binding::bool(false);
+
+    let view = probe_view(bg_log.clone(), None)
+        .sheet(
+            Sheet::new(&sheet_open, {
+                let sheet_log = sheet_log.clone();
+                move || probe_view(sheet_log.clone(), None).size(SURFACE_WIDTH, SURFACE_HEIGHT)
+            })
+            .detents([SheetDetent::FullScreen]),
+        )
+        .dialog({
+            let dialog_cancelled = dialog_cancelled.clone();
+            Dialog::new(&dialog_open, "Overlay Dialog").action(DialogAction::cancel(
+                "Cancel",
+                move || {
+                    dialog_cancelled.set(true);
+                },
+            ))
+        });
+
+    let mut runtime = runtime_with(view);
+    let start = Instant::now();
+    settled(&mut runtime, start);
+    let _ = bg_log.drain();
+
+    // Open the full-screen sheet and focus the surface inside it.
+    sheet_open.set(true);
+    let _ = runtime.pump_at(false, start + Duration::from_millis(80));
+    let _ = sheet_log.drain();
+
+    // Full-screen sheet centers its 200x150 surface at window center (200, 320).
+    let (sx, sy) = (200.0_f32, 320.0_f32);
+    runtime.push_input_event(InputEvent::PointerDown {
+        id: POINTER_ID,
+        kind: PointerKind::Mouse,
+        x: sx,
+        y: sy,
+        button: PointerButton::Primary,
+    });
+    runtime.push_input_event(InputEvent::PointerUp {
+        id: POINTER_ID,
+        kind: PointerKind::Mouse,
+        x: sx,
+        y: sy,
+        button: PointerButton::Primary,
+    });
+    let _ = runtime.pump_at(false, start + Duration::from_millis(100));
+    let _ = sheet_log.drain();
+
+    runtime.push_input_event(key_event("m", Code::KeyM, KeyState::Pressed));
+    runtime.push_input_event(key_event("m", Code::KeyM, KeyState::Released));
+    let _ = runtime.pump_at(false, start + Duration::from_millis(120));
+    assert!(
+        sheet_log.drain().iter().any(|event| matches!(
+            event,
+            SurfaceInputEvent::Key {
+                pressed: true,
+                key: Key::Character(ch),
+                ..
+            } if ch == "m"
+        )),
+        "a surface inside the active modal sheet must receive keyboard input"
+    );
+    assert_eq!(
+        bg_log.drain(),
+        vec![],
+        "background surface behind the sheet must not receive input"
+    );
+
+    // Open a dialog above the sheet: the sheet's surface must lose focus and
+    // Escape must cancel the dialog rather than going to the sheet's surface.
+    dialog_open.set(true);
+    let _ = runtime.pump_at(false, start + Duration::from_millis(140));
+    assert_eq!(
+        sheet_log.drain(),
+        vec![SurfaceInputEvent::Focus(false)],
+        "opening a dialog above a sheet must blur the sheet's embedded surface"
+    );
+
+    named_key_press_and_release(&mut runtime, "Escape", NamedKey::Escape, Code::Escape);
+    let _ = runtime.pump_at(false, start + Duration::from_millis(160));
+    assert!(
+        dialog_cancelled.snapshot(),
+        "Escape must cancel the dialog stacked above the sheet"
+    );
+    assert!(!dialog_open.snapshot(), "dialog must close on Escape");
+    assert!(
+        sheet_open.snapshot(),
+        "cancelling the dialog above a sheet must leave the sheet open"
+    );
+    assert!(
+        !sheet_log
+            .drain()
+            .iter()
+            .any(|event| matches!(event, SurfaceInputEvent::Key { .. })),
+        "Escape must not leak into the sheet's embedded surface while the dialog is open"
+    );
+}
+
+/// Confirming a dialog whose action unmounts the previously focused embedded
+/// surface (such as closing a terminal tab) must close cleanly without
+/// panicking while restoring modal return focus.
+#[cfg(waterui_feature = "dialog")]
+#[test]
+fn closing_dialog_that_unmounts_previously_focused_surface_does_not_panic() {
+    use waterui::dialog::{Dialog, DialogAction};
+    use waterui_core::dynamic::watch;
+
+    let log = ProbeLog::default();
+    let show_surface = Binding::bool(true);
+    let presented = Binding::bool(false);
+
+    let builder = AnyViewBuilder::<AnyView>::new({
+        let log = log.clone();
+        let show_surface = show_surface.clone();
+        let presented = presented.clone();
+        move || {
+            let log = log.clone();
+            let close_surface = show_surface.clone();
+            AnyView::new(
+                vstack((
+                    vstack((text("header"),))
+                        .size(crate::num_cast::u32_as_f32(WINDOW_WIDTH), HEADER_HEIGHT),
+                    watch(show_surface.clone(), move |visible| {
+                        if visible {
+                            AnyView::new(
+                                probe_view(log.clone(), None).size(SURFACE_WIDTH, SURFACE_HEIGHT),
+                            )
+                        } else {
+                            AnyView::new(text("closed").size(SURFACE_WIDTH, SURFACE_HEIGHT))
+                        }
+                    }),
+                ))
+                .dialog(Dialog::new(&presented, "Close tab?").action(
+                    DialogAction::new("Close", move || {
+                        close_surface.set(false);
+                    }),
+                )),
+            )
+        }
+    });
+
+    let mut runtime = HeadlessRuntime::new_for_tests(
+        test_environment(),
+        builder,
+        WINDOW_WIDTH,
+        WINDOW_HEIGHT,
+        MinimalTestTheme::default(),
+    );
+    let start = Instant::now();
+    settled(&mut runtime, start);
+    let _ = log.drain();
+
+    // Focus the surface, open the dialog, and confirm with Return.
+    press_at(&mut runtime, 10.0, 10.0);
+    let (wx, wy) = window_point(10.0, 10.0);
+    runtime.push_input_event(InputEvent::PointerUp {
+        id: POINTER_ID,
+        kind: PointerKind::Mouse,
+        x: wx,
+        y: wy,
+        button: PointerButton::Primary,
+    });
+    let _ = runtime.pump_at(false, start + Duration::from_millis(80));
+    let _ = log.drain();
+
+    presented.set(true);
+    let _ = runtime.pump_at(false, start + Duration::from_millis(100));
+    assert_eq!(log.drain(), vec![SurfaceInputEvent::Focus(false)]);
+
+    named_key_press_and_release(&mut runtime, "Enter", NamedKey::Enter, Code::Enter);
+    let _ = runtime.pump_at(false, start + Duration::from_millis(120));
+    let _ = runtime.pump_at(false, start + Duration::from_millis(140));
+    assert!(!presented.snapshot());
+    assert!(!show_surface.snapshot());
+}
