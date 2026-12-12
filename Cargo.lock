@@ -1724,6 +1724,7 @@ dependencies = [
 name = "cherenkov-gpu"
 version = "0.1.0"
 dependencies = [
+ "apple-availability",
  "ash",
  "block2 0.6.2",
  "blocking",
@@ -2045,6 +2046,7 @@ dependencies = [
 name = "cocoa-ui"
 version = "0.1.0"
 dependencies = [
+ "apple-availability",
  "bitflags 2.13.2",
  "block2 0.6.2",
  "dispatch2",
