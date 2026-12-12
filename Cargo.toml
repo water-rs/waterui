@@ -210,7 +210,7 @@ platforms = ["macos", "linux", "windows"]
 path = "facade.rs"
 
 [workspace.package]
-version = "0.5.1"
+version = "0.6.0"
 edition = "2024"
 authors = ["Lexo Liu"]
 rust-version = "1.100"
@@ -301,51 +301,51 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 thiserror = "2.0.21"
 url = "2.5"
 uuid = { version = "1.28.0", default-features = false, features = ["v4", "std"] }
-waterui-core = { version = "0.5.1", path = "core" }
-waterui-capture = { version = "0.5.1", path = "components/foundation/capture", default-features = false }
-waterui-resources = { version = "0.5.1", path = "utils/resources" }
+waterui-core = { version = "0.6.0", path = "core" }
+waterui-capture = { version = "0.6.0", path = "components/foundation/capture", default-features = false }
+waterui-resources = { version = "0.6.0", path = "utils/resources" }
 # Renamed and extracted to water-rs/suiteki.
 suiteki = { version = "0.2", default-features = false, features = ["nami"] }
-waterui-url = { version = "0.5.1", path = "utils/url" }
-waterui-signal = { version = "0.5.1", path = "utils/signal" }
-waterui-watcher-set = { version = "0.5.1", path = "utils/watcher-set" }
-waterui-text = { version = "0.5.1", path = "components/foundation/text", default-features = false }
+waterui-url = { version = "0.6.0", path = "utils/url" }
+waterui-signal = { version = "0.6.0", path = "utils/signal" }
+waterui-watcher-set = { version = "0.6.0", path = "utils/watcher-set" }
+waterui-text = { version = "0.6.0", path = "components/foundation/text", default-features = false }
 waterui-media = { version = "0.5.1", path = "components/multimedia/media" }
 waterui-image = "0.5.0"
-waterui-video = { version = "0.5.1", path = "components/multimedia/video" }
+waterui-video = { version = "0.6.0", path = "components/multimedia/video" }
 waterui-video-gpu = "0.4.0"
-waterui-form = { version = "0.5.1", path = "components/foundation/form", default-features = false }
-waterui-controls = { version = "0.5.1", path = "components/foundation/controls", default-features = false }
-waterui-color = { version = "0.5.1", path = "components/foundation/color" }
-waterui-graphics = { version = "0.5.1", path = "components/visual/graphics", default-features = false }
-waterui-shape = { version = "0.5.1", path = "components/foundation/shape", default-features = false }
-waterui-structural-transition = { version = "0.5.1", path = "components/foundation/transition" }
-waterui-accessibility = { version = "0.5.1", path = "components/foundation/accessibility" }
-waterui-animation = { version = "0.5.1", path = "components/foundation/animation" }
-waterui-interaction = { version = "0.5.1", path = "components/foundation/interaction" }
+waterui-form = { version = "0.6.0", path = "components/foundation/form", default-features = false }
+waterui-controls = { version = "0.6.0", path = "components/foundation/controls", default-features = false }
+waterui-color = { version = "0.6.0", path = "components/foundation/color" }
+waterui-graphics = { version = "0.6.0", path = "components/visual/graphics", default-features = false }
+waterui-shape = { version = "0.6.0", path = "components/foundation/shape", default-features = false }
+waterui-structural-transition = { version = "0.6.0", path = "components/foundation/transition" }
+waterui-accessibility = { version = "0.6.0", path = "components/foundation/accessibility" }
+waterui-animation = { version = "0.6.0", path = "components/foundation/animation" }
+waterui-interaction = { version = "0.6.0", path = "components/foundation/interaction" }
 waterui-svg = "0.4.0"
 waterui-math = "0.2.0"
-waterui-layout = { version = "0.5.1", path = "components/foundation/layout" }
-waterui-navigation = { version = "0.5.1", path = "components/foundation/navigation" }
-waterui-webview = { version = "0.5.1", path = "components/platform/webview" }
-waterui-widgets = { version = "0.5.1", path = "components/platform/widgets" }
-waterui-chromium = { version = "0.5.1", path = "components/platform/chromium" }
+waterui-layout = { version = "0.6.0", path = "components/foundation/layout" }
+waterui-navigation = { version = "0.6.0", path = "components/foundation/navigation" }
+waterui-webview = { version = "0.6.0", path = "components/platform/webview" }
+waterui-widgets = { version = "0.6.0", path = "components/platform/widgets" }
+waterui-chromium = { version = "0.6.0", path = "components/platform/chromium" }
 waterui-browser-cef = { version = "0.1.0", git = "https://github.com/water-rs/browsers", branch = "main", default-features = false }
 waterui-browser-wpe = { version = "0.1.0", git = "https://github.com/water-rs/browsers", branch = "main", default-features = false }
 wgpu-external-frame = "0.5.0"
 waterui-icon = { version = "0.5.1", path = "components/foundation/icon" }
 waterui-icons-material-icon = { version = "0.5.1", path = "components/icon/material" }
 waterui-icons-lucide = { version = "0.5.1", path = "components/icon/lucide" }
-waterui-locale = { version = "0.5.1", path = "utils/locale" }
-waterui-locale-parser = { version = "0.5.1", path = "utils/locale-parser" }
-waterui-map = { version = "0.5.1", path = "components/data/map" }
+waterui-locale = { version = "0.6.0", path = "utils/locale" }
+waterui-locale-parser = { version = "0.6.0", path = "utils/locale-parser" }
+waterui-map = { version = "0.6.0", path = "components/data/map" }
 waterui-markdown = { version = "0.5.1", path = "components/visual/markdown", default-features = false }
-waterui-meta = { version = "0.5.1", path = "utils/meta" }
-waterui-git-head = { version = "0.5.1", path = "utils/git-head" }
-waterui-contract = { version = "0.5.1", path = "utils/contract" }
-waterui-easing = { version = "0.5.1", path = "utils/easing" }
-waterui-frame-rate = { version = "0.5.1", path = "utils/frame-rate", default-features = false }
-apple-availability = { version = "0.5.1", path = "utils/apple-availability" }
+waterui-meta = { version = "0.6.0", path = "utils/meta" }
+waterui-git-head = { version = "0.6.0", path = "utils/git-head" }
+waterui-contract = { version = "0.6.0", path = "utils/contract" }
+waterui-easing = { version = "0.6.0", path = "utils/easing" }
+waterui-frame-rate = { version = "0.6.0", path = "utils/frame-rate", default-features = false }
+apple-availability = { version = "0.6.0", path = "utils/apple-availability" }
 waterkit-location = "0.4.0"
 waterkit-deeplink = "0.4.0"
 waterkit-audio = { version = "0.4.0", default-features = false }
@@ -365,39 +365,39 @@ waterui-backend-core = { version = "0.5.2", path = "backends/core", default-feat
 # Cherenkov share — lives in-tree under `graphics/filtrate/` (#1449). Every
 # filtrate in the graph must come from this same source or a filter type
 # built on one side is a different type on the other.
-filtrate = { version = "0.2.1", path = "graphics/filtrate", default-features = false }
-filtrate-core = { version = "0.2.0", path = "graphics/filtrate/core" }
+filtrate = { version = "0.3.0", path = "graphics/filtrate", default-features = false }
+filtrate-core = { version = "0.3.0", path = "graphics/filtrate/core" }
 waterui-barcode = "0.3.0"
 waterui-particle = "0.2.0"
 waterui-transition = { version = "0.1.0", git = "https://github.com/water-rs/transition", branch = "main" }
 waterui-chart = "0.3.0"
 waterui-map-gpu = "0.3.0"
 waterui-assets = { version = "0.5.1", path = "components/assets/runtime" }
-waterui-assets-core = { version = "0.5.1", path = "components/assets/core" }
-waterui-assets-planner = { version = "0.5.1", path = "components/assets/planner" }
-waterui-assets-macros = { version = "0.5.1", path = "components/assets/macros" }
-waterui-inspector-protocol = { version = "0.5.1", path = "components/devtools/inspector/protocol" }
-waterui-inspector-runtime = { version = "0.5.1", path = "components/devtools/inspector/runtime" }
+waterui-assets-core = { version = "0.6.0", path = "components/assets/core" }
+waterui-assets-planner = { version = "0.6.0", path = "components/assets/planner" }
+waterui-assets-macros = { version = "0.6.0", path = "components/assets/macros" }
+waterui-inspector-protocol = { version = "0.6.0", path = "components/devtools/inspector/protocol" }
+waterui-inspector-runtime = { version = "0.6.0", path = "components/devtools/inspector/runtime" }
 waterui-preview-protocol = { version = "0.5.1", path = "components/devtools/preview/protocol" }
 waterui-catalog = { version = "0.5.1", path = "components/devtools/preview/catalog" }
 waterui-preview-host = { version = "0.5.1", path = "components/devtools/preview/host" }
-waterui-mcp-protocol = { version = "0.5.1", path = "components/devtools/mcp/protocol" }
-waterui-testing = { version = "0.5.1", path = "testing" }
-waterui-internal = { version = "0.5.1", path = "src", default-features = false }
+waterui-mcp-protocol = { version = "0.6.0", path = "components/devtools/mcp/protocol" }
+waterui-testing = { version = "0.6.0", path = "testing" }
+waterui-internal = { version = "0.6.0", path = "src", default-features = false }
 hydrolysis = { version = "0.3.1", path = "backends/hydrolysis", default-features = false }
-hydrolysis-style = { version = "0.5.1", path = "backends/hydrolysis-style", default-features = false }
-waterui-apple-menu = { version = "0.5.1", path = "backends/apple/menu" }
+hydrolysis-style = { version = "0.6.0", path = "backends/hydrolysis-style", default-features = false }
+waterui-apple-menu = { version = "0.6.0", path = "backends/apple/menu" }
 # default-features lives here, not on members: cargo rejects a member
 # `default-features` override when the workspace entry does not declare
 # one (the MSRV failure in #1551). Members name the features they need.
 waterui = { version = "0.5.2", path = ".", default-features = false }
-waterui-icons-codegen = { version = "0.5.1", path = "components/icon/codegen" }
+waterui-icons-codegen = { version = "0.6.0", path = "components/icon/codegen" }
 # Members opt into `runtime` (links wgpu) and/or `build` (naga, for build scripts).
 shaderloom = { version = "0.4.0", default-features = false }
 hydrolysis-m3 = "0.3.1"
 native-executor = { version = "0.8.0" }
-waterui-macros = { version = "0.5.1", path = "macros" }
-waterui-ts-schema = { version = "0.1.0", path = "components/platform/ts/schema" }
+waterui-macros = { version = "0.6.0", path = "macros" }
+waterui-ts-schema = { version = "0.6.0", path = "components/platform/ts/schema" }
 waterui-ts = { version = "0.1.0", path = "components/platform/ts" }
 waterui-ts-engine = { version = "0.1.0", path = "components/platform/ts/engine" }
 waterui-ts-engine-jsc = { version = "0.1.0", path = "components/platform/ts/engine/jsc" }

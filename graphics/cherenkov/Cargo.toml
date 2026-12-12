@@ -19,7 +19,7 @@ colr = ["cherenkov-record/colr"]
 arc-swap = "1"
 cherenkov-record = { version = "0.1.0", path = "record", features = ["serde"] }
 web-time = "1"
-filtrate-core = { version = "0.2.0", path = "../filtrate/core" }
+filtrate-core = { version = "0.3.0", path = "../filtrate/core" }
 kurbo = { version = "0.13.1", features = ["serde"] }
 libm = "0.2"
 rustc-hash = "2"

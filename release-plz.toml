@@ -25,6 +25,7 @@ release_commits = "^(feat|fix|perf)[(:!]|^[a-z]+(\\(.+\\))?!:|BREAKING CHANGE"
 
 [[package]]
 name = "waterui"
+release = false
 version_group = "waterui"
 git_release_name = "v{{ version }}"
 git_tag_name = "v{{ version }}"
@@ -34,6 +35,7 @@ changelog_path = "docs/CHANGELOG.md"
 
 [[package]]
 name = "waterui-internal"
+release = false
 version_group = "waterui"
 
 [[package]]
@@ -103,10 +105,12 @@ version_group = "waterui"
 
 [[package]]
 name = "waterui-testing"
+release = false
 version_group = "waterui"
 
 [[package]]
 name = "waterui-dylib"
+release = false
 version_group = "waterui"
 
 # Foundation components
@@ -150,6 +154,7 @@ git_tag_name = "controls-v{{ version }}"
 
 [[package]]
 name = "waterui-icon"
+release = false
 version_group = "waterui"
 git_tag_name = "icon-v{{ version }}"
 
@@ -175,12 +180,14 @@ git_tag_name = "graphics-v{{ version }}"
 
 [[package]]
 name = "waterui-markdown"
+release = false
 version_group = "waterui"
 
 # Multimedia components
 
 [[package]]
 name = "waterui-media"
+release = false
 version_group = "waterui"
 git_tag_name = "media-v{{ version }}"
 
@@ -213,6 +220,7 @@ version_group = "waterui"
 
 [[package]]
 name = "waterui-assets"
+release = false
 version_group = "waterui"
 git_tag_name = "assets-v{{ version }}"
 
@@ -243,20 +251,24 @@ version_group = "waterui"
 
 [[package]]
 name = "waterui-inspector-app"
+release = false
 version_group = "waterui"
 
 [[package]]
 name = "waterui-preview-protocol"
+release = false
 version_group = "waterui"
 git_tag_name = "preview-protocol-v{{ version }}"
 
 [[package]]
 name = "waterui-catalog"
+release = false
 version_group = "waterui"
 git_tag_name = "catalog-v{{ version }}"
 
 [[package]]
 name = "waterui-preview-host"
+release = false
 version_group = "waterui"
 git_tag_name = "preview-host-v{{ version }}"
 
@@ -267,6 +279,7 @@ git_tag_name = "mcp-protocol-v{{ version }}"
 
 [[package]]
 name = "waterui-mcp"
+release = false
 version_group = "waterui"
 git_tag_name = "mcp-v{{ version }}"
 
@@ -278,20 +291,24 @@ version_group = "waterui"
 
 [[package]]
 name = "waterui-icons-material-icon"
+release = false
 version_group = "waterui"
 
 [[package]]
 name = "waterui-icons-fontawesome7"
+release = false
 version_group = "waterui"
 
 [[package]]
 name = "waterui-icons-lucide"
+release = false
 version_group = "waterui"
 
 # Backends
 
 [[package]]
 name = "waterui-backend-core"
+release = false
 version_group = "waterui"
 
 [[package]]
@@ -311,6 +328,7 @@ version_group = "waterui"
 # `0.x` minor (#2961). Its tags stay namespaced under `hydrolysis-v*`.
 [[package]]
 name = "hydrolysis"
+release = false
 version_group = "waterui"
 git_release_name = "hydrolysis-v{{ version }}"
 git_tag_name = "hydrolysis-v{{ version }}"
@@ -382,6 +400,7 @@ version_group = "waterui"
 
 [[package]]
 name = "waterui-ts"
+release = false
 version_group = "waterui"
 
 # Tooling
@@ -404,6 +423,7 @@ version_group = "waterui"
 # the `water` binary builds.
 [[package]]
 name = "waterui-cli"
+release = false
 version_group = "waterui"
 git_release_name = "cli/v{{ version }}"
 git_tag_name = "cli/v{{ version }}"

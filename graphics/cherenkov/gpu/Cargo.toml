@@ -30,10 +30,10 @@ wgpu = { workspace = true, features = ["dx12"] }
 wgpu = { workspace = true, features = ["vulkan"] }
 
 [dependencies]
-filtrate = { version = "0.2.1", path = "../../filtrate" }
-filtrate-core = { version = "0.2.0", path = "../../filtrate/core" }
+filtrate = { version = "0.3.0", path = "../../filtrate" }
+filtrate-core = { version = "0.3.0", path = "../../filtrate/core" }
 cherenkov = { version = "0.1.0", path = "..", features = ["colr"] }
-cherenkov-stroke = { version = "0.1.0", path = "../stroke" }
+cherenkov-stroke = { version = "0.2.0", path = "../stroke" }
 wgpu.workspace = true
 bytemuck = { version = "1", features = ["derive"] }
 kurbo = "0.13"
@@ -123,11 +123,11 @@ half = "2"
 [build-dependencies]
 # The working-space ↔ sRGB WGSL fragment the colour-converting modules are
 # composed with (`filtrate_core::space::WGSL`).
-filtrate-core = { version = "0.2.0", path = "../../filtrate/core" }
+filtrate-core = { version = "0.3.0", path = "../../filtrate/core" }
 # `BackdropUnion::MAX_MEMBERS` and `SPIRV_WRITER_FLAGS` stay single-sourced
 # across packaged crates without `#[path = "../..."]` outside the crate root.
 cherenkov-record = { version = "0.1.0", path = "../record" }
-cherenkov-shader = { version = "0.1.0", path = "../shader" }
+cherenkov-shader = { version = "0.2.0", path = "../shader" }
 # The WGSL engine shaders are compiled once at build time (issue #57), at
 # the naga version wgpu 31 links.
 naga = { version = "31.0.1", features = ["wgsl-in", "spv-out", "msl-out", "hlsl-out"] }

@@ -18,11 +18,11 @@ validate = ["dep:cherenkov-shader"]
 colr = ["dep:skrifa"]
 
 [dependencies]
-cherenkov-shader = { version = "0.1.0", path = "../shader", optional = true }
+cherenkov-shader = { version = "0.2.0", path = "../shader", optional = true }
 color = "0.3.3"
 # The working-space matrices (`filtrate_core::space`), the one definition
 # the engine's backends share.
-filtrate-core = { version = "0.2.0", path = "../../filtrate/core" }
+filtrate-core = { version = "0.3.0", path = "../../filtrate/core" }
 kurbo = "0.13.1"
 nami-core = { version = "0.6", features = ["kurbo"] }
 rustc-hash = "2"
