@@ -299,6 +299,9 @@ name = "hydrolysis-style"
 version_group = "waterui"
 
 [[package]]
+name = "cocoa-ui"
+
+[[package]]
 name = "waterui-apple-menu"
 version_group = "waterui"
 
