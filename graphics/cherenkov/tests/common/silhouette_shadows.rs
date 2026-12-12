@@ -58,7 +58,10 @@ pub fn retained_and_padded<B: Backend>(config: B::Config) {
         });
         wait!(engine.render(FrameTime::now())).expect("padded reference");
         let expected = wait!(reference.readback()).expect("reference pixels");
-        assert_images_match(&expected.crop(32..96, 32..96), &F32Image::from(&readback));
+        assert_images_match(
+            &F32Image::from(expected.crop(32..96, 32..96)),
+            &F32Image::from(&readback),
+        );
         for y in 0..64 {
             for x in 49..60 {
                 // The clip applies after the blur.

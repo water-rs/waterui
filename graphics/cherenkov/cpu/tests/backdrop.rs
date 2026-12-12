@@ -713,8 +713,8 @@ fn nested_blurred_groups_have_no_band_seams() {
             let moved = nested_blur(shift, scale);
             let shift = usize::from(shift);
             assert_images_match(
-                &base.crop(0..32, 24..120),
-                &moved.crop(0..32, 24 + shift..120 + shift),
+                &F32Image::from(base.crop(0..32, 24..120)),
+                &F32Image::from(moved.crop(0..32, 24 + shift..120 + shift)),
             );
         }
     }
@@ -1383,7 +1383,10 @@ fn deep_level_member(with_plain: bool) -> cherenkov::Readback {
 fn deep_level_reads_are_independent_of_the_other_members() {
     let alone = deep_level_member(false);
     let shared = deep_level_member(true);
-    assert_images_match(&alone.crop(600..840, 8..56), &shared.crop(600..840, 8..56));
+    assert_images_match(
+        &F32Image::from(alone.crop(600..840, 8..56)),
+        &F32Image::from(shared.crop(600..840, 8..56)),
+    );
 }
 
 /// Two groups anchored at the same layer each capture the anchor's canvas

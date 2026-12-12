@@ -1145,8 +1145,8 @@ fn far_members_take_two_regions() -> Result<(), Box<dyn std::error::Error>> {
     // the two single-member groups.
     for y in [0..96, 416..512] {
         assert_images_match(
-            &readback_a.crop(0..512, y.clone()),
-            &readback_b.crop(0..512, y),
+            &F32Image::from(readback_a.crop(0..512, y.clone())),
+            &F32Image::from(readback_b.crop(0..512, y)),
         );
     }
     Ok(())
@@ -2170,7 +2170,10 @@ fn render(engine: &Engine<Gpu>, with_plain: bool) -> Result<cherenkov::Readback,
     let engine = wait!(Engine::<Gpu>::new(GpuConfig::default()))?;
     let alone = wait!(render(&engine, false))?;
     let shared = wait!(render(&engine, true))?;
-    assert_images_match(&alone.crop(600..840, 8..56), &shared.crop(600..840, 8..56));
+    assert_images_match(
+        &F32Image::from(alone.crop(600..840, 8..56)),
+        &F32Image::from(shared.crop(600..840, 8..56)),
+    );
     Ok(())
 }
 }

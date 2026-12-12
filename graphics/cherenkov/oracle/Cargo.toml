@@ -29,6 +29,7 @@ required-features = ["apple-screenshots"]
 workspace = true
 
 [dependencies]
+cherenkov = { path = ".." }
 cherenkov-scene = { path = "../scene" }
 # The WGSL preludes shader paints and backdrop shaders are written against,
 # and the reference interpreter that evaluates them.
