@@ -1,7 +1,13 @@
 #![no_std]
 #![doc = include_str!("../README.md")]
 
+#[cfg(feature = "metal-build")]
+extern crate std;
+
 extern crate self as apple_availability;
+
+#[cfg(feature = "metal-build")]
+pub mod metal_build;
 
 include!("../versions.rs");
 

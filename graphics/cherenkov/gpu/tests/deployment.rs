@@ -1,7 +1,6 @@
 //! The build script's Apple floor is enforced independently of Cargo config.
 
-#[path = "../deployment.rs"]
-mod deployment;
+use apple_availability::metal_build as deployment;
 
 #[test]
 fn framework_metadata_and_cargo_config_agree_with_enforced_floor() {

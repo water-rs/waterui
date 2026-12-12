@@ -15,4 +15,7 @@ platform, plus a `#[deprecated]` warning at the call site once the deployment
 target already meets the version, so a floor raise fails CI at every older
 realization left to delete.
 
-Zero dependencies apart from `objc2` on Apple targets; `no_std`.
+Zero dependencies apart from `objc2` on Apple targets; `no_std` by default.
+The optional `metal-build` feature exposes `metal_build` (using `std`) for build
+scripts that precompile `.metal` shaders against the resolved Apple deployment
+target.

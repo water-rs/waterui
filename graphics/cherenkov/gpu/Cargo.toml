@@ -121,6 +121,9 @@ js-sys = "0.3"
 half = "2"
 
 [build-dependencies]
+# Apple Metal shader precompilation (`xcrun metal`/`metallib` driver and
+# deployment floor) shared with `cocoa-ui` across packaged crates.
+apple-availability = { workspace = true, features = ["metal-build"] }
 # The working-space ↔ sRGB WGSL fragment the colour-converting modules are
 # composed with (`filtrate_core::space::WGSL`).
 filtrate-core = { version = "0.3.0", path = "../../filtrate/core" }
@@ -151,6 +154,7 @@ libc = "0.2"
 executor-core = { workspace = true, default-features = false, features = ["std", "async-task"] }
 
 [dev-dependencies]
+apple-availability = { workspace = true, features = ["metal-build"] }
 toml.workspace = true
 cherenkov-oracle = { path = "../oracle" }
 # `tests/corner_distance.rs` runs `shared.wgsl` functions on the CPU.

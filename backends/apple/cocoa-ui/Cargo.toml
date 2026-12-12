@@ -678,3 +678,6 @@ objc2-ui-kit = { version = "0.3", default-features = false, features = [
     "objc2-core-graphics",
     "block2",
 ] }
+
+[build-dependencies]
+apple-availability = { workspace = true, features = ["metal-build"] }
