@@ -347,11 +347,7 @@ jobs:
                 + (if .value.uses_default_features then "" else ", default-features = false" end)
                 + " }"'
           } > "$scratch/probe/Cargo.toml"
-          # Seed the probe lockfile from the workspace Cargo.lock so versions
-          # embedded in packaged binary crates (like `waterui-cli`'s Cargo.lock)
-          # are preserved alongside any optional `gate_dep_*` additions.
-          cp "$GITHUB_WORKSPACE/Cargo.lock" "$scratch/probe/Cargo.lock"
-          cargo metadata --format-version 1 --manifest-path "$scratch/probe/Cargo.toml" > /dev/null
+          cargo generate-lockfile --manifest-path "$scratch/probe/Cargo.toml"
           # `margo add` writes index entries for the packaged set first, into
           # the `index/` layout a local-registry source uses. The staged
           # entries must go in before `sync`: margo parses each existing index
