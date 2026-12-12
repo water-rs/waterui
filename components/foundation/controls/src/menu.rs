@@ -32,6 +32,41 @@ use crate::{
     slot::{IconSlot, NoopSlot},
 };
 
+/// Canonical top-level menu-bar slot on platforms with a system menu bar.
+///
+/// Tagging a [`Menu`] with a `StandardMenu` slot lets backends such as macOS
+/// place top-level menus in platform-canonical order (`App → File → Edit →
+/// View → [custom] → Window → Help`) and merge declared `Edit` and `Window`
+/// items into the system menus regardless of localized display titles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum StandardMenu {
+    /// The File menu (`File`).
+    File,
+    /// The Edit menu (`Edit`).
+    Edit,
+    /// The View menu (`View`).
+    View,
+    /// The Window menu (`Window`).
+    Window,
+    /// The Help menu (`Help`).
+    Help,
+}
+
+impl StandardMenu {
+    /// The default English title for this standard menu slot.
+    #[must_use]
+    pub const fn default_title(self) -> &'static str {
+        match self {
+            Self::File => "File",
+            Self::Edit => "Edit",
+            Self::View => "View",
+            Self::Window => "Window",
+            Self::Help => "Help",
+        }
+    }
+}
+
 /// A semantic menu that can be rendered as a popup button or nested inside other menus.
 #[derive(Debug, Clone)]
 pub struct Menu<L> {
@@ -41,6 +76,18 @@ pub struct Menu<L> {
     identity: Rc<()>,
     style: ButtonStyle,
     size: Option<ControlSize>,
+    standard_slot: Option<StandardMenu>,
+}
+
+impl Menu<SemanticLabel> {
+    /// Creates a menu for a canonical [`StandardMenu`] slot using
+    /// [`StandardMenu::default_title`] as its label.
+    #[must_use]
+    pub fn standard(slot: StandardMenu, items: impl MenuView) -> Self {
+        Menu::new(slot.default_title(), items)
+            .into_semantic()
+            .standard_menu(slot)
+    }
 }
 
 impl<L> Menu<L> {
@@ -56,7 +103,16 @@ impl<L> Menu<L> {
             identity: Rc::new(()),
             style: ButtonStyle::Automatic,
             size: None,
+            standard_slot: None,
         }
+    }
+
+    /// Associates this menu with a canonical top-level [`StandardMenu`] slot
+    /// while keeping its display label (for example, a localized title).
+    #[must_use]
+    pub const fn standard_menu(mut self, slot: StandardMenu) -> Self {
+        self.standard_slot = Some(slot);
+        self
     }
 
     /// The menu items to display when the menu is opened.
@@ -113,6 +169,7 @@ impl<L: LabelKind> Menu<L> {
             identity: self.identity,
             style: self.style,
             size: self.size,
+            standard_slot: self.standard_slot,
         }
     }
 
@@ -128,6 +185,7 @@ impl<L: LabelKind> Menu<L> {
             icon,
             items: resolve_menu_items::<S>(&self.items, env),
             identity: self.identity,
+            standard_slot: self.standard_slot,
         }
     }
 
@@ -969,6 +1027,7 @@ pub struct ResolvedNestedMenu<S = NoopSlot> {
     /// Resolved nested menu items.
     items: Computed<Vec<ResolvedMenuItem<S>>>,
     identity: Rc<()>,
+    standard_slot: Option<StandardMenu>,
 }
 
 impl<S> Clone for ResolvedNestedMenu<S> {
@@ -979,6 +1038,7 @@ impl<S> Clone for ResolvedNestedMenu<S> {
             icon: self.icon.clone(),
             items: self.items.clone(),
             identity: Rc::clone(&self.identity),
+            standard_slot: self.standard_slot,
         }
     }
 }
@@ -1016,6 +1076,7 @@ impl<S: 'static> ResolvedNestedMenu<S> {
                 })
                 .computed(),
             identity: self.identity,
+            standard_slot: self.standard_slot,
         }
     }
 }
@@ -1043,6 +1104,12 @@ impl<S> ResolvedNestedMenu<S> {
     #[must_use]
     pub const fn items(&self) -> &Computed<Vec<ResolvedMenuItem<S>>> {
         &self.items
+    }
+
+    /// Canonical top-level menu-bar slot associated with this menu, if any.
+    #[must_use]
+    pub const fn standard_menu(&self) -> Option<StandardMenu> {
+        self.standard_slot
     }
 
     /// Stable semantic identity used by native collection reconciliation.
@@ -1767,5 +1834,66 @@ mod tests {
                 .size,
             ControlSize::Large
         );
+    }
+
+    #[test]
+    fn standard_menu_default_titles_and_resolution_preserve_slot() {
+        crate::init_test_executor();
+        let env = Environment::default();
+        let slots = [
+            (StandardMenu::File, "File"),
+            (StandardMenu::Edit, "Edit"),
+            (StandardMenu::View, "View"),
+            (StandardMenu::Window, "Window"),
+            (StandardMenu::Help, "Help"),
+        ];
+        for (slot, expected_title) in slots {
+            assert_eq!(slot.default_title(), expected_title);
+            let resolved = Menu::standard(slot, ()).resolve::<NoopSlot>(&env);
+            assert_eq!(resolved.standard_menu(), Some(slot));
+            assert_eq!(
+                resolved.label().content().snapshot().to_plain(),
+                expected_title
+            );
+            let cloned = resolved.clone();
+            let mapped = resolved.map_slots(|slot| slot);
+            assert_eq!(cloned.standard_menu(), Some(slot));
+            assert_eq!(mapped.standard_menu(), Some(slot));
+        }
+
+        let plain = Menu::new("Tools", ()).resolve::<NoopSlot>(&env);
+        assert_eq!(plain.standard_menu(), None);
+    }
+
+    #[test]
+    fn standard_menu_modifier_preserves_cjk_localized_titles_through_into_semantic_and_resolve() {
+        crate::init_test_executor();
+        let env = Environment::default();
+        let menus = vec![
+            Menu::new("文件", ())
+                .standard_menu(StandardMenu::File)
+                .into_semantic(),
+            Menu::new("編集", ())
+                .standard_menu(StandardMenu::Edit)
+                .into_semantic(),
+            Menu::new("도움말", ())
+                .standard_menu(StandardMenu::Help)
+                .into_semantic(),
+        ];
+        let resolved =
+            resolve_menu_bar_items::<SemanticLabel, NoopSlot>(&Computed::constant(menus), &env)
+                .snapshot();
+        let expected = [
+            ("文件", Some(StandardMenu::File)),
+            ("編集", Some(StandardMenu::Edit)),
+            ("도움말", Some(StandardMenu::Help)),
+        ];
+        for (item, (expected_title, expected_slot)) in resolved.into_iter().zip(expected) {
+            let ResolvedMenuItem::Menu(menu) = item else {
+                panic!("expected resolved top-level menu");
+            };
+            assert_eq!(menu.label().content().snapshot().to_plain(), expected_title);
+            assert_eq!(menu.standard_menu(), expected_slot);
+        }
     }
 }

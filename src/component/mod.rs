@@ -17,7 +17,7 @@ pub use waterui_controls::{
 #[cfg(feature = "menu")]
 #[doc(inline)]
 pub use waterui_controls::{
-    Command, CommandExt, Menu, MenuBarView, MenuItem, MenuView, NamedKey, menu,
+    Command, CommandExt, Menu, MenuBarView, MenuItem, MenuView, NamedKey, StandardMenu, menu,
 };
 #[cfg(feature = "toggle")]
 #[doc(inline)]

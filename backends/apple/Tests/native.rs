@@ -2786,7 +2786,7 @@ mod menus {
 
     use crate::mtm;
 
-    /// `build_default`'s Window menu starts with the standard Close item —
+    /// The standard macOS menu bar's Window menu starts with the standard Close item —
     /// ⌘W, untargeted `performClose:`, disabled while no key window takes
     /// it — unless a declared menu carries Close, when the Window menu has
     /// none.
