@@ -132,7 +132,7 @@ pub mod prelude {
         ForEachExt, List, ListContent, ListMinRowHeight, ListStyle, Row, Section, detail_row,
     };
     #[cfg(feature = "menu")]
-    pub use super::component::menu::{Command, CommandExt, Menu, MenuItem};
+    pub use super::component::menu::{Command, CommandExt, Menu, MenuItem, StandardMenu};
     #[cfg(feature = "table")]
     pub use super::component::table::{
         SortDirection, SortableTableColumn, Table, TableColumn, TableSort, col, table,

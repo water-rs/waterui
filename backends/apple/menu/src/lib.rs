@@ -1,13 +1,15 @@
 //! The projection of `WaterUI` menus onto the native menu tree.
 //!
 //! Both Apple-platform hosts — the native `waterui-apple` backend and the
-//! Hydrolysis `UIKit` host — turn a declared `App::menu_bar` into
+//! Hydrolysis `AppKit` / `UIKit` hosts — turn a declared `App::menu_bar` into
 //! `cocoa_ui::menu::MenuTreeNode`s the same way: [`menu_tree`] binds each
 //! command's action to the application environment, and [`kit_command_fields`]
-//! carries its label, symbol and shortcut. On iOS the `ios` module builds
-//! the main menu from that tree through the main menu system's build
-//! handler, so a shortcut becomes a `UIKeyCommand` `UIKit` matches before
-//! the key reaches a responder.
+//! carries its label, symbol and shortcut. On macOS the `macos` module plans
+//! and installs the menu bar in canonical Apple HIG order (`App → File → Edit →
+//! View → [custom] → Window → Help`), merging declared `Edit` and `Window`
+//! items into the standard menus. On iOS the `ios` module builds the main menu
+//! from that tree through the main menu system's build handler, so a shortcut
+//! becomes a `UIKeyCommand` `UIKit` matches before the key reaches a responder.
 
 #![cfg(any(target_os = "macos", target_os = "ios"))]
 
@@ -16,6 +18,8 @@ mod close_window;
 #[cfg(target_os = "ios")]
 pub mod ios;
 mod key;
+#[cfg(target_os = "macos")]
+pub mod macos;
 
 use std::rc::Rc;
 
@@ -135,6 +139,52 @@ pub fn kit_command_fields(
     }
 }
 
+/// Projects one resolved menu item into a kit [`MenuTreeNode`], returning
+/// `None` when the item is omitted on this platform (for example, `Quit` in a
+/// menu bar or a command using a reserved macOS application-menu chord).
+pub(crate) fn menu_tree_item<S: 'static>(
+    item: &ResolvedMenuItem<S>,
+    env: &Environment,
+    resolve_icon: &IconResolver<S>,
+) -> Option<cocoa_ui::menu::MenuTreeNode> {
+    match item {
+        ResolvedMenuItem::Divider => Some(cocoa_ui::menu::MenuTreeNode::Divider),
+        ResolvedMenuItem::Command(command) => {
+            #[cfg(target_os = "macos")]
+            if !command.allowed_in_macos_menu_bar() {
+                return None;
+            }
+            let action = command.action().clone();
+            let env = env.clone();
+            Some(cocoa_ui::menu::MenuTreeNode::Command(
+                kit_command(command, &env, resolve_icon),
+                Rc::new(move || {
+                    action.run(&env);
+                }),
+            ))
+        }
+        ResolvedMenuItem::Menu(menu) => Some(cocoa_ui::menu::MenuTreeNode::Submenu(
+            kit_command_for_menu(menu, env, resolve_icon),
+            menu_tree(&menu.items().snapshot(), env, resolve_icon),
+        )),
+        // macOS: the standard application menu already ends with Quit, so a
+        // declared one is dropped rather than shown twice. iOS has no
+        // application quit, so it is omitted.
+        ResolvedMenuItem::Quit => None,
+        // macOS: the standard Close item where it was declared, with the
+        // application's decided chord — the Window menu then leaves its
+        // own out (`CloseWindowPlacement`).
+        #[cfg(target_os = "macos")]
+        ResolvedMenuItem::CloseWindow => Some(standard_close_window_node(
+            CloseWindowChord::of(env).as_ref(),
+        )),
+        // iOS: the system owns every scene's window, so a declared Close
+        // Window is omitted.
+        #[cfg(not(target_os = "macos"))]
+        ResolvedMenuItem::CloseWindow => None,
+    }
+}
+
 /// The declared menu bar's resolved items as the kit's shared tree.
 ///
 /// It is a `MenuTreeNode` list, with each command's action bound to fire under
@@ -149,42 +199,7 @@ pub fn menu_tree<S: 'static>(
 ) -> Vec<cocoa_ui::menu::MenuTreeNode> {
     items
         .iter()
-        .filter_map(|item| match item {
-            ResolvedMenuItem::Divider => Some(cocoa_ui::menu::MenuTreeNode::Divider),
-            ResolvedMenuItem::Command(command) => {
-                #[cfg(target_os = "macos")]
-                if !command.allowed_in_macos_menu_bar() {
-                    return None;
-                }
-                let action = command.action().clone();
-                let env = env.clone();
-                Some(cocoa_ui::menu::MenuTreeNode::Command(
-                    kit_command(command, &env, resolve_icon),
-                    Rc::new(move || {
-                        action.run(&env);
-                    }),
-                ))
-            }
-            ResolvedMenuItem::Menu(menu) => Some(cocoa_ui::menu::MenuTreeNode::Submenu(
-                kit_command_for_menu(menu, env, resolve_icon),
-                menu_tree(&menu.items().snapshot(), env, resolve_icon),
-            )),
-            // macOS: the standard application menu already ends with Quit
-            // (`build_default`), so a declared one is dropped rather than
-            // shown twice. iOS has no application quit, so it is omitted.
-            ResolvedMenuItem::Quit => None,
-            // macOS: the standard Close item where it was declared, with the
-            // application's decided chord — the Window menu then leaves its
-            // own out (`CloseWindowPlacement`).
-            #[cfg(target_os = "macos")]
-            ResolvedMenuItem::CloseWindow => Some(standard_close_window_node(
-                CloseWindowChord::of(env).as_ref(),
-            )),
-            // iOS: the system owns every scene's window, so a declared Close
-            // Window is omitted.
-            #[cfg(not(target_os = "macos"))]
-            ResolvedMenuItem::CloseWindow => None,
-        })
+        .filter_map(|item| menu_tree_item(item, env, resolve_icon))
         .collect()
 }
 
