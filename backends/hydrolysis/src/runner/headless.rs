@@ -212,6 +212,9 @@ pub(super) struct HeadlessPlatformWindow {
     /// headless stand-in for the compositor protocol a real host dispatches
     /// to, read by the runner's background tests.
     blur_behind: Cell<Option<bool>>,
+    /// The last `(transparent, clear_color)` pair `set_background_color`
+    /// delivered, read by the runner's background tests.
+    background_color: Cell<Option<(bool, peniko::Color)>>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -250,6 +253,7 @@ impl HeadlessPlatformWindow {
             touch_scroll_config: Cell::new(None),
             input_conventions: Cell::new(None),
             blur_behind: Cell::new(None),
+            background_color: Cell::new(None),
         }
     }
 
@@ -410,6 +414,10 @@ impl crate::platform::PaintedWindow for HeadlessPlatformWindow {
     fn set_blur_behind(&mut self, level: Option<crate::renderer::material::BehindWindowLevel>) {
         self.blur_behind.set(Some(level.is_some()));
     }
+
+    fn set_background_color(&mut self, transparent: bool, clear_color: peniko::Color) {
+        self.background_color.set(Some((transparent, clear_color)));
+    }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -424,6 +432,12 @@ impl HeadlessPlatformWindow {
     /// first `set_blur_behind` arrives.
     pub(super) const fn blur_behind(&self) -> Option<bool> {
         self.blur_behind.get()
+    }
+
+    /// The last `(transparent, clear_color)` pair the runner pushed through
+    /// `set_background_color` — `None` until the first frame applies one.
+    pub(super) const fn background_color(&self) -> Option<(bool, peniko::Color)> {
+        self.background_color.get()
     }
 
     /// The last (min, max) content-size limits the runner applied, for tests.

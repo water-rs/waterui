@@ -38,3 +38,14 @@ pub(super) const fn framework_scheme(
         cocoa_ui::ColorScheme::Dark => waterui_controls::theme::ColorScheme::Dark,
     }
 }
+
+/// The `cocoa-ui` colour scheme matching the framework's active scheme.
+#[cfg(hydrolysis_appkit)]
+pub(super) const fn cocoa_scheme(
+    scheme: waterui_controls::theme::ColorScheme,
+) -> cocoa_ui::ColorScheme {
+    match scheme {
+        waterui_controls::theme::ColorScheme::Light => cocoa_ui::ColorScheme::Light,
+        waterui_controls::theme::ColorScheme::Dark => cocoa_ui::ColorScheme::Dark,
+    }
+}
