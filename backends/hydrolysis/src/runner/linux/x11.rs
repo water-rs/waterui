@@ -47,6 +47,7 @@ pub struct X11Atoms {
     net_wm_state_above: Atom,
     net_wm_state_demands_attention: Atom,
     net_active_window: Atom,
+    net_wm_moveresize: Atom,
     net_wm_icon: Atom,
     net_workarea: Atom,
     motif_wm_hints: Atom,
@@ -80,6 +81,7 @@ impl X11Atoms {
             net_wm_state_above: get("_NET_WM_STATE_ABOVE")?,
             net_wm_state_demands_attention: get("_NET_WM_STATE_DEMANDS_ATTENTION")?,
             net_active_window: get("_NET_ACTIVE_WINDOW")?,
+            net_wm_moveresize: get("_NET_WM_MOVERESIZE")?,
             net_wm_icon: get("_NET_WM_ICON")?,
             net_workarea: get("_NET_WORKAREA")?,
             motif_wm_hints: get("_MOTIF_WM_HINTS")?,
@@ -988,6 +990,33 @@ impl X11Window {
     )]
     pub(crate) fn teardown(&mut self) {
         let _ = self.conn.destroy_window(self.window);
+        let _ = self.conn.flush();
+    }
+
+    pub(crate) fn start_window_drag(&self) {
+        let Ok(cookie) = self.conn.query_pointer(self.root) else {
+            return;
+        };
+        let Ok(reply) = cookie.reply() else {
+            return;
+        };
+        let _ = self.conn.ungrab_pointer(x11rb::CURRENT_TIME);
+        // EWMH `_NET_WM_MOVERESIZE`: direction 8 = `_NET_WM_MOVERESIZE_MOVE`,
+        // button 1 = primary mouse button, source 1 = normal application.
+        let data = xproto::ClientMessageData::from([
+            u32::from(reply.root_x.max(0).cast_unsigned()),
+            u32::from(reply.root_y.max(0).cast_unsigned()),
+            8,
+            1,
+            1,
+        ]);
+        let event = ClientMessageEvent::new(32, self.window, self.atoms.net_wm_moveresize, data);
+        let _ = self.conn.send_event(
+            false,
+            self.root,
+            EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+            event,
+        );
         let _ = self.conn.flush();
     }
 

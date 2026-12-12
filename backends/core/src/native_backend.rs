@@ -1126,6 +1126,8 @@ native_backend! {
         drop_destination: waterui_interaction::drag_drop::DropDestination,
         /// Hit-testing.
         hittable: waterui_interaction::interaction::Hittable,
+        /// Window-drag region.
+        window_drag_region: waterui_interaction::interaction::WindowDragRegion,
         /// Focus.
         focused: waterui_interaction::focus::Focused,
         /// Secure content.

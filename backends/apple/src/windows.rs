@@ -102,7 +102,8 @@ mod imp {
     use super::{RootWindow, ToolbarRoot, WindowFrameRateVotes};
     use super::{into_kit_rect, into_kit_size, into_layout_rect};
     use cocoa_ui::appkit::{
-        Application, AttentionRequest, HostView, WindowLevel as KitLevel, WindowStyle,
+        Application, AttentionRequest, HostView, TitleVisibility as KitTitleVisibility,
+        TitlebarSeparatorStyle as KitTitlebarSeparatorStyle, WindowLevel as KitLevel, WindowStyle,
     };
     use cocoa_ui::main_queue::enqueue_local;
     use cocoa_ui::{MainThreadMarker, Retained};
@@ -110,9 +111,9 @@ mod imp {
     use waterui_animation::animation::ChangeAnimation;
     use waterui_backend_core::Environment;
     use waterui_backend_core::window::{
-        Activation, PresentMode, ResolvedWindowBackground, UserAttention, Window, WindowColorRange,
-        WindowColorSpace, WindowHandle, WindowLevel, WindowState, WindowStyle as WuiStyle,
-        WindowToolbar,
+        Activation, PresentMode, ResolvedWindowBackground, TitlebarSeparator, UserAttention,
+        Window, WindowColorRange, WindowColorSpace, WindowHandle, WindowLevel, WindowState,
+        WindowStyle as WuiStyle, WindowTitleVisibility, WindowToolbar,
     };
     use waterui_core::handler::ViewBuilder;
 
@@ -616,6 +617,13 @@ mod imp {
             declaration.is_resizable(),
         );
 
+        wire_titlebar_chrome(
+            &window,
+            &mut keepalive,
+            declaration.title_visibility(),
+            declaration.titlebar_separator(),
+        );
+
         // Content: the declared tree becomes one leaf whose view fills the
         // host each layout pass, at the safe-area-aware frame `content_frame`
         // resolves.
@@ -978,6 +986,35 @@ mod imp {
         keepalive.watch(style, {
             let window = window.clone();
             move |context| apply_style(&window, *context.value(), closable, resizable)
+        });
+    }
+
+    /// `Window::title_visibility` and `Window::titlebar_separator`'s wiring:
+    /// applied immediately and re-applied reactively whenever either changes.
+    fn wire_titlebar_chrome(
+        window: &Rc<cocoa_ui::appkit::Window>,
+        keepalive: &mut KeepAlive,
+        title_visibility: &Binding<WindowTitleVisibility>,
+        titlebar_separator: &Binding<TitlebarSeparator>,
+    ) {
+        keepalive.bind(title_visibility, {
+            let window = window.clone();
+            move |visibility| {
+                window.set_title_visibility(match visibility {
+                    WindowTitleVisibility::Visible => KitTitleVisibility::Visible,
+                    WindowTitleVisibility::Hidden => KitTitleVisibility::Hidden,
+                });
+            }
+        });
+        keepalive.bind(titlebar_separator, {
+            let window = window.clone();
+            move |separator| {
+                window.set_titlebar_separator_style(match separator {
+                    TitlebarSeparator::Automatic => KitTitlebarSeparatorStyle::Automatic,
+                    TitlebarSeparator::None => KitTitlebarSeparatorStyle::None,
+                    TitlebarSeparator::Line => KitTitlebarSeparatorStyle::Line,
+                });
+            }
         });
     }
 

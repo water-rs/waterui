@@ -2066,6 +2066,12 @@ pub trait PlatformWindow: 'static {
     fn sync_text_input_state(&mut self, state: Option<TextInputState>);
     /// Sets the cursor image the window displays.
     fn set_cursor_style(&mut self, style: CursorStyle);
+    /// Initiates a native interactive window move from the current primary
+    /// pointer press inside a `.window_drag_region()` view.
+    ///
+    /// Targets without draggable desktop windows (mobile, web, offscreen) keep
+    /// this default no-op.
+    fn start_window_drag(&mut self) {}
 }
 
 /// A Cherenkov painter's presentation attachment: a [`PlatformWindow`] whose

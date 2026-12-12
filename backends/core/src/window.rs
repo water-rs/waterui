@@ -82,6 +82,8 @@ pub struct Window<C, T = ()> {
     state: Binding<WindowState>,
     toolbar: T,
     style: Binding<WindowStyle>,
+    title_visibility: Binding<WindowTitleVisibility>,
+    titlebar_separator: Binding<TitlebarSeparator>,
     background: Binding<WindowBackground>,
     min_size: Option<Computed<Size>>,
     max_size: Option<Computed<Size>>,
@@ -140,6 +142,20 @@ pub struct WindowParts<C, T = ()> {
     ///
     /// Notice that it may not be supported on all platforms.
     style: Binding<WindowStyle>,
+    /// Whether the window's title text is visible in its title bar.
+    ///
+    /// Orthogonal to [`WindowStyle`]: combine with
+    /// [`WindowStyle::FullSizeContentView`] to integrate custom chrome (such as
+    /// a tab strip) directly into the titlebar band without a system title label.
+    ///
+    /// Platform support: macOS (`NSWindow.titleVisibility`). Other platforms
+    /// ignore this.
+    title_visibility: Binding<WindowTitleVisibility>,
+    /// Whether the platform draws a separator line below the title bar.
+    ///
+    /// Platform support: macOS (`NSWindow.titlebarSeparatorStyle`). Other
+    /// platforms ignore this.
+    titlebar_separator: Binding<TitlebarSeparator>,
     /// The background style of the window.
     ///
     /// Use this to create transparent or frosted glass windows. Reactive:
@@ -883,6 +899,42 @@ pub enum WindowStyle {
     FullSizeContentView,
 }
 
+/// Whether the system title bar renders the window's title text.
+///
+/// Orthogonal to [`WindowStyle`]: a [`WindowStyle::FullSizeContentView`] or
+/// [`WindowStyle::Titled`] window can hide its system title text while keeping
+/// its window title for Mission Control, the Window menu, and assistive
+/// technology.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "backends realize each title visibility variant by variant; a new variant must fail their build instead of falling into a wildcard arm"
+)]
+pub enum WindowTitleVisibility {
+    /// Show the window's title in the title bar.
+    #[default]
+    Visible,
+    /// Hide the title text in the title bar while retaining the window's title
+    /// metadata for the window switcher, Window menu, and accessibility.
+    Hidden,
+}
+
+/// The hairline separator drawn between a window's title bar and content area.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "backends realize each titlebar separator variant by variant; a new variant must fail their build instead of falling into a wildcard arm"
+)]
+pub enum TitlebarSeparator {
+    /// Let the platform decide whether to show a separator.
+    #[default]
+    Automatic,
+    /// Draw no separator between the title bar and window content.
+    None,
+    /// Always draw a subtle hairline separator below the title bar.
+    Line,
+}
+
 /// The background style of a window: what lies behind its content.
 ///
 /// # Platform Support
@@ -1201,10 +1253,24 @@ impl<C: 'static, T: 'static> Drop for WindowChannel<C, T> {
 
 impl_constant!(WindowState);
 impl_constant!(WindowStyle);
+impl_constant!(WindowTitleVisibility);
+impl_constant!(TitlebarSeparator);
 
 impl From<WindowStyle> for Binding<WindowStyle> {
     fn from(style: WindowStyle) -> Self {
         Self::container(style)
+    }
+}
+
+impl From<WindowTitleVisibility> for Binding<WindowTitleVisibility> {
+    fn from(visibility: WindowTitleVisibility) -> Self {
+        Self::container(visibility)
+    }
+}
+
+impl From<TitlebarSeparator> for Binding<TitlebarSeparator> {
+    fn from(separator: TitlebarSeparator) -> Self {
+        Self::container(separator)
     }
 }
 
@@ -1234,6 +1300,8 @@ impl<B: ViewBuilder> Window<WindowContent<B>> {
             state,
             toolbar: (),
             style: Binding::container(WindowStyle::default()),
+            title_visibility: Binding::container(WindowTitleVisibility::default()),
+            titlebar_separator: Binding::container(TitlebarSeparator::default()),
             background: Binding::container(WindowBackground::default()),
             min_size: None,
             max_size: None,
@@ -1366,6 +1434,8 @@ impl<C, T> Window<C, T> {
             state,
             toolbar,
             style,
+            title_visibility,
+            titlebar_separator,
             background,
             min_size,
             max_size,
@@ -1396,6 +1466,8 @@ impl<C, T> Window<C, T> {
             state,
             toolbar,
             style,
+            title_visibility,
+            titlebar_separator,
             background,
             min_size,
             max_size,
@@ -1431,6 +1503,8 @@ impl<C, T> Window<C, T> {
             state,
             toolbar,
             style,
+            title_visibility,
+            titlebar_separator,
             background,
             min_size,
             max_size,
@@ -1456,6 +1530,8 @@ impl<C, T> Window<C, T> {
             state,
             toolbar: g(toolbar),
             style,
+            title_visibility,
+            titlebar_separator,
             background,
             min_size,
             max_size,
@@ -1599,6 +1675,29 @@ impl<C, T> Window<C, T> {
     #[must_use]
     pub fn style(mut self, style: impl Into<Binding<WindowStyle>>) -> Self {
         self.style = style.into();
+        self
+    }
+
+    /// Set whether the window's title text is displayed in its title bar.
+    ///
+    /// Takes a [`WindowTitleVisibility`] for a fixed setting or a
+    /// `Binding<WindowTitleVisibility>` to update it at runtime.
+    #[must_use]
+    pub fn title_visibility(
+        mut self,
+        visibility: impl Into<Binding<WindowTitleVisibility>>,
+    ) -> Self {
+        self.title_visibility = visibility.into();
+        self
+    }
+
+    /// Set the separator style drawn below the window's title bar.
+    ///
+    /// Takes a [`TitlebarSeparator`] for a fixed setting or a
+    /// `Binding<TitlebarSeparator>` to update it at runtime.
+    #[must_use]
+    pub fn titlebar_separator(mut self, separator: impl Into<Binding<TitlebarSeparator>>) -> Self {
+        self.titlebar_separator = separator.into();
         self
     }
 
@@ -1815,6 +1914,8 @@ impl<C, T> Window<C, T> {
             state: self.state.clone(),
             attention: self.attention.clone(),
             style: self.style.clone(),
+            title_visibility: self.title_visibility.clone(),
+            titlebar_separator: self.titlebar_separator.clone(),
             background: self.background.clone(),
             icon: self.icon.clone(),
             close_request: self.close_request.downgrade(),
@@ -1914,6 +2015,18 @@ impl<C, T> WindowParts<C, T> {
     #[must_use]
     pub const fn style(&self) -> &Binding<WindowStyle> {
         &self.style
+    }
+
+    /// Whether the window's title text is displayed in its title bar.
+    #[must_use]
+    pub const fn title_visibility(&self) -> &Binding<WindowTitleVisibility> {
+        &self.title_visibility
+    }
+
+    /// The separator style drawn below the window's title bar.
+    #[must_use]
+    pub const fn titlebar_separator(&self) -> &Binding<TitlebarSeparator> {
+        &self.titlebar_separator
     }
 
     /// The background style of the window.
@@ -2018,6 +2131,8 @@ impl<C, T> WindowParts<C, T> {
             state,
             toolbar,
             style,
+            title_visibility,
+            titlebar_separator,
             background,
             min_size,
             max_size,
@@ -2045,6 +2160,8 @@ impl<C, T> WindowParts<C, T> {
                 state,
                 toolbar: (),
                 style,
+                title_visibility,
+                titlebar_separator,
                 background,
                 min_size,
                 max_size,
@@ -2081,6 +2198,8 @@ impl<C, T> WindowParts<C, T> {
             state,
             toolbar,
             style,
+            title_visibility,
+            titlebar_separator,
             background,
             min_size,
             max_size,
@@ -2106,6 +2225,8 @@ impl<C, T> WindowParts<C, T> {
             state,
             toolbar: g(toolbar),
             style,
+            title_visibility,
+            titlebar_separator,
             background,
             min_size,
             max_size,
@@ -2195,6 +2316,8 @@ impl<C, T> WindowParts<C, T> {
             state: self.state.clone(),
             attention: self.attention.clone(),
             style: self.style.clone(),
+            title_visibility: self.title_visibility.clone(),
+            titlebar_separator: self.titlebar_separator.clone(),
             background: self.background.clone(),
             icon: self.icon.clone(),
             close_request: self.close_request.downgrade(),
@@ -2225,6 +2348,8 @@ pub struct WindowHandle {
     state: Binding<WindowState>,
     attention: Binding<Option<UserAttention>>,
     style: Binding<WindowStyle>,
+    title_visibility: Binding<WindowTitleVisibility>,
+    titlebar_separator: Binding<TitlebarSeparator>,
     background: Binding<WindowBackground>,
     icon: Binding<Option<WindowIcon>>,
     close_request: WeakCloseRequest,
@@ -2320,6 +2445,18 @@ impl WindowHandle {
     /// shown window.
     pub fn set_style(&self, style: WindowStyle) {
         self.style.set(style);
+    }
+
+    /// Set whether the window's title text is displayed in its title bar; the
+    /// backend re-applies it to the shown window.
+    pub fn set_title_visibility(&self, visibility: WindowTitleVisibility) {
+        self.title_visibility.set(visibility);
+    }
+
+    /// Set the separator style drawn below the window's title bar; the backend
+    /// re-applies it to the shown window.
+    pub fn set_titlebar_separator(&self, separator: TitlebarSeparator) {
+        self.titlebar_separator.set(separator);
     }
 
     /// Set the background of the window; the backend re-applies it to the
@@ -2677,6 +2814,50 @@ mod tests {
         assert_eq!(
             configured.color_space,
             Some(WindowColorSpace::Required(WindowColorRange::WideGamut))
+        );
+    }
+
+    #[test]
+    fn window_title_visibility_and_titlebar_separator_round_trip_and_update_via_handle() {
+        use super::{TitlebarSeparator, WindowTitleVisibility};
+
+        let env = Environment::new();
+        let default_parts = Window::new("Default", || ()).into_parts(&env);
+        assert_eq!(
+            default_parts.title_visibility().snapshot(),
+            WindowTitleVisibility::Visible
+        );
+        assert_eq!(
+            default_parts.titlebar_separator().snapshot(),
+            TitlebarSeparator::Automatic
+        );
+
+        let configured = Window::new("Chrome", || ())
+            .title_visibility(WindowTitleVisibility::Hidden)
+            .titlebar_separator(TitlebarSeparator::None);
+        let handle = configured.handle();
+        let parts = configured
+            .map_content(|content| content)
+            .into_parts(&env)
+            .map_content(|content| content);
+        assert_eq!(
+            parts.title_visibility().snapshot(),
+            WindowTitleVisibility::Hidden
+        );
+        assert_eq!(
+            parts.titlebar_separator().snapshot(),
+            TitlebarSeparator::None
+        );
+
+        handle.set_title_visibility(WindowTitleVisibility::Visible);
+        handle.set_titlebar_separator(TitlebarSeparator::Line);
+        assert_eq!(
+            parts.title_visibility().snapshot(),
+            WindowTitleVisibility::Visible
+        );
+        assert_eq!(
+            parts.titlebar_separator().snapshot(),
+            TitlebarSeparator::Line
         );
     }
 }

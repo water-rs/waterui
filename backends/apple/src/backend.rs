@@ -1248,6 +1248,20 @@ impl NativeBackend for AppleBackend {
         crate::components::hittable::realize_hittable_metadata(metadata, &self.entry(env))
     }
 
+    fn window_drag_region<C: ChildView<Self>>(
+        &mut self,
+        metadata: Metadata<waterui_interaction::interaction::WindowDragRegion, C>,
+        env: &Environment,
+        (): (),
+    ) -> NativeLeaf {
+        mark_reached!("window_drag_region");
+        let metadata = metadata.map_content(C::into_child);
+        crate::components::window_drag_region::realize_window_drag_region_metadata(
+            metadata,
+            &self.entry(env),
+        )
+    }
+
     fn focused<C: ChildView<Self>>(
         &mut self,
         metadata: Metadata<waterui_interaction::focus::Focused, C>,
