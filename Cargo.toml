@@ -311,9 +311,9 @@ waterui-signal = { version = "0.6.0", path = "utils/signal" }
 waterui-watcher-set = { version = "0.6.0", path = "utils/watcher-set" }
 waterui-text = { version = "0.6.0", path = "components/foundation/text", default-features = false }
 waterui-media = { version = "0.5.1", path = "components/multimedia/media" }
-waterui-image = ">=0.5.0, <0.7"
+waterui-image = "0.6.0"
 waterui-video = { version = "0.6.0", path = "components/multimedia/video" }
-waterui-video-gpu = ">=0.4.0, <0.6"
+waterui-video-gpu = "0.5.0"
 waterui-form = { version = "0.6.0", path = "components/foundation/form", default-features = false }
 waterui-controls = { version = "0.6.0", path = "components/foundation/controls", default-features = false }
 waterui-color = { version = "0.6.0", path = "components/foundation/color" }
@@ -323,15 +323,15 @@ waterui-structural-transition = { version = "0.6.0", path = "components/foundati
 waterui-accessibility = { version = "0.6.0", path = "components/foundation/accessibility" }
 waterui-animation = { version = "0.6.0", path = "components/foundation/animation" }
 waterui-interaction = { version = "0.6.0", path = "components/foundation/interaction" }
-waterui-svg = ">=0.4.0, <0.6"
-waterui-math = ">=0.2.0, <0.4"
+waterui-svg = "0.5.0"
+waterui-math = "0.3.0"
 waterui-layout = { version = "0.6.0", path = "components/foundation/layout" }
 waterui-navigation = { version = "0.6.0", path = "components/foundation/navigation" }
 waterui-webview = { version = "0.6.0", path = "components/platform/webview" }
 waterui-widgets = { version = "0.6.0", path = "components/platform/widgets" }
 waterui-chromium = { version = "0.6.0", path = "components/platform/chromium" }
-waterui-browser-cef = { version = ">=0.1.0, <0.7", git = "https://github.com/water-rs/browsers", branch = "main", default-features = false }
-waterui-browser-wpe = { version = ">=0.1.0, <0.7", git = "https://github.com/water-rs/browsers", branch = "main", default-features = false }
+waterui-browser-cef = { version = "0.6.0", default-features = false }
+waterui-browser-wpe = { version = "0.6.0", default-features = false }
 wgpu-external-frame = "0.5.0"
 waterui-icon = { version = "0.5.1", path = "components/foundation/icon" }
 waterui-icons-material-icon = { version = "0.5.1", path = "components/icon/material" }
@@ -367,11 +367,11 @@ waterui-backend-core = { version = "0.5.2", path = "backends/core", default-feat
 # built on one side is a different type on the other.
 filtrate = { version = "0.3.0", path = "graphics/filtrate", default-features = false }
 filtrate-core = { version = "0.3.0", path = "graphics/filtrate/core" }
-waterui-barcode = ">=0.3.0, <0.5"
-waterui-particle = ">=0.2.0, <0.4"
-waterui-transition = { version = "0.1.0", git = "https://github.com/water-rs/transition", branch = "main" }
-waterui-chart = ">=0.3.0, <0.5"
-waterui-map-gpu = ">=0.3.0, <0.5"
+waterui-barcode = "0.4.0"
+waterui-particle = "0.3.0"
+waterui-transition = "0.1.0"
+waterui-chart = "0.4.0"
+waterui-map-gpu = "0.4.0"
 waterui-assets = { version = "0.5.1", path = "components/assets/runtime" }
 waterui-assets-core = { version = "0.6.0", path = "components/assets/core" }
 waterui-assets-planner = { version = "0.6.0", path = "components/assets/planner" }
@@ -394,7 +394,7 @@ waterui = { version = "0.5.2", path = ".", default-features = false }
 waterui-icons-codegen = { version = "0.6.0", path = "components/icon/codegen" }
 # Members opt into `runtime` (links wgpu) and/or `build` (naga, for build scripts).
 shaderloom = { version = "0.4.0", default-features = false }
-hydrolysis-m3 = ">=0.3.1, <0.5"
+hydrolysis-m3 = "0.4.0"
 native-executor = { version = "0.8.0" }
 waterui-macros = { version = "0.6.0", path = "macros" }
 waterui-ts-schema = { version = "0.6.0", path = "components/platform/ts/schema" }
@@ -745,6 +745,7 @@ trybuild = { git = "https://github.com/lexoliu/trybuild", branch = "normalize-gi
 waterui-core = { path = "core" }
 waterui-accessibility = { path = "components/foundation/accessibility" }
 waterui-animation = { path = "components/foundation/animation" }
+waterui-structural-transition = { path = "components/foundation/transition" }
 waterui-capture = { path = "components/foundation/capture" }
 waterui-interaction = { path = "components/foundation/interaction" }
 waterui-graphics = { path = "components/visual/graphics" }
@@ -778,16 +779,8 @@ waterui-webview = { path = "components/platform/webview" }
 waterui-chromium = { path = "components/platform/chromium" }
 waterui-signal = { path = "utils/signal" }
 waterui-watcher-set = { path = "utils/watcher-set" }
-# `hydrolysis-m3` declares its renderer requirement against the registry;
-# this entry makes it resolve to the in-tree backend so the graph carries
-# exactly one hydrolysis. The registry 0.3.1 theme implements button hooks
-# this branch replaced with `WidgetTheme::button`; the pinned revision carries
-# the icon-button contract (water-rs/hydrolysis#115), the button look (#4037)
-# and the split tabs-bar surface and divider calls (#1982). Drop the git pin
-# once a release has these changes.
 hydrolysis = { path = "backends/hydrolysis" }
 hydrolysis-style = { path = "backends/hydrolysis-style" }
-hydrolysis-m3 = { git = "https://github.com/water-rs/hydrolysis-m3", branch = "main" }
 
 # The `cherenkov`/`filtrate` families live in this repository under
 # `graphics/` (water-rs/waterui#1449) and publish from here. Components
@@ -842,16 +835,6 @@ wgpu-naga-bridge = { git = "https://github.com/water-rs/wgpu", branch = "fix/ios
 wgpu-sync = { git = "https://github.com/water-rs/wgpu", branch = "fix/ios-sim-icb-v31" }
 wgpu-types = { git = "https://github.com/water-rs/wgpu", branch = "fix/ios-sim-icb-v31" }
 
-# Split component repositories follow their `main` branch; `Cargo.lock` records
-# the exact commit.
-waterui-barcode = { git = "https://github.com/water-rs/barcode", branch = "main" }
-waterui-chart = { git = "https://github.com/water-rs/chart", branch = "main" }
-waterui-map-gpu = { git = "https://github.com/water-rs/map-gpu", branch = "main" }
-waterui-video-gpu = { git = "https://github.com/water-rs/video-gpu", branch = "main" }
-waterui-particle = { git = "https://github.com/water-rs/particle", branch = "main" }
-waterui-image = { git = "https://github.com/water-rs/image", branch = "main" }
-waterui-svg = { git = "https://github.com/water-rs/svg", branch = "main" }
-waterui-math = { git = "https://github.com/water-rs/math", branch = "main" }
 # `homedir` (via axoupdater) pins `windows` 0.61 — inside gpu-allocator's
 # `>=0.58, <=0.62` range, so any relock can settle gpu-allocator on a different
 # `windows` than wgpu-hal's and split the ID3D12 types at the dx12 boundary
@@ -859,13 +842,3 @@ waterui-math = { git = "https://github.com/water-rs/math", branch = "main" }
 # `windows = "0.62"` requirement bump (renaming `Error::from_win32` to
 # `from_thread`); drop the pin once an upstream release admits 0.62.
 homedir = { git = "https://github.com/water-rs/homedir", branch = "windows-0.62-signed" }
-# Split repositories depend on `waterui-accessibility`, `waterui-animation`,
-# and `waterui-interaction` from git until their first crates.io release;
-# resolve them to the in-tree workspace crates so only one copy exists in the
-# graph.
-[patch."https://github.com/water-rs/waterui"]
-waterui-accessibility = { path = "components/foundation/accessibility" }
-waterui-animation = { path = "components/foundation/animation" }
-waterui-interaction = { path = "components/foundation/interaction" }
-waterui-signal = { path = "utils/signal" }
-waterui-structural-transition = { path = "components/foundation/transition" }
