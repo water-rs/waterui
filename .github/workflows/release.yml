@@ -46,6 +46,7 @@ jobs:
           seen=0
           should_release="false"
           while [[ -n "${sha}" && "${sha}" != "${BEFORE}" && "${seen}" -lt 200 ]]; do
+            commit_json="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${sha}")"
             count="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${sha}/pulls" \
               --jq '[.[] | select(.merged_at != null and (.head.ref | startswith("release-plz-")))] | length')"
             if [[ "${count}" -gt 0 ]]; then
@@ -53,11 +54,36 @@ jobs:
               should_release="true"
               break
             fi
+            # GitHub's `commits/<sha>/pulls` index can lag behind a merge-queue
+            # `push` event by several seconds (#5917). When the commit is a PR
+            # merge commit, verify the pull request directly via `/pulls/<N>`.
+            subject="$(jq -r '.commit.message | split("\n")[0]' <<< "${commit_json}")"
+            if [[ "${subject}" =~ ^Merge\ pull\ request\ \#([0-9]+)\ from\  ]]; then
+              pr_num="${BASH_REMATCH[1]}"
+              for attempt in 1 2 3 4 5; do
+                pr_json="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${pr_num}")"
+                pr_head="$(jq -r '.head.ref // ""' <<< "${pr_json}")"
+                pr_merged="$(jq -r '.merged_at // ""' <<< "${pr_json}")"
+                pr_merge_sha="$(jq -r '.merge_commit_sha // ""' <<< "${pr_json}")"
+                if [[ "${pr_head}" != release-plz-* ]]; then
+                  break
+                fi
+                if [[ -n "${pr_merged}" && "${pr_merge_sha}" == "${sha}" ]]; then
+                  echo "Commit ${sha} landed merged release-plz pull request #${pr_num} (${pr_head})."
+                  should_release="true"
+                  break
+                fi
+                sleep 3
+              done
+              if [[ "${should_release}" == "true" ]]; then
+                break
+              fi
+            fi
             seen=$((seen + 1))
             if [[ "${BEFORE}" == "0000000000000000000000000000000000000000" ]]; then
               break
             fi
-            sha="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${sha}" --jq '.parents[0].sha // ""')"
+            sha="$(jq -r '.parents[0].sha // ""' <<< "${commit_json}")"
           done
           if [[ "${should_release}" != "true" && "${seen}" -ge 200 && "${sha}" != "${BEFORE}" ]]; then
             echo "::error::push ${BEFORE}..${AFTER} exceeded 200 first-parent commits without reaching BEFORE"
