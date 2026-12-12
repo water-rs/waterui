@@ -2199,8 +2199,9 @@ fn surface_inside_sheet_receives_input_until_dialog_opens_above_it() {
     let _ = runtime.pump_at(false, start + Duration::from_millis(80));
     let _ = sheet_log.drain();
 
-    // Full-screen sheet centers its 200x150 surface at window center (200, 320).
-    let (sx, sy) = (200.0_f32, 320.0_f32);
+    // Full-screen sheet scrolls top-aligned content, placing its 200x150
+    // surface horizontally centered at y = 0..150 (center: 200, 75).
+    let (sx, sy) = (200.0_f32, 75.0_f32);
     runtime.push_input_event(InputEvent::PointerDown {
         id: POINTER_ID,
         kind: PointerKind::Mouse,
