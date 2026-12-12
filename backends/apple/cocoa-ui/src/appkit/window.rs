@@ -625,7 +625,7 @@ impl Window {
         self.window.setAcceptsMouseMovedEvents(accepts);
     }
 
-    /// The color drawn behind the window's content, `None` for the default.
+    /// The color drawn behind the window's content.
     pub fn set_background_color(&self, color: Rgba) {
         let native = objc2_app_kit::NSColor::colorWithSRGBRed_green_blue_alpha(
             color.red,
