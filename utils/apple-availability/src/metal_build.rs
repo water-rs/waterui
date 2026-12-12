@@ -3,20 +3,43 @@
 //! One copy of the platform plumbing every in-tree build script that
 //! precompiles `.metal` sources shares: the cargo Apple target's `xcrun`
 //! SDK and `metal -target` triple selection, the deployment-floor check,
-//! and the `metal -c` → `metallib` driver. `cherenkov-gpu`'s `build.rs`
-//! includes it as `mod metal` and `cocoa-ui`'s `build.rs` reaches it by
-//! path, so the rounding flag, the dialect spelling and the triple
+//! and the `metal -c` → `metallib` driver. Both `cherenkov-gpu`'s and
+//! `cocoa-ui`'s build scripts consume this module through the `metal-build`
+//! feature so the rounding flag, the dialect spelling and the triple
 //! construction can never drift between the engine shaders and the
 //! capture compositor.
-
-#[path = "deployment.rs"]
-pub mod deployment;
 
 use std::env;
 use std::path::Path;
 use std::process::Command;
+use std::string::String;
+
+/// Checked against the framework metadata by the deployment integration test.
+pub const APPLE_DEPLOYMENT_FLOOR: u32 = 26;
+
+/// Require the native API floor for downstream builds as well as this workspace.
+///
+/// # Panics
+///
+/// Panics when `version` is empty, non-numeric, or older than macOS/iOS 26.
+pub fn require_floor(version: &str) {
+    let major: u32 = version
+        .split('.')
+        .next()
+        .expect("deployment version")
+        .parse()
+        .expect("rustc reports a numeric deployment version");
+    // Present in every profile, including release.
+    assert!(
+        major >= APPLE_DEPLOYMENT_FLOOR,
+        "Apple Metal shader precompilation requires macOS/iOS {APPLE_DEPLOYMENT_FLOOR} or newer; \
+         resolved deployment target is {version}. Set MACOSX_DEPLOYMENT_TARGET or \
+         IPHONEOS_DEPLOYMENT_TARGET to {APPLE_DEPLOYMENT_FLOOR}.0 or newer."
+    );
+}
 
 /// Apple shader tools and the deployment target resolved by rustc.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppleTarget {
     /// The SDK `xcrun -sdk` selects for the Metal tools.
     pub sdk: &'static str,
@@ -37,9 +60,19 @@ pub struct AppleTarget {
     pub ios_family: bool,
 }
 
-/// The Metal tool configuration for an Apple target, or `None` for other
-/// targets. A non-Apple host cannot produce a `.metallib`, so building for
-/// Apple there is an explicit error — never a silent source fallback.
+/// Returns the Metal tool configuration for an Apple target, or `None` for
+/// other targets.
+///
+/// A non-Apple host cannot produce a `.metallib`, so building for Apple there
+/// is an explicit error — never a silent source fallback.
+///
+/// # Panics
+///
+/// Panics if called outside a Cargo build script, if building an Apple target
+/// on a non-macOS host, if `target_os` is an unsupported Apple OS without a
+/// Metal SDK mapping, or if `rustc --print deployment-target` fails or
+/// resolves below [`APPLE_DEPLOYMENT_FLOOR`].
+#[must_use]
 pub fn apple_target() -> Option<AppleTarget> {
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap();
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
@@ -74,7 +107,7 @@ pub fn apple_target() -> Option<AppleTarget> {
          needs an Apple host, but the host is {host}. Build for Apple \
          targets on macOS."
     );
-    println!("cargo::rerun-if-env-changed={deployment_variable}");
+    std::println!("cargo::rerun-if-env-changed={deployment_variable}");
     let output = Command::new(env::var_os("RUSTC").expect("Cargo provides RUSTC"))
         .args(["--print", "deployment-target", "--target", &target])
         .output()
@@ -87,11 +120,11 @@ pub fn apple_target() -> Option<AppleTarget> {
     let resolved = String::from_utf8(output.stdout).expect("rustc deployment target is UTF-8");
     let deployment_version = resolved
         .trim()
-        .strip_prefix(&format!("{deployment_variable}="))
-        .expect("rustc reports the target platform's deployment variable")
-        .to_owned();
-    deployment::require_floor(&deployment_version);
-    let metal_target = format!("air64-apple-{air_platform}{deployment_version}{air_environment}");
+        .strip_prefix(&std::format!("{deployment_variable}="))
+        .expect("rustc reports the target platform's deployment variable");
+    require_floor(deployment_version);
+    let metal_target =
+        std::format!("air64-apple-{air_platform}{deployment_version}{air_environment}");
     Some(AppleTarget {
         sdk,
         metal_target,
@@ -99,11 +132,17 @@ pub fn apple_target() -> Option<AppleTarget> {
     })
 }
 
-/// Compiles one `.metal` into `<name>.metallib`. `preinclude` names a
-/// generated source the compiler merges ahead of `input` with
-/// `-include` — the tile scaffold takes the family's `fs_*` bodies this
-/// way instead of naming one module in its own `#include`. Each of
-/// `defines` is passed as a preprocessor `-D` definition.
+/// Compiles one `.metal` source into `<name>.metallib`.
+///
+/// `preinclude` names a generated source the compiler merges ahead of `input`
+/// with `-include` — the tile scaffold takes the family's `fs_*` bodies this
+/// way instead of naming one module in its own `#include`. Each of `defines`
+/// is passed as a preprocessor `-D` definition.
+///
+/// # Panics
+///
+/// Panics if `xcrun metal` or `xcrun metallib` cannot be spawned or exits
+/// with a non-zero status.
 pub fn compile_metal(
     out_dir: &Path,
     name: &str,
@@ -114,8 +153,8 @@ pub fn compile_metal(
     defines: &[String],
 ) {
     let sdk = apple.sdk;
-    let air = out_dir.join(format!("{name}.air"));
-    let metallib = out_dir.join(format!("{name}.metallib"));
+    let air = out_dir.join(std::format!("{name}.air"));
+    let metallib = out_dir.join(std::format!("{name}.metallib"));
     // Metal 3 unified the platform-specific language dialects.
     let dialect = if version >= (3, 0) {
         "metal"
@@ -131,7 +170,7 @@ pub fn compile_metal(
         // Match the language version the module was written/emitted at
         // instead of inheriting the build SDK's newest version, which
         // older supported operating systems cannot load.
-        .arg(format!("-std={dialect}{}.{}", version.0, version.1))
+        .arg(std::format!("-std={dialect}{}.{}", version.0, version.1))
         // Apple GPUs store float pixels toward zero by default, which
         // biases every Rgba16Float store one step low and compounds
         // across a pixel's stores; round to nearest even, as the CPU
@@ -145,7 +184,7 @@ pub fn compile_metal(
         metal.arg("-include").arg(preinclude);
     }
     for define in defines {
-        metal.arg(format!("-D{define}"));
+        metal.arg(std::format!("-D{define}"));
     }
     run(
         metal.arg(input),
@@ -166,6 +205,10 @@ pub fn compile_metal(
 
 /// Runs `command`, failing the build with `hint` when the tool is missing
 /// and with the tool's own output when it fails.
+///
+/// # Panics
+///
+/// Panics if `command` fails to spawn or exits with a non-zero status.
 pub fn run(command: &mut Command, name: &str, hint: &str) {
     let output = match command.output() {
         Ok(output) => output,
@@ -182,4 +225,20 @@ pub fn run(command: &mut Command, name: &str, hint: &str) {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    #[should_panic(expected = "requires macOS/iOS 26 or newer")]
+    fn rejects_pre_26_deployment() {
+        super::require_floor("25.9");
+    }
+
+    #[test]
+    fn accepts_the_declared_floor_and_newer() {
+        for version in ["26", "26.0", "26.1.0", "27.0"] {
+            super::require_floor(version);
+        }
+    }
 }

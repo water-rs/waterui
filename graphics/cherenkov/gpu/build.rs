@@ -30,12 +30,6 @@ mod bindings;
 mod capabilities;
 #[path = "build_dxil.rs"]
 mod dxil;
-/// The Apple Metal toolchain plumbing every in-tree build script shares —
-/// SDK and `-target` selection, `metal -c`/`metallib` driving, the
-/// deployment floor. `cocoa-ui`'s `build.rs` includes this same file by
-/// path for its capture compositor (waterui#2827).
-#[path = "build_metal.rs"]
-mod metal;
 #[path = "src/render/programs.rs"]
 mod programs;
 /// The stroke record ABI the compute stroker's kernels share with the CPU
@@ -53,7 +47,7 @@ use std::fs;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
-use metal::AppleTarget;
+use apple_availability::metal_build::{self as metal, AppleTarget};
 use naga::back::{msl, spv};
 use naga::valid::{ValidationFlags, Validator};
 
