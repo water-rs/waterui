@@ -643,6 +643,7 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         let mut slot = front.content.borrow_mut();
         let content = slot.get_or_insert_with(|| (front.build_layer)(theme.dialog(&front.env)));
         let _ = content.patch_and_measure(self, &front.env, proposal);
+        self.register_modal_scope(&front.env);
         self.register_hit_test_occluder(window);
         content.place_detached(
             self,

@@ -1863,7 +1863,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         // A platform paste command aimed at a focused embedded surface is
         // that surface's paste, the same one its paste shortcut starts.
         if matches!(action, TextContextMenuAction::Paste)
-            && let Some(sink) = self.hit_test.focused_embedded_sink.clone()
+            && let Some(sink) = self.focused_embedded_sink_for_input()
         {
             sink.paste(&self.hit_test.clipboard_read);
             return true;

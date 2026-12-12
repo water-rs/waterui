@@ -3070,6 +3070,11 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
                 .text_input_targets
                 .iter()
                 .any(|target| target.modal)
+            || self
+                .hit_test
+                .embedded_input_targets
+                .iter()
+                .any(|target| target.modal)
     }
 
     /// Whether `key` is backed by input machinery emitted this frame — a
@@ -3090,11 +3095,9 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
             .text_input_targets
             .iter()
             .any(|target| (!modal_active || target.modal) && &target.interaction_key == key)
-            || self
-                .hit_test
-                .embedded_input_targets
-                .iter()
-                .any(|target| &target.interaction_key == key)
+            || self.hit_test.embedded_input_targets.iter().any(|target| {
+                self.embedded_target_is_modal_live(target) && &target.interaction_key == key
+            })
     }
 
     /// Moves keyboard focus to `node` — the semantic-tree identity every
@@ -3509,6 +3512,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
                 }) {
                     return None;
                 }
+                let embedded = self.embedded_index_for_node(node_id);
                 if modal_active && !self.semantic_walk {
                     let modal = key.as_ref().is_some_and(|key| {
                         self.hit_test.pointer_targets.iter().any(|target| {
@@ -3521,12 +3525,16 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
                     });
                     let modal = modal
                         || text_input
-                            .is_some_and(|index| self.text_editing.text_input_targets[index].modal);
+                            .is_some_and(|index| self.text_editing.text_input_targets[index].modal)
+                        || embedded.is_some_and(|index| {
+                            self.embedded_target_is_modal_live(
+                                &self.hit_test.embedded_input_targets[index],
+                            )
+                        });
                     if !modal {
                         return None;
                     }
                 }
-                let embedded = self.embedded_index_for_node(node_id);
                 Some(KeyboardFocusCandidate {
                     key,
                     node: node_id,
@@ -3577,7 +3585,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
             });
         }
         for (index, target) in self.hit_test.embedded_input_targets.iter().enumerate() {
-            if modal_active
+            if !self.embedded_target_is_modal_live(target)
                 || candidates
                     .iter()
                     .any(|candidate| candidate.key.as_ref() == Some(&target.interaction_key))
