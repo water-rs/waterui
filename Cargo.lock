@@ -1788,6 +1788,7 @@ dependencies = [
 name = "cherenkov-oracle"
 version = "0.0.0"
 dependencies = [
+ "cherenkov",
  "cherenkov-record",
  "cherenkov-scene",
  "cherenkov-shader",

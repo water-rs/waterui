@@ -35,7 +35,10 @@ fn pending_paths_reuse_their_coverage_layout() -> Result<(), Box<dyn std::error:
     assert_eq!(engine.stats().paths_rasterized, 1);
     let pixels = wait!(surface.readback())?;
     // A whole-pixel translation rasterises the same coverage.
-    assert_images_match(&pixels.crop(0..63, 0..80), &pixels.crop(65..128, 0..80));
+    assert_images_match(
+        &F32Image::from(pixels.crop(0..63, 0..80)),
+        &F32Image::from(pixels.crop(65..128, 0..80)),
+    );
     Ok(())
 }
 }
@@ -838,7 +841,10 @@ fn a_leaf_with_thousands_of_cells_replays_every_cell() -> Result<(), Box<dyn std
     wait!(engine.render(cherenkov::FrameTime::now()))?;
     assert_eq!(engine.stats().paths_rasterized, 0, "the dots replay");
     let replayed = wait!(surface.readback())?;
-    assert_images_match(&replayed.crop(0..512, 0..256), &produced.crop(0..512, 0..256));
+    assert_images_match(
+        &F32Image::from(replayed.crop(0..512, 0..256)),
+        &F32Image::from(produced.crop(0..512, 0..256)),
+    );
     Ok(())
 }
 }
@@ -885,7 +891,10 @@ fn a_gpu_path_replays_under_integer_translation_only() -> Result<(), Box<dyn std
     wait!(engine.render(cherenkov::FrameTime::now()))?;
     assert_eq!(engine.stats().paths_rasterized, 0, "an integer move replays");
     let moved = wait!(surface.readback())?;
-    assert_images_match(&moved.crop(3..512, 2..258), &produced.crop(0..509, 0..256));
+    assert_images_match(
+        &F32Image::from(moved.crop(3..512, 2..258)),
+        &F32Image::from(produced.crop(0..509, 0..256)),
+    );
     // A half-pixel translation changes the key: the entry regenerates.
     surface.update(|tx| {
         tx[&dots].transform(Affine::translate((3.5, 2.0)));
@@ -949,7 +958,10 @@ fn a_retained_gpu_entry_serves_two_offsets_and_survives_a_sibling_change(
         "only the changed path regenerates"
     );
     let replayed = wait!(surface.readback())?;
-    assert_images_match(&replayed.crop(0..506, 0..264), &produced.crop(0..506, 0..264));
+    assert_images_match(
+        &F32Image::from(replayed.crop(0..506, 0..264)),
+        &F32Image::from(produced.crop(0..506, 0..264)),
+    );
     Ok(())
 }
 }

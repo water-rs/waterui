@@ -12,12 +12,11 @@ categories = ["graphics", "rendering"]
 
 [features]
 workers = []
-testing = ["dep:cherenkov-oracle"]
+testing = []
 colr = ["cherenkov-record/colr"]
 
 [dependencies]
 arc-swap = "1"
-cherenkov-oracle = { path = "oracle", optional = true }
 cherenkov-record = { version = "0.1.0", path = "record", features = ["serde"] }
 web-time = "1"
 filtrate-core = { version = "0.2.0", path = "../filtrate/core" }

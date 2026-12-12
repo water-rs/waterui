@@ -168,3 +168,23 @@ impl F32Image {
         Ok(())
     }
 }
+
+impl From<cherenkov::Readback> for F32Image {
+    fn from(readback: cherenkov::Readback) -> Self {
+        Self {
+            width: readback.width,
+            height: readback.height,
+            pixels: readback.pixels,
+        }
+    }
+}
+
+impl From<&cherenkov::Readback> for F32Image {
+    fn from(readback: &cherenkov::Readback) -> Self {
+        Self {
+            width: readback.width,
+            height: readback.height,
+            pixels: readback.pixels.clone(),
+        }
+    }
+}
