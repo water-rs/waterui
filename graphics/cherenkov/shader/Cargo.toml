@@ -1,6 +1,6 @@
 [package]
 name = "cherenkov-shader"
-version = "0.1.0"
+version = "0.2.0"
 description = "Shader composer on naga IR, shared by Cherenkov and filtrate"
 edition.workspace = true
 rust-version.workspace = true
