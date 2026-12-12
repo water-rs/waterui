@@ -22,7 +22,9 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
+use cocoa_ui::MainThreadMarker;
 use cocoa_ui::appkit::{Application, TerminateReply};
+use cocoa_ui::main_queue::enqueue_local;
 use waterui_backend_core::app::TerminationHost;
 use waterui_core::contract_violation;
 
@@ -34,13 +36,35 @@ pub(super) trait QuitTarget: 'static {
     fn terminate(&self);
 }
 
-impl QuitTarget for Application {
+/// Dispatches `AppKit` termination calls onto the next turn of the main queue
+/// so synchronous `applicationShouldTerminate:` and `applicationWillTerminate:`
+/// delivery never re-enters while a caller holds controller state (for example
+/// from a `Quit` command inside a frame transaction or an async termination
+/// future polled during `drain_executor`).
+pub(super) struct DeferredApplicationQuit {
+    mtm: MainThreadMarker,
+    application: Application,
+}
+
+impl DeferredApplicationQuit {
+    pub(super) const fn new(mtm: MainThreadMarker, application: Application) -> Self {
+        Self { mtm, application }
+    }
+}
+
+impl QuitTarget for DeferredApplicationQuit {
     fn reply(&self, terminate: bool) {
-        self.reply_to_should_terminate(terminate);
+        let application = self.application.clone();
+        enqueue_local(self.mtm, move |_| {
+            application.reply_to_should_terminate(terminate);
+        });
     }
 
     fn terminate(&self) {
-        Self::terminate(self);
+        let application = self.application.clone();
+        enqueue_local(self.mtm, move |_| {
+            application.terminate();
+        });
     }
 }
 

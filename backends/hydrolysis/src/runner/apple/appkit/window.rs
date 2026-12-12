@@ -328,9 +328,9 @@ pub(super) struct AppKitHostWindow {
     applied_size_limits: Option<(Option<Size>, Option<Size>)>,
     applied_transparent: Option<bool>,
     applied_cursor: Option<CursorStyle>,
-    _occlusion_observer: NotificationObserver,
-    _screen_observer: NotificationObserver,
-    _backing_observer: NotificationObserver,
+    occlusion_observer: Option<NotificationObserver>,
+    screen_observer: Option<NotificationObserver>,
+    backing_observer: Option<NotificationObserver>,
 }
 
 fn create_kit_window(
@@ -801,9 +801,9 @@ impl AppKitHostWindow {
             applied_size_limits: None,
             applied_transparent: Some(transparent),
             applied_cursor: None,
-            _occlusion_observer: observers.occlusion,
-            _screen_observer: observers.screen,
-            _backing_observer: observers.backing,
+            occlusion_observer: Some(observers.occlusion),
+            screen_observer: Some(observers.screen),
+            backing_observer: Some(observers.backing),
         };
         host_window.sync_safe_area(env);
         host_window
@@ -861,9 +861,14 @@ impl AppKitHostWindow {
         Application::shared(self.mtm).activate();
     }
 
-    /// Stops callbacks and display link before the `NSWindow` is dropped.
+    /// Detaches `AppKit` delegates, observers, view handlers, and the display
+    /// link before the underlying `NSWindow` is closed or dropped.
     pub(super) fn teardown(&mut self) {
         self.shared.stop();
+        self.window.clear_handlers();
+        self.occlusion_observer.take();
+        self.screen_observer.take();
+        self.backing_observer.take();
         self.shared.view.clear_text_input_client();
         self.shared.view.set_event_handler(|_| {});
         if let Some(token) = self.attention_token.take() {
