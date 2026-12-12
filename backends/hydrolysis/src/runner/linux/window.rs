@@ -519,6 +519,13 @@ impl PlatformWindow for LinuxWindow {
             LinuxWindowKind::X11(native) => native.set_cursor_style(style),
         }
     }
+
+    fn start_window_drag(&mut self) {
+        match &mut self.kind {
+            LinuxWindowKind::Wayland(native) => native.start_window_drag(),
+            LinuxWindowKind::X11(native) => native.start_window_drag(),
+        }
+    }
 }
 
 impl PaintedWindow for LinuxWindow {

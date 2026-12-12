@@ -37,6 +37,7 @@ fn with_caster_clip<E: TextEngine, R>(
             | WrapperEffect::Draggable(_)
             | WrapperEffect::DropDestination(_)
             | WrapperEffect::Hittable(_)
+            | WrapperEffect::WindowDragRegion
             | WrapperEffect::OnEvent(_)
             | WrapperEffect::OnKeyPress(_)
             | WrapperEffect::GestureObserver(_)
@@ -788,6 +789,11 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
                         HydrolysisRenderer::apply_hittable(renderer, value, |r| {
                             node.child.flush(r, ctx, child_env, kurbo::Affine::IDENTITY);
                         });
+                    }
+                    WrapperEffect::WindowDragRegion => {
+                        renderer.register_window_drag_region(ctx.bounds(), child_env);
+                        node.child
+                            .flush(renderer, ctx, child_env, kurbo::Affine::IDENTITY);
                     }
                     WrapperEffect::OnEvent(handler) => {
                         HydrolysisRenderer::apply_on_event(

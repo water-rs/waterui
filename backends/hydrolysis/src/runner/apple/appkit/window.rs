@@ -16,9 +16,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::renderer::material::BehindWindowLevel;
 use cocoa_ui::appkit::input_view::InputView;
 use cocoa_ui::appkit::{
-    Application, AttentionRequest, AttentionRequestToken, Cursor, Window as KitWindow,
-    WindowLevel as KitWindowLevel, WindowStyle as KitWindowStyle, is_visible, main_screen_scale,
-    watch_occlusion,
+    Application, AttentionRequest, AttentionRequestToken, Cursor, TitleVisibility,
+    TitlebarSeparatorStyle, Window as KitWindow, WindowLevel as KitWindowLevel,
+    WindowStyle as KitWindowStyle, is_visible, main_screen_scale, watch_occlusion,
 };
 use cocoa_ui::display_link::FrameClock;
 use cocoa_ui::dynamic_range::{DynamicRange, apply_to_view};
@@ -32,8 +32,8 @@ use cocoa_ui::objc2_app_kit::{
 use cocoa_ui::{MainThreadMarker, Retained, Rgba};
 use nami::{Binding, Signal as _};
 use waterui_backend_core::window::{
-    Activation, PresentMode, UserAttention, WindowColorRange, WindowColorSpace, WindowLevel,
-    WindowParts, WindowState, WindowStyle as WuiStyle,
+    Activation, PresentMode, TitlebarSeparator, UserAttention, WindowColorRange, WindowColorSpace,
+    WindowLevel, WindowParts, WindowState, WindowStyle as WuiStyle, WindowTitleVisibility,
 };
 use waterui_core::Environment;
 use waterui_core::layout::{Rect, Size};
@@ -83,6 +83,27 @@ pub(super) fn kit_style_mask(style: WuiStyle, closable: bool, resizable: bool) -
         mask |= KitWindowStyle::RESIZABLE;
     }
     mask
+}
+
+/// Maps `WaterUI`'s [`WindowTitleVisibility`] onto `cocoa-ui`'s [`TitleVisibility`].
+#[must_use]
+pub(super) const fn kit_title_visibility(visibility: WindowTitleVisibility) -> TitleVisibility {
+    match visibility {
+        WindowTitleVisibility::Visible => TitleVisibility::Visible,
+        WindowTitleVisibility::Hidden => TitleVisibility::Hidden,
+    }
+}
+
+/// Maps `WaterUI`'s [`TitlebarSeparator`] onto `cocoa-ui`'s [`TitlebarSeparatorStyle`].
+#[must_use]
+pub(super) const fn kit_titlebar_separator_style(
+    separator: TitlebarSeparator,
+) -> TitlebarSeparatorStyle {
+    match separator {
+        TitlebarSeparator::Automatic => TitlebarSeparatorStyle::Automatic,
+        TitlebarSeparator::None => TitlebarSeparatorStyle::None,
+        TitlebarSeparator::Line => TitlebarSeparatorStyle::Line,
+    }
 }
 
 /// Maps `WaterUI`'s [`CursorStyle`] onto `cocoa-ui`'s `AppKit` [`Cursor`].
@@ -281,6 +302,8 @@ struct InitialKitWindow {
     view: Retained<InputView>,
     frame: Rect,
     style: WuiStyle,
+    title_visibility: WindowTitleVisibility,
+    titlebar_separator: TitlebarSeparator,
     nonactivating: bool,
 }
 
@@ -321,6 +344,8 @@ pub(super) struct AppKitHostWindow {
     applied_title: Option<String>,
     applied_frame: Option<Rect>,
     applied_style: Option<WuiStyle>,
+    applied_title_visibility: Option<WindowTitleVisibility>,
+    applied_titlebar_separator: Option<TitlebarSeparator>,
     applied_state: Option<WindowState>,
     applied_level: Option<WindowLevel>,
     applied_attention: Applied<Option<UserAttention>>,
@@ -364,6 +389,10 @@ fn create_kit_window(
     window
         .native()
         .setTitlebarAppearsTransparent(initial_style == WuiStyle::FullSizeContentView);
+    let initial_title_visibility = declaration.title_visibility().snapshot();
+    window.set_title_visibility(kit_title_visibility(initial_title_visibility));
+    let initial_titlebar_separator = declaration.titlebar_separator().snapshot();
+    window.set_titlebar_separator_style(kit_titlebar_separator_style(initial_titlebar_separator));
     window.set_accepts_mouse_moved_events(true);
 
     let view = InputView::new(mtm);
@@ -382,6 +411,8 @@ fn create_kit_window(
         view,
         frame: initial_frame,
         style: initial_style,
+        title_visibility: initial_title_visibility,
+        titlebar_separator: initial_titlebar_separator,
         nonactivating,
     }
 }
@@ -721,6 +752,8 @@ impl AppKitHostWindow {
             view,
             frame: initial_frame,
             style: initial_style,
+            title_visibility: initial_title_visibility,
+            titlebar_separator: initial_titlebar_separator,
             nonactivating,
         } = create_kit_window(mtm, declaration, activates);
 
@@ -794,6 +827,8 @@ impl AppKitHostWindow {
             applied_title: None,
             applied_frame: Some(initial_frame),
             applied_style: Some(initial_style),
+            applied_title_visibility: Some(initial_title_visibility),
+            applied_titlebar_separator: Some(initial_titlebar_separator),
             applied_state: None,
             applied_level: None,
             applied_attention: Applied::Unset,
@@ -1144,6 +1179,20 @@ impl PlatformWindow for AppKitHostWindow {
             self.applied_style = Some(style);
         }
 
+        let title_visibility = window.title_visibility().snapshot();
+        if self.applied_title_visibility != Some(title_visibility) {
+            self.window
+                .set_title_visibility(kit_title_visibility(title_visibility));
+            self.applied_title_visibility = Some(title_visibility);
+        }
+
+        let titlebar_separator = window.titlebar_separator().snapshot();
+        if self.applied_titlebar_separator != Some(titlebar_separator) {
+            self.window
+                .set_titlebar_separator_style(kit_titlebar_separator_style(titlebar_separator));
+            self.applied_titlebar_separator = Some(titlebar_separator);
+        }
+
         let frame = validated_window_frame(window.frame().snapshot());
         if self.applied_frame != Some(frame) {
             if let Some(primary_height) = primary_screen_height(self.mtm) {
@@ -1296,6 +1345,10 @@ impl PlatformWindow for AppKitHostWindow {
         }
         self.applied_cursor = Some(style);
         appkit_cursor(style).set();
+    }
+
+    fn start_window_drag(&mut self) {
+        self.shared.view.perform_window_drag();
     }
 }
 

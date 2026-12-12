@@ -3416,6 +3416,9 @@ where
                     button,
                     &input_env(runtime, env),
                 );
+                if runtime.renderer.take_window_drag_requested() {
+                    runtime.platform.start_window_drag();
+                }
                 tracing::trace!(
                     target: "waterui::hydrolysis::input",
                     event = "pointer_down",

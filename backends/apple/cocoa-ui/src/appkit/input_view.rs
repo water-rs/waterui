@@ -100,6 +100,10 @@ pub struct InputViewIvars {
     /// and no gesture has begun, so a `Cancelled` that follows ends nothing
     /// the content was told of.
     scroll_may_begin: std::cell::Cell<bool>,
+    /// The most recent primary `mouseDown:` event, retained until `mouseUp:` so
+    /// a renderer-driven `.window_drag_region()` can start an interactive
+    /// `NSWindow.performWindowDrag(with:)` move during the same pointer press.
+    last_primary_mouse_down: RefCell<Option<Retained<NSEvent>>>,
 }
 
 impl fmt::Debug for InputViewIvars {
@@ -583,6 +587,9 @@ define_class!(
         // SAFETY: see the module safety note.
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
+            self.ivars()
+                .last_primary_mouse_down
+                .replace(Some(event.retain()));
             self.claim_first_responder();
             self.send_pointer_button(event, true, PointerButton::Primary);
         }
@@ -590,6 +597,7 @@ define_class!(
         // SAFETY: see the module safety note.
         #[unsafe(method(mouseUp:))]
         fn mouse_up(&self, event: &NSEvent) {
+            self.ivars().last_primary_mouse_down.replace(None);
             self.send_pointer_button(event, false, PointerButton::Primary);
         }
 
@@ -959,6 +967,26 @@ impl InputView {
     /// non-editing one.
     pub fn clear_text_input_client(&self) {
         self.ivars().client.replace(None);
+    }
+
+    /// Starts an interactive native window move using the active primary
+    /// `mouseDown:` event (or `NSApplication.currentEvent` if available).
+    pub fn perform_window_drag(&self) {
+        let Some(window) = self.window() else {
+            return;
+        };
+        let event = self
+            .ivars()
+            .last_primary_mouse_down
+            .borrow()
+            .clone()
+            .or_else(|| {
+                let mtm = MainThreadMarker::from(self);
+                objc2_app_kit::NSApplication::sharedApplication(mtm).currentEvent()
+            });
+        if let Some(event) = event {
+            window.performWindowDragWithEvent(&event);
+        }
     }
 
     /// The handle the content announces its own document changes through.

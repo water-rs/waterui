@@ -1108,6 +1108,9 @@ pub(super) enum WrapperEffect<E: crate::text::TextEngine> {
     /// targets it registered when disabled. The bookkeeping counts targets across
     /// the (node-flushed) child render, so reactive descendants stay live.
     Hittable(Hittable),
+    /// A `.window_drag_region()` wrapper: registers the node's bounds so an
+    /// unclaimed primary pointer press inside it starts a native window drag.
+    WindowDragRegion,
     /// A hover-enter/move/exit handler re-registered every flush. The handler is
     /// shared so the node can re-register the same `OnEvent` each frame.
     OnEvent(Rc<RefCell<OnEvent>>),

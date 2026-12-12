@@ -1229,6 +1229,23 @@ impl<E: crate::text::TextEngine> NativeBackend for HydroBackend<'_, E> {
         RenderNode::build_wrapper(WrapperEffect::Hittable(value), content, env, renderer)
     }
 
+    fn window_drag_region<C: ChildView<Self>>(
+        &mut self,
+        metadata: Metadata<waterui_interaction::interaction::WindowDragRegion, C>,
+        env: &Environment,
+        (): (),
+    ) -> RenderNode<E> {
+        mark_reached!("window_drag_region");
+        let metadata = metadata.map_content(C::into_child);
+        let renderer = &mut *self.renderer;
+        RenderNode::build_wrapper(
+            WrapperEffect::WindowDragRegion,
+            metadata.content,
+            env,
+            renderer,
+        )
+    }
+
     fn on_event<C: ChildView<Self>>(
         &mut self,
         metadata: Metadata<waterui_interaction::event::OnEvent, C>,

@@ -22,8 +22,9 @@ use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_se
 use objc2_app_kit::{
     NSAnimatablePropertyContainer, NSAnimationContext, NSAppearance, NSAppearanceCustomization,
     NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSBackingStoreType, NSColorSpace,
-    NSDisplayGamut, NSFloatingWindowLevel, NSNormalWindowLevel, NSScreen, NSView, NSWindow,
-    NSWindowDelegate, NSWindowLevel, NSWindowStyleMask,
+    NSDisplayGamut, NSEvent, NSFloatingWindowLevel, NSNormalWindowLevel, NSScreen,
+    NSTitlebarSeparatorStyle, NSView, NSWindow, NSWindowDelegate, NSWindowLevel, NSWindowStyleMask,
+    NSWindowTitleVisibility,
 };
 use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSString};
 
@@ -61,6 +62,49 @@ pub enum WindowLevel {
     Normal,
     /// Above ordinary windows — `NSFloatingWindowLevel`, always on top.
     Floating,
+}
+
+/// Whether `NSWindow` draws its title text in the title bar —
+/// `NSWindowTitleVisibility`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TitleVisibility {
+    /// Show the window's title in the title bar.
+    #[default]
+    Visible,
+    /// Hide the title text while retaining the title metadata.
+    Hidden,
+}
+
+impl TitleVisibility {
+    const fn native(self) -> NSWindowTitleVisibility {
+        match self {
+            Self::Visible => NSWindowTitleVisibility::Visible,
+            Self::Hidden => NSWindowTitleVisibility::Hidden,
+        }
+    }
+}
+
+/// The hairline separator `NSWindow` draws below its title bar —
+/// `NSTitlebarSeparatorStyle`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TitlebarSeparatorStyle {
+    /// Let `AppKit` decide whether to draw a separator.
+    #[default]
+    Automatic,
+    /// Draw no separator below the title bar.
+    None,
+    /// Always draw a hairline separator below the title bar.
+    Line,
+}
+
+impl TitlebarSeparatorStyle {
+    const fn native(self) -> NSTitlebarSeparatorStyle {
+        match self {
+            Self::Automatic => NSTitlebarSeparatorStyle::Automatic,
+            Self::None => NSTitlebarSeparatorStyle::None,
+            Self::Line => NSTitlebarSeparatorStyle::Line,
+        }
+    }
 }
 
 impl WindowLevel {
@@ -244,6 +288,24 @@ impl Window {
     /// Sets the text of the title bar.
     pub fn set_title(&self, title: &str) {
         self.window.setTitle(&NSString::from_str(title));
+    }
+
+    /// Sets whether the title bar displays the window's title text —
+    /// `NSWindow.titleVisibility`.
+    pub fn set_title_visibility(&self, visibility: TitleVisibility) {
+        self.window.setTitleVisibility(visibility.native());
+    }
+
+    /// Sets the separator style drawn below the title bar —
+    /// `NSWindow.titlebarSeparatorStyle`.
+    pub fn set_titlebar_separator_style(&self, style: TitlebarSeparatorStyle) {
+        self.window.setTitlebarSeparatorStyle(style.native());
+    }
+
+    /// Starts an interactive native window move using `event` —
+    /// `NSWindow.performWindowDrag(with:)`.
+    pub fn perform_window_drag(&self, event: &NSEvent) {
+        self.window.performWindowDragWithEvent(event);
     }
 
     /// The window's content area, in screen coordinates: its frame without

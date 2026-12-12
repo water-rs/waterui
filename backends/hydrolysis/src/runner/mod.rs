@@ -303,6 +303,8 @@ fn subscribe_window_declaration_signals<E: crate::text::TextEngine, C, T>(
         core.refresh_watch(window.frame()),
         core.refresh_watch(window.state()),
         core.refresh_watch(window.style()),
+        core.refresh_watch(window.title_visibility()),
+        core.refresh_watch(window.titlebar_separator()),
         core.refresh_watch(&window.resolved_background(env)),
         core.refresh_watch(&waterui_controls::theme::current_color_scheme(env)),
         core.refresh_watch(window.level()),

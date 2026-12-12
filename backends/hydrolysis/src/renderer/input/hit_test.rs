@@ -410,6 +410,14 @@ const NO_TOUCH_SCROLL_CONFIG: &str =
 // The flags track independent input facts (composition in flight, window
 // blur, an armed press); they are orthogonal bits, not states to sequence,
 // so a state-machine refactor would invent transitions that do not exist.
+/// A retained window-drag region registered by `.window_drag_region()`.
+#[derive(Debug, Clone, Copy)]
+pub struct WindowDragRegionTarget {
+    pub bounds: kurbo::Rect,
+    pub order: usize,
+    pub modal: bool,
+}
+
 #[allow(clippy::struct_excessive_bools)]
 pub struct HitTestState<E: crate::text::TextEngine> {
     /// How many primary presses have landed on an editable target. A
@@ -501,6 +509,8 @@ pub struct HitTestState<E: crate::text::TextEngine> {
     /// The in-flight scrollbar-thumb drag, if any.
     pub(crate) active_scrollbar_drag: Option<ScrollbarDrag<E>>,
     pub(crate) cursor_targets: Vec<CursorTarget<E>>,
+    pub(crate) window_drag_regions: Vec<WindowDragRegionTarget>,
+    pub(crate) window_drag_requested: bool,
     pub(crate) hover_targets: Vec<HoverTarget<E>>,
     /// The press observers, outside dispatch ([`PointerObserver`]).
     pub(crate) pointer_observers: Vec<PointerObserver<E>>,
@@ -797,6 +807,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         let mut staged_gestures: Vec<Staged<mount::RegisteredGesture<E>>> = Vec::new();
         let mut staged_occluders: Vec<(mount::PaintOrder, kurbo::Rect)> = Vec::new();
         let mut staged_cursor: Vec<Staged<CursorTarget<E>>> = Vec::new();
+        let mut staged_window_drag_regions: Vec<Staged<WindowDragRegionTarget>> = Vec::new();
         let mut staged_hover: Vec<Staged<HoverTarget<E>>> = Vec::new();
         let mut staged_observers: Vec<PointerObserver<E>> = Vec::new();
         let mut staged_drop: Vec<Staged<DropTarget<E>>> = Vec::new();
@@ -873,6 +884,19 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
                     payload.bounds = resolved.rect;
                     orders.push(entry.order.clone());
                     staged_cursor.push(Staged {
+                        entry_order: entry.order.clone(),
+                        payload,
+                        window: resolved.rect,
+                    });
+                }
+            }
+
+            for entry in &regs.window_drag_regions {
+                if let Some(resolved) = entry.region.placement.resolve_hit(entry.region.local) {
+                    let mut payload = entry.payload;
+                    payload.bounds = resolved.rect;
+                    orders.push(entry.order.clone());
+                    staged_window_drag_regions.push(Staged {
                         entry_order: entry.order.clone(),
                         payload,
                         window: resolved.rect,
@@ -1167,6 +1191,14 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         let cursor_targets = &mut self.hit_test.cursor_targets;
         cursor_targets.clear();
         cursor_targets.extend(staged_cursor.into_iter().map(|staged| staged.payload));
+
+        let window_drag_regions = &mut self.hit_test.window_drag_regions;
+        window_drag_regions.clear();
+        for staged in staged_window_drag_regions {
+            let mut target = staged.payload;
+            target.order = rank(&staged.entry_order);
+            window_drag_regions.push(target);
+        }
 
         let hover_targets = &mut self.hit_test.hover_targets;
         hover_targets.clear();
@@ -2081,6 +2113,7 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         }
         self.hit_test.active_pointer = Some((pointer_id, pointer_kind));
         self.hit_test.active_pointer_button = Some(button);
+        self.hit_test.window_drag_requested = false;
         let point = kurbo::Point::new(f64::from(x), f64::from(y));
         self.hit_test.pointer_position = Some(point);
         self.hit_test.pointer_press_origin = Some(point);
@@ -2622,7 +2655,49 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
             refresh_requested = true;
         }
         self.set_keyboard_focus(None, false);
+        if button == PointerButton::Primary
+            && !self.has_unoccluded_gesture_region_at(point)
+            && self.has_window_drag_region_at(point)
+        {
+            self.hit_test.window_drag_requested = true;
+        }
         refresh_requested || visual_changed
+    }
+
+    fn has_unoccluded_gesture_region_at(&self, point: kurbo::Point) -> bool {
+        let cutoff = self
+            .hit_test
+            .gesture_occluders
+            .iter()
+            .filter(|(bounds, _)| bounds.contains(point))
+            .map(|(_, order)| *order)
+            .max();
+        self.hit_test
+            .gesture_regions
+            .iter()
+            .any(|region| region.bounds.contains(point) && cutoff.is_none_or(|c| region.order > c))
+    }
+
+    fn has_window_drag_region_at(&self, point: kurbo::Point) -> bool {
+        let modal_shield = self.modal_shield_active();
+        let cutoff = self
+            .hit_test
+            .gesture_occluders
+            .iter()
+            .filter(|(bounds, _)| bounds.contains(point))
+            .map(|(_, order)| *order)
+            .max();
+        self.hit_test.window_drag_regions.iter().any(|region| {
+            region.bounds.contains(point)
+                && (!modal_shield || region.modal)
+                && cutoff.is_none_or(|c| region.order > c)
+        })
+    }
+
+    /// Consumes whether the latest unclaimed primary pointer press landed
+    /// inside an active `.window_drag_region()`.
+    pub fn take_window_drag_requested(&mut self) -> bool {
+        core::mem::take(&mut self.hit_test.window_drag_requested)
     }
 
     /// Tells every observer whose bounds contain `point` that a press
@@ -5744,6 +5819,19 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         self.register_cursor_target_style(bounds, style);
     }
 
+    pub(crate) fn register_window_drag_region(&mut self, bounds: kurbo::Rect, env: &Environment) {
+        let modal = env.get::<crate::theme::ModalInteraction>().is_some();
+        self.register_retained(
+            WindowDragRegionTarget {
+                bounds,
+                order: 0,
+                modal,
+            },
+            bounds,
+            |regs| &mut regs.window_drag_regions,
+        );
+    }
+
     pub(crate) fn register_cursor_target_style(&mut self, bounds: kurbo::Rect, style: CursorStyle) {
         self.register_retained(
             CursorTarget {
@@ -6062,6 +6150,8 @@ impl<E: crate::text::TextEngine> Default for HitTestState<E> {
             system_back: SystemBackGesture::default(),
             active_scrollbar_drag: Option::default(),
             cursor_targets: Vec::default(),
+            window_drag_regions: Vec::default(),
+            window_drag_requested: false,
             hover_targets: Vec::default(),
             pointer_observers: Vec::default(),
             drop_targets: Vec::default(),
