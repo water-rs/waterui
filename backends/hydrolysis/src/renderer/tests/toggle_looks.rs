@@ -559,3 +559,33 @@ fn mixed_checkbox_pointer_tap_resolves_to_on() {
     assert!(!all.snapshot());
     assert_eq!(items.snapshot(), [false, false]);
 }
+
+/// A superseding pointer-down without an intervening release cancels any
+/// tracked switch drag so `DRAGGED` and `PRESSED` both clear (#5896).
+#[test]
+fn superseding_pointer_down_clears_dragged_on_switch() {
+    let mut fixture = fixture(Binding::container(false));
+    let (x, y) = fixture.center();
+
+    fixture.down(x, y);
+    fixture.move_to(x + 14.0, y);
+    fixture.pump(1);
+    assert!(
+        fixture
+            .toggle()
+            .state()
+            .contains(InteractionState::PRESSED | InteractionState::DRAGGED),
+        "dragged switch must report PRESSED | DRAGGED, got {:?}",
+        fixture.toggle().state()
+    );
+
+    // Superseding pointer-down away from the switch with no prior PointerUp.
+    fixture.down(4.0, 4.0);
+    fixture.pump(1);
+    let state = fixture.toggle().state();
+    assert!(
+        !state.intersects(InteractionState::PRESSED | InteractionState::DRAGGED),
+        "superseding pointer-down must clear PRESSED and DRAGGED, got {state:?}"
+    );
+    fixture.up(4.0, 4.0);
+}
