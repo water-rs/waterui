@@ -2114,6 +2114,14 @@ pub trait PaintedWindow: PlatformWindow {
         let _ = level;
     }
 
+    /// Syncs the native window's backing colour with the resolved surface
+    /// background (`transparent` and encoded sRGB `clear_color`). Targets
+    /// whose host window carries no separate backing colour keep this default
+    /// no-op.
+    fn set_background_color(&mut self, transparent: bool, clear_color: peniko::Color) {
+        let _ = (transparent, clear_color);
+    }
+
     /// Whether the host matches chrome of its own to the colour the
     /// content paints along the window's top edge. When it does, the
     /// runner reports that colour for every presented frame through

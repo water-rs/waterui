@@ -1739,6 +1739,17 @@ impl LiveChrome {
         self.sync(state);
     }
 
+    /// Ends the active press and any pointer drag it owned in one sync so
+    /// the press-exit transition drives the release and `DRAGGED` never
+    /// lingers after pointer release.
+    pub(crate) fn end_press(&self) {
+        let state = self.state.get();
+        if state.contains(InteractionState::DISABLED) {
+            return;
+        }
+        self.sync(state.difference(InteractionState::PRESSED | InteractionState::DRAGGED));
+    }
+
     /// Starts a press at `origin`, in the widget's record space (`None`
     /// presses at the frame's centre): the press point moves there, ripple
     /// wave `index` snaps to its starting circle and grows under the

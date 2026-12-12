@@ -564,3 +564,99 @@ fn external_value_change_reaches_the_accessibility_tree() {
         "the tree follows the binding without a re-render"
     );
 }
+
+/// Dragging a slider alongside a reactive sibling flushes the slider mid-drag
+/// and sets `InteractionState::DRAGGED` on its live chrome; releasing,
+/// cancelling, or superseding the press clears both `PRESSED` and `DRAGGED`
+/// without waiting for another render (#5896).
+#[test]
+fn drag_with_reactive_sibling_clears_dragged_and_pressed_on_release() {
+    use waterui::layout::scroll;
+    use waterui::prelude::ViewExt as _;
+    use waterui::text;
+    use waterui_interaction::interaction::InteractionState;
+    use waterui_layout::stack::vstack;
+
+    let value = Binding::container(0.5_f64);
+    let view = AnyView::new(scroll(
+        vstack((slider("Volume", &value), text!("Volume: {v:.2}", v = value))).padding(),
+    ));
+    let theme = MinimalTestTheme {
+        slider_drag: Some(DragMapping::Relative { knob_only: true }),
+        ..Default::default()
+    };
+    let mut runtime = runtime_with(view, theme, pumped_test_environment());
+    let mut frames = Frames::new();
+    frames.settle(&mut runtime);
+
+    let slider_bounds = runtime
+        .renderer()
+        .hit_test
+        .pointer_targets
+        .iter()
+        .find(|target| target.captures_drag)
+        .expect("slider drag target")
+        .bounds;
+    let x0 = f64_as_f32(slider_bounds.center().x);
+    let y = f64_as_f32(slider_bounds.center().y);
+    let chrome = the_chrome(&runtime);
+
+    // 1. Release via PointerUp clears both PRESSED and DRAGGED.
+    frames.down(&mut runtime, x0, y);
+    frames.drag(&mut runtime, x0 + 80.0, y);
+    frames.pump(&mut runtime);
+    let held = chrome.state();
+    assert!(
+        held.contains(InteractionState::PRESSED | InteractionState::DRAGGED),
+        "dragging with a reactive sibling sets PRESSED | DRAGGED, got {held:?}"
+    );
+    frames.up(&mut runtime, x0 + 80.0, y);
+    let released = chrome.state();
+    assert!(
+        !released.intersects(InteractionState::PRESSED | InteractionState::DRAGGED),
+        "PointerUp must clear PRESSED and DRAGGED, got {released:?}"
+    );
+
+    // 2. Release via PointerCancel clears both PRESSED and DRAGGED.
+    let x1 = x0 + 80.0;
+    frames.down(&mut runtime, x1, y);
+    frames.drag(&mut runtime, x1 - 40.0, y);
+    frames.pump(&mut runtime);
+    assert!(
+        chrome
+            .state()
+            .contains(InteractionState::PRESSED | InteractionState::DRAGGED),
+        "second drag sets PRESSED | DRAGGED, got {:?}",
+        chrome.state()
+    );
+    runtime.push_input_event(InputEvent::PointerCancel {
+        id: POINTER_ID,
+        kind: PointerKind::Mouse,
+    });
+    frames.pump(&mut runtime);
+    let cancelled = chrome.state();
+    assert!(
+        !cancelled.intersects(InteractionState::PRESSED | InteractionState::DRAGGED),
+        "PointerCancel must clear PRESSED and DRAGGED, got {cancelled:?}"
+    );
+
+    // 3. A superseding PointerDown clears both PRESSED and DRAGGED.
+    let x2 = x1 - 40.0;
+    frames.down(&mut runtime, x2, y);
+    frames.drag(&mut runtime, x2 + 30.0, y);
+    frames.pump(&mut runtime);
+    assert!(
+        chrome
+            .state()
+            .contains(InteractionState::PRESSED | InteractionState::DRAGGED),
+        "third drag sets PRESSED | DRAGGED, got {:?}",
+        chrome.state()
+    );
+    frames.down(&mut runtime, 4.0, 4.0);
+    let superseded = chrome.state();
+    assert!(
+        !superseded.intersects(InteractionState::PRESSED | InteractionState::DRAGGED),
+        "superseding PointerDown must clear PRESSED and DRAGGED, got {superseded:?}"
+    );
+    frames.up(&mut runtime, 4.0, 4.0);
+}

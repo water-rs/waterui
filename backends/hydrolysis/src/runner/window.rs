@@ -420,16 +420,44 @@ impl<P: PlatformWindow, E: crate::text::TextEngine> RuntimeWindow<P, E> {
     /// Writes a platform-driven window state transition (miniaturize, zoom,
     /// fullscreen) back into `Window::state` without echoing it to the
     /// declared-window state watcher.
-    #[cfg(any(hydrolysis_appkit, hydrolysis_win32))]
+    #[cfg(hydrolysis_win32)]
     pub(super) fn write_window_state_from_platform(
         &self,
         target: waterui_backend_core::window::WindowState,
     ) {
-        if self.window.state().snapshot() == target {
+        PlatformStateWriter {
+            state: self.window.state().clone(),
+            suppress_state_echo: Rc::clone(&self.suppress_state_echo),
+        }
+        .write(target);
+    }
+
+    /// Captures a writer for platform-driven window state transitions so the
+    /// caller can release its `RefCell` borrow before mutating `Window::state`.
+    #[cfg(hydrolysis_appkit)]
+    pub(super) fn platform_state_writer(&self) -> PlatformStateWriter {
+        PlatformStateWriter {
+            state: self.window.state().clone(),
+            suppress_state_echo: Rc::clone(&self.suppress_state_echo),
+        }
+    }
+}
+
+/// Writes a platform-driven window state transition outside a controller borrow.
+#[cfg(any(hydrolysis_appkit, hydrolysis_win32))]
+pub(super) struct PlatformStateWriter {
+    state: nami::Binding<waterui_backend_core::window::WindowState>,
+    suppress_state_echo: Rc<Cell<bool>>,
+}
+
+#[cfg(any(hydrolysis_appkit, hydrolysis_win32))]
+impl PlatformStateWriter {
+    pub(super) fn write(self, target: waterui_backend_core::window::WindowState) {
+        if self.state.snapshot() == target {
             return;
         }
         self.suppress_state_echo.set(true);
-        self.window.state().set(target);
+        self.state.set(target);
         self.suppress_state_echo.set(false);
     }
 }
@@ -1857,13 +1885,18 @@ pub(super) fn apply_window_background<P: PaintedWindow, E: crate::text::TextEngi
     env: &Environment,
 ) -> peniko::Color {
     let background = SurfaceBackground::of(&runtime.window, env);
-    runtime.platform.set_transparent(background.transparent());
+    let transparent = background.transparent();
+    let clear_color = background.clear(env);
+    runtime.platform.set_transparent(transparent);
+    runtime
+        .platform
+        .set_background_color(transparent, clear_color);
     runtime.platform.set_blur_behind(background.behind_level());
     runtime.renderer.set_window_backdrop(background.backdrop());
-    background.clear(env)
+    clear_color
 }
 
-#[cfg(hydrolysis_desktop_host)]
+#[cfg(any(hydrolysis_linux, hydrolysis_win32, all(test, hydrolysis_desktop_host)))]
 pub fn window_requires_transparency<C, T>(window: &WindowParts<C, T>, env: &Environment) -> bool {
     SurfaceBackground::of(window, env).transparent()
 }

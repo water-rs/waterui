@@ -221,11 +221,7 @@ use window::{acquire_surface_frame, surface_error_requires_reconfigure};
 #[cfg(all(hydrolysis_inspector, hydrolysis_cherenkov))]
 mod inspector;
 
-#[cfg(any(
-    hydrolysis_appkit,
-    hydrolysis_win32,
-    all(test, hydrolysis_desktop_host)
-))]
+#[cfg(any(hydrolysis_win32, all(test, hydrolysis_desktop_host)))]
 pub use window::window_requires_transparency;
 pub use window::{FrameCounters, FramePhases, FrameProfile};
 #[cfg(all(not(target_arch = "wasm32"), hydrolysis_cherenkov))]

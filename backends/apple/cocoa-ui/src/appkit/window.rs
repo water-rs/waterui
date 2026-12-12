@@ -593,6 +593,25 @@ impl Window {
         self.window.close();
     }
 
+    /// Detaches the window delegate and clears every installed handler so
+    /// closing or dropping the window cannot dispatch further delegate
+    /// callbacks.
+    pub fn clear_handlers(&self) {
+        self.window.setDelegate(None);
+        let ivars = self.delegate.ivars();
+        ivars.close.replace(None);
+        ivars.resize.replace(None);
+        ivars.moved.replace(None);
+        ivars.live_resize_end.replace(None);
+        ivars.became_key.replace(None);
+        ivars.resigned_key.replace(None);
+        ivars.miniaturized.replace(None);
+        ivars.deminiaturized.replace(None);
+        ivars.entered_fullscreen.replace(None);
+        ivars.exited_fullscreen.replace(None);
+        ivars.should_close.replace(None);
+    }
+
     /// How transparent the window and everything in it is, `0.0` to `1.0`.
     pub fn set_alpha_value(&self, alpha: f64) {
         self.window.setAlphaValue(alpha);
@@ -646,7 +665,7 @@ impl Drop for Window {
     fn drop(&mut self) {
         // The close handler belongs to the value being dropped, so it does not
         // hear about this close.
-        self.window.setDelegate(None);
+        self.clear_handlers();
         self.window.close();
     }
 }
