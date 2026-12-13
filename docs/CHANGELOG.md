@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-13
+
+### Added
+
+- Per-pointer slider drag mapping (`SliderDrag`) and track-seek mode (`DragMapping::SeekOnTrack`) across `hydrolysis-style 0.7.0`, `hydrolysis 0.7.0`, `hydrolysis-m3 0.5.0`, and `hydrolysis-glass 0.2.0` ([#5936](https://github.com/water-rs/waterui/pull/5936)).
+
 ## [0.6.0](https://github.com/water-rs/waterui/compare/v0.5.2...v0.6.0) - 2026-12-12
 
 ### Added
