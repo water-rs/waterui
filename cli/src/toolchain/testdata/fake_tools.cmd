@@ -118,6 +118,7 @@ if /i "%tool%"=="sh" goto :simple_version
 if /i "%tool%"=="bash" goto :simple_version
 if /i "%tool%"=="brew" goto :exit_ok
 if /i "%tool%"=="vswhere" goto :vswhere
+if /i "%tool%"=="link" goto :link
 if /i "%tool%"=="winget" goto :winget
 if /i "%tool%"=="reg" goto :reg
 if /i "%tool%"=="powershell" goto :powershell
@@ -518,6 +519,13 @@ exit /b 0
 
 :vswhere
 call :respond_or_empty VSWHERE
+exit /b 0
+
+:link
+call :respond_or_empty LINK_OUTPUT
+if defined WATERUI_FAKE_LINK_STDERR echo !WATERUI_FAKE_LINK_STDERR! 1>&2
+if exist "%WATERUI_FAKE_RESPONSES%\LINK_STDERR" type "%WATERUI_FAKE_RESPONSES%\LINK_STDERR" 1>&2
+if defined WATERUI_FAKE_LINK_EXIT exit /b %WATERUI_FAKE_LINK_EXIT%
 exit /b 0
 
 :winget
