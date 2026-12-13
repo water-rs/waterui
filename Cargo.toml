@@ -385,7 +385,7 @@ waterui-mcp-protocol = { version = "0.6.0", path = "components/devtools/mcp/prot
 waterui-testing = { version = "0.6.0", path = "testing" }
 waterui-internal = { version = "0.6.0", path = "src", default-features = false }
 hydrolysis = { version = "0.6.0", path = "backends/hydrolysis", default-features = false }
-hydrolysis-style = { version = "0.6.0", path = "backends/hydrolysis-style", default-features = false }
+hydrolysis-style = { version = "0.7.0", path = "backends/hydrolysis-style", default-features = false }
 waterui-apple-menu = { version = "0.6.0", path = "backends/apple/menu" }
 # default-features lives here, not on members: cargo rejects a member
 # `default-features` override when the workspace entry does not declare
@@ -781,6 +781,7 @@ waterui-signal = { path = "utils/signal" }
 waterui-watcher-set = { path = "utils/watcher-set" }
 hydrolysis = { path = "backends/hydrolysis" }
 hydrolysis-style = { path = "backends/hydrolysis-style" }
+hydrolysis-m3 = { git = "https://github.com/water-rs/hydrolysis-m3", branch = "main" }
 
 # The `cherenkov`/`filtrate` families live in this repository under
 # `graphics/` (water-rs/waterui#1449) and publish from here. Components

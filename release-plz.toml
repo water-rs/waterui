@@ -25,284 +25,283 @@ release_commits = "^(feat|fix|perf)[(:!]|^[a-z]+(\\(.+\\))?!:|BREAKING CHANGE"
 
 [[package]]
 name = "waterui"
+release = false
 version_group = "waterui"
 git_release_name = "v{{ version }}"
 git_tag_name = "v{{ version }}"
 changelog_path = "docs/CHANGELOG.md"
 
 # Foundation
-
 [[package]]
 name = "waterui-internal"
+release = false
 version_group = "waterui"
-
 [[package]]
 name = "waterui-core"
+release = false
 version_group = "waterui"
 git_tag_name = "core-v{{ version }}"
-
 [[package]]
 name = "waterui-macros"
+release = false
 version_group = "waterui"
 git_tag_name = "macros-v{{ version }}"
-
 [[package]]
 name = "waterui-url"
+release = false
 version_group = "waterui"
 git_tag_name = "url-v{{ version }}"
-
 [[package]]
 name = "waterui-locale"
+release = false
 version_group = "waterui"
 git_tag_name = "locale-v{{ version }}"
-
 [[package]]
 name = "waterui-locale-parser"
+release = false
 version_group = "waterui"
-
 [[package]]
 name = "waterui-watcher-set"
+release = false
 version_group = "waterui"
-
 [[package]]
 name = "waterui-signal"
+release = false
 version_group = "waterui"
-
 [[package]]
 name = "waterui-meta"
+release = false
 version_group = "waterui"
-
 [[package]]
 name = "waterui-git-head"
+release = false
 version_group = "waterui"
 git_tag_name = "git-head/v{{ version }}"
-
 [[package]]
 name = "waterui-contract"
+release = false
 version_group = "waterui"
-
 [[package]]
 name = "apple-availability"
+release = false
 version_group = "waterui"
-
 [[package]]
 name = "waterui-easing"
+release = false
 version_group = "waterui"
-
 [[package]]
 name = "waterui-frame-rate"
+release = false
 version_group = "waterui"
-
 [[package]]
 name = "waterui-resources"
+release = false
 version_group = "waterui"
-
 [[package]]
 name = "waterui-capture"
+release = false
 version_group = "waterui"
-
 [[package]]
 name = "waterui-testing"
+release = false
 version_group = "waterui"
-
 [[package]]
 name = "waterui-dylib"
+release = false
 version_group = "waterui"
 
 # Foundation components
-
 [[package]]
 name = "waterui-accessibility"
+release = false
 version_group = "waterui"
-
 [[package]]
 name = "waterui-animation"
+release = false
 version_group = "waterui"
-
 [[package]]
 name = "waterui-interaction"
+release = false
 version_group = "waterui"
-
 [[package]]
 name = "waterui-text"
+release = false
 version_group = "waterui"
 git_tag_name = "text-v{{ version }}"
-
 [[package]]
 name = "waterui-color"
+release = false
 version_group = "waterui"
 git_tag_name = "color-v{{ version }}"
-
 [[package]]
 name = "waterui-layout"
+release = false
 version_group = "waterui"
 git_tag_name = "layout-v{{ version }}"
-
 [[package]]
 name = "waterui-form"
+release = false
 version_group = "waterui"
 git_tag_name = "form-v{{ version }}"
-
 [[package]]
 name = "waterui-controls"
+release = false
 version_group = "waterui"
 git_tag_name = "controls-v{{ version }}"
-
 [[package]]
 name = "waterui-icon"
+release = false
 version_group = "waterui"
 git_tag_name = "icon-v{{ version }}"
-
 [[package]]
 name = "waterui-shape"
+release = false
 version_group = "waterui"
-
 [[package]]
 name = "waterui-structural-transition"
+release = false
 version_group = "waterui"
-
 [[package]]
 name = "waterui-navigation"
+release = false
 version_group = "waterui"
 git_tag_name = "navigation-v{{ version }}"
 
 # Visual components
-
 [[package]]
 name = "waterui-graphics"
+release = false
 version_group = "waterui"
 git_tag_name = "graphics-v{{ version }}"
-
 [[package]]
 name = "waterui-markdown"
+release = false
 version_group = "waterui"
 
 # Multimedia components
-
 [[package]]
 name = "waterui-media"
+release = false
 version_group = "waterui"
 git_tag_name = "media-v{{ version }}"
-
 [[package]]
 name = "waterui-video"
+release = false
 version_group = "waterui"
 git_tag_name = "video-v{{ version }}"
 
 # Platform components
-
 [[package]]
 name = "waterui-webview"
+release = false
 version_group = "waterui"
-
 [[package]]
 name = "waterui-chromium"
+release = false
 version_group = "waterui"
-
 [[package]]
 name = "waterui-widgets"
+release = false
 version_group = "waterui"
 
 # Data components
-
 [[package]]
 name = "waterui-map"
+release = false
 version_group = "waterui"
 
 # Asset pipeline
-
 [[package]]
 name = "waterui-assets"
+release = false
 version_group = "waterui"
 git_tag_name = "assets-v{{ version }}"
-
 [[package]]
 name = "waterui-assets-core"
+release = false
 version_group = "waterui"
 git_tag_name = "assets-core-v{{ version }}"
-
 [[package]]
 name = "waterui-assets-planner"
+release = false
 version_group = "waterui"
 git_tag_name = "assets-planner-v{{ version }}"
-
 [[package]]
 name = "waterui-assets-macros"
+release = false
 version_group = "waterui"
 
 # Devtools
-
 [[package]]
 name = "waterui-inspector-protocol"
+release = false
 version_group = "waterui"
 git_tag_name = "inspector-protocol-v{{ version }}"
-
 [[package]]
 name = "waterui-inspector-runtime"
+release = false
 version_group = "waterui"
-
 [[package]]
 name = "waterui-inspector-app"
+release = false
 version_group = "waterui"
-
 [[package]]
 name = "waterui-preview-protocol"
+release = false
 version_group = "waterui"
 git_tag_name = "preview-protocol-v{{ version }}"
-
 [[package]]
 name = "waterui-catalog"
+release = false
 version_group = "waterui"
 git_tag_name = "catalog-v{{ version }}"
-
 [[package]]
 name = "waterui-preview-host"
+release = false
 version_group = "waterui"
 git_tag_name = "preview-host-v{{ version }}"
-
 [[package]]
 name = "waterui-mcp-protocol"
+release = false
 version_group = "waterui"
 git_tag_name = "mcp-protocol-v{{ version }}"
-
 [[package]]
 name = "waterui-mcp"
+release = false
 version_group = "waterui"
 git_tag_name = "mcp-v{{ version }}"
 
 # Icon sets
-
 [[package]]
 name = "waterui-icons-codegen"
+release = false
 version_group = "waterui"
-
 [[package]]
 name = "waterui-icons-material-icon"
+release = false
 version_group = "waterui"
-
 [[package]]
 name = "waterui-icons-fontawesome7"
+release = false
 version_group = "waterui"
-
 [[package]]
 name = "waterui-icons-lucide"
+release = false
 version_group = "waterui"
 
 # Backends
-
 [[package]]
 name = "waterui-backend-core"
+release = false
 version_group = "waterui"
-
 [[package]]
 name = "hydrolysis-style"
-version_group = "waterui"
-
 [[package]]
 name = "cocoa-ui"
-
+release = false
 [[package]]
 name = "waterui-apple-menu"
+release = false
 version_group = "waterui"
 
 # Hydrolysis is in the waterui version group for the reason the CLI is
@@ -311,6 +310,7 @@ version_group = "waterui"
 # `0.x` minor (#2961). Its tags stay namespaced under `hydrolysis-v*`.
 [[package]]
 name = "hydrolysis"
+release = false
 version_group = "waterui"
 git_release_name = "hydrolysis-v{{ version }}"
 git_tag_name = "hydrolysis-v{{ version }}"
@@ -326,37 +326,38 @@ git_tag_name = "hydrolysis-v{{ version }}"
 # facade's and waterui-core's.
 [[package]]
 name = "filtrate"
+release = false
 # cargo-semver-checks' feature heuristic enables `webgl`, which is
 # intentionally a compile_error! off-wasm; PR semver coverage stays in
 # release-preflight.yml (default-features).
 semver_check = false
-
 [[package]]
 name = "filtrate-core"
-
+release = false
 [[package]]
 name = "filtrate-derive"
-
+release = false
 [[package]]
 name = "cherenkov-shader"
-
+release = false
 [[package]]
 name = "cherenkov-record"
-
+release = false
 [[package]]
 name = "cherenkov"
-
+release = false
 [[package]]
 name = "cherenkov-gpu"
-
+release = false
 [[package]]
 name = "cherenkov-cpu"
-
+release = false
 [[package]]
 name = "cherenkov-stroke"
-
+release = false
 [[package]]
 name = "cherenkov-simd"
+release = false
 
 # TypeScript runtime (#2687): the facade's `ts`/`ts-ota` features reach
 # `waterui-ts` as an optional dependency, so the family is part of the
@@ -366,22 +367,23 @@ name = "cherenkov-simd"
 # at the group version.
 [[package]]
 name = "waterui-ts-schema"
+release = false
 version_group = "waterui"
-
 [[package]]
 name = "waterui-ts-engine"
+release = false
 version_group = "waterui"
-
 [[package]]
 name = "waterui-ts-engine-jsc"
+release = false
 version_group = "waterui"
-
 [[package]]
 name = "waterui-ts-engine-quickjs"
+release = false
 version_group = "waterui"
-
 [[package]]
 name = "waterui-ts"
+release = false
 version_group = "waterui"
 
 # Tooling
@@ -404,6 +406,7 @@ version_group = "waterui"
 # the `water` binary builds.
 [[package]]
 name = "waterui-cli"
+release = false
 version_group = "waterui"
 git_release_name = "cli/v{{ version }}"
 git_tag_name = "cli/v{{ version }}"
