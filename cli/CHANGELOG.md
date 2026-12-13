@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.2](https://github.com/water-rs/waterui/compare/cli/v0.6.1...cli/v0.6.2) - 2026-12-13
+
+### Fixed
+
+- *(cli)* stabilize `[[patch.unused]]` lockfile order on cold Cargo caches ([#5955](https://github.com/water-rs/waterui/pull/5955))
+- *(cli)* substitute all published workspace path members in the stable git patch table ([#5953](https://github.com/water-rs/waterui/pull/5953))
+- *(cli)* default Linux builds to Hydrolysis and report outdated GTK4 clearly ([#5952](https://github.com/water-rs/waterui/pull/5952))
+- *(cli)* verify MSVC linker identity and required Windows MSVC Rust target in doctor ([#5954](https://github.com/water-rs/waterui/pull/5954))
+- *(ci)* gate Linux-only installer prerequisite checks on Linux and fall back to `shasum`/`openssl` for SHA-256 verification ([#5951](https://github.com/water-rs/waterui/pull/5951))
+
+## [0.6.1](https://github.com/water-rs/waterui/compare/cli/v0.6.0...cli/v0.6.1) - 2026-12-13
+
+### Changed
+
+- *(cli)* release alongside `waterui 0.6.1` and `hydrolysis 0.7.0`
+
 ## [0.6.0](https://github.com/water-rs/waterui/compare/cli/v0.4.3...cli/v0.6.0) - 2026-12-12
 
 ### Added
