@@ -65,9 +65,7 @@ mod list;
 pub mod live;
 mod look;
 #[cfg(waterui_feature = "slider")]
-pub use look::{
-    DragMapping, Knob, SliderDrag, SliderLayout, SliderLook, SliderSpec, ValueIndicator,
-};
+pub use look::{DragMapping, Knob, SliderLayout, SliderLook, SliderSpec, ValueIndicator};
 #[cfg(waterui_feature = "menu")]
 mod menu;
 #[cfg(waterui_feature = "navigation")]

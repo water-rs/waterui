@@ -204,9 +204,9 @@ use crate::theme::{
     InteractionMotion, Knob, Label, LinearProgressLook, ListLook, ListSpec, MenuLayout, MenuLook,
     MenuPickerLook, MenuSpec, ModalInteraction, Motion, NavigationBarLook, NavigationSpec,
     PickerSpec, PressFeedback, ProgressControl, ProgressSpec, RadioGroupLook, ScrollIndicatorLook,
-    SliderDrag, SliderLayout, SliderLook, SliderSpec, StateLayer, StepperLook, StepperSpec,
-    Surface, TabItemGeometry, TabItemLayout, TableLook, TabsLook, TabsSpec, TextCaretMotion,
-    TextFieldLook, TextFieldSpec, ToggleSpec, ValueIndicator,
+    SliderLayout, SliderLook, SliderSpec, StateLayer, StepperLook, StepperSpec, Surface,
+    TabItemGeometry, TabItemLayout, TableLook, TabsLook, TabsSpec, TextCaretMotion, TextFieldLook,
+    TextFieldSpec, ToggleSpec, ValueIndicator,
 };
 use crate::theme::{CheckboxLook, SwitchDrag, SwitchLook};
 use cherenkov_record::{
@@ -3392,7 +3392,7 @@ pub struct MinimalTestTheme {
     /// Every frame the slider's track part records on.
     slider_track_draws: Rc<RefCell<Vec<Rect>>>,
     /// The drag mapping the slider look answers; `Absolute` when unset.
-    slider_drag: Option<SliderDrag>,
+    slider_drag: Option<DragMapping>,
     /// Whether the slider look draws no label, so reserves no band for one.
     slider_without_label: bool,
     /// The slider look the theme hands out for a spec and environment;
@@ -3972,8 +3972,7 @@ impl WidgetTheme for MinimalTestTheme {
         SliderLook::new(
             layout,
             knob,
-            self.slider_drag
-                .unwrap_or_else(|| SliderDrag::uniform(DragMapping::Absolute)),
+            self.slider_drag.unwrap_or(DragMapping::Absolute),
             Motion::uniform(Animation::linear(Duration::from_millis(15))),
         )
         .part(Custom::<f64, _>::new((), move |_draw, frame, ()| {
