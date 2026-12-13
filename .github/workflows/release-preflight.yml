@@ -310,44 +310,112 @@ jobs:
           for crate in "$GITHUB_WORKSPACE"/target/package/*.crate; do
             tar -xzf "$crate" -C "$staged"
           done
-          {
-            printf '[package]\nname = "probe"\nversion = "0.0.0"\nedition = "2024"\npublish = false\n\n[workspace]\n\n[patch.crates-io]\n'
-            for dir in "$staged"/*/; do
-              base=$(basename "$dir")
-              name=$(sed -E 's/-[0-9]+\.[0-9]+\.[0-9]+.*//' <<< "$base")
-              printf '%s = { path = "%s" }\n' "$name" "${dir%/}"
-            done
-            printf '\n[dependencies]\n'
-            # Exact pins keep every staged name unified on its packaged
-            # version; without them a newer published minor would win each
-            # transitive `^` requirement and the staged crate would go
-            # unresolved.
-            for dir in "$staged"/*/; do
-              base=$(basename "$dir")
-              name=$(sed -E 's/-[0-9]+\.[0-9]+\.[0-9]+.*//' <<< "$base")
-              printf '%s = "=%s"\n' "$name" "${base#"$name"-}"
-            done
-            # A lockfile only records the deps a feature set enables, but the
-            # registry index demands every name a staged manifest declares —
-            # optional ones like `pulldown-cmark` included. Re-declare each
-            # non-dev dep with its requested features so the locked closure
-            # covers them all.
-            for dir in "$staged"/*/; do
-              cargo metadata --format-version 1 --no-deps \
-                --manifest-path "${dir%/}/Cargo.toml"
-            done | jq -rs '
-              [ .[].packages[0].dependencies[]
-                | select(.kind != "dev")
-                | select(.source == "registry+https://github.com/rust-lang/crates.io-index")
-                | {name, req, features, uses_default_features} ]
-              | unique | to_entries[]
-              | "gate_dep_\(.key) = { package = \(.value.name | @json)"
-                + ", version = \(.value.req | @json)"
-                + ", features = \(.value.features | @json)"
-                + (if .value.uses_default_features then "" else ", default-features = false" end)
-                + " }"'
-          } > "$scratch/probe/Cargo.toml"
-          cargo generate-lockfile --manifest-path "$scratch/probe/Cargo.toml"
+          # Build `probe/Cargo.toml` covering every staged crate, every non-dev
+          # crates.io dependency they declare (deduplicated per semver-compat
+          # bucket so `cargo metadata` accepts the manifest without duplicate
+          # renamed dependencies), and every registry-sourced `scaffold-packages`
+          # entry from the root manifest. Seeding `probe/Cargo.lock` from the
+          # workspace `Cargo.lock` preserves every locked version that `water
+          # create`'s certified lockfile expects (such as `log = 0.4.34`).
+          python3 - "$staged" "$GITHUB_WORKSPACE/Cargo.toml" "$scratch/probe/Cargo.toml" <<'PY'
+          import glob, json, os, re, subprocess, sys, tomllib
+
+          staged_dir, root_manifest, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
+          staged = []
+          for d in sorted(glob.glob(os.path.join(staged_dir, "*"))):
+              if not os.path.isdir(d):
+                  continue
+              base = os.path.basename(d)
+              m = re.match(r"^(.*)-([0-9]+\.[0-9]+\.[0-9]+.*)$", base)
+              assert m, f"unexpected staged directory name: {base}"
+              staged.append((m.group(1), m.group(2), d))
+          staged_names = {name for name, _, _ in staged}
+
+          def compat_bucket(req: str):
+              r = req.strip()
+              if r.startswith("="):
+                  return r
+              m = re.search(r"(\d+)(?:\.(\d+))?(?:\.(\d+))?", r)
+              if not m:
+                  return r
+              maj, minv, pat = int(m.group(1)), int(m.group(2) or 0), int(m.group(3) or 0)
+              if maj > 0:
+                  return f"maj:{maj}"
+              if minv > 0:
+                  return f"0.{minv}"
+              return f"0.0.{pat}"
+
+          buckets = {}
+          def add_dep(name, req, features, default_features):
+              if name in staged_names:
+                  return
+              key = (name, compat_bucket(req))
+              entry = buckets.setdefault(
+                  key,
+                  {"name": name, "reqs": set(), "features": set(), "default_features": False},
+              )
+              entry["reqs"].add(req)
+              entry["features"].update(features or [])
+              entry["default_features"] = entry["default_features"] or default_features
+
+          for _, _, d in staged:
+              meta = json.loads(
+                  subprocess.check_output(
+                      ["cargo", "metadata", "--format-version", "1", "--no-deps", "--manifest-path", os.path.join(d, "Cargo.toml")]
+                  )
+              )
+              for dep in meta["packages"][0]["dependencies"]:
+                  if dep.get("kind") == "dev":
+                      continue
+                  if dep.get("source") != "registry+https://github.com/rust-lang/crates.io-index":
+                      continue
+                  add_dep(
+                      dep["name"],
+                      dep["req"],
+                      dep.get("features"),
+                      dep.get("uses_default_features", True),
+                  )
+
+          with open(root_manifest, "rb") as f:
+              root_toml = tomllib.load(f)
+          ws_deps = root_toml.get("workspace", {}).get("dependencies", {})
+          wmeta = root_toml.get("package", {}).get("metadata", {}).get("waterui", {})
+          pins = wmeta.get("scaffold-pins", {})
+          for sp in wmeta.get("scaffold-packages", []):
+              dep = pins.get(sp, ws_deps.get(sp))
+              if isinstance(dep, str):
+                  add_dep(sp, dep, [], True)
+              elif isinstance(dep, dict) and "git" not in dep and "path" not in dep and "version" in dep:
+                  add_dep(sp, dep["version"], dep.get("features"), dep.get("default-features", True))
+
+          lines = [
+              '[package]',
+              'name = "probe"',
+              'version = "0.0.0"',
+              'edition = "2024"',
+              'publish = false',
+              '',
+              '[workspace]',
+              '',
+              '[patch.crates-io]',
+          ]
+          for name, _, d in staged:
+              lines.append(f'{name} = {{ path = {json.dumps(d)} }}')
+          lines += ['', '[dependencies]']
+          for name, ver, _ in staged:
+              lines.append(f'{name} = "={ver}"')
+          for i, ((name, _), entry) in enumerate(sorted(buckets.items())):
+              req = ", ".join(sorted(entry["reqs"]))
+              feats = json.dumps(sorted(entry["features"]))
+              df = "" if entry["default_features"] else ", default-features = false"
+              lines.append(
+                  f'gate_dep_{i} = {{ package = {json.dumps(name)}, version = {json.dumps(req)}, features = {feats}{df} }}'
+              )
+          with open(out_path, "w") as f:
+              f.write("\n".join(lines) + "\n")
+          PY
+          cp "$GITHUB_WORKSPACE/Cargo.lock" "$scratch/probe/Cargo.lock"
+          cargo metadata --format-version 1 --manifest-path "$scratch/probe/Cargo.toml" > /dev/null
           # `margo add` writes index entries for the packaged set first, into
           # the `index/` layout a local-registry source uses. The staged
           # entries must go in before `sync`: margo parses each existing index
