@@ -18,6 +18,16 @@ pub const CLI_MINIMUM_RUST_VERSION: &str = env!("CARGO_PKG_RUST_VERSION");
 /// architecture (`x86_64-pc-windows-msvc` on `x86_64`, `aarch64-pc-windows-msvc`
 /// on ARM64). Returns `None` off Windows.
 #[must_use]
+#[cfg_attr(
+    all(
+        target_os = "windows",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "returns `None` on non-Windows hosts and unsupported Windows architectures"
+    )
+)]
 pub(crate) const fn host_windows_msvc_target() -> Option<&'static str> {
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     {
