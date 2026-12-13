@@ -1,6 +1,6 @@
 [package]
 name = "waterui-testing"
-version.workspace = true
+version = "0.7.0"
 edition.workspace = true
 authors.workspace = true
 rust-version.workspace = true

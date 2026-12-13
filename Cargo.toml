@@ -70,7 +70,7 @@ resolver = "2"
 
 [package]
 name = "waterui"
-version = "0.6.0"
+version = "0.6.1"
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
@@ -167,7 +167,7 @@ reexported-dependencies = { anyhow = "waterui::Error", bytemuck = "waterui::grap
 # on nami 0.12 (water-rs/gtk-backend#144 and water-rs/waterui-winui#84).
 # Drop the `git`/`rev` half once each backend releases a migrated version.
 [package.metadata.waterui.scaffold-pins]
-hydrolysis-glass = "0.1.0"
+hydrolysis-glass = "0.2.0"
 waterui-gtk = { version = "0.2.1", git = "https://github.com/water-rs/gtk-backend", rev = "0173db0e8e066305ff49bc4e12197c1056321831" }
 waterui-winui = { version = "0.1.0", git = "https://github.com/water-rs/winui-backend", rev = "4c8c82bb133940d1d2671c1d29c5b448ad035255" }
 
@@ -382,19 +382,19 @@ waterui-preview-protocol = { version = "0.6.0", path = "components/devtools/prev
 waterui-catalog = { version = "0.6.0", path = "components/devtools/preview/catalog" }
 waterui-preview-host = { version = "0.6.0", path = "components/devtools/preview/host" }
 waterui-mcp-protocol = { version = "0.6.0", path = "components/devtools/mcp/protocol" }
-waterui-testing = { version = "0.6.0", path = "testing" }
+waterui-testing = { version = "0.7.0", path = "testing" }
 waterui-internal = { version = "0.6.0", path = "src", default-features = false }
-hydrolysis = { version = "0.6.0", path = "backends/hydrolysis", default-features = false }
+hydrolysis = { version = "0.7.0", path = "backends/hydrolysis", default-features = false }
 hydrolysis-style = { version = "0.7.0", path = "backends/hydrolysis-style", default-features = false }
 waterui-apple-menu = { version = "0.6.0", path = "backends/apple/menu" }
 # default-features lives here, not on members: cargo rejects a member
 # `default-features` override when the workspace entry does not declare
 # one (the MSRV failure in #1551). Members name the features they need.
-waterui = { version = "0.6.0", path = ".", default-features = false }
+waterui = { version = "0.6.1", path = ".", default-features = false }
 waterui-icons-codegen = { version = "0.6.0", path = "components/icon/codegen" }
 # Members opt into `runtime` (links wgpu) and/or `build` (naga, for build scripts).
 shaderloom = { version = "0.4.0", default-features = false }
-hydrolysis-m3 = "0.4.0"
+hydrolysis-m3 = "0.5.0"
 native-executor = { version = "0.8.0" }
 waterui-macros = { version = "0.6.0", path = "macros" }
 waterui-ts-schema = { version = "0.6.0", path = "components/platform/ts/schema" }
@@ -781,7 +781,6 @@ waterui-signal = { path = "utils/signal" }
 waterui-watcher-set = { path = "utils/watcher-set" }
 hydrolysis = { path = "backends/hydrolysis" }
 hydrolysis-style = { path = "backends/hydrolysis-style" }
-hydrolysis-m3 = { git = "https://github.com/water-rs/hydrolysis-m3", branch = "main" }
 
 # The `cherenkov`/`filtrate` families live in this repository under
 # `graphics/` (water-rs/waterui#1449) and publish from here. Components

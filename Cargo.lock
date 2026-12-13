@@ -4408,7 +4408,7 @@ dependencies = [
 
 [[package]]
 name = "hydrolysis"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "accesskit",
  "accesskit_ios",
@@ -4557,8 +4557,9 @@ dependencies = [
 
 [[package]]
 name = "hydrolysis-m3"
-version = "0.4.0"
-source = "git+https://github.com/water-rs/hydrolysis-m3?branch=main#b62764cf7a8861e230932df7780bd8cf1ec0ff15"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "29899feb3dcae3e26c26ba903009192e56cd24583a950530450c45aed967c43a"
 dependencies = [
  "executor-core",
  "hydrolysis-style",
@@ -12317,7 +12318,7 @@ dependencies = [
 
 [[package]]
 name = "waterui"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "image",
  "waterui",
@@ -12685,7 +12686,7 @@ dependencies = [
 
 [[package]]
 name = "waterui-cli"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "aither-core",
  "aither-mcp",
@@ -13328,7 +13329,7 @@ dependencies = [
 
 [[package]]
 name = "waterui-mcp"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "accesskit",
  "aither-core",
@@ -13508,7 +13509,7 @@ dependencies = [
 
 [[package]]
 name = "waterui-testing"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "accesskit",
  "approx",
