@@ -236,24 +236,39 @@ jobs:
 
       # Same report, different package: the CLI's tag is namespaced
       # (`cli/v<version>`, release-plz.toml) so it never collides
-      # with the facade's `v<version>`. There is no fallback path here —
-      # unlike framework.json there is nothing to certify on a tag that
-      # missed the report; the dist legs simply do not run.
+      # with the facade's `v<version>`. Mirror the framework fallback above:
+      # when a run publishes `waterui-cli` and then fails on a later package
+      # (for instance OIDC token expiry), `cli/v<version>` exists without
+      # dist assets, and on the rerun `waterui-cli` is already published and
+      # absent from the report. Fall back to the checked-out CLI version when
+      # its release exists without `waterui-cli-installer.sh`.
       - name: Detect CLI release tag
         id: cli_tag
         if: ${{ !cancelled() }}
         shell: bash
         env:
+          GH_TOKEN: ${{ github.token }}
           REPORT: ${{ steps.release_plz.outputs.report }}
         run: |
           set -euo pipefail
           TAG="$(jq -r '[.releases[]? | select(.package_name == "waterui-cli") | .tag] | last // ""' <<< "${REPORT:-}")"
-          echo "cli_tag=${TAG}" >> "$GITHUB_OUTPUT"
           if [[ -n "${TAG}" ]]; then
             echo "release-plz released waterui-cli as ${TAG}."
           else
-            echo "release-plz released no waterui-cli this run."
+            VERSION="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "waterui-cli") | .version')"
+            CANDIDATE="cli/v${VERSION}"
+            if ASSETS="$(gh release view "${CANDIDATE}" --json assets --jq '[.assets[].name] | join(" ")' 2>/dev/null)"; then
+              if [[ " ${ASSETS} " == *" waterui-cli-installer.sh "* ]]; then
+                echo "${CANDIDATE} already carries CLI release assets."
+              else
+                TAG="${CANDIDATE}"
+                echo "${CANDIDATE} exists without CLI release assets; building dist artifacts."
+              fi
+            else
+              echo "release-plz released no waterui-cli this run and ${CANDIDATE} does not exist."
+            fi
           fi
+          echo "cli_tag=${TAG}" >> "$GITHUB_OUTPUT"
 
       # The manifest is built from the tagged tree itself: the script checks
       # the tag out and records that revision's scaffold table and lock.
