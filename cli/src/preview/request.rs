@@ -754,9 +754,17 @@ pub async fn check_toolchain_for_backend(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn preview_declarations_conflicts_and_unsupported_defaults() {
+    fn preview_declarations_conflicts_and_unsupported_backends() {
         let mut project = project_manifest();
         project.set_platforms(std::collections::BTreeMap::new());
+        let linux_default =
+            resolve_preview_backend(&project, CliPreviewPlatform::Linux, None).unwrap();
+        assert!(linux_default.is_hydrolysis());
+        assert_eq!(linux_default.platform(), TargetPlatform::Linux);
+        project.set_platforms(std::collections::BTreeMap::from([(
+            crate::project::PlatformName::Linux,
+            crate::project::PlatformConfig::new(TargetBackend::Gtk4),
+        )]));
         assert!(resolve_preview_backend(&project, CliPreviewPlatform::Linux, None).is_err());
         project.set_platforms(std::collections::BTreeMap::from([(
             crate::project::PlatformName::Macos,
@@ -869,12 +877,15 @@ mod tests {
     }
 
     #[test]
-    fn linux_declaration_and_windows_default_use_hydrolysis() {
+    fn linux_and_windows_defaults_use_hydrolysis() {
+        let plain =
+            Manifest::parse("[package]\nname = 'Demo'\nbundle_identifier = 'dev.example.demo'\n")
+                .unwrap();
         for (platform, target) in [
             (CliPreviewPlatform::Linux, TargetPlatform::Linux),
             (CliPreviewPlatform::Windows, TargetPlatform::Windows),
         ] {
-            let resolved = resolve_preview_backend(&project_manifest(), platform, None).unwrap();
+            let resolved = resolve_preview_backend(&plain, platform, None).unwrap();
             assert!(resolved.is_hydrolysis());
             assert_eq!(resolved.platform(), target);
         }

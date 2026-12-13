@@ -74,9 +74,8 @@ device or simulator with `water run --platform ios`.
 
 CLI and MCP previews honor `[platforms.<platform>] backend = "..."` in `Water.toml`.
 An explicit backend that contradicts the declaration fails before building.
-Linux previews need a `hydrolysis` declaration or, when undeclared, `--backend hydrolysis`;
-the platform default `gtk4` has no preview renderer. See
-[platforms and backends](project.md#platforms-and-backends).
+A backend without a preview renderer (such as `gtk4` or `winui`) fails before building
+instead of falling back. See [platforms and backends](project.md#platforms-and-backends).
 
 `--expr` compiles the expression into generated preview code with `waterui::prelude::*`
 in scope, so it is a real compile, not a string interpreter. On non-Windows hosts the preview

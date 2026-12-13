@@ -48,7 +48,7 @@ pub enum TargetPlatform {
     // Other platforms
     /// Android
     Android,
-    /// Linux (GTK4)
+    /// Linux (Hydrolysis)
     Linux,
     /// Windows (Hydrolysis)
     Windows,
@@ -290,7 +290,7 @@ impl TargetPlatform {
             | Self::VisionOS
             | Self::VisionOSSimulator => &[TargetBackend::Apple],
             Self::Android | Self::Web => &[TargetBackend::Hydrolysis],
-            Self::Linux => &[TargetBackend::Gtk4, TargetBackend::Hydrolysis],
+            Self::Linux => &[TargetBackend::Hydrolysis, TargetBackend::Gtk4],
             Self::Windows => &[TargetBackend::Hydrolysis, TargetBackend::WinUi],
         }
     }
@@ -309,8 +309,7 @@ impl TargetPlatform {
             | Self::WatchOSSimulator
             | Self::VisionOS
             | Self::VisionOSSimulator => TargetBackend::Apple,
-            Self::Android | Self::Windows | Self::Web => TargetBackend::Hydrolysis,
-            Self::Linux => TargetBackend::Gtk4,
+            Self::Android | Self::Linux | Self::Windows | Self::Web => TargetBackend::Hydrolysis,
         }
     }
 
@@ -1036,6 +1035,18 @@ mod host_support_tests {
             TargetBackend::Hydrolysis
                 .validate_host_support(foreign)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn linux_defaults_to_hydrolysis_with_gtk4_secondary() {
+        assert_eq!(
+            TargetPlatform::Linux.default_backend(),
+            TargetBackend::Hydrolysis
+        );
+        assert_eq!(
+            TargetPlatform::Linux.available_backends(),
+            &[TargetBackend::Hydrolysis, TargetBackend::Gtk4]
         );
     }
 }
