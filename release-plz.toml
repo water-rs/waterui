@@ -25,6 +25,7 @@ release_commits = "^(feat|fix|perf)[(:!]|^[a-z]+(\\(.+\\))?!:|BREAKING CHANGE"
 
 [[package]]
 name = "waterui"
+release = false
 version_group = "waterui"
 git_release_name = "v{{ version }}"
 git_tag_name = "v{{ version }}"
@@ -103,6 +104,7 @@ version_group = "waterui"
 
 [[package]]
 name = "waterui-testing"
+release = false
 version_group = "waterui"
 
 [[package]]
@@ -267,6 +269,7 @@ git_tag_name = "mcp-protocol-v{{ version }}"
 
 [[package]]
 name = "waterui-mcp"
+release = false
 version_group = "waterui"
 git_tag_name = "mcp-v{{ version }}"
 
@@ -296,7 +299,6 @@ version_group = "waterui"
 
 [[package]]
 name = "hydrolysis-style"
-version_group = "waterui"
 
 [[package]]
 name = "cocoa-ui"
@@ -311,6 +313,7 @@ version_group = "waterui"
 # `0.x` minor (#2961). Its tags stay namespaced under `hydrolysis-v*`.
 [[package]]
 name = "hydrolysis"
+release = false
 version_group = "waterui"
 git_release_name = "hydrolysis-v{{ version }}"
 git_tag_name = "hydrolysis-v{{ version }}"
@@ -404,6 +407,7 @@ version_group = "waterui"
 # the `water` binary builds.
 [[package]]
 name = "waterui-cli"
+release = false
 version_group = "waterui"
 git_release_name = "cli/v{{ version }}"
 git_tag_name = "cli/v{{ version }}"

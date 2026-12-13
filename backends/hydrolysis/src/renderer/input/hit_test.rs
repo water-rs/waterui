@@ -145,8 +145,8 @@ pub struct PointerTarget<E: crate::text::TextEngine> {
     pub(crate) key_handlers: Option<Rc<KeyHandlerNode>>,
 }
 
-/// Answers whether a press at a window point belongs to a target.
-pub type PressFilter = Rc<dyn Fn(kurbo::Point) -> bool>;
+/// Answers whether a press at a window point from a pointer kind belongs to a target.
+pub type PressFilter = Rc<dyn Fn(kurbo::Point, PointerKind) -> bool>;
 
 impl<E: crate::text::TextEngine> PointerTarget<E> {
     fn release(&self, renderer: &mut SemanticCore<E>, point: kurbo::Point, env: &Environment) {
@@ -174,13 +174,13 @@ impl<E: crate::text::TextEngine> PointerTarget<E> {
         }
     }
 
-    /// Whether a press at `point` lands on this target.
-    fn takes_press_at(&self, point: kurbo::Point) -> bool {
+    /// Whether a press at `point` from `pointer_kind` lands on this target.
+    fn takes_press_at(&self, point: kurbo::Point, pointer_kind: PointerKind) -> bool {
         self.bounds.contains(point)
             && self
                 .press_filter
                 .as_ref()
-                .is_none_or(|filter| filter(point))
+                .is_none_or(|filter| filter(point, pointer_kind))
     }
 }
 
@@ -2209,7 +2209,7 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
             .pointer_targets
             .iter()
             .enumerate()
-            .filter(|(_, target)| target.takes_press_at(point))
+            .filter(|(_, target)| target.takes_press_at(point, pointer_kind))
             .map(|(index, _)| index)
             .collect();
         pointer_indices.sort_unstable_by(|left, right| {
@@ -5573,6 +5573,12 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
             .iter()
             .find(|target| target.captures_drag && target.depth == depth && target.order == order)
             .and_then(|target| target.press_slot.as_ref().map(|slot| slot.key.clone()))
+    }
+
+    /// The pointer kind driving the active press/drag sequence, if any.
+    #[cfg(feature = "slider")]
+    pub(crate) fn active_pointer_kind(&self) -> Option<PointerKind> {
+        self.hit_test.active_pointer.map(|(_, kind)| kind)
     }
 
     /// Ends the active pointer drag capture and returns its `InteractionKey`,
