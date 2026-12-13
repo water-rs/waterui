@@ -357,10 +357,6 @@ jobs:
           margo init "$reg/index" --defaults --base-url "file://$reg/index/"
           margo add --registry "$reg/index" target/package/*.crate
           cargo local-registry "$reg" sync --no-delete "$scratch/probe/Cargo.lock"
-          # Also sync the workspace Cargo.lock so every exact crates.io version
-          # embedded in packaged binary crates (such as `waterui-cli`'s Cargo.lock)
-          # exists in the local registry alongside `probe`'s fresh closure.
-          cargo local-registry "$reg" sync --no-delete "$GITHUB_WORKSPACE/Cargo.lock"
           # `margo` stores archives under `index/crates/`; a local-registry
           # source expects `<name>-<version>.crate` at the registry root.
           while IFS= read -r crate; do
@@ -401,13 +397,58 @@ jobs:
             exit 1
           fi
           if [[ "${{ steps.package_set.outputs.releases_cli }}" == "true" ]]; then
-            if ! cargo install --timings \
-              --config 'source.crates-io.replace-with="local-registry"' \
-              --config "source.local-registry.local-registry=\"$scratch/registry\"" \
-              waterui-cli --version ">=$floor"; then
-              echo "::error::staged waterui-cli does not satisfy the framework's minimum-cli-version (>=$floor)"
+            shopt -s nullglob
+            cli_dirs=("$scratch/staged"/waterui-cli-*)
+            shopt -u nullglob
+            if ((${#cli_dirs[@]} != 1)); then
+              echo "::error::expected one staged waterui-cli directory, found ${#cli_dirs[@]}"
               exit 1
             fi
+            cli_dir="${cli_dirs[0]}"
+            cli_version="$(cargo metadata --format-version 1 --no-deps \
+              --manifest-path "$cli_dir/Cargo.toml" \
+              | jq -r '.packages[0].version')"
+            python3 - "$cli_version" "$floor" <<'PY'
+          import sys
+          def key(v: str):
+              return tuple(int(x) for x in v.split("-")[0].split("."))
+          cli_v, floor_v = sys.argv[1], sys.argv[2]
+          if key(cli_v) < key(floor_v):
+              print(
+                  f"::error::staged waterui-cli {cli_v} does not satisfy minimum-cli-version (>={floor_v})",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          PY
+            # Remove the packaged Cargo.lock and strip dev-dependencies from the
+            # unpacked scratch manifest (Cargo ignores dev-dependencies for
+            # registry installs, and `probe` intentionally excludes them from
+            # the local registry; `Cargo.toml.orig` stays intact for build.rs).
+            rm -f "$cli_dir/Cargo.lock"
+            python3 - "$cli_dir/Cargo.toml" <<'PY'
+          import re, sys
+          path = sys.argv[1]
+          out = []
+          skip = False
+          for line in open(path):
+              m = re.match(r"^\s*\[([^\]]+)\]\s*$", line)
+              if m:
+                  header = m.group(1).strip()
+                  skip = (
+                      header == "dev-dependencies"
+                      or header.startswith("dev-dependencies.")
+                      or header.endswith(".dev-dependencies")
+                      or ".dev-dependencies." in header
+                  )
+              if not skip:
+                  out.append(line)
+          with open(path, "w") as f:
+              f.writelines(out)
+          PY
+            cargo install --timings \
+              --path "$cli_dir" \
+              --config 'source.crates-io.replace-with="local-registry"' \
+              --config "source.local-registry.local-registry=\"$scratch/registry\""
           elif ! cargo install --timings waterui-cli --version ">=$floor"; then
             echo "::error::no published waterui-cli satisfies the framework's minimum-cli-version (>=$floor)"
             exit 1
