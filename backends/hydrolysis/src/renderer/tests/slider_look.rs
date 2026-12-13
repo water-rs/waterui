@@ -23,9 +23,7 @@ use crate::num_cast::{f64_as_f32, i32_as_f32, u32_as_f32};
 use crate::platform::{InputEvent, PointerButton, PointerKind};
 use crate::renderer::chrome::LiveChrome;
 
-use crate::theme::{
-    DragMapping, HitRegion, Knob, Motion, SliderDrag, SliderLayout, SliderLook, WidgetTheme,
-};
+use crate::theme::{DragMapping, WidgetTheme};
 
 /// The slider's current value.
 trait Current {
@@ -94,13 +92,9 @@ impl Frames {
     }
 
     fn down(&mut self, runtime: &mut HeadlessRuntime, x: f32, y: f32) {
-        self.down_as(runtime, PointerKind::Mouse, x, y);
-    }
-
-    fn down_as(&mut self, runtime: &mut HeadlessRuntime, kind: PointerKind, x: f32, y: f32) {
         runtime.push_input_event(InputEvent::PointerDown {
             id: POINTER_ID,
-            kind,
+            kind: PointerKind::Mouse,
             x,
             y,
             button: PointerButton::Primary,
@@ -109,13 +103,9 @@ impl Frames {
     }
 
     fn drag(&mut self, runtime: &mut HeadlessRuntime, x: f32, y: f32) {
-        self.drag_as(runtime, PointerKind::Mouse, x, y);
-    }
-
-    fn drag_as(&mut self, runtime: &mut HeadlessRuntime, kind: PointerKind, x: f32, y: f32) {
         runtime.push_input_event(InputEvent::PointerMove {
             id: POINTER_ID,
-            kind,
+            kind: PointerKind::Mouse,
             x,
             y,
         });
@@ -123,13 +113,9 @@ impl Frames {
     }
 
     fn up(&mut self, runtime: &mut HeadlessRuntime, x: f32, y: f32) {
-        self.up_as(runtime, PointerKind::Mouse, x, y);
-    }
-
-    fn up_as(&mut self, runtime: &mut HeadlessRuntime, kind: PointerKind, x: f32, y: f32) {
         runtime.push_input_event(InputEvent::PointerUp {
             id: POINTER_ID,
-            kind,
+            kind: PointerKind::Mouse,
             x,
             y,
             button: PointerButton::Primary,
@@ -260,9 +246,7 @@ fn absolute_drag_follows_the_pointer() {
 fn relative_drag_moves_with_the_pointers_travel() {
     let value = Binding::container(25.0);
     let theme = MinimalTestTheme {
-        slider_drag: Some(SliderDrag::uniform(DragMapping::Relative {
-            knob_only: false,
-        })),
+        slider_drag: Some(DragMapping::Relative { knob_only: false }),
         ..Default::default()
     };
     let mut runtime = runtime_with(volume(&value), theme, pumped_test_environment());
@@ -291,9 +275,7 @@ fn relative_drag_moves_with_the_pointers_travel() {
 #[test]
 fn knob_only_drag_ignores_a_press_off_the_knob() {
     let theme = || MinimalTestTheme {
-        slider_drag: Some(SliderDrag::uniform(DragMapping::Relative {
-            knob_only: true,
-        })),
+        slider_drag: Some(DragMapping::Relative { knob_only: true }),
         ..Default::default()
     };
 
@@ -499,9 +481,7 @@ fn knob_only_press_off_the_knob_reaches_the_target_beneath() {
     };
     let view = AnyView::new(zstack((beneath, volume(&value))));
     let theme = MinimalTestTheme {
-        slider_drag: Some(SliderDrag::uniform(DragMapping::Relative {
-            knob_only: true,
-        })),
+        slider_drag: Some(DragMapping::Relative { knob_only: true }),
         ..Default::default()
     };
     let mut runtime = runtime_with(view, theme, pumped_test_environment());
@@ -602,9 +582,7 @@ fn drag_with_reactive_sibling_clears_dragged_and_pressed_on_release() {
         vstack((slider("Volume", &value), text!("Volume: {v:.2}", v = value))).padding(),
     ));
     let theme = MinimalTestTheme {
-        slider_drag: Some(SliderDrag::uniform(DragMapping::Relative {
-            knob_only: true,
-        })),
+        slider_drag: Some(DragMapping::Relative { knob_only: true }),
         ..Default::default()
     };
     let mut runtime = runtime_with(view, theme, pumped_test_environment());
@@ -681,234 +659,4 @@ fn drag_with_reactive_sibling_clears_dragged_and_pressed_on_release() {
         "superseding PointerDown must clear PRESSED and DRAGGED, got {superseded:?}"
     );
     frames.up(&mut runtime, 4.0, 4.0);
-}
-
-/// A slider look with a 37 × 24 pt knob (extended to a 44 × 44 pt touch target)
-/// and per-pointer `drag`, exercising `SeekOnTrack` against `knob.frame` vs
-/// `knob.target`.
-fn wide_knob_theme(drag: SliderDrag) -> MinimalTestTheme {
-    use kurbo::Size;
-    use waterui_animation::animation::Animation;
-
-    MinimalTestTheme {
-        slider_look: Some(Rc::new(move |_spec, _env| {
-            SliderLook::new(
-                SliderLayout {
-                    row_height: 31.0,
-                    track_inset: 18.5,
-                    label_inset: 12.0,
-                    label_gap: 8.0,
-                    minimum_track: 120.0,
-                    label_spacing: None,
-                },
-                Knob {
-                    size: Size::new(37.0, 24.0),
-                    hit: HitRegion::NONE.minimum(Size::new(44.0, 44.0)),
-                },
-                drag,
-                Motion::uniform(Animation::linear(Duration::from_millis(15))),
-            )
-        })),
-        ..Default::default()
-    }
-}
-
-/// `SeekOnTrack`: clicking outside the knob's visual frame jumps to that track
-/// position and drags absolutely, while pressing inside the knob's visual frame
-/// (even off-centre) grabs without jumping and drags relatively.
-#[test]
-fn seek_on_track_jumps_off_knob_and_drags_relatively_on_knob() {
-    let drag = SliderDrag::uniform(DragMapping::SeekOnTrack);
-    let value = Binding::container(25.0);
-    let mut runtime = runtime_with(
-        volume(&value),
-        wide_knob_theme(drag),
-        pumped_test_environment(),
-    );
-    let mut frames = Frames::new();
-    frames.settle(&mut runtime);
-    let y = row_y(&runtime);
-    let track_x0 = 18.5_f64;
-    let track_width = f64::from(WINDOW_WIDTH) - 37.0;
-    let x_of = |norm: f64| f64_as_f32(norm.mul_add(track_width, track_x0));
-
-    // 1. Pressing near the right edge of the 37 pt knob (+14 pt from centre)
-    //    does not jump the value; dragging moves relatively from that offset.
-    let grab_x = x_of(0.25) + 14.0;
-    frames.down(&mut runtime, grab_x, y);
-    assert!(
-        (value.get() - 25.0).abs() < f64::EPSILON,
-        "pressing on the knob edge must not jump, got {}",
-        value.get()
-    );
-    frames.drag(&mut runtime, grab_x + 76.3, y);
-    assert!(
-        (value.get() - 35.0).abs() < 0.2,
-        "dragging 76.3 pt (10% of 763 pt travel) from knob edge moves to 35, got {}",
-        value.get()
-    );
-    frames.up(&mut runtime, grab_x + 76.3, y);
-
-    // 2. Pressing just outside the 37 pt visual knob (+20 pt from centre — still
-    //    inside the 44 pt touch target) seeks to the track position immediately.
-    let just_outside_knob = x_of(0.35) + 20.0;
-    let expected_seek = (f64::from(just_outside_knob) - track_x0) / track_width * 100.0;
-    frames.down(&mut runtime, just_outside_knob, y);
-    assert!(
-        (value.get() - expected_seek).abs() < 0.2,
-        "clicking just outside the visual knob must seek to {expected_seek}, got {}",
-        value.get()
-    );
-    frames.up(&mut runtime, just_outside_knob, y);
-
-    // 3. Clicking far along the track jumps immediately and dragging follows
-    //    the pointer position directly.
-    frames.down(&mut runtime, x_of(0.8), y);
-    assert!(
-        (value.get() - 80.0).abs() < 0.2,
-        "clicking at 0.8 on the track seeks to 80, got {}",
-        value.get()
-    );
-    frames.drag(&mut runtime, x_of(0.6), y);
-    assert!(
-        (value.get() - 60.0).abs() < 0.2,
-        "dragging after a track click tracks the pointer to 60, got {}",
-        value.get()
-    );
-    frames.up(&mut runtime, x_of(0.6), y);
-}
-
-/// Per-pointer `SliderDrag`: touch respects `Relative { knob_only: true }`
-/// (passing off-knob touches through to targets beneath), while mouse and pen
-/// use `SeekOnTrack` (seeking on track clicks and dragging relatively from the
-/// knob).
-#[test]
-fn slider_drag_dispatches_per_pointer_kind() {
-    use std::cell::Cell;
-    use waterui_controls::button::button;
-    use waterui_layout::stack::zstack;
-
-    let drag = SliderDrag {
-        touch: DragMapping::Relative { knob_only: true },
-        mouse: DragMapping::SeekOnTrack,
-        pen: DragMapping::SeekOnTrack,
-    };
-    let taps = Rc::new(Cell::new(0_u32));
-    let value = Binding::container(25.0);
-    let beneath = {
-        let taps = Rc::clone(&taps);
-        AnyView::new(button("Beneath").action(move || taps.set(taps.get() + 1)))
-            .size(u32_as_f32(WINDOW_WIDTH), u32_as_f32(WINDOW_HEIGHT))
-    };
-    let view = AnyView::new(zstack((beneath, volume(&value))));
-    let mut runtime = runtime_with(view, wide_knob_theme(drag), pumped_test_environment());
-    runtime.set_touch_scroll_config(crate::platform::TouchScrollConfig::android_default());
-    let mut frames = Frames::new();
-    frames.settle(&mut runtime);
-
-    let button_center = runtime
-        .renderer()
-        .hit_test
-        .pointer_targets
-        .iter()
-        .map(|target| target.bounds)
-        .min_by(|left, right| left.width().total_cmp(&right.width()))
-        .expect("the button registers a target")
-        .center();
-    let (off_knob_x, y) = (f64_as_f32(button_center.x), f64_as_f32(button_center.y));
-    let track_x0 = 18.5_f64;
-    let track_width = f64::from(WINDOW_WIDTH) - 37.0;
-    let x_of = |norm: f64| f64_as_f32(norm.mul_add(track_width, track_x0));
-
-    // Touch off the knob passes through to the button beneath and does not move
-    // the slider.
-    frames.down_as(&mut runtime, PointerKind::Touch, off_knob_x, y);
-    frames.up_as(&mut runtime, PointerKind::Touch, off_knob_x, y);
-    assert_eq!(taps.get(), 1, "touch off-knob reaches the target beneath");
-    assert!(
-        (value.get() - 25.0).abs() < f64::EPSILON,
-        "touch off-knob must not move the slider, got {}",
-        value.get()
-    );
-
-    // Touch on the knob drags relatively without jumping.
-    let touch_knob_x = x_of(0.25) + 12.0;
-    frames.down_as(&mut runtime, PointerKind::Touch, touch_knob_x, y);
-    assert!(
-        (value.get() - 25.0).abs() < f64::EPSILON,
-        "touch on knob must not jump, got {}",
-        value.get()
-    );
-    frames.drag_as(&mut runtime, PointerKind::Touch, touch_knob_x + 76.3, y);
-    frames.up_as(&mut runtime, PointerKind::Touch, touch_knob_x + 76.3, y);
-    assert!(
-        (value.get() - 35.0).abs() < 0.2,
-        "touch drag moves relatively to 35, got {}",
-        value.get()
-    );
-
-    // Mouse off the knob claims the press and seeks directly to the track.
-    let expected_mouse = (f64::from(off_knob_x) - track_x0) / track_width * 100.0;
-    frames.down_as(&mut runtime, PointerKind::Mouse, off_knob_x, y);
-    frames.up_as(&mut runtime, PointerKind::Mouse, off_knob_x, y);
-    assert_eq!(taps.get(), 1, "mouse click on track is claimed by slider");
-    assert!(
-        (value.get() - expected_mouse).abs() < 0.2,
-        "mouse click on track seeks to {expected_mouse}, got {}",
-        value.get()
-    );
-
-    // Pen off the knob also seeks directly to the track.
-    frames.down_as(&mut runtime, PointerKind::Pen, x_of(0.85), y);
-    frames.up_as(&mut runtime, PointerKind::Pen, x_of(0.85), y);
-    assert!(
-        (value.get() - 85.0).abs() < 0.2,
-        "pen tap on track seeks to 85, got {}",
-        value.get()
-    );
-}
-
-/// `SeekOnTrack` mirrors cleanly in a right-to-left layout: clicking the track
-/// seeks to the mirrored value, and grabbing the knob edge drags relatively
-/// without jumping.
-#[test]
-fn seek_on_track_mirrors_in_a_right_to_left_layout() {
-    let mut env = pumped_test_environment();
-    env.insert(LayoutDirection::RightToLeft);
-    let drag = SliderDrag::uniform(DragMapping::SeekOnTrack);
-    let value = Binding::container(25.0);
-    let mut runtime = runtime_with(volume(&value), wide_knob_theme(drag), env);
-    let mut frames = Frames::new();
-    frames.settle(&mut runtime);
-    let y = row_y(&runtime);
-    let track_x0 = 18.5_f64;
-    let track_width = f64::from(WINDOW_WIDTH) - 37.0;
-    let track_x1 = track_x0 + track_width;
-    let rtl_x_of = |norm: f64| f64_as_f32(norm.mul_add(-track_width, track_x1));
-
-    // Grab the knob near its left edge (-14 pt from centre): must not jump,
-    // dragging left increases value in RTL.
-    let grab_x = rtl_x_of(0.25) - 14.0;
-    frames.down(&mut runtime, grab_x, y);
-    assert!(
-        (value.get() - 25.0).abs() < f64::EPSILON,
-        "RTL knob grab must not jump, got {}",
-        value.get()
-    );
-    frames.drag(&mut runtime, grab_x - 76.3, y);
-    assert!(
-        (value.get() - 35.0).abs() < 0.2,
-        "RTL knob drag moves relatively to 35, got {}",
-        value.get()
-    );
-    frames.up(&mut runtime, grab_x - 76.3, y);
-
-    // Click on the track at 75% from the right (norm 0.75) seeks immediately.
-    frames.down(&mut runtime, rtl_x_of(0.75), y);
-    assert!(
-        (value.get() - 75.0).abs() < 0.2,
-        "RTL track click seeks to 75, got {}",
-        value.get()
-    );
-    frames.up(&mut runtime, rtl_x_of(0.75), y);
 }
