@@ -38,6 +38,23 @@ impl MsvcBuildTools {
         path.is_file().then_some(path)
     }
 
+    /// Whether `link` on `PATH` is Microsoft's MSVC incremental linker rather
+    /// than another tool sharing the name (such as GNU coreutils' `link.exe`
+    /// shipped by Git for Windows / MSYS2).
+    async fn msvc_linker_on_path(host: &Host) -> bool {
+        let Ok(link) = host.which("link").await else {
+            return false;
+        };
+        let Ok(output) = host
+            .with_env("VSLANG", "1033")
+            .output(&link, std::iter::empty::<&str>())
+            .await
+        else {
+            return false;
+        };
+        is_msvc_linker_output(&output)
+    }
+
     /// Whether `vswhere` reports an installation carrying the MSVC C++
     /// toolset.
     async fn vswhere_reports_vc_tools(host: &Host) -> bool {
@@ -65,11 +82,24 @@ impl MsvcBuildTools {
     }
 }
 
+/// Whether running `link` with no arguments identifies Microsoft's MSVC
+/// incremental linker (`Microsoft (R) Incremental Linker ...`).
+fn is_msvc_linker_output(output: &std::process::Output) -> bool {
+    if !output.status.success() {
+        return false;
+    }
+    let has_msvc_banner = |bytes: &[u8]| {
+        let text = String::from_utf8_lossy(bytes);
+        text.contains("Microsoft") && text.contains("Incremental Linker")
+    };
+    has_msvc_banner(&output.stdout) || has_msvc_banner(&output.stderr)
+}
+
 impl Toolchain for MsvcBuildTools {
     type Installation = MsvcBuildToolsInstallation;
 
     async fn check(&self, host: &Host) -> Result<(), ToolchainError<Self::Installation>> {
-        if host.which("link.exe").await.is_ok() {
+        if Self::msvc_linker_on_path(host).await {
             return Ok(());
         }
         if Self::vswhere_reports_vc_tools(host).await {
@@ -150,11 +180,18 @@ impl Installation for MsvcBuildToolsInstallation {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::path::Path;
 
     use super::MsvcBuildTools;
     use crate::toolchain::testing::TestMachine;
     use crate::toolchain::{Toolchain, ToolchainError};
+
+    const MSVC_LINKER_BANNER: &str = "Microsoft (R) Incremental Linker Version 14.42.34435.0\n\
+Copyright (C) Microsoft Corporation.  All rights reserved.\n";
+
+    const GNU_LINK_ERROR: &str = "link: missing operand\n\
+Try 'link --help' for more information.\n";
 
     #[test]
     fn missing_reports_fixable() {
@@ -168,14 +205,53 @@ mod tests {
     }
 
     #[test]
-    fn ok_when_link_exe_on_path() {
+    fn ok_when_msvc_link_on_path() {
         let machine = TestMachine::new();
-        // `install("link.exe")` would produce `link.exe.cmd` on Windows,
-        // which `which("link.exe")` never resolves — the probe needs the
-        // literal `.exe` name, so stage it via `executable` instead.
-        machine.executable(Path::new("bin").join("link.exe"));
+        machine.install("link");
+        machine.respond("LINK_OUTPUT", MSVC_LINKER_BANNER);
         let host = machine.host(Vec::<(String, String)>::new());
-        smol::block_on(MsvcBuildTools.check(&host)).expect("link.exe on PATH must be ok");
+        smol::block_on(MsvcBuildTools.check(&host))
+            .expect("Microsoft Incremental Linker on PATH must be ok");
+    }
+
+    #[test]
+    fn rejects_gnu_link_on_path_without_vswhere() {
+        let machine = TestMachine::new();
+        machine.install("link");
+        machine.respond("LINK_STDERR", GNU_LINK_ERROR);
+        let host = machine.host([("WATERUI_FAKE_LINK_EXIT", "1")]);
+        let result = smol::block_on(MsvcBuildTools.check(&host));
+        assert!(
+            matches!(result, Err(ToolchainError::Fixable(_))),
+            "GNU coreutils link.exe without vswhere must report fixable: {result:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_non_msvc_link_exiting_zero_without_vswhere() {
+        let machine = TestMachine::new();
+        machine.install("link");
+        let host = machine.host(Vec::<(String, String)>::new());
+        let result = smol::block_on(MsvcBuildTools.check(&host));
+        assert!(
+            matches!(result, Err(ToolchainError::Fixable(_))),
+            "a non-MSVC link on PATH without vswhere must report fixable: {result:?}"
+        );
+    }
+
+    #[test]
+    fn falls_back_to_vswhere_when_gnu_link_on_path() {
+        let machine = TestMachine::new();
+        machine.install("link");
+        machine.respond("LINK_STDERR", GNU_LINK_ERROR);
+        machine.install("vswhere");
+        machine.respond(
+            "VSWHERE",
+            "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools",
+        );
+        let host = machine.host([("WATERUI_FAKE_LINK_EXIT", "1")]);
+        smol::block_on(MsvcBuildTools.check(&host))
+            .expect("GNU link on PATH must still succeed when vswhere reports VC.Tools");
     }
 
     /// A `vswhere` reachable on `PATH` that reports an install location —

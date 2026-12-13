@@ -22,7 +22,7 @@ use crate::{
         dxc::Dxc,
         linux::LinuxSystemToolchain,
         msvc::MsvcBuildTools,
-        rust::SelectedToolchainTargets,
+        rust::{RustToolchain, SelectedToolchainTargets, host_windows_msvc_target},
         web::web_toolchain,
         windows_arm64_llvm::WindowsArm64LlvmToolchain,
     },
@@ -357,6 +357,11 @@ pub async fn check_gtk4(host: &Host, project_root: &Path) -> Result<()> {
 /// # Errors
 /// Returns an error describing any missing toolchain component and the `water doctor --fix` remedy.
 pub async fn check_winui(host: &Host) -> Result<()> {
+    if cfg!(target_os = "windows")
+        && let Err(e) = MsvcBuildTools.check(host).await
+    {
+        bail!("{}", toolchain_check_message("MSVC C++ build tools", &e));
+    }
     let toolchain = crate::winui::toolchain::WinUiToolchain;
     if let Err(e) = toolchain.check(host).await {
         bail!("{}", toolchain_check_message("WinUI", &e));
@@ -378,15 +383,35 @@ pub async fn check_hydrolysis(host: &Host, project_root: &Path) -> Result<()> {
         );
     }
     if cfg!(target_os = "windows") {
-        if let Err(e) = MsvcBuildTools.check(host).await {
-            bail!("{}", toolchain_check_message("MSVC C++ build tools", &e));
+        check_windows_hydrolysis(host, project_root, host_windows_msvc_target()).await?;
+    }
+    Ok(())
+}
+
+async fn check_windows_hydrolysis(
+    host: &Host,
+    project_root: &Path,
+    msvc_target: Option<&str>,
+) -> Result<()> {
+    if let Err(e) = MsvcBuildTools.check(host).await {
+        bail!("{}", toolchain_check_message("MSVC C++ build tools", &e));
+    }
+    if let Some(target) = msvc_target {
+        let project_host = host.clone().with_cwd(project_root);
+        let component = format!("Rust target {target}");
+        if let Err(e) = RustToolchain::default()
+            .with_required_target(target)
+            .check(&project_host)
+            .await
+        {
+            bail!("{}", toolchain_check_message(&component, &e));
         }
-        if let Err(e) = Dxc.check(host).await {
-            bail!(
-                "{}",
-                toolchain_check_message("DirectX Shader Compiler (dxc)", &e)
-            );
-        }
+    }
+    if let Err(e) = Dxc.check(host).await {
+        bail!(
+            "{}",
+            toolchain_check_message("DirectX Shader Compiler (dxc)", &e)
+        );
     }
     Ok(())
 }
@@ -617,5 +642,76 @@ mod tests {
             error.to_string().contains("Android Platform-Tools"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn windows_hydrolysis_gate_rejects_gnu_link_and_missing_msvc_target() {
+        use crate::toolchain::rust::CLI_MINIMUM_RUST_VERSION;
+
+        // GNU coreutils link.exe on PATH with no vswhere must fail MSVC build tools check.
+        let machine = TestMachine::new();
+        machine.install("link");
+        machine.respond("LINK_STDERR", "link: missing operand\n");
+        let host = machine.host([("WATERUI_FAKE_LINK_EXIT", "1")]);
+        let error = smol::block_on(super::check_windows_hydrolysis(
+            &host,
+            machine.root(),
+            Some("x86_64-pc-windows-msvc"),
+        ))
+        .expect_err("GNU link without vswhere must fail the Windows Hydrolysis gate");
+        assert!(
+            error.to_string().contains("MSVC C++ build tools"),
+            "{error}"
+        );
+
+        // With genuine MSVC link.exe but GNU-only Rust toolchain missing MSVC target,
+        // the gate must fail naming the missing MSVC target and `water doctor --fix`.
+        let machine = TestMachine::new();
+        machine.install("link");
+        machine.respond(
+            "LINK_OUTPUT",
+            "Microsoft (R) Incremental Linker Version 14.42.34435.0\n",
+        );
+        for tool in ["rustup", "cargo", "rustc", "dxc"] {
+            machine.install(tool);
+        }
+        let vars = [
+            (
+                String::from("WATERUI_FAKE_RUSTC_VERSION"),
+                format!("{CLI_MINIMUM_RUST_VERSION}.0"),
+            ),
+            (
+                String::from("WATERUI_FAKE_RUSTC_HOST"),
+                String::from("x86_64-pc-windows-gnu"),
+            ),
+            (
+                String::from("WATERUI_FAKE_RUSTUP_ACTIVE_TOOLCHAIN"),
+                String::from("stable-x86_64-pc-windows-gnu (default)"),
+            ),
+        ];
+        machine.respond("RUSTUP_INSTALLED_TARGETS", "x86_64-pc-windows-gnu");
+        let host = machine.host(vars.clone());
+        let error = smol::block_on(super::check_windows_hydrolysis(
+            &host,
+            machine.root(),
+            Some("x86_64-pc-windows-msvc"),
+        ))
+        .expect_err("missing x86_64-pc-windows-msvc target must fail the Windows Hydrolysis gate");
+        let message = error.to_string();
+        assert!(message.contains("x86_64-pc-windows-msvc"), "{message}");
+        assert!(message.contains("water doctor --fix"), "{message}");
+
+        // Once x86_64-pc-windows-msvc is installed, the Windows Hydrolysis gate passes.
+        machine.respond(
+            "RUSTUP_INSTALLED_TARGETS",
+            "x86_64-pc-windows-gnu\nx86_64-pc-windows-msvc",
+        );
+        let host = machine.host(vars);
+        smol::block_on(super::check_windows_hydrolysis(
+            &host,
+            machine.root(),
+            Some("x86_64-pc-windows-msvc"),
+        ))
+        .expect("MSVC linker, MSVC Rust target, and dxc satisfy the Windows Hydrolysis gate");
     }
 }

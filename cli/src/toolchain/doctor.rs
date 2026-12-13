@@ -42,7 +42,7 @@ use crate::{
         git::Git,
         linux::{CToolchain, LinuxSystemToolchain},
         msvc::MsvcBuildTools,
-        rust::{CLI_MINIMUM_RUST_VERSION, RustToolchain},
+        rust::{CLI_MINIMUM_RUST_VERSION, RustToolchain, host_windows_msvc_target},
         spirv_tools::SpirvTools,
         stow::{Stow, StowInstallation},
         web::{PackageManagerToolchain, WasmPack, wasm32_target},
@@ -1606,7 +1606,11 @@ async fn stow_check(host: &Host) -> DoctorItem {
 }
 
 async fn rust_toolchain_check(host: &Host, project: &ProjectContext) -> DoctorItem {
-    match RustToolchain::new(&project.rust_floor).check(host).await {
+    let mut toolchain = RustToolchain::new(&project.rust_floor);
+    if let Some(target) = host_windows_msvc_target() {
+        toolchain = toolchain.with_required_target(target);
+    }
+    match toolchain.check(host).await {
         Ok(()) => DoctorItem::ok(ids::RUST, "Rust toolchain"),
         Err(ToolchainError::Fixable(installation)) => DoctorItem::fixable(
             ids::RUST,

@@ -874,6 +874,19 @@ vswhere)
     # with the install path, or nothing when no VC.Tools install exists.
     respond_or_empty VSWHERE
     ;;
+link)
+    # Models `link.exe` on Windows: emits staged stdout/stderr and exits with
+    # `WATERUI_FAKE_LINK_EXIT` (default 0) so tests can model both Microsoft's
+    # MSVC incremental linker and non-MSVC tools such as GNU coreutils' `link`.
+    (respond_or_empty LINK_OUTPUT)
+    if [ -n "${WATERUI_FAKE_LINK_STDERR-}" ]; then
+        printf '%s\n' "$WATERUI_FAKE_LINK_STDERR" >&2
+    fi
+    if [ -f "${WATERUI_FAKE_RESPONSES:-/nonexistent}/LINK_STDERR" ]; then
+        print_file "${WATERUI_FAKE_RESPONSES}/LINK_STDERR" >&2
+    fi
+    exit "${WATERUI_FAKE_LINK_EXIT:-0}"
+    ;;
 winget)
     case "$1 $2" in
         "list --id")
