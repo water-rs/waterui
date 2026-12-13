@@ -2382,7 +2382,8 @@ impl ResolvedFramework {
             // requires (#1240) — cannot resolve at all.
             FrameworkChannel::Stable => (
                 BTreeMap::new(),
-                stable_member_substitutions(&root, &lock, repository, revision, &metadata)?,
+                load_stable_member_substitutions(host, tree, &root, &lock, repository, &metadata)
+                    .await?,
                 Some(
                     stable_canonical_lock(
                         host,
@@ -4738,6 +4739,75 @@ fn git_sourced_members(metadata: &toml::Table) -> BTreeSet<&'static str> {
         .collect()
 }
 
+/// Load `release-plz.toml` (when present) and build the `[patch]` tables for a
+/// `stable` framework revision.
+async fn load_stable_member_substitutions(
+    host: &Host,
+    tree: &FrameworkTree,
+    root: &toml::Value,
+    lock: &Lockfile,
+    repository: &str,
+    metadata: &toml::Table,
+) -> Result<PatchSet> {
+    let release_plz = load_optional_release_plz(host, tree).await?;
+    stable_member_substitutions(
+        root,
+        release_plz.as_ref(),
+        lock,
+        repository,
+        &tree.revision,
+        metadata,
+    )
+}
+
+/// Read and parse a framework revision's optional `release-plz.toml`.
+async fn load_optional_release_plz(
+    host: &Host,
+    tree: &FrameworkTree,
+) -> Result<Option<toml::Value>> {
+    tree.optional_file(host, "release-plz.toml")
+        .await?
+        .map(|bytes| -> Result<toml::Value> { Ok(toml::from_str(std::str::from_utf8(&bytes)?)?) })
+        .transpose()
+        .wrap_err("invalid release-plz.toml in framework revision")
+}
+
+/// Publishable workspace package names declared in a revision's
+/// `release-plz.toml`.
+///
+/// Packages inherit `[workspace].publish` and `[workspace].release` (both
+/// default to `true` in release-plz); a `[[package]]` entry with either set
+/// to `false` is skipped because it has no registry release to substitute.
+fn release_plz_published_packages(release_plz: &toml::Value) -> impl Iterator<Item = &str> {
+    let workspace = release_plz.get("workspace").and_then(toml::Value::as_table);
+    let default_publish = workspace
+        .and_then(|table| table.get("publish"))
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(true);
+    let default_release = workspace
+        .and_then(|table| table.get("release"))
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(true);
+    release_plz
+        .get("package")
+        .and_then(toml::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(move |package| {
+            let publish = package
+                .get("publish")
+                .and_then(toml::Value::as_bool)
+                .unwrap_or(default_publish);
+            let release = package
+                .get("release")
+                .and_then(toml::Value::as_bool)
+                .unwrap_or(default_release);
+            (publish && release)
+                .then(|| package.get("name").and_then(toml::Value::as_str))
+                .flatten()
+        })
+}
+
 /// The `[patch]` rows a `stable` project's Git-sourced members need.
 ///
 /// `[patch.crates-io]` carries the framework's own Git pins verbatim — the
@@ -4749,19 +4819,24 @@ fn git_sourced_members(metadata: &toml::Table) -> BTreeSet<&'static str> {
 /// declared member is left off the table: its crates.io requirements keep
 /// resolving the published release.
 ///
-/// `[patch.<framework repository>]` substitutes every `path` member the
-/// revision's root table names — plus the `waterui` facade itself — with
-/// the exact version the certified lock records, so a member's
+/// `[patch.<framework repository>]` substitutes every published workspace
+/// member — every `path` member in `[patch.crates-io]`, every `path` +
+/// `version` dependency in `[workspace.dependencies]`, every publishable
+/// package in `release-plz.toml`, and the `waterui` facade itself — with the
+/// exact version the certified lock records, so a Git-sourced member's
 /// workspace-internal path dependencies resolve to the published packages
-/// rather than a second copy inside the Git source. The `*-path` member
-/// crates themselves — `waterui-apple`, `hydrolysis` — are never
-/// substituted: they are Git members on every channel.
+/// rather than a second copy inside the Git source. Path-only
+/// `[workspace.dependencies]` entries (lacking `version`) are unpublished
+/// internal crates and are not substituted. The `*-path` member crates
+/// themselves — `waterui-apple`, `hydrolysis` — are never substituted: they
+/// are Git members on every channel.
 ///
-/// A member the table names but the lock does not record has no registry
-/// identity to substitute — the revision is not one `stable` can carry the
-/// native backend for.
+/// A member selected for substitution that the lock does not record has no
+/// registry identity to substitute — the revision is not one `stable` can
+/// carry the native backend for.
 fn stable_member_substitutions(
     root: &toml::Value,
+    release_plz: Option<&toml::Value>,
     lock: &Lockfile,
     repository: &str,
     revision: &str,
@@ -4783,16 +4858,24 @@ fn stable_member_substitutions(
     if let Some(table) = crates_io_source {
         for (name, dependency) in table {
             if dependency.get("path").is_some() {
-                members.insert(name.clone());
+                let package = dependency
+                    .get("package")
+                    .and_then(toml::Value::as_str)
+                    .unwrap_or(name);
+                members.insert(package.to_owned());
                 // The member whose crates.io name the workspace redirects —
                 // the independent dependent's edge — resolves to the
                 // framework source instead of the registry.
-                if member_packages.contains(name.as_str()) {
+                if member_packages.contains(package) {
                     crates_io.insert(
                         name.clone(),
                         Dependency::Detailed(Box::new(DependencyDetail {
                             git: Some(repository.to_owned()),
                             rev: Some(revision.to_owned()),
+                            package: dependency
+                                .get("package")
+                                .and_then(toml::Value::as_str)
+                                .map(str::to_owned),
                             ..DependencyDetail::default()
                         })),
                     );
@@ -4810,6 +4893,37 @@ fn stable_member_substitutions(
     }
     if !crates_io.is_empty() {
         patches.insert("crates-io".to_owned(), crates_io);
+    }
+    // Workspace members depended on through `[workspace.dependencies]` (such
+    // as `waterui-frame-rate` or `waterui-apple-menu`) may not appear in the
+    // root `[patch.crates-io]` table when no external split crate requires
+    // them; any entry carrying both `path` and `version` is a published
+    // workspace crate that must resolve to crates.io instead of a second git
+    // copy.
+    if let Some(workspace_dependencies) = root
+        .get("workspace")
+        .and_then(|workspace| workspace.get("dependencies"))
+        .and_then(toml::Value::as_table)
+    {
+        for (name, dependency) in workspace_dependencies {
+            if dependency.get("path").is_some() && dependency.get("version").is_some() {
+                let package = dependency
+                    .get("package")
+                    .and_then(toml::Value::as_str)
+                    .unwrap_or(name);
+                members.insert(package.to_owned());
+            }
+        }
+    }
+    // Publishable workspace members depended on by direct relative `path`
+    // rather than `[workspace.dependencies]` (such as `cocoa-ui`) are still
+    // declared in `release-plz.toml`; include them so a published crate's
+    // registry edge (`waterui-apple-menu` -> `cocoa-ui`) cannot split across
+    // git and crates.io.
+    if let Some(release_plz) = release_plz {
+        for name in release_plz_published_packages(release_plz) {
+            members.insert(name.to_owned());
+        }
     }
     // The facade's own `[patch.crates-io]` entry is a member like the rest —
     // name it anyway so a revision that drops its row still substitutes the
@@ -8214,14 +8328,15 @@ rev = "d68d9e9825bcd1ffee762323881c13a2e7a3f639""#,
         assert!(error.contains("water channel nightly"), "{error}");
     }
 
-    /// The stable member-substitution table: every `path` member the root
-    /// `[patch.crates-io]` names — and the `waterui` facade — resolves to the
-    /// exact version the certified lock records, under the framework's Git
-    /// source. The `*-path` members (`waterui-apple`, `hydrolysis`) are never
-    /// substituted, and the crates.io table keeps the framework's Git pins
-    /// plus a member-source entry for the member the workspace redirects —
-    /// the row `hydrolysis-m3`'s `hydrolysis` requirement resolves through
-    /// (#1635).
+    /// The stable member-substitution table: every published workspace member —
+    /// `path` entries in `[patch.crates-io]`, `path` + `version` entries in
+    /// `[workspace.dependencies]`, publishable `release-plz.toml` packages, and
+    /// the `waterui` facade — resolves to the exact version the certified lock
+    /// records, under the framework's Git source. The `*-path` members
+    /// (`waterui-apple`, `hydrolysis`) are never substituted, and the crates.io
+    /// table keeps the framework's Git pins plus a member-source entry for the
+    /// member the workspace redirects — the row `hydrolysis-m3`'s `hydrolysis`
+    /// requirement resolves through (#1635).
     #[test]
     fn stable_member_substitutions_patch_path_members_to_lock_versions() {
         let root: toml::Value = toml::from_str(
@@ -8262,7 +8377,8 @@ hydrolysis-m3 = { git = "https://github.com/water-rs/hydrolysis-m3", rev = "d887
         let repository = framework_repository();
         let revision = "a".repeat(40);
         let patches =
-            stable_member_substitutions(&root, &lock, repository, &revision, &metadata).unwrap();
+            stable_member_substitutions(&root, None, &lock, repository, &revision, &metadata)
+                .unwrap();
         let dependencies = &patches[repository];
         let version = |name: &str| match &dependencies[name] {
             Dependency::Detailed(detail) => detail.version.as_ref().unwrap().to_string(),
@@ -8310,17 +8426,222 @@ hydrolysis-m3 = { git = "https://github.com/water-rs/hydrolysis-m3", rev = "d887
         sparse
             .packages
             .retain(|package| package.name.as_str() != "waterui-graphics");
-        let error = stable_member_substitutions(&root, &sparse, repository, &revision, &metadata)
-            .unwrap_err()
-            .to_string();
+        let error =
+            stable_member_substitutions(&root, None, &sparse, repository, &revision, &metadata)
+                .unwrap_err()
+                .to_string();
         assert!(error.contains("waterui-graphics"), "{error}");
 
         // A revision declaring no `*-path` member resolves no Git member —
         // nothing needs substituting.
-        let patches =
-            stable_member_substitutions(&root, &lock, repository, &revision, &toml::Table::new())
-                .unwrap();
+        let patches = stable_member_substitutions(
+            &root,
+            None,
+            &lock,
+            repository,
+            &revision,
+            &toml::Table::new(),
+        )
+        .unwrap();
         assert!(patches.is_empty());
+    }
+
+    #[test]
+    fn stable_member_substitutions_include_workspace_path_and_release_plz_members() {
+        let root: toml::Value = toml::from_str(
+            r#"
+[workspace.dependencies]
+waterui-frame-rate = { version = "0.6.0", path = "utils/frame-rate", default-features = false }
+easing-alias = { package = "waterui-easing", version = "0.6.0", path = "utils/easing" }
+internal-fixture = { path = "tests/fixture" }
+hydrolysis = { version = "0.7.0", path = "backends/hydrolysis" }
+waterui-apple = { version = "0.1.0", path = "backends/apple" }
+serde = "1.0"
+
+[patch.crates-io]
+waterui-core = { path = "core" }
+hydrolysis = { path = "backends/hydrolysis" }
+"#,
+        )
+        .unwrap();
+        let release_plz: toml::Value = toml::from_str(
+            r#"
+[workspace]
+publish = true
+
+[[package]]
+name = "cocoa-ui"
+
+[[package]]
+name = "hydrolysis"
+
+[[package]]
+name = "unpublished-tool"
+publish = false
+
+[[package]]
+name = "unreleased-tool"
+release = false
+"#,
+        )
+        .unwrap();
+        let lock = Lockfile {
+            packages: vec![
+                package("waterui", "0.6.1", None),
+                package("waterui-core", "0.6.0", None),
+                package("waterui-frame-rate", "0.6.0", None),
+                package("waterui-easing", "0.6.0", None),
+                package("cocoa-ui", "0.1.0", None),
+                package("internal-fixture", "0.0.0", None),
+                package("unpublished-tool", "0.0.0", None),
+                package("unreleased-tool", "0.0.0", None),
+                package("waterui-apple", "0.1.0", None),
+                package("hydrolysis", "0.7.0", None),
+            ],
+            version: cargo_lock::ResolveVersion::V4,
+            root: None,
+            metadata: BTreeMap::default(),
+            patch: cargo_lock::Patch::default(),
+        };
+        let metadata = toml::toml! {
+            apple-backend-path = "backends/apple"
+            hydrolysis-path = "backends/hydrolysis"
+        };
+        let repository = framework_repository();
+        let revision = "b".repeat(40);
+        let patches = stable_member_substitutions(
+            &root,
+            Some(&release_plz),
+            &lock,
+            repository,
+            &revision,
+            &metadata,
+        )
+        .unwrap();
+        let dependencies = &patches[repository];
+        let version = |name: &str| match &dependencies[name] {
+            Dependency::Detailed(detail) => detail.version.as_ref().unwrap().to_string(),
+            other => panic!("{name} resolved to {other:?}"),
+        };
+
+        assert_eq!(version("waterui"), "=0.6.1");
+        assert_eq!(version("waterui-core"), "=0.6.0");
+        assert_eq!(version("waterui-frame-rate"), "=0.6.0");
+        assert_eq!(version("waterui-easing"), "=0.6.0");
+        assert_eq!(version("cocoa-ui"), "=0.1.0");
+        assert!(!dependencies.contains_key("easing-alias"));
+        assert!(!dependencies.contains_key("internal-fixture"));
+        assert!(!dependencies.contains_key("unpublished-tool"));
+        assert!(!dependencies.contains_key("unreleased-tool"));
+        assert!(!dependencies.contains_key("waterui-apple"));
+        assert!(!dependencies.contains_key("hydrolysis"));
+        assert!(!dependencies.contains_key("serde"));
+    }
+
+    #[test]
+    fn stable_member_substitutions_cover_current_workspace_backends() {
+        let checkout = crate::pinned_framework::checkout();
+        let root: toml::Value =
+            toml::from_str(&std::fs::read_to_string(checkout.join("Cargo.toml")).unwrap()).unwrap();
+        let release_plz: toml::Value =
+            toml::from_str(&std::fs::read_to_string(checkout.join("release-plz.toml")).unwrap())
+                .unwrap();
+        let lock: Lockfile = std::fs::read_to_string(checkout.join("Cargo.lock"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let metadata = framework_metadata(&root).unwrap();
+        let repository = framework_repository();
+        let revision = "c".repeat(40);
+        let patches = stable_member_substitutions(
+            &root,
+            Some(&release_plz),
+            &lock,
+            repository,
+            &revision,
+            &metadata,
+        )
+        .unwrap();
+        let dependencies = &patches[repository];
+
+        for expected in [
+            "waterui",
+            "waterui-frame-rate",
+            "waterui-apple-menu",
+            "waterui-easing",
+            "waterui-contract",
+            "apple-availability",
+            "waterui-resources",
+            "cocoa-ui",
+        ] {
+            assert!(
+                dependencies.contains_key(expected),
+                "expected `{expected}` in stable git patch table"
+            );
+        }
+        assert!(!dependencies.contains_key("waterui-apple"));
+        assert!(!dependencies.contains_key("hydrolysis"));
+
+        // Every non-dev workspace-member dependency directly referenced by the
+        // Git-sourced backends (and their in-tree helper `cocoa-ui`) must be
+        // substituted so Cargo never resolves a second git copy beside crates.io.
+        let workspace_dependencies = root["workspace"]["dependencies"].as_table().unwrap();
+        let collect_member_deps = |manifest_rel: &str| -> BTreeSet<String> {
+            let manifest: toml::Value =
+                toml::from_str(&std::fs::read_to_string(checkout.join(manifest_rel)).unwrap())
+                    .unwrap();
+            let mut tables: Vec<&toml::Table> = Vec::new();
+            for section in ["dependencies", "build-dependencies"] {
+                if let Some(table) = manifest.get(section).and_then(toml::Value::as_table) {
+                    tables.push(table);
+                }
+            }
+            if let Some(targets) = manifest.get("target").and_then(toml::Value::as_table) {
+                for target in targets.values() {
+                    for section in ["dependencies", "build-dependencies"] {
+                        if let Some(table) = target.get(section).and_then(toml::Value::as_table) {
+                            tables.push(table);
+                        }
+                    }
+                }
+            }
+            let mut found = BTreeSet::new();
+            for table in tables {
+                for (name, spec) in table {
+                    if spec.get("workspace").and_then(toml::Value::as_bool) == Some(true) {
+                        if let Some(ws_spec) = workspace_dependencies.get(name)
+                            && ws_spec.get("path").is_some()
+                        {
+                            let package = ws_spec
+                                .get("package")
+                                .and_then(toml::Value::as_str)
+                                .unwrap_or(name);
+                            found.insert(package.to_owned());
+                        }
+                    } else if spec.get("path").is_some() {
+                        let package = spec
+                            .get("package")
+                            .and_then(toml::Value::as_str)
+                            .unwrap_or(name);
+                        found.insert(package.to_owned());
+                    }
+                }
+            }
+            found
+        };
+
+        for manifest_rel in [
+            "backends/apple/Cargo.toml",
+            "backends/hydrolysis/Cargo.toml",
+            "backends/apple/cocoa-ui/Cargo.toml",
+        ] {
+            for dep in collect_member_deps(manifest_rel) {
+                assert!(
+                    dependencies.contains_key(&dep),
+                    "{manifest_rel} depends on workspace member `{dep}`, which is missing from the stable git patch table"
+                );
+            }
+        }
     }
 
     /// `stable` certifies a canonical lock the way `dev` and `nightly` do
