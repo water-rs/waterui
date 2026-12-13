@@ -3460,13 +3460,29 @@ async fn resolve_cargo_layout(
     mode: CargoResolution,
 ) -> eyre::Result<CargoLayout> {
     let application_manifest = application_manifest(current_dir).await?;
-    let metadata = host
+    let mut metadata = host
         .cargo_metadata(&cargo_layout_command(
             current_dir,
             &application_manifest,
             mode,
         ))
         .await?;
+    if mode == CargoResolution::Update {
+        let lockfile = metadata.workspace_root.as_std_path().join("Cargo.lock");
+        if lockfile_has_multiple_unused_patches(&lockfile).await? {
+            // Cargo < 1.102 resolves unused registry patches through
+            // `FuturesUnordered` and writes `[[patch.unused]]` in async
+            // completion order when the sparse index cache is cold
+            // (rust-lang/cargo#17375), which then causes the very next
+            // `--locked` invocation to fail once the cache is warm. Running
+            // one offline pass against the cache just populated by the pass
+            // above rewrites `Cargo.lock` into the deterministic order the
+            // installed Cargo expects under `--locked`.
+            let mut stabilize = cargo_layout_command(current_dir, &application_manifest, mode);
+            stabilize.other_options(vec!["--offline".to_string()]);
+            metadata = host.cargo_metadata(&stabilize).await?;
+        }
+    }
     let water_lock = match &framework {
         Some(framework) if framework.channel() != Some(FrameworkChannel::Stable) => {
             Some(smol::fs::read(current_dir.join("Water.lock")).await?)
@@ -3480,6 +3496,16 @@ async fn resolve_cargo_layout(
         &metadata,
         water_lock.as_deref(),
     )
+}
+
+async fn lockfile_has_multiple_unused_patches(lockfile: &Path) -> eyre::Result<bool> {
+    let contents = match smol::fs::read_to_string(lockfile).await {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    let lock: cargo_lock::Lockfile = contents.parse()?;
+    Ok(lock.patch.unused.len() > 1)
 }
 
 /// The project's [`CargoLayout`] as a [`Fact`]: the small answer a
@@ -7160,6 +7186,165 @@ mod target_graph_tests {
             expected += 1;
             resolve_graph_answer(&rustflags_host, &app_root, &linux).await;
             assert_eq!(tree_calls(&log), expected, "RUSTFLAGS in the host env");
+        });
+    }
+
+    /// Updating a lockfile that carries multiple `[[patch.unused]]` entries
+    /// runs an offline stabilization pass so Cargo < 1.102 rewrites them in
+    /// warm-cache order rather than cold-cache `FuturesUnordered` completion
+    /// order (rust-lang/cargo#17375). Lockfiles with zero or one unused patch
+    /// skip the extra pass.
+    #[test]
+    fn resolve_cargo_layout_update_stabilizes_only_multiple_unused_patches() {
+        smol::block_on(async {
+            let machine = TestMachine::new();
+            let root = fixture(&machine);
+            let log = machine.file("invocations.log", "");
+            let host = machine.host([("WATERUI_FAKE_LOG", log.as_os_str())]);
+
+            let metadata_calls = |log: &Path| -> Vec<String> {
+                std::fs::read_to_string(log)
+                    .expect("read invocation log")
+                    .lines()
+                    .filter(|line| line.starts_with("cargo metadata"))
+                    .map(str::to_owned)
+                    .collect()
+            };
+
+            // Zero unused patches -> single pass.
+            std::fs::write(
+                root.join("Cargo.lock"),
+                "version = 4\n\n[[package]]\nname = \"demo_app\"\nversion = \"0.1.0\"\n",
+            )
+            .expect("write baseline lockfile");
+            super::resolve_cargo_layout(&host, &root, None, super::CargoResolution::Update)
+                .await
+                .expect("resolve with zero unused patches");
+            let calls = metadata_calls(&log);
+            assert_eq!(calls.len(), 1, "unexpected calls: {calls:?}");
+            assert!(!calls[0].contains("--offline"), "{calls:?}");
+
+            // One unused patch -> single pass.
+            std::fs::write(&log, "").expect("clear log");
+            std::fs::write(
+                root.join("Cargo.lock"),
+                "version = 4\n\n[[package]]\nname = \"demo_app\"\nversion = \"0.1.0\"\n\n[[patch.unused]]\nname = \"alpha\"\nversion = \"0.1.0\"\n",
+            )
+            .expect("write single-unused lockfile");
+            super::resolve_cargo_layout(&host, &root, None, super::CargoResolution::Update)
+                .await
+                .expect("resolve with one unused patch");
+            let calls = metadata_calls(&log);
+            assert_eq!(calls.len(), 1, "unexpected calls: {calls:?}");
+
+            // Multiple unused patches -> initial pass + offline stabilization pass.
+            std::fs::write(&log, "").expect("clear log");
+            std::fs::write(
+                root.join("Cargo.lock"),
+                "version = 4\n\n[[package]]\nname = \"demo_app\"\nversion = \"0.1.0\"\n\n[[patch.unused]]\nname = \"zeta\"\nversion = \"0.1.0\"\n\n[[patch.unused]]\nname = \"alpha\"\nversion = \"0.1.0\"\n",
+            )
+            .expect("write multi-unused lockfile");
+            super::resolve_cargo_layout(&host, &root, None, super::CargoResolution::Update)
+                .await
+                .expect("resolve with multiple unused patches");
+            let calls = metadata_calls(&log);
+            assert_eq!(calls.len(), 2, "expected stabilization pass: {calls:?}");
+            assert!(!calls[0].contains("--offline"), "{calls:?}");
+            assert!(calls[1].contains("--offline"), "{calls:?}");
+        });
+    }
+
+    /// Real offline Cargo check: a lockfile with out-of-order `[[patch.unused]]`
+    /// entries is rejected by `cargo metadata --locked`, and
+    /// `resolve_cargo_layout(..., CargoResolution::Update)` repairs it so
+    /// `--locked` succeeds immediately afterwards.
+    #[test]
+    fn resolve_cargo_layout_update_repairs_unsorted_unused_patches_for_locked_metadata() {
+        smol::block_on(async {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let root = temp.path();
+            std::fs::create_dir_all(root.join("src")).expect("src dir");
+            std::fs::write(root.join("src/lib.rs"), "").expect("lib.rs");
+            for (dir, name) in [("a", "zeta"), ("b", "alpha")] {
+                let crate_dir = root.join(dir);
+                std::fs::create_dir_all(crate_dir.join("src")).expect("patch crate src dir");
+                std::fs::write(crate_dir.join("src/lib.rs"), "").expect("patch lib.rs");
+                std::fs::write(
+                    crate_dir.join("Cargo.toml"),
+                    format!(
+                        "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"
+                    ),
+                )
+                .expect("patch Cargo.toml");
+            }
+            std::fs::write(
+                root.join("Cargo.toml"),
+                r#"[package]
+name = "demo_unused_patches"
+version = "0.1.0"
+edition = "2021"
+
+[patch.crates-io]
+zeta = { path = "a" }
+alpha = { path = "b" }
+"#,
+            )
+            .expect("root Cargo.toml");
+            // Seed the lockfile with unsorted `[[patch.unused]]` entries — the
+            // exact failure mode Cargo < 1.102 leaves behind on a cold cache.
+            std::fs::write(
+                root.join("Cargo.lock"),
+                r#"# This file is automatically @generated by Cargo.
+# It is not intended for manual editing.
+version = 4
+
+[[package]]
+name = "demo_unused_patches"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "zeta"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "alpha"
+version = "0.1.0"
+"#,
+            )
+            .expect("unsorted Cargo.lock");
+
+            let host = crate::toolchain::Host::current();
+            // Confirm Cargo actually rejects the unsorted lockfile under --locked.
+            let error =
+                super::resolve_cargo_layout(&host, root, None, super::CargoResolution::Locked)
+                    .await
+                    .expect_err("unsorted [[patch.unused]] must fail --locked");
+            assert!(
+                error.to_string().contains("cannot update the lock file"),
+                "unexpected --locked error: {error}"
+            );
+
+            // `CargoResolution::Update` resolves and stabilizes `[[patch.unused]]`.
+            super::resolve_cargo_layout(&host, root, None, super::CargoResolution::Update)
+                .await
+                .expect("update resolution must succeed");
+
+            // Now `--locked` succeeds against the stabilized lockfile.
+            super::resolve_cargo_layout(&host, root, None, super::CargoResolution::Locked)
+                .await
+                .expect("stabilized lockfile must pass --locked");
+
+            let lock: cargo_lock::Lockfile = std::fs::read_to_string(root.join("Cargo.lock"))
+                .expect("read Cargo.lock")
+                .parse()
+                .expect("parse Cargo.lock");
+            let names: Vec<&str> = lock
+                .patch
+                .unused
+                .iter()
+                .map(|dep| dep.name.as_str())
+                .collect();
+            assert_eq!(names, vec!["alpha", "zeta"]);
         });
     }
 }
