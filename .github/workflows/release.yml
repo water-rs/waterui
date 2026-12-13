@@ -7,6 +7,12 @@ on:
   # `release-plz` pull request lands). `nightly.yml` owns `release-pr`.
   push:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      cli_tag:
+        description: "Rebuild and upload CLI dist assets for an existing cli/v<version> tag"
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -294,13 +300,13 @@ jobs:
     # Empty for the non-Linux legs, which GitHub reads as "no container".
     container: ${{ matrix.container }}
     needs: release
-    if: needs.release.outputs.cli_tag != ''
+    if: always() && (github.event_name == 'workflow_dispatch' && inputs.cli_tag != '' || (needs.release.result == 'success' && needs.release.outputs.cli_tag != ''))
     permissions:
       contents: read
       attestations: write
       id-token: write
     env:
-      TAG: ${{ needs.release.outputs.cli_tag }}
+      TAG: ${{ inputs.cli_tag || needs.release.outputs.cli_tag }}
     strategy:
       fail-fast: false
       matrix:
@@ -366,7 +372,7 @@ jobs:
         shell: bash
         run: |
           curl --proto '=https' --tlsv1.2 -LsSf \
-            --connect-timeout 30 --retry 8 --retry-delay 10 --retry-all-errors \
+            --connect-timeout 30 --retry 8 --retry-delay 10 --retry-connrefused \
             "https://github.com/axodotdev/cargo-dist/releases/download/v${{ env.DIST_VERSION }}/cargo-dist-installer.sh" | sh
 
       # The manifest goes to stdout; the global build reads it back from
@@ -406,14 +412,14 @@ jobs:
   cli-release-assets:
     name: Upload CLI release assets
     needs: [release, cli-dist]
-    if: needs.release.outputs.cli_tag != '' && needs.cli-dist.result == 'success'
+    if: always() && (github.event_name == 'workflow_dispatch' && inputs.cli_tag != '' || (needs.release.result == 'success' && needs.release.outputs.cli_tag != '')) && needs.cli-dist.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: write
       attestations: write
       id-token: write
     env:
-      TAG: ${{ needs.release.outputs.cli_tag }}
+      TAG: ${{ inputs.cli_tag || needs.release.outputs.cli_tag }}
     steps:
       - uses: actions/checkout@v4
         with:
