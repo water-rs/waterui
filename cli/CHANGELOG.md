@@ -7,6 +7,549 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0](https://github.com/water-rs/waterui/compare/cli/v0.4.3...cli/v0.6.0) - 2026-12-12
+
+### Added
+
+- *(graphics)* [**breaking**] upgrade wgpu and naga to 31.0.1
+- *(cli)* write Windows MSIX packages with services
+- *(cli)* metadata-driven preview backends and backend-generic preview test
+- *(hydrolysis)* run the generated preview binary on the preview host
+- *(cli)* add cross-platform [links] configuration for deep links and passkeys
+- *(cli)* support app-level Apple entitlements in Water.toml
+- *(cli)* [**breaking**] support symmetric Android debug and release signing in Water.toml
+- *(cli)* add [signing.apple] team selection and macOS provisioning
+- *(cli)* give a service a runtime directory and a polkit action
+- *(cli)* water package --format deb|rpm for Linux
+- *(cli)* package a Linux app and its services as a deb or rpm
+- *(cli)* carry the Linux package format in the package options
+- *(cli)* write deb and rpm packages
+- *(cli)* build the services crates declare
+- *(cli)* package a declared packet tunnel provider with the app
+- *(cli)* merge a packet tunnel provider's host entitlements
+- *(cli)* assemble packet tunnel providers
+- *(cli)* declare packet tunnel providers and their bundle shape
+- *(cli)* crate-declared Android permissions
+- *(cli)* [**breaking**] replace sccache integration with water-rs/stow
+- *(macros)* [**breaking**] tie #[preview] cases to catalog components
+- *(hydrolysis)* add Android CPU painter and run Android E2E on it
+- *(hydrolysis,cli)* allow apps to supply their Hydrolysis RuntimeStyle via Environment
+- *(cli)* lower [network] ATS/cleartext settings and declare WebView internet permission
+- *(facade)* add standalone math and map-gpu features
+- *(preview)* emit module-unique symbols and .wmeta records from #[preview]
+- *(hydrolysis)* [**breaking**] host Windows on Win32 and remove winit
+- *(cli)* select Hydrolysis widget themes for app runs
+- *(cli)* [**breaking**] fail Hydrolysis host builds when map or webview lacks an engine
+- *(widgets)* [**breaking**] align widget vocabulary with main WaterUI API
+- *(widgets)* [**breaking**] add shared WidgetStore, App Group provisioning, and timeline reload
+- *(assets)* [**breaking**] accept asset handles directly in photo, video, and include_web!
+- *(controls)* [**breaking**] accept IntoLabel in Slider, Stepper, and MediaPicker
+- *(app)* [**breaking**] declare and title windows on App::new without a state binding
+- *(preview)* run --platform ios preview headlessly on aarch64-apple-ios-sim
+- *(preview)* add Display P3 color tagging, --hdr capture protocol, and 10-bit PQ HEVC video
+- *(preview)* add hardware-encoded MP4 video recording for scenarios and preview tests
+- *(preview)* support --theme glass, --color-scheme, and uniform scale
+- *(hydrolysis)* present cherenkov-cpu frames on winit desktop windows
+- add erased-dispatch debug build strategy
+- *(cli)* exact R8 keep rules declared by component crates
+- *(cli)* propagate resolved widget capabilities to backends
+- *(cli)* select Cargo features for build run and package
+- *(hydrolysis)* [**breaking**] render offscreen through cherenkov-cpu
+- *(hydrolysis)* [**breaking**] raise the HWUI painter's API floor to 34
+- *(android)* [**breaking**] raise the API floor to 33
+- *(api)* add accessors to public structs ahead of private fields
+- *(cli)* declare the cocoa-ui scene manifest for Hydrolysis on iOS
+- *(cli)* declare per-project Apple deployment targets in Water.toml
+- *(apple)* [**breaking**] lower the deployment floor to 26 and gate the navigation policy on OS 27
+- *(cli)* package, sign and install Hydrolysis apps for iOS
+- *(cli)* run Mac Catalyst application harnesses through test-runner
+- *(cli)* run Apple test binaries on simulator and device via water test-runner
+- *(widgets)* [**breaking**] derive widget intent serde from #[widget_intent]
+- *(widgets)* run declared widget intents in the extension
+- *(widgets)* author WidgetKit widgets through #[waterui::widget]
+- *(apple)* [**breaking**] support proposal-driven SwiftUI embedding
+- *(cli)* [**breaking**] drop dynamic linking on Windows and document support tiers
+- [**breaking**] mark evolving public types #[non_exhaustive] and enforce it with clippy
+- *(core)* [**breaking**] captures wait for content views owe through a ContentLedger
+- *(cli)* resolve project backends from Water.toml
+- *(cli)* [**breaking**] remove the archived Dew backend and ESP32 selection paths
+- *(cli)* declare the Android Gradle release as framework metadata
+- *(hydrolysis)* add embeddable Android host library
+- *(cli)* build embedded Android libraries as Hydrolysis AARs
+- *(cli)* scaffold :webview for system-engine Android apps
+- *(cli)* add Host::interactive_command for tools that own the terminal
+- *(hydrolysis)* render previews on Android through Hydrolysis
+- *(cli)* default Android to the Hydrolysis backend
+- *(cli)* run the inspector on Android through Hydrolysis
+- *(cli)* [**breaking**] per-feature Android and Apple packaging metadata
+- *(cli)* let crates declare Android activities in the generated manifest
+- *(cli)* crate metadata requests app-supplied values from Water.toml
+- *(cli)* crate metadata declares Apple entitlements and Info.plist keys
+- *(cli)* crate metadata declares Gradle plugins
+- *(cli)* activity_recognition and nearby_wifi_devices permission keys
+- *(cli)* crate metadata declares Android manifest components
+- *(hydrolysis)* carry the keyboard region to the windowed host
+- *(cli)* bring the water CLI in-tree
+
+### Fixed
+
+- *(deps)* enable zenwave/rustls-ring for non-Apple targets
+- *(cli)* box resolve_test_targets future in run_preview_test
+- *(cli)* enable debug-assertions for linked waterui-catalog in dev builds
+- *(cli)* keep local checkout path patches over framework git patches
+- *(cli)* strip Windows verbatim path prefixes in generated manifests
+- *(cli)* register root lib.rs.tpl in scaffold templates
+- *(cli)* prefer pwsh and isolate PSModulePath on Windows
+- *(cli)* join CARGO_BUILD_RUSTFLAGS after config-file [build] rustflags
+- *(cli)* wait for simns handshake via GCD sources bounded by child exit
+- *(cli)* scope Linux packaging deps and helpers to unix
+- *(cli)* match real macOS development provisionprofile metadata
+- *(cli)* gate webview-cef forward and drop downgraded seed dependents
+- *(cli)* verify shallow dev --rev ancestry without git fetch --unshallow
+- *(cli)* the rpm owns the app's directories; document Linux packages
+- *(cli)* end package control files with a newline and own installed modes
+- *(cli)* forward waterui/camera capability to waterui-apple
+- *(nightly)* fix cherenkov-bench teardown, Apple native/parity, chromium app state, and Windows test fixtures
+- *(hydrolysis,cherenkov,cli,ci)* fix nightly lint, dma-buf probe, font signal, and video capture tests
+- *(cli)* emit map-gpu and video-gpu features for Hydrolysis iOS
+- *(cli)* treat superset lockfile seed stamps as covering subset feature sets
+- *(cli)* preserve feature-qualified lockfile seed stamp during scaffold
+- *(cli)* reseed managed Cargo.lock on feature or manifest changes and seed local scaffolds
+- *(cli)* include child exit status and stderr tail in water mcp errors
+- *(cli)* check only the selected Android device's ABI in water run
+- *(cli)* create missing canonical staging directory before copying dylib
+- *(cli)* canonicalize paths before diffing generated backend manifests
+- *(cli)* forward hydrolysis painter and derived control features for web builds
+- *(hydrolysis)* [**breaking**] assemble host environment before app factory and add SystemColorScheme
+- *(cli)* extract preview environment via App::into_parts
+- *(apple)* render ImageAsset through photo() in preview test
+- *(cli)* pass true to Text::bold in lib.rs template
+- *(preview)* clean up non-macOS lints, color-space reuse, and imports
+- *(preview)* fix Apple test clippy, Linux test cfg, and preview test app_environment wiring
+- resolve iOS host CI lints, feature gates, and menu metadata
+- *(cli)* resolve scaffold capabilities from framework metadata
+- *(cli)* use diagnostic equality assertion for scaffold features
+- complete widget capability gates for scaffolds and HWUI fields
+- *(hydrolysis)* keep minimal widget builds warning-free
+- *(hydrolysis)* narrow wire inputs and validate malformed Cargo messages
+- *(hydrolysis)* generate Android wire during normal Cargo builds
+- *(cli)* declare the Apple preview runtime search path
+- *(cli)* remove unused XML parser dependency
+- satisfy clippy on Rust 1.100
+- *(build)* rerun commit-embedding build scripts only when HEAD moves
+- *(hydrolysis)* [**breaking**] return GPU acquisition failures instead of panicking
+- *(core)* [**breaking**] give handler extraction a failure path
+- *(cli)* resolve painter features without the generated package metadata
+- *(cli)* run the Linux system package checks before a build
+- *(cli)* forward Hydrolysis painter features only where the framework declares them
+- *(hydrolysis)* [**breaking**] render through a software adapter when no GPU is available
+- *(cli)* read the Hydrolysis host's run types through their accessors
+- *(cli)* read the Metal Toolchain's install state from Xcode
+- *(cli)* teach the Windows fake xcrun the metal dispatch
+- *(cli)* align the skipped branch and schema test with the stable order
+- *(cli)* emit the metal toolchain check after apple-rust-targets
+- *(cli)* execute xcrun metal to prove the toolchain, not --find
+- *(cli)* check the Metal Toolchain component in water doctor
+- *(hydrolysis)* name Android bands by their platform view and colour space
+- *(hydrolysis)* draw band regions as image-backed views between platform views
+- *(cli)* expect the widget sources record only on Apple targets
+- *(cli)* read the widget fixture's native libs from Cargo's JSON stream
+- *(cli)* build include_web! fixtures at their own deployment target
+- *(cli)* read WidgetContext through its accessors in the widget fixture
+- *(cli)* gate the physical-device test fixture to macOS like its caller
+- *(cli)* create the painter in generated HWUI hosts
+- *(cli)* gate the DistributionSigning accessors to macOS and format
+- *(cli)* honor explicit Cargo application build directories
+- *(cli)* build the widget_app fixture against the checkout's patches
+- *(cli)* give the linux host_tests fixture a resolve root
+- *(hydrolysis)* follow the Android system dark theme
+- *(cli)* gate macOS-only test-runner helpers off other hosts
+- *(cli)* make the git config switches public
+- *(cli)* import Write for the browser runtime tests on every platform
+- *(cli)* take a process tree's group from its spawn
+- *(cli)* relocate WPE SDK descriptors without rewriting host ones
+- *(cli)* drop the no-op permission stub on non-Unix hosts
+- *(hydrolysis)* complete gpu-dep gating for android package lane
+- *(cli)* [**breaking**] build WPE bridges from resolved browser sources
+- *(meta)* retain Apple tooling records in archives
+- *(cli)* project resolved Apple source overrides
+- *(widgets)* validate snapshot bridging and extension packaging
+- *(ci)* satisfy lint on non-Apple hosts and declare the doctest-only dev-dep
+- *(apple)* satisfy embedding CI checks without reducing coverage
+- *(cli)* build the local Android host from a CLI-owned mirror
+- *(cli)* reject a program the host's PATH cannot resolve
+- *(cli)* require Windows long paths for managed checkouts
+- *(cli)* make the Windows winget fake hang without ping
+- *(cli)* strip the compiler wrapper from test hosts that redirect home
+- *(cli)* box the devices command's future
+- *(cli)* document the job handle's ownership transfer on its unsafe block
+- *(cli)* hold the Windows job object as an OwnedHandle
+- *(cli)* keep test fixtures out of the developer's cargo target dir
+- *(cli)* bound winget in doctor --fix and kill its process tree on timeout
+- *(cli)* build the simulator monitor and runtime utils on Windows
+- *(cli)* settle the inspector merge against dev's wire types
+- *(cli)* gate the icon mask helpers to the builds that use them
+- *(hydrolysis)* build the app inside run so startup events reach the log
+- *(cli)* attach the simulator log stream before launching the app
+- *(cli)* supervise the iOS simulator launch child, not a borrowed PID
+- *(cli)* fail Apple generation up front on a pre-move framework
+- *(cli)* point the MCP child at the staged asset tree
+- *(cli)* surface the Gradle daemon log when a build fails silently
+- *(cli)* unbreak the web metadata fixture against the current framework
+- *(cli)* require native libraries only when the project graph selects their binding
+- *(cli)* report Gradle's failure when the console capture has none
+- *(cli)* attach the macOS log stream before launching the app
+- *(cli)* create resolves only the mainline backends
+- mark the Linux-only WindowInfo stub and WPE PointerButton non_exhaustive
+- *(cli)* hand cargo metadata the canonical application manifest
+- *(cli)* box the inspector session future
+- *(cli)* compile the test targets on Windows
+- *(cli)* seed the web build's lockfile first and build it in the shared cache
+- *(cli)* use patched zstd object reader
+- *(cli)* import console termination duration on Windows
+- *(cli)* declare the Homebrew package homepage
+- *(cli)* [**breaking**] use private Android launch environment handoffs
+- *(cli)* keep iOS launch environment out of arguments
+- *(cli)* keep inspector credentials out of arguments
+- *(examples)* supply web combining-mark glyphs in edge text
+- *(cli)* refresh source identity after worktree ref changes
+- *(cli)* discover Android targets on adb-only hosts
+- *(inspector)* redact existing runtime credential diagnostics
+- *(cli)* keep inspector clients on the developer host
+- *(cli)* nest the webview support or-patterns and drop a dead lib.rs read
+- *(hydrolysis)* load an application's own fonts on Android
+- *(cli)* bound console SIGTERM grace by fixture readiness, not wall clock
+- *(cli)* drop a needless borrow and quote WebView in the embedded scaffold docs
+- *(hydrolysis)* sync the Android bundled assets off the main thread
+- *(cli)* derive the embedded system-WebView answer from the context and pass the gradle dir in the scaffold test
+- *(cli)* set FontConfig::platforms in the font cache tests
+- *(cli)* validate declared font cache before build preparation
+- *(cli)* resolve channel git facts without GitHub REST
+- *(cli)* stop staging an unread font tree in the embedded Android library
+- *(cli)* name start_server without an intra-doc link
+- *(cli)* carry the framework's Apple deployment floor into projects
+- *(cli)* resolve Host::home_dir from the host's own environment
+- *(cli)* build the embedded ABIs without a checked expect, and split long scaffold tests
+- *(cli)* derive init, create and panic-report working directories from Host
+- *(cli)* propagate a missing Android answer from the system-webview flag
+- *(cli)* keep the embedded build helpers crate-internal and read the cargo layout before moving it
+- *(hydrolysis)* put the close handler last and route closes to the attached mount
+- *(cli)* skip restaging an asset bundle whose versioned stamp matches
+- *(hydrolysis)* load the fonts a web page's visitor reads first
+- *(cli)* declare the Apple companion's cdylib again
+- *(cli)* own the framework in preview metadata that outlives its project
+- *(cli)* probe the stale sccache socket without blocking the executor
+- *(cli)* resolve the framework once per hydrolysis Android build
+- *(cli)* handle a stale sccache server socket at startup
+- *(cli)* carry the child-output policy on Host, not a static
+- *(cli)* box the large ConnectionWaitResult::Ready variant
+- *(cli)* keep water run attached to the Android process after activity recreation
+- *(cli)* pin every Gradle wrapper to its declared release
+- *(hydrolysis)* remove duplicate environment import
+- *(cli)* drop the duplicated shared hydrolysis template entries
+- *(hydrolysis)* intersect embedded insets with the view rect and bind on attach
+- *(hydrolysis)* keep the activity native library subclass-provided
+- *(hydrolysis)* sync packaged Android assets with the CLI stamp
+- *(cli)* version the Android preview payload's format
+- *(cli)* hash the preview artifact in place and check the strip cache's files
+- *(cli)* keep the merged packaging path within clippy's size and length limits
+- *(cli)* build the tracing filter from the host that gates it
+- *(cli)* create the NDK probe source in the host's temp dir
+- *(cli)* build the macOS-only Host paths of the run and signing code
+- *(cli)* create the feature-table probe in the host's temp dir
+- *(cli)* read the remaining process environment through Host
+- *(cli)* run every cargo metadata command through Host
+- *(cli)* derive the served host triples from the list dist ships
+- *(cli)* probe generated manifests on the host a template context is built for
+- *(cli)* serve only the preview platforms from the preview support app
+- *(cli)* panic with a message when the CEF helper runs without CEF
+- *(cli)* keep persisted dependency graphs inside the managed build cache
+- *(cli)* stamp the project build cache on every open again
+- *(cli)* copy the fake-tool dispatcher in a child process again
+- *(cli)* probe the Android SDK for local.properties on the project's host
+- *(cli)* verify the Android preview payload on the device before stamping it
+- *(cli)* make Host::temp_dir and Host::cache_dir follow std and dirs
+- *(cli)* derive the system-webview flag from one predicate
+- *(cli)* drive webview-system and the Gradle flag from one predicate
+- *(cli)* thread the host through the macOS bundle and signing paths
+- *(cli)* stream the Android preview payload as base64 over the shell channel
+- *(cli)* point graph-disagreement remedies at their real fixes
+- *(cli)* scope, key, and serialize persisted dependency-graph answers
+- *(cli)* keep bundler and nextest output off terminal stdio
+- *(cli)* make the warm Android preview incremental end to end
+- *(cli)* serialize every build of the shared Android host and keep Ctrl-C off the cache sweep
+- *(cli)* resolve the preview host in one place and reap the build-cache cleanup child
+- *(cli)* lock Android previews only around device work and render the CI preview host through one path
+- *(cli)* serialize Android previews per device and project
+- *(cli)* give children spawned through Host a null stdin
+- *(cli)* resolve generated-manifest tables per OS and cache graph answers
+- *(cli)* harden the Android preview pipeline
+- *(cli)* resolve each dependency answer from the graphs of the targets it serves
+- *(cli)* name WATERUI_LOG instead of linking a private constant
+- *(cli)* box large futures on the run build path to fit the 1 MiB main-thread stack
+- *(cli)* build platform paths in the project package tests
+- *(cli)* box the large futures clippy::large_futures flags on 1.99
+- *(hydrolysis)* keep Android host callbacks through one method table
+- *(cli)* drop the dead setprop environment path from Android templates
+- *(cli)* scope the binary artifact lock to its launch and repair seed-write details
+- *(cli)* keep the Android doctor group optional without a project
+- *(cli)* seed lockfiles by compatible range and make artifact handling sound
+- *(cli)* link generated Windows app entries as GUI subsystem
+- *(cli)* embed a Common-Controls v6 manifest in Hydrolysis Windows apps
+- *(cli)* restore the seed on a failed build and let project updates replace previous pins
+- *(apple)* derive the Metal -target for every platform
+- *(testing)* scope declared fonts to the package under test and keep CLI hosts on staged fonts
+- *(cli)* let water run stop an app gracefully
+- *(testing)* resolve the package under test's declared crate-local fonts
+- *(cli)* fail water create when scaffolding fails
+- *(cli)* reject a framework whose backends are not tree members
+- *(cli)* let a project's [patch] entry override the framework's
+- *(cli)* carry a project's own [patch] entries into generated crates
+- *(hydrolysis)* keep web taps on iOS Safari and lay out inside the safe area
+- *(cli)* render Android permission names fully qualified in every manifest
+- *(cli)* link Apple executables to the hashed waterui_dylib soname ([#1954](https://github.com/water-rs/waterui/pull/1954))
+- *(cli)* select the recorded patch version the dependency's requirement matches ([#1904](https://github.com/water-rs/waterui/pull/1904))
+- *(cli)* rewrite dependencies on patch-provided packages on channel change ([#1890](https://github.com/water-rs/waterui/pull/1890))
+- *(cli)* reconcile the channel lock by name and caret family when merging a foreign lock ([#1889](https://github.com/water-rs/waterui/pull/1889))
+- *(cli)* name the revision, checksums and repair command on Water.lock mismatch ([#1821](https://github.com/water-rs/waterui/pull/1821))
+- *(browser-wpe)* [**breaking**] publish the WPE runtime under browser-wpe-runtime/v<version> tags ([#1741](https://github.com/water-rs/waterui/pull/1741))
+- *(cli)* tie the Android logcat stream to the run session
+- *(cli)* apply the Apple deployment target to every Apple cargo build
+- *(cli)* run the Xcode runtime-destination test only on macOS
+- *(cli)* quote adb shell words so every am start extra survives the device sh
+- *(cli)* run the CEF macOS init in every generated Hydrolysis main
+- *(cli)* install the CEF macOS application in generated Hydrolysis mains
+- *(cli)* reject water create display names that derive invalid crate names
+- *(cli,hydrolysis)* carry --logs to an Android Hydrolysis app via intent extra
+- *(cli)* resolve in-tree Hydrolysis and its Android host from the selected framework revision ([#1635](https://github.com/water-rs/waterui/pull/1635))
+- *(hydrolysis)* resolve test fonts via system discovery and strict family checks
+- *(cli)* opt generated iOS apps out of the ProMotion 60 Hz cap
+- *(cli)* drop the unused diffy dependency and a stale machete ignore
+- *(hydrolysis)* stage the dxc runtime pair beside Windows binaries
+
+### Other
+
+- *(deps)* [**breaking**] drop upstream git patches and update suiteki, shaderloom, wgpu-external-frame, and waterkit
+- cli, testing: add water preview --all gallery and catalog coverage
+- *(cli)* split Apple preview into runner bin and thin payload cdylib
+- *(apple)* defer preview GPU init, skip unused capture passes, and remove sim polling sleeps
+- *(cli)* pass macOS target triple to clang in packet_tunnel_declarations
+- support Cargo workspaces in water channel
+- update waterkit lock and preview video encoder for waterkit-codec API ([#5708](https://github.com/water-rs/waterui/pull/5708))
+- *(cli)* a packet tunnel declaration decodes and its entries link
+- *(cli)* share the extension link arguments with every app extension
+- strip OUT_DIR in without_cargo_target_dir and serialize ignored cargo-build tests
+- *(cli)* cut Apple preview staging, probe, and simhost latency
+- *(windows)* fix target-gated warnings and test clippy lints
+- localize companion rlibs from Cargo artifact reports
+- generalize apple_companion app menu bar type parameter
+- update bundled CEF version pin to 158.0.6
+- clear compile wrapper config and preserve features in opt_in_assets
+- *(cli)* stage Apple preview runtime and executable independently
+- *(cli,hydrolysis)* stop optimizing and monomorphizing generated Hydrolysis preview root
+- *(cli)* cache generated-manifest probe projections in Facts
+- restore binding(impl Into<T>), Binding::container, and typed constructors
+- [**breaking**] make AppParts and WindowParts fields private with accessors
+- *(deps)* [**breaking**] upgrade jiff to 1.0 and icu_* to 2.4
+- emit branch pins on the dev channel
+- host macOS windows on cocoa-ui instead of winit
+- guard empty nix_env array on macOS bash and join Linux capability probes
+- provision Linux CI dependencies with Nix
+- *(cli)* [**breaking**] move dynamic_linking from waterui facade into generated host crates
+- *(link)* [**breaking**] delegate Link to NativeBackend and remove LinkTarget
+- *(map)* adopt MapGpu plugin in examples, templates, and skills
+- *(reactive)* [**breaking**] adopt nami Binding::new, typed binding(), and writable equal_to
+- *(text)* [**breaking**] rename font and avatar size modifiers to font_size and side
+- *(features)* [**breaking**] rename facade media feature to image and align video
+- *(locale)* [**breaking**] replace system locale polling thread with platform signals
+- replace package-wide Android keep rules with declared keeps
+- fix review nits and non-macOS test checkout path
+- refuse a framework older than generated backend templates
+- *(deps)* upgrade zenwave to 0.12.0 to match waterkit
+- *(cli)* update shared dylib restaging fixture for Cargo 1.100 build-dir
+- wire --hdr and --video --hdr across Apple, Hydrolysis, and testing
+- *(preview)* share glass availability helper and import cleanup
+- *(ci)* keep Android package legs within the 10-minute gate
+- *(release)* register crates in release-plz, rename apple-availability, and tighten feature gates
+- rely on build.rs DEP_WATERUI_FEATURES for optional facade and graphics features
+- provide type-safe SfSymbol and remove SystemIcon
+- *(core)* [**breaking**] move capture, resources, and bootstrap out of waterui-core
+- fix hydrolysis, cli, and example lints
+- realize WebView through compile-time selected engine
+- *(skill)* select engines with hooks and the GPU map by dependency
+- [**breaking**] scope engine realizations as hooks and backend methods
+- *(app)* [**breaking**] application entry points keep the root view's type
+- *(graphics)* [**breaking**] rename GpuContentView to GpuView
+- *(hydrolysis)* make Inspector runtime opt-in
+- *(cli)* pack Android dynamic relocations
+- *(cli)* preserve preview preparation across Cargo uplifts
+- *(cli)* reuse Apple preview preparation
+- adopt single-trunk main workflow and nightly-certified release PRs ([#4587](https://github.com/water-rs/waterui/pull/4587))
+- update winui-backend and tui-backend repository URLs ([#4585](https://github.com/water-rs/waterui/pull/4585))
+- resolve the Cargo 1.100 manifest lints ([#4581](https://github.com/water-rs/waterui/pull/4581))
+- tell cargo-machete about the build-script dependency
+- enable the hydrolysis video-gpu feature for Android apps that link the GPU video player
+- run the nightly's ignored CLI tests on the test jobs' build
+- correct stale statements in the AGENTS.md files
+- *(cli)* name the HWUI painter test after its own API floor
+- *(cli)* state only the measured cause of the Swift probe deadline
+- *(cli)* bound the widget Swift probe compile by the loaded runner, not a quiet machine
+- HWUI is one of Hydrolysis's renderers, not the Android backend
+- drop the Android View realization from READMEs
+- complete the top band over embedded views
+- *(cli)* assert the absent widget sources record without discarding the error
+- *(cli)* keep prepare_build within the function length limit
+- *(api)* consume owned values instead of cloning through accessors
+- *(api)* finish moving call sites onto the struct accessors
+- *(cli)* order the project_model re-exports
+- make AGENTS.md an overview with per-crate files and a benchmark matrix
+- *(cli)* [**breaking**] close public struct representations behind accessors
+- *(cli)* seed the web_meta fixture lock from the workspace lock
+- consume the WPE runtime water-rs/browsers publishes
+- *(apple)* [**breaking**] raise the deployment floor to 27.0
+- consume browsers dev with the Clang-built WPE 2.54.2 runtime
+- consume the browser engine crates from water-rs/browsers
+- *(deps)* upgrade outdated runtime dependencies
+- *(deps)* declare syn 3.0.9 with only the features each crate uses
+- *(cli)* upgrade the CLI's outdated dependencies
+- *(cli)* rustfmt the call sites
+- *(cli)* read the fake reg state file without clearing it
+- stop describing vello as WaterUI's renderer
+- *(cli)* derive the font-cache path from assets::cache_dir
+- *(cli)* exit the Windows fake git's merge-base outside a block
+- *(cli)* [**breaking**] remove the leftover ESP32 platform
+- *(cli)* drop intra-doc links to private items
+- *(nightly)* record cold compile time per cli-e2e leg
+- share the stable channel's git-sourced member set
+- pin patch-redirected scaffold packages to their locked commit
+- certify a canonical lock for stable framework selections
+- render macOS asset-catalog app icons full-bleed
+- point installs and updates at this repository's releases
+- fail a resolve that splits the facade's re-exported crates
+- locate the release fixture rlib through cargo's artifact stream
+- declare LOCALAPPDATA on the test host instead of guessing it
+- take the Linux native-library graph from the project's cargo metadata
+- emit the tsx mount record into .wmeta and read records only from it
+- lift the fixture's assets opt-in helper out of the test body
+- fix the Windows fake-tool and host seams the CI leg exercises
+- report Gradle's exit status without scanning daemon logs
+- the release bundle-mount fixture opts into the assets feature
+- carry TS metadata as .wmeta directory records, not symbols
+- gate the macOS-only launch helpers on macOS
+- preview the player opened on the sample URL
+- move off the zip versions with open advisories
+- keep the shared font satisfaction future Send
+- restore final newlines and rustfmt in the font fetch change
+- fetch missing fonts during a build, like Cargo fetches dependencies
+- release builds use opt-level 3 instead of "z"
+- hydrolysis web: report a missing WebGPU on the page instead of panicking
+- hydrolysis web: draw under Safari's toolbar and match its status-bar band
+- replay a cached run plan so a warm build does under 0.1 s of CLI work
+- end facts.rs with a newline
+- identify the fact-cache writer by its resolved executable, not the invoked path
+- cache cargo metadata, cargo tree and toolchain facts by their inputs
+- build previews with the backend's default development profile and share the Apple cargo configuration
+- keep the non-macOS run_macos_app arm and format templates
+- remove the Apple preview support app
+- render --platform ios previews in-process through Mac Catalyst
+- let water package provision for a specific iOS device
+- *(cli)* mark inspector credential variable as code
+- *(cli)* use Host for metadata fixture tool probes
+- supervise the desktop client and release its forward
+- finish the Kotlin runtime and `waterui-ffi` removal after the merge
+- *(cli)* lift the payload shipping out of the device run
+- *(cli)* rustfmt the scrubbed test paths
+- scrub the developer-shaped git URL from the cli patch fixture
+- *(hydrolysis)* rustfmt the merged webview code paths
+- *(cli)* overlap the predicted payload push with run preparation
+- skip the blank line adb forward --list prints with nothing forwarded
+- wait on the preview host's own readiness line and fix the staging race
+- clean up device selection lint fallout
+- keep one Android preview host alive between renders
+- select the Android device for preview and the inspector
+- enable the web <iframe> bridge for an application that uses WebView
+- fill the web answers in the template test fixture
+- bridge the browser's <video> element as the web video player
+- present the web runner through Cherenkov's DOM target
+- generate fixtures through nextest setup scripts
+- *(cli)* overlap independent adb round trips of an Android preview run
+- *(cli)* run sleep directly as the process-group test's leader
+- *(cli)* resolve the Kotlin toolchain once per Android invocation
+- *(cli)* ship a changed Android preview payload part with one adb push
+- compile the embedded consumer against what the library render reports
+- *(hydrolysis)* declare the Android toolchain once in the host's version catalog
+- *(cli)* format the embedded build and keep the audit outside a doc comment
+- *(cli)* keep the embedded build's filesystem calls async
+- *(cli)* leave the process-group test to its own change
+- assemble the embedded Android library and compile a consumer of it
+- *(cli)* drop the fontcull-skrifa dev-dependency the ESP32 font tests used
+- *(cli)* resolve the framework once per Project instead of threading it
+- *(cli)* drop the test-only resolution counter from Project
+- *(cli)* keep the sccache lock summary to one line
+- *(cli)* remove the Dew remnants the backend removal left reachable
+- *(cli)* share asset-catalog names between the writers and the prune set
+- *(cli)* keep one project binding in package_artifact_inner
+- *(cli)* leave unchanged staged assets byte- and mtime-identical
+- *(cli)* stop emitting WATERUI_ACTIVITY_FINISHED from Android templates
+- *(cli)* open the WebView scaffold fixtures on the staged host
+- *(cli)* locate the Apple backend source through Host::cargo_metadata
+- *(cli)* resolve generated-manifest metadata through Host::cargo_metadata
+- *(cli)* avoid shell child in process-group test
+- *(cli)* table-drive embedded host modules and move their decisions into the library
+- drop the remaining waterui-ffi and Kotlin runtime references
+- *(cli)* make AndroidDevice::new crate-private
+- *(cli)* correct what the corrupted-stream test pins
+- *(cli)* drop the Apple companion's always-true selection flag
+- *(cli)* rustfmt the restored declaration tests and the backend parser test
+- *(cli)* rustfmt the Hydrolysis Android toolchain import
+- *(cli)* open the generated-launcher fixture project on a host
+- *(cli)* drop dead Host dir arms and an unused registry helper
+- update Android backend guidance and refresh captured fixtures
+- *(cli)* [**breaking**] retire Kotlin runtime and use Apple-only companions
+- *(cli)* keep the Hydrolysis Android fixture opens off the real Water home
+- *(cli)* run cargo metadata through Host::cargo_metadata
+- *(cli)* name the Apple-pieces render switch for what it means
+- *(cli)* merge package_feature_enabled's two doc comments into one
+- *(cli)* answer a project's own packages for a set of targets only
+- *(cli)* give the integration tests a scratch home without set_var
+- *(cli)* adapt the target graph to the host-taking project API
+- *(cli)* shorten Android build result summary
+- *(cli)* rustfmt the macOS app signing call
+- *(cli)* look up brew through the host seam
+- *(cli)* spawn the integration tests' processes through Host
+- *(cli)* remove duplicated host plumbing
+- *(cli)* take a project's host from the project
+- *(cli)* run the Android preview pipeline on the request's host
+- *(cli)* carry a per-manifest browser context and serve the host's triple
+- *(cli)* route test fixture spawns through Host
+- *(cli)* inject Host into every library probe and spawn
+- *(cli)* skip an unchanged Android preview payload and stream a changed one
+- *(cli)* route every spawned process through Host
+- *(cli)* read the environment through Host
+- *(cli)* fix the rustdoc links that break the lint job
+- run the Apple preview binary Cargo reported
+- write the managed lock only when its inputs change
+- share the preview target template and run helpers across backends
+- build the UIKit realization for Mac Catalyst
+- stop an unchanged build from recompiling the generated crate
+- render macOS previews in-process through a generated Apple preview package
+- fix the review findings on the windowless preview entry
+- read the recorded checkout patches only alongside waterui_path
+- classify project packages from the recorded framework patches
+- windowless in-process preview entry for AppKit
+- build the user's own crates unoptimized with line tables in dev builds
+- *(cli)* wire embedded template permissions the way the backend does
+- [**breaking**] retire the backends/android View bridge
+- route Android system back through navigation ([#1778](https://github.com/water-rs/waterui/pull/1778))
+- *(android)* [**breaking**] raise the minimum API level to 31 ([#1754](https://github.com/water-rs/waterui/pull/1754))
+- *(cli)* run fixture cargo builds with a hermetic CARGO_HOME
+- *(cli)* assert the device shell's re-split, not shlex's quoting style
+- *(cli)* format the CEF entry-point template test
+- *(cli)* keep the crate-name rejection messages on one line each
+- *(cli)* rustfmt the in-tree member resolution
+- *(hydrolysis)* install the test fonts instead of embedding them
+- *(toolchain)* cover the managed-tools build PATH
+
 ## [0.4.3](https://github.com/water-rs/cli/compare/v0.4.2...v0.4.3) - 2026-09-21
 
 ### Added

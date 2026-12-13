@@ -7,6 +7,81 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0](https://github.com/water-rs/waterui/compare/media-v0.5.1...media-v0.6.0) - 2026-12-12
+
+### Added
+
+- *(graphics)* [**breaking**] upgrade wgpu and naga to 31.0.1
+- *(backend-core)* [**breaking**] offscreen session generalizing waterui-testing's RuntimeDriver
+- *(text,controls)* [**breaking**] accept arbitrary signals in IntoText, IntoLabel, and a11y_label
+- *(media)* add CameraPreview view and CameraSession controller
+- *(media)* publish Image role by default on Photo and LivePhoto with .decorative()
+- *(media)* [**breaking**] expose Media directly in MediaPicker with multi-select and PickerStatus
+- *(assets)* [**breaking**] accept asset handles directly in photo, video, and include_web!
+- *(interaction)* [**breaking**] use Duration for LongPressGesture and report held time
+- *(controls)* [**breaking**] accept IntoLabel in Slider, Stepper, and MediaPicker
+- *(testing)* [**breaking**] accept Result in waterui::test and erase UiBuilder style
+- *(testing)* [**breaking**] make UiBuilder environment configuration additive
+- *(layout)* [**breaking**] unify Lazy stacks into ScrollView-aware VStack/HStack::for_each
+- *(media)* add Photo placeholder, on_failure, status binding, and Environment cache
+- *(graphics)* give backend, style and GpuContent contract types their owners' paths
+- *(api)* add accessors to public structs ahead of private fields
+- [**breaking**] mark evolving public types #[non_exhaustive] and enforce it with clippy
+- *(core)* [**breaking**] captures wait for content views owe through a ContentLedger
+- [**breaking**] port in-tree consumers to the Cherenkov engine API
+- *(waterui)* [**breaking**] keep media in the facade default and make video opt-in
+
+### Fixed
+
+- *(deps)* enable zenwave/rustls-ring for non-Apple targets
+- *(video)* [**breaking**] remove Video::loops and honour PlaybackSession RepeatMode
+- resolve iOS/Android/test compilation, default LivePhoto::resizable to false, and import qualified paths
+- *(components)* report contract violations instead of crashing a release app
+- *(core)* [**breaking**] give handler extraction a failure path
+- *(media)* build the e2e semantics test with the video feature
+- queue nested watcher notifications instead of re-entering handlers
+- repin satellites to migrated heads; patch all registry waterkit crates to 123b0581
+
+### Other
+
+- *(deps)* [**breaking**] drop upstream git patches and update suiteki, shaderloom, wgpu-external-frame, and waterkit
+- inherit workspace rust-version across all members
+- *(core)* [**breaking**] update nami and rename StateList to BindingList
+- *(reactive)* [**breaking**] unify IntoComputed into IntoSignal and bound IntoSignalF32 by 'static
+- seal SceneFrame fields, carry scale factor, and expose Cx::scale_factor
+- restore binding(impl Into<T>), Binding::container, and typed constructors
+- *(graphics)* [**breaking**] decouple engine crates from facade and bump cherenkov to 0.1.0
+- *(core)* [**breaking**] move signal helpers and serial dispatch out of waterui-core
+- *(graphics)* [**breaking**] replace SceneView, Picture and SceneContent with concrete backend contracts
+- *(media)* update README to match Volume, muted, MediaFilter, and Photo pipeline
+- *(video)* [**breaking**] unify video ContentMode with waterui_layout::ContentMode and add resizable
+- *(reactive)* [**breaking**] adopt nami Binding::new, typed binding(), and writable equal_to
+- *(interaction)* [**breaking**] pass typed event payloads to gesture, hover and key handlers
+- *(prelude)* [**breaking**] export StateList and SignalCollection in prelude
+- *(prelude)* [**breaking**] rename media events and replace media glob export
+- *(testing)* [**breaking**] share Query and Selector filters and move expectations onto Query
+- *(deps)* upgrade zenwave to 0.12.0 to match waterkit
+- [**breaking**] remove SceneViewMergeToParent and default-path AnyView in components
+- *(components)* remove default-path AnyView::new
+- *(core)* extract accessibility and interaction crates
+- *(media)* gate MediaPicker and its UI dependencies behind media-picker
+- *(core)* [**breaking**] move capture, resources, and bootstrap out of waterui-core
+- [**breaking**] scope engine realizations as hooks and backend methods
+- *(media)* read the reactive image's typed fixed container
+- *(core)* [**breaking**] read the stretch axis from realized nodes
+- *(deps)* consume waterkit 0.3
+- *(graphics)* [**breaking**] rename GpuContentView to GpuView
+- resolve the Cargo 1.100 manifest lints ([#4581](https://github.com/water-rs/waterui/pull/4581))
+- *(media)* settle Photo on the image's status()
+- [**breaking**] make the fields of non_exhaustive public structs private
+- Photo reports Loaded only once the frame is registered
+- [**breaking**] move to waterkit 0.2
+- *(hydrolysis)* move tests off waterui-testing and hydrolysis-m3
+- pin cherenkov to 8d00976 and unify the codec graph
+- rustfmt the gated media and ffi code
+- extract SerialDispatch and LatestDispatch into waterui-core
+- [**breaking**] migrate workspace to nami snapshot API
+
 ## [0.5.0](https://github.com/water-rs/waterui/compare/media-v0.3.2...media-v0.5.0) - 2026-09-20
 
 ### Added

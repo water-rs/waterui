@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0](https://github.com/water-rs/waterui/compare/mcp-v0.5.1...mcp-v0.6.0) - 2026-12-12
+
+### Added
+
+- *(backend-core)* [**breaking**] offscreen session generalizing waterui-testing's RuntimeDriver
+- *(controls)* [**breaking**] require an action before Button implements View
+- *(api)* add accessors to public structs ahead of private fields
+- [**breaking**] mark evolving public types #[non_exhaustive] and enforce it with clippy
+- *(controls)* declare a text field's content type for autofill
+- *(hydrolysis)* bring Hydrolysis in-tree with an affected-only CI gate
+- *(mcp)* drop_files tool and OS file drops in waterui-testing ([#1361](https://github.com/water-rs/waterui/pull/1361))
+
+### Fixed
+
+- declare widget capabilities in framework consumers
+- *(mcp)* route every node-anchored pointer kind through the clip chain
+- *(testing)* resolve pointer taps through the node's clip chain
+- *(testing)* make press_named_key a full key stroke
+
+### Other
+
+- *(release)* point split crates at crates.io and re-enable Layer 2 release
+- *(release)* wave 1 — publish Layer 1 framework and engine crates for 0.6.0
+- restore binding(impl Into<T>), Binding::container, and typed constructors
+- *(reactive)* [**breaking**] adopt nami Binding::new, typed binding(), and writable equal_to
+- *(testing)* [**breaking**] share Query and Selector filters and move expectations onto Query
+- resolve the Cargo 1.100 manifest lints ([#4581](https://github.com/water-rs/waterui/pull/4581))
+- *(api)* consume owned values instead of cloning through accessors
+- *(cli)* upgrade the CLI's outdated dependencies
+- *(hydrolysis)* move tests off waterui-testing and hydrolysis-m3
+- *(mcp)* record waterui-controls as a feature-only dependency
+- release v0.5.2
+
 ## [0.5.2](https://github.com/water-rs/waterui/compare/mcp-v0.5.1...mcp-v0.5.2) - 2026-09-22
 
 ### Other
