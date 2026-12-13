@@ -550,11 +550,11 @@ the defaults below apply. `water create` leaves the tables absent.
 | macOS | `apple` (AppKit) | `hydrolysis` |
 | iOS (+ simulator) | `apple` (UIKit) | `hydrolysis` (UIKit host; no preview) |
 | Android | `hydrolysis` | — |
-| Linux | `gtk4` | `hydrolysis` |
+| Linux | `hydrolysis` | `gtk4` |
 | Windows | `hydrolysis` | `winui` |
 | Web | `hydrolysis` (WASM + WebGPU) | — |
 
-`apple` and `hydrolysis` are the mainline backends; `gtk4` (the Linux default) and `winui` are
+`apple` and `hydrolysis` are the mainline backends; `gtk4` and `winui` are
 experimental, with no stability guarantee, and the CLI asks for confirmation (`-y`) before
 building with one. `[hydrolysis] theme` picks the widget theme (`material3` by default,
 or `glass`); `water run --theme` overrides it for that run. On Android,
@@ -562,9 +562,7 @@ or `glass`); `water run --theme` overrides it for that run. On Android,
 
 Previews and `water preview test` support any backend declared in
 `[package.metadata.waterui.preview-backends]` (`apple`, `hydrolysis`, `gtk4`, `winui`, `tui`).
-A resolved backend without preview support is an error, not a fallback. For Linux
-previews without a declared backend, pass `--backend hydrolysis` (or another supported
-preview backend).
+A resolved backend without preview support is an error, not a fallback.
 
 Native backends bridge to real platform widgets. `hydrolysis` is WaterUI's own
 renderer: it is GPU-required and targets high-refresh modern hardware. Choosing a

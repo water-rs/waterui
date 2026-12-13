@@ -134,30 +134,26 @@ mod tests {
 
     #[test]
     fn backend_resolution_precedence() {
-        let declared = manifest("[platforms.linux]\nbackend = 'hydrolysis'");
+        let declared = manifest("[platforms.linux]\nbackend = 'gtk4'");
         let plain = manifest("");
         for (project, explicit, expected) in [
-            (&declared, None, TargetBackend::Hydrolysis),
-            (
-                &declared,
-                Some(TargetBackend::Hydrolysis),
-                TargetBackend::Hydrolysis,
-            ),
-            (
-                &plain,
-                Some(TargetBackend::Hydrolysis),
-                TargetBackend::Hydrolysis,
-            ),
-            (&plain, None, TargetBackend::Gtk4),
+            (&declared, None, TargetBackend::Gtk4),
+            (&declared, Some(TargetBackend::Gtk4), TargetBackend::Gtk4),
+            (&plain, Some(TargetBackend::Gtk4), TargetBackend::Gtk4),
+            (&plain, None, TargetBackend::Hydrolysis),
         ] {
             assert_eq!(
                 resolve_backend(project, TargetPlatform::Linux, explicit).unwrap(),
                 expected
             );
         }
-        let error = resolve_backend(&declared, TargetPlatform::Linux, Some(TargetBackend::Gtk4))
-            .unwrap_err()
-            .to_string();
+        let error = resolve_backend(
+            &declared,
+            TargetPlatform::Linux,
+            Some(TargetBackend::Hydrolysis),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(
             error.contains("Gtk4") && error.contains("Hydrolysis"),
             "{error}"

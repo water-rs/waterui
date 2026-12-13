@@ -103,7 +103,7 @@ pub enum LinuxPackageManagerError {
 /// A dotted-numeric version string could not be parsed.
 #[derive(Debug, thiserror::Error)]
 #[error("`{version}` is not a dotted-numeric version: {source}")]
-struct DottedVersionError {
+pub(crate) struct DottedVersionError {
     version: String,
     #[source]
     source: std::num::ParseIntError,
@@ -1041,7 +1041,7 @@ async fn probe_native_library(
 ///
 /// # Errors
 /// Returns an error when either version has a non-numeric component.
-fn version_at_least(installed: &str, minimum: &str) -> Result<bool, DottedVersionError> {
+pub(crate) fn version_at_least(installed: &str, minimum: &str) -> Result<bool, DottedVersionError> {
     let installed = parse_version(installed)?;
     let minimum = parse_version(minimum)?;
     let len = installed.len().max(minimum.len());

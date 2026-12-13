@@ -202,8 +202,8 @@ pins a dev commit.
 
 **A backend conflicts with `Water.toml`.** `[platforms.<platform>] backend = "..."`
 is the project's declared backend; a different CLI/MCP override is rejected before
-building. Use the declared backend or change the declaration. Linux previews require
-`hydrolysis`, not the default `gtk4`; see [backend selection](project.md#platforms-and-backends).
+building. Use the declared backend or change the declaration; see
+[backend selection](project.md#platforms-and-backends).
 
 **The CLI is out of date, or a change to it has no effect.** The `water` on `PATH` is a
 previously installed binary. `water update` replaces it in place when it was installed by

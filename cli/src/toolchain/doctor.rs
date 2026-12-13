@@ -1420,8 +1420,7 @@ async fn host_checks(host: &Host) -> Vec<DoctorItem> {
 }
 
 /// The Linux system packages and the GTK4 probe, as
-/// `(linux_system_packages, gtk4)`: the GTK4 diagnosis names the package
-/// install when the packages are what is missing.
+/// `(linux_system_packages, gtk4)`.
 async fn linux_checks(host: &Host) -> (DoctorItem, DoctorItem) {
     const PACKAGES: &str = "Linux system packages";
     if !cfg!(target_os = "linux") {
@@ -1432,8 +1431,8 @@ async fn linux_checks(host: &Host) -> (DoctorItem, DoctorItem) {
     }
 
     let (packages, gtk4) = join!(LinuxSystemToolchain.check(host), Gtk4Toolchain.check(host));
-    let (packages, packages_fixable) = match packages {
-        Ok(()) => (DoctorItem::ok(ids::LINUX_SYSTEM_PACKAGES, PACKAGES), false),
+    let packages = match packages {
+        Ok(()) => DoctorItem::ok(ids::LINUX_SYSTEM_PACKAGES, PACKAGES),
         Err(ToolchainError::Fixable(installation)) => {
             let msg = format!(
                 "Missing packages for {}: {}. Install command: {}",
@@ -1441,46 +1440,34 @@ async fn linux_checks(host: &Host) -> (DoctorItem, DoctorItem) {
                 installation.missing_packages().join(", "),
                 installation.install_command_hint(),
             );
-            (
-                DoctorItem::fixable(
-                    ids::LINUX_SYSTEM_PACKAGES,
-                    PACKAGES,
-                    msg,
-                    installation,
-                    host,
-                ),
-                true,
-            )
-        }
-        Err(ToolchainError::Unfixable(error)) => (
-            DoctorItem::missing(
+            DoctorItem::fixable(
                 ids::LINUX_SYSTEM_PACKAGES,
                 PACKAGES,
-                unfixable_message(&error),
-            ),
-            false,
+                msg,
+                installation,
+                host,
+            )
+        }
+        Err(ToolchainError::Unfixable(error)) => DoctorItem::missing(
+            ids::LINUX_SYSTEM_PACKAGES,
+            PACKAGES,
+            unfixable_message(&error),
         ),
     };
 
     let gtk4 = match gtk4 {
         Ok(()) => DoctorItem::ok(ids::GTK4, "GTK4"),
-        Err(ToolchainError::Fixable(installation)) => DoctorItem::fixable(
-            ids::GTK4,
-            "GTK4",
-            "GTK4 dependencies are missing",
-            installation,
-            host,
-        ),
+        Err(ToolchainError::Fixable(installation)) => {
+            let msg = format!(
+                "Missing GTK4 packages for {}: {}. Install command: {}",
+                installation.package_manager_name(),
+                installation.missing_packages().join(", "),
+                installation.install_command_hint(),
+            );
+            DoctorItem::fixable(ids::GTK4, "GTK4", msg, installation, host)
+        }
         Err(ToolchainError::Unfixable(error)) => {
-            if packages_fixable {
-                DoctorItem::missing(
-                    ids::GTK4,
-                    "GTK4",
-                    "GTK4 probe failed because required Linux packages are missing. Run `water doctor --fix` to install Linux system packages, then re-run `water doctor`.",
-                )
-            } else {
-                DoctorItem::missing(ids::GTK4, "GTK4", unfixable_message(&error))
-            }
+            DoctorItem::missing(ids::GTK4, "GTK4", unfixable_message(&error))
         }
     };
     (packages, gtk4)
