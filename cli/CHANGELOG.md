@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.3](https://github.com/water-rs/waterui/compare/cli/v0.6.2...cli/v0.6.3) - 2026-12-13
+
+### Fixed
+
+- *(cli)* restrict `[patch."https://github.com/water-rs/waterui"]` substitutions to workspace crates transitively reachable from Git-sourced backends, excluding standalone tools such as `waterui-cli` so independent CLI releases and yanks cannot break `water create` ([#5958](https://github.com/water-rs/waterui/pull/5958))
+
 ## [0.6.2](https://github.com/water-rs/waterui/compare/cli/v0.6.1...cli/v0.6.2) - 2026-12-13
 
 ### Fixed
