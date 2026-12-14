@@ -4,6 +4,12 @@ All notable changes to `waterui-testing` are documented in this file.
 
 ## [Unreleased]
 
+## [0.7.1](https://github.com/water-rs/waterui/compare/waterui-testing-v0.7.0...waterui-testing-v0.7.1) - 2026-12-14
+
+### Other
+
+- updated the following local packages: waterui
+
 ## [0.6.0](https://github.com/water-rs/waterui/compare/waterui-testing-v0.5.1...waterui-testing-v0.6.0) - 2026-12-12
 
 ### Added

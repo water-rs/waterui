@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.3](https://github.com/water-rs/waterui/compare/v0.6.1...v0.6.3) - 2026-12-14
+
+### Fixed
+
+- *(cli)* default Linux builds to Hydrolysis and report outdated GTK4 clearly
+- *(ci)* gate Linux-only installer prerequisite checks on Linux
+
 ## [0.6.1] - 2026-12-13
 
 ### Added

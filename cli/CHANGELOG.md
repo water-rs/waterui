@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.3](https://github.com/water-rs/waterui/compare/cli/v0.6.2...cli/v0.6.3) - 2026-12-14
+
+### Fixed
+
+- *(cli)* limit stable git patch substitutions to reachable workspace dependencies
+
 ## [0.6.2](https://github.com/water-rs/waterui/compare/cli/v0.6.1...cli/v0.6.2) - 2026-12-13
 
 ### Fixed
