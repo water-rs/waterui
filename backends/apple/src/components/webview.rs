@@ -453,7 +453,7 @@ impl WkWebViewHandle {
     }
 
     /// The kit controller.
-    fn controller(&self) -> &web_kit::WebViewController {
+    pub(crate) fn controller(&self) -> &web_kit::WebViewController {
         self.shared.view()
     }
 }

@@ -124,8 +124,14 @@ fn trials() -> Vec<libtest_mimic::Trial> {
     trials.extend(control_actions::code_trials());
     #[cfg(feature = "gpu_surface")]
     trials.extend(capture_scale::trials());
+    #[cfg(feature = "webview")]
+    trials.extend(webview::trials());
     trials
 }
+
+#[cfg(all(target_os = "ios", feature = "webview"))]
+#[path = "webview_trials.rs"]
+mod webview;
 
 /// A windowless view captured as a template image rasterizes at the
 /// screen's scale, not the detached view's `1.0`.

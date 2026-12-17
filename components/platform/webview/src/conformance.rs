@@ -800,6 +800,14 @@ async fn load_refused(handle: &crate::AnyWebViewHandle, url: &Url) {
     loop {
         loaded_seen = std::future::poll_fn(|context| {
             let mut state = state.borrow_mut();
+            for event in &state.events {
+                if let BackendEvent::Event(WebViewEvent::Error(error)) = event {
+                    panic!(
+                        "the refused page `{url}` failed to load: {}",
+                        describe_error(error)
+                    );
+                }
+            }
             let loaded = state
                 .events
                 .iter()
