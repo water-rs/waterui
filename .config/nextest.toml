@@ -223,7 +223,7 @@ test-group = 'metal-shader-compile'
 
 [[profile.ci.overrides]]
 platform = 'cfg(target_os = "windows")'
-filter = 'package(waterui) or package(waterui-controls) or package(waterui-form) or package(waterui-graphics) or package(waterui-icon) or package(waterui-icons-lucide) or package(waterui-icons-material-icon) or package(waterui-inspector-app) or package(waterui-layout) or package(waterui-map) or package(waterui-mcp) or package(waterui-media) or package(waterui-navigation) or package(waterui-shape) or package(waterui-testing) or package(waterui-text) or package(waterui-webview) or package(gallery-example) or package(list-example) or package(reply-example) or package(stress-example) or package(typography-rtl-example) or package(hydrolysis)'
+filter = 'package(waterui) or package(waterui-controls) or package(waterui-form) or package(waterui-graphics) or package(waterui-icon) or package(waterui-icons-lucide) or package(waterui-icons-material-icon) or package(waterui-inspector-app) or package(waterui-layout) or package(waterui-map) or package(waterui-mcp) or package(waterui-media) or package(waterui-navigation) or package(waterui-shape) or package(waterui-testing) or package(waterui-text) or package(waterui-webview) or package(edge-complex-list-example) or package(edge-empty-example) or package(gallery-example) or package(list-example) or package(reply-example) or package(stress-example) or package(typography-rtl-example) or package(hydrolysis)'
 test-group = 'gpu-device'
 
 # How many `native_app` cases may run at once on a destination — the
@@ -310,7 +310,9 @@ command = ["uv", "run", "cli/tests/fixtures/fonts/generate.py"]
 # edge.
 [[profile.default.scripts]]
 filter = '''
-    package(gallery-example)
+    package(edge-complex-list-example)
+ or package(edge-empty-example)
+ or package(gallery-example)
  or package(hydrolysis)
  or package(hydrolysis-android-test-app)
  or package(list-example)
