@@ -100,11 +100,6 @@ pub fn field_spec_with_style(
     .with_style(style)
 }
 
-/// The spec of a field of `size` in `env`.
-pub fn field_spec(size: ControlSize, env: &Environment) -> TextFieldSpec {
-    field_spec_with_style(size, TextFieldStyle::Automatic, env)
-}
-
 /// The look `theme` gives a field of `size` in `env`, for a measurement that
 /// holds none.
 #[cfg(feature = "date-picker")]
@@ -113,7 +108,10 @@ pub fn field_look(
     size: ControlSize,
     env: &Environment,
 ) -> TextFieldLook {
-    theme.text_field(&field_spec(size, env), env)
+    theme.text_field(
+        &field_spec_with_style(size, TextFieldStyle::Automatic, env),
+        env,
+    )
 }
 
 /// The container's chrome with the look's active indicator drawn along its
@@ -336,6 +334,7 @@ impl FieldChrome {
 
     /// The look for the field's spec of `size` in `env`: the one already held
     /// when the spec is unchanged, otherwise requested again.
+    #[cfg(any(feature = "secure-field", feature = "color-picker", test))]
     pub(crate) fn look(
         &mut self,
         theme: &Rc<dyn WidgetTheme>,
@@ -418,6 +417,7 @@ impl FieldChrome {
     /// The look for the field's spec of `size` in `env` without holding it: the
     /// held one, or a fresh one for a measurement ahead of the render that
     /// holds it.
+    #[cfg(any(feature = "secure-field", feature = "color-picker", test))]
     pub(crate) fn peek(
         &self,
         theme: &Rc<dyn WidgetTheme>,
