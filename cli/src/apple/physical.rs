@@ -934,18 +934,23 @@ impl Device for ApplePhysicalDevice {
             self.identifier
         );
         install_device_app(host, self.selector(), artifact.path()).await?;
-        // A `water run` bundle's stem is its CFBundleExecutable name.
-        let process_name = artifact
-            .path()
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .ok_or_else(|| {
-                FailToRun::Run(eyre!(
-                    "Artifact path has no UTF-8 filename: {}",
-                    artifact.path().display()
-                ))
-            })?
-            .to_string();
+        let process_name =
+            match crate::workflows::artifact::read_apple_bundle_executable(artifact.path())
+                .map_err(FailToRun::Run)?
+            {
+                Some(executable) => executable,
+                None => artifact
+                    .path()
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .ok_or_else(|| {
+                        FailToRun::Run(eyre!(
+                            "Artifact path has no UTF-8 filename: {}",
+                            artifact.path().display()
+                        ))
+                    })?
+                    .to_string(),
+            };
         self.launch_monitored(host, &artifact, &options, &process_name)
     }
 

@@ -53,6 +53,22 @@ struct CrashReportContext {
 
 #[cfg(target_os = "macos")]
 impl CrashReportContext {
+    fn for_bundle(
+        host: waterui_cli::toolchain::Host,
+        bundle_id: String,
+        process_name: String,
+    ) -> Result<Self> {
+        let device_identifier =
+            whoami::hostname().map_err(|e| eyre::eyre!("Failed to determine hostname: {e}"))?;
+        Ok(Self {
+            host,
+            started_at: Timestamp::now(),
+            device_identifier,
+            bundle_id,
+            process_name,
+        })
+    }
+
     fn try_new(
         project: &Project,
         platform: TargetPlatform,
@@ -62,20 +78,15 @@ impl CrashReportContext {
             return Ok(None);
         }
 
-        let device_identifier =
-            whoami::hostname().map_err(|e| eyre::eyre!("Failed to determine hostname: {e}"))?;
-
         // A crash report is filed under the executable's name, which is the
         // product name — the same one the bundle is built under.
         let process_name = waterui_cli::apple::backend::apple_product_name(project)?.to_string();
-
-        Ok(Some(Self {
-            host: project.host().clone(),
-            started_at: Timestamp::now(),
-            device_identifier,
-            bundle_id: project.bundle_identifier().to_string(),
+        Self::for_bundle(
+            project.host().clone(),
+            project.bundle_identifier().to_string(),
             process_name,
-        }))
+        )
+        .map(Some)
     }
 
     fn refresh_start(&mut self) {
@@ -188,9 +199,31 @@ pub struct Args {
     #[arg(short, long)]
     device: Option<String>,
 
+    /// Run an existing packaged application artifact (`.app`, `.apk`, or
+    /// standalone executable) without building or packaging.
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with_all = [
+            "path",
+            "features",
+            "backend",
+            "theme",
+            "painter",
+            "tui",
+            "release",
+            "profiling",
+            "debug",
+            "no_dev_server",
+            "offline",
+            "yes",
+        ]
+    )]
+    artifact: Option<PathBuf>,
+
     /// Project directory path (defaults to current directory).
-    #[arg(long, default_value = ".")]
-    path: PathBuf,
+    #[arg(long)]
+    path: Option<PathBuf>,
 
     /// Minimum log level to display (error, warn, info, debug, verbose).
     /// Streams device logs at or above this level and has the application log
@@ -255,6 +288,10 @@ pub struct Args {
     /// (needed in non-interactive environments).
     #[arg(short = 'y', long)]
     yes: bool,
+
+    /// Arguments forwarded to the launched application after `--`.
+    #[arg(last = true, value_name = "ARG")]
+    arguments: Vec<String>,
 }
 
 // `Debug` prints the declaration count only: a raw `--env` token is
@@ -269,6 +306,7 @@ impl std::fmt::Debug for Args {
             .field("theme", &self.theme)
             .field("painter", &self.painter)
             .field("device", &self.device)
+            .field("artifact", &self.artifact)
             .field("path", &self.path)
             .field("logs", &self.logs)
             .field("native_logs", &self.native_logs)
@@ -280,14 +318,26 @@ impl std::fmt::Debug for Args {
             .field("no_dev_server", &self.no_dev_server)
             .field("offline", &self.offline)
             .field("yes", &self.yes)
+            .field("args_count", &self.arguments.len())
             .finish()
     }
 }
 
 impl Args {
-    /// The project directory this command works on.
-    pub(crate) fn project_dir(&self) -> &std::path::Path {
-        &self.path
+    /// The project directory this command works on, or `None` when running a
+    /// prebuilt `--artifact`.
+    pub(crate) fn project_dir(&self) -> Option<&std::path::Path> {
+        if self.artifact.is_some() {
+            None
+        } else {
+            Some(self.project_path())
+        }
+    }
+
+    fn project_path(&self) -> &std::path::Path {
+        self.path
+            .as_deref()
+            .unwrap_or_else(|| std::path::Path::new("."))
     }
 }
 
@@ -385,6 +435,12 @@ pub async fn run(shell: &Shell, args: Args, interrupts: smol::channel::Receiver<
     }
 
     let launch = Box::pin(async {
+        if let Some(artifact_path) = args.artifact.as_deref() {
+            return Box::pin(prepare_artifact_run(shell, &args, artifact_path))
+                .await
+                .map(Some);
+        }
+
         let Some(context) = Box::pin(prepare_run_context(shell, &args)).await? else {
             return Ok(None);
         };
@@ -438,7 +494,7 @@ pub async fn run(shell: &Shell, args: Args, interrupts: smol::channel::Receiver<
         ))
         .await?;
         Ok(Some(RunReady {
-            backend: context.backend,
+            log_label: backend_name(context.backend),
             host: context.project.host().clone(),
             running,
             dev_server,
@@ -448,7 +504,7 @@ pub async fn run(shell: &Shell, args: Args, interrupts: smol::channel::Receiver<
     });
 
     let Some(Some(RunReady {
-        backend,
+        log_label,
         host,
         running,
         dev_server: _dev_server,
@@ -465,15 +521,15 @@ pub async fn run(shell: &Shell, args: Args, interrupts: smol::channel::Receiver<
 
     // Stream device events
     #[cfg(target_os = "macos")]
-    stream_running_events(shell, &host, running, interrupts, backend, &mut crash_ctx).await?;
+    stream_running_events(shell, &host, running, interrupts, log_label, &mut crash_ctx).await?;
     #[cfg(not(target_os = "macos"))]
-    stream_running_events(shell, &host, running, interrupts, backend).await?;
+    stream_running_events(shell, &host, running, interrupts, log_label).await?;
 
     Ok(())
 }
 
 struct RunReady {
-    backend: TargetBackend,
+    log_label: &'static str,
     host: waterui_cli::toolchain::Host,
     running: Running,
     dev_server: Option<web::WebDevServer>,
@@ -500,7 +556,7 @@ async fn run_tui_app(shell: &Shell, args: Args) -> Result<()> {
         return Ok(());
     }
 
-    let project_path = crate::project_path::canonicalize(&args.path)?;
+    let project_path = crate::project_path::canonicalize(args.project_path())?;
     let project = Box::pin(Project::open_for_build(
         &waterui_cli::toolchain::Host::current().with_offline(args.offline),
         &project_path,
@@ -527,7 +583,7 @@ async fn run_tui_app(shell: &Shell, args: Args) -> Result<()> {
 }
 
 async fn prepare_run_context(shell: &Shell, args: &Args) -> Result<Option<RunContext>> {
-    let project_path = crate::project_path::canonicalize(&args.path)?;
+    let project_path = crate::project_path::canonicalize(args.project_path())?;
     let platform = resolve_platform(args.platform);
     waterui_cli::platform::ensure_desktop_platform_is_host(
         platform.desktop_os(),
@@ -715,6 +771,212 @@ async fn select_run_device(
     })
 }
 
+async fn prepare_artifact_run(
+    shell: &Shell,
+    args: &Args,
+    artifact_path: &Path,
+) -> Result<RunReady> {
+    let host = waterui_cli::toolchain::Host::current();
+    let inspected = waterui_cli::artifact::PackagedArtifact::inspect(
+        artifact_path,
+        args.platform.map(lib_platform),
+    )?;
+    let platform = cli_platform(inspected.platform())?;
+    waterui_cli::platform::ensure_desktop_platform_is_host(
+        platform.desktop_os(),
+        std::env::consts::OS,
+    )?;
+    #[cfg(not(target_os = "macos"))]
+    validate_artifact_host_support(platform)?;
+    if args.device.is_some()
+        && matches!(
+            platform,
+            TargetPlatform::Macos | TargetPlatform::Linux | TargetPlatform::Windows
+        )
+    {
+        bail!("--device is not supported: this target always runs on the local machine");
+    }
+    validate_log_pipeline_args(platform, args.logs, args.native_logs)?;
+
+    let display_name = inspected
+        .app_name()
+        .unwrap_or_else(|| inspected.artifact().bundle_id());
+    header!(
+        shell,
+        "Running {} on {}",
+        display_name,
+        platform_name(platform)
+    );
+
+    let selection = Box::pin(prepare_artifact_device(
+        shell,
+        &host,
+        platform,
+        &inspected,
+        args.device.as_deref(),
+    ))
+    .await?;
+
+    let mut run_options = RunOptions::new();
+    if let Some(app_name) = inspected.app_name() {
+        run_options.insert_env_var(String::from("WATERUI_APP_NAME"), app_name.to_owned());
+    }
+    populate_run_options(&host, args, &mut run_options)?;
+
+    #[cfg(target_os = "macos")]
+    let crash_ctx = if platform == TargetPlatform::Macos {
+        let process_name = inspected
+            .executable_name()
+            .unwrap_or_else(|| inspected.artifact().bundle_id())
+            .to_owned();
+        match CrashReportContext::for_bundle(
+            host.clone(),
+            inspected.artifact().bundle_id().to_owned(),
+            process_name,
+        ) {
+            Ok(ctx) => Some(ctx),
+            Err(e) => {
+                warn!(shell, "Crash report augmentation disabled: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let artifact = inspected.into_artifact();
+    if selection.needs_launch {
+        let _ = shell.status(">", "Waiting for device...");
+    }
+    let device =
+        spawn_device_launch_task(host.clone(), selection.device, selection.needs_launch).await?;
+
+    let _ = shell.status(">", format!("Running {}", artifact.path().display()));
+    let running = run_with_options(&host, device, artifact, run_options).await?;
+
+    Ok(RunReady {
+        log_label: artifact_log_label(platform),
+        host,
+        running,
+        dev_server: None,
+        #[cfg(target_os = "macos")]
+        crash_ctx,
+    })
+}
+
+fn cli_platform(platform: LibTargetPlatform) -> Result<TargetPlatform> {
+    match platform {
+        LibTargetPlatform::IOS | LibTargetPlatform::IOSSimulator => Ok(TargetPlatform::Ios),
+        LibTargetPlatform::MacOS => Ok(TargetPlatform::Macos),
+        LibTargetPlatform::Android => Ok(TargetPlatform::Android),
+        LibTargetPlatform::Linux => Ok(TargetPlatform::Linux),
+        LibTargetPlatform::Windows => Ok(TargetPlatform::Windows),
+        LibTargetPlatform::Web => Ok(TargetPlatform::Web),
+        other => bail!("Unsupported artifact platform `{other:?}`"),
+    }
+}
+
+const fn artifact_log_label(platform: TargetPlatform) -> &'static str {
+    match platform {
+        TargetPlatform::Ios | TargetPlatform::Macos => "Apple",
+        TargetPlatform::Android => "Android",
+        TargetPlatform::Linux | TargetPlatform::Windows | TargetPlatform::Web => "App",
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn validate_artifact_host_support(platform: TargetPlatform) -> Result<()> {
+    if matches!(platform, TargetPlatform::Ios | TargetPlatform::Macos) {
+        bail!(
+            "{} artifacts can only be launched from macOS",
+            platform_name(platform)
+        );
+    }
+    Ok(())
+}
+
+async fn prepare_artifact_device(
+    shell: &Shell,
+    host: &waterui_cli::toolchain::Host,
+    platform: TargetPlatform,
+    inspected: &waterui_cli::artifact::PackagedArtifact,
+    device_id: Option<&str>,
+) -> Result<DeviceSelection> {
+    let device = match platform {
+        TargetPlatform::Macos | TargetPlatform::Linux | TargetPlatform::Windows => {
+            SelectedDevice::Local(Local)
+        }
+        TargetPlatform::Android => {
+            toolchain_checks::check_android_platform_tools(host).await?;
+            let spinner = shell.spinner("Scanning for devices...");
+            let device = select_android_device(
+                shell,
+                host,
+                TargetBackend::Hydrolysis,
+                device_id,
+                spinner.as_ref(),
+            )
+            .await;
+            if let Some(pb) = spinner {
+                pb.finish_and_clear();
+            }
+            device?
+        }
+        TargetPlatform::Ios => {
+            host.which("xcrun").await.map_err(|_| {
+                eyre::eyre!("`xcrun` not found; Xcode is required to run iOS artifacts")
+            })?;
+            let spinner = shell.spinner("Scanning for devices...");
+            let device = select_ios_device_for(
+                shell,
+                host,
+                IosSelectionTarget::Artifact {
+                    min_os: inspected.ios_min_os(),
+                    target_kind: inspected.ios_target(),
+                },
+                device_id,
+                spinner.as_ref(),
+            )
+            .await;
+            if let Some(pb) = spinner {
+                pb.finish_and_clear();
+            }
+            device?
+        }
+        TargetPlatform::Web => bail!("web platform cannot run packaged artifacts"),
+    };
+
+    let needs_launch = device.needs_launch();
+    if needs_launch {
+        note!(shell, "Will launch: {}", device_name(&device));
+    } else {
+        success!(shell, "Found device: {}", device_name(&device));
+    }
+    Ok(DeviceSelection {
+        device,
+        needs_launch,
+    })
+}
+
+fn populate_run_options(
+    host: &waterui_cli::toolchain::Host,
+    args: &Args,
+    run_options: &mut RunOptions,
+) -> Result<()> {
+    if let Some(level) = args.logs.map(LogLevel::from) {
+        run_options.set_log_level(level);
+    }
+    run_options.set_native_logs(args.native_logs);
+    // Explicit `--env` declarations win over derived project defaults.
+    for (key, value) in waterui_cli::environment::declared_environment(host, &args.env)? {
+        run_options.insert_env_var(key, value);
+    }
+    for argument in &args.arguments {
+        run_options.push_argument(argument.clone());
+    }
+    Ok(())
+}
+
 async fn build_run_config(
     shell: &Shell,
     args: &Args,
@@ -723,15 +985,8 @@ async fn build_run_config(
 ) -> Result<BuildRunConfig> {
     let stow_path = detect_stow_path(shell, project.host()).await;
     let mut run_options = RunOptions::new();
-    if let Some(level) = args.logs.map(LogLevel::from) {
-        run_options.set_log_level(level);
-    }
-    run_options.set_native_logs(args.native_logs);
     run_options.describe_project(project);
-    // Explicit `--env` declarations win over the derived project defaults.
-    for (key, value) in waterui_cli::environment::declared_environment(project.host(), &args.env)? {
-        run_options.insert_env_var(key, value);
-    }
+    populate_run_options(project.host(), args, &mut run_options)?;
 
     let profile = run_profile(args, backend);
     Ok(BuildRunConfig {
@@ -776,10 +1031,9 @@ async fn stream_running_events(
     host: &waterui_cli::toolchain::Host,
     running: Running,
     interrupts: smol::channel::Receiver<()>,
-    backend: TargetBackend,
+    backend_log_name: &str,
     crash_ctx: &mut Option<CrashReportContext>,
 ) -> Result<()> {
-    let backend_log_name = backend_name(backend);
     let mut events = std::pin::pin!(running.supervise(interrupts));
     let mut monitor_errors = MonitorErrors::default();
 
@@ -810,9 +1064,8 @@ async fn stream_running_events(
     host: &waterui_cli::toolchain::Host,
     running: Running,
     interrupts: smol::channel::Receiver<()>,
-    backend: TargetBackend,
+    backend_log_name: &str,
 ) -> Result<()> {
-    let backend_log_name = backend_name(backend);
     let mut events = std::pin::pin!(running.supervise(interrupts));
     let mut monitor_errors = MonitorErrors::default();
 
@@ -1349,6 +1602,48 @@ async fn choose_device_candidate(
     Ok(candidate.device)
 }
 
+/// How iOS device selection resolves deployment targets and signing
+/// prerequisites: either from a source `Project` or from a prebuilt
+/// `--artifact`.
+#[derive(Clone, Copy)]
+enum IosSelectionTarget<'a> {
+    Project(&'a Project),
+    Artifact {
+        min_os: Option<&'a semver::Version>,
+        target_kind: Option<waterui_cli::artifact::IosArtifactTarget>,
+    },
+}
+
+impl IosSelectionTarget<'_> {
+    const fn target_kind(self) -> Option<waterui_cli::artifact::IosArtifactTarget> {
+        match self {
+            Self::Project(_) => None,
+            Self::Artifact { target_kind, .. } => target_kind,
+        }
+    }
+
+    async fn deployment_target(
+        self,
+        platform: LibTargetPlatform,
+    ) -> Result<Option<semver::Version>> {
+        match self {
+            Self::Project(project) => {
+                let (_, target) =
+                    waterui_cli::apple::platform::apple_deployment_target(project, platform)
+                        .await?;
+                let parsed =
+                    waterui_cli::utils::parse_semver_version(&target).wrap_err_with(|| {
+                        format!(
+                            "Failed to parse the project's IPHONEOS_DEPLOYMENT_TARGET `{target}`"
+                        )
+                    })?;
+                Ok(Some(parsed))
+            }
+            Self::Artifact { min_os, .. } => Ok(min_os.cloned()),
+        }
+    }
+}
+
 /// Select the iOS target. An explicit `--device` may name a paired physical
 /// device or a simulator (matched by identifier, UDID, or name); without
 /// one, the remembered last-used device wins, then an unambiguous single
@@ -1359,44 +1654,85 @@ async fn select_ios_device(
     device_id: Option<&str>,
     spinner: Option<&indicatif::ProgressBar>,
 ) -> Result<SelectedDevice> {
-    let physical = ApplePhysicalDevice::scan(project.host())
-        .await
-        .unwrap_or_else(|error| {
-            tracing::warn!("devicectl device scan failed: {error:#}");
+    select_ios_device_for(
+        shell,
+        project.host(),
+        IosSelectionTarget::Project(project),
+        device_id,
+        spinner,
+    )
+    .await
+}
+
+async fn select_ios_device_for(
+    shell: &Shell,
+    host: &waterui_cli::toolchain::Host,
+    target: IosSelectionTarget<'_>,
+    device_id: Option<&str>,
+    spinner: Option<&indicatif::ProgressBar>,
+) -> Result<SelectedDevice> {
+    use waterui_cli::artifact::IosArtifactTarget;
+
+    let physical =
+        if target.target_kind() == Some(IosArtifactTarget::Simulator) && device_id.is_none() {
             Vec::new()
-        });
+        } else {
+            ApplePhysicalDevice::scan(host)
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::warn!("devicectl device scan failed: {error:#}");
+                    Vec::new()
+                })
+        };
 
     if let Some(query) = device_id {
-        if let Some(device) = select_physical_ios(&physical, project, query).await? {
+        if let Some(device) = select_physical_ios(&physical, host, target, query).await? {
+            if target.target_kind() == Some(IosArtifactTarget::Simulator) {
+                bail!(
+                    "Artifact is built for iOS Simulator and cannot run on physical device \"{}\"",
+                    device.name()
+                );
+            }
             waterui_cli::water_dir::record_last_used_device(
-                project.host(),
+                host,
                 ios_device_memory_key(),
                 device.identifier(),
             )
             .await;
             return Ok(SelectedDevice::ApplePhysical(device));
         }
-        let sim = AppleSimulator::select_ios(project, Some(query)).await?;
-        waterui_cli::water_dir::record_last_used_device(
-            project.host(),
-            ios_device_memory_key(),
-            sim.udid(),
-        )
-        .await;
+        if target.target_kind() == Some(IosArtifactTarget::Device) {
+            bail!(
+                "Physical iOS device \"{query}\" not found (this artifact is built for iOS devices, not iOS Simulator)"
+            );
+        }
+        let sim_target = target
+            .deployment_target(LibTargetPlatform::IOSSimulator)
+            .await?;
+        let sim =
+            AppleSimulator::select_ios_with_target(host, sim_target.as_ref(), Some(query)).await?;
+        waterui_cli::water_dir::record_last_used_device(host, ios_device_memory_key(), sim.udid())
+            .await;
         return Ok(SelectedDevice::AppleSimulator(sim));
     }
 
-    let candidates = ios_device_candidates(project, &physical).await?;
+    let candidates = ios_device_candidates(host, target, &physical).await?;
     if candidates.is_empty() {
+        if target.target_kind() == Some(IosArtifactTarget::Device) {
+            bail!("No usable paired iOS devices found for this device `.app` artifact");
+        }
         // Reuse the simulator path's diagnosis — it lists every simulator and
         // the required runtime.
+        let sim_target = target
+            .deployment_target(LibTargetPlatform::IOSSimulator)
+            .await?;
         return Ok(SelectedDevice::AppleSimulator(
-            AppleSimulator::select_ios(project, None).await?,
+            AppleSimulator::select_ios_with_target(host, sim_target.as_ref(), None).await?,
         ));
     }
     choose_device_candidate(
         shell,
-        project.host(),
+        host,
         ios_device_memory_key(),
         "Select an iOS device",
         candidates,
@@ -1408,28 +1744,30 @@ async fn select_ios_device(
 /// Every device that can run the app on iOS: qualifying simulators (booted
 /// first, the historic preference), then usable paired devices.
 async fn ios_device_candidates(
-    project: &Project,
+    host: &waterui_cli::toolchain::Host,
+    target: IosSelectionTarget<'_>,
     physical: &[ApplePhysicalDevice],
 ) -> Result<Vec<DeviceCandidate>> {
+    use waterui_cli::artifact::IosArtifactTarget;
+
     let ios_version = |version: Option<&semver::Version>| {
         version.map_or_else(|| String::from("an unknown iOS"), |v| format!("iOS {v}"))
     };
-    let deployment_target = |target_platform: LibTargetPlatform| async move {
-        let (_, target) =
-            waterui_cli::apple::platform::apple_deployment_target(project, target_platform).await?;
-        waterui_cli::utils::parse_semver_version(&target).wrap_err_with(|| {
-            format!("Failed to parse the project's IPHONEOS_DEPLOYMENT_TARGET `{target}`")
-        })
-    };
-    let sim_target = deployment_target(LibTargetPlatform::IOSSimulator).await?;
-    let device_target = deployment_target(LibTargetPlatform::IOS).await?;
+    let sim_target = target
+        .deployment_target(LibTargetPlatform::IOSSimulator)
+        .await?;
+    let device_target = target.deployment_target(LibTargetPlatform::IOS).await?;
 
-    let mut simulators = AppleSimulator::scan_ios(project.host()).await?;
-    simulators.retain(|sim| sim.supports_deployment_target(&sim_target));
-    simulators.sort_by_key(|sim| usize::from(sim.state() != "Booted"));
-    let mut candidates: Vec<DeviceCandidate> = simulators
-        .into_iter()
-        .map(|sim| DeviceCandidate {
+    let mut candidates = Vec::new();
+    if target.target_kind() != Some(IosArtifactTarget::Device) {
+        let mut simulators = AppleSimulator::scan_ios(host).await?;
+        simulators.retain(|sim| {
+            sim_target
+                .as_ref()
+                .is_none_or(|floor| sim.supports_deployment_target(floor))
+        });
+        simulators.sort_by_key(|sim| usize::from(sim.state() != "Booted"));
+        candidates.extend(simulators.into_iter().map(|sim| DeviceCandidate {
             label: format!(
                 "{} — {} ({})",
                 sim.name(),
@@ -1438,30 +1776,35 @@ async fn ios_device_candidates(
             ),
             id: sim.udid().to_owned(),
             device: SelectedDevice::AppleSimulator(sim),
-        })
-        .collect();
+        }));
+    }
 
-    candidates.extend(
-        physical
-            .iter()
-            .filter(|device| {
-                device.usability().is_ok() && device.supports_deployment_target(&device_target)
-            })
-            .map(|device| DeviceCandidate {
-                label: format!(
-                    "{} — {} ({})",
-                    device.name(),
-                    ios_version(device.os_version()),
-                    match device.transport() {
-                        waterui_cli::apple::physical::Transport::Wired => "USB",
-                        waterui_cli::apple::physical::Transport::LocalNetwork => "Wi-Fi",
-                        waterui_cli::apple::physical::Transport::Other => "paired",
-                    }
-                ),
-                id: device.identifier().to_owned(),
-                device: SelectedDevice::ApplePhysical(device.clone()),
-            }),
-    );
+    if target.target_kind() != Some(IosArtifactTarget::Simulator) {
+        candidates.extend(
+            physical
+                .iter()
+                .filter(|device| {
+                    device.usability().is_ok()
+                        && device_target
+                            .as_ref()
+                            .is_none_or(|floor| device.supports_deployment_target(floor))
+                })
+                .map(|device| DeviceCandidate {
+                    label: format!(
+                        "{} — {} ({})",
+                        device.name(),
+                        ios_version(device.os_version()),
+                        match device.transport() {
+                            waterui_cli::apple::physical::Transport::Wired => "USB",
+                            waterui_cli::apple::physical::Transport::LocalNetwork => "Wi-Fi",
+                            waterui_cli::apple::physical::Transport::Other => "paired",
+                        }
+                    ),
+                    id: device.identifier().to_owned(),
+                    device: SelectedDevice::ApplePhysical(device.clone()),
+                }),
+        );
+    }
     Ok(candidates)
 }
 
@@ -1473,7 +1816,8 @@ async fn ios_device_candidates(
 /// silent miss.
 async fn select_physical_ios(
     devices: &[ApplePhysicalDevice],
-    project: &Project,
+    host: &waterui_cli::toolchain::Host,
+    target: IosSelectionTarget<'_>,
     query: &str,
 ) -> Result<Option<ApplePhysicalDevice>> {
     let matches: Vec<&ApplePhysicalDevice> = devices
@@ -1503,14 +1847,9 @@ async fn select_physical_ios(
         bail!("{}", reason.remedy(device));
     }
 
-    let (_, target) =
-        waterui_cli::apple::platform::apple_deployment_target(project, LibTargetPlatform::IOS)
-            .await?;
-    let deployment_target =
-        waterui_cli::utils::parse_semver_version(&target).wrap_err_with(|| {
-            format!("Failed to parse the project's IPHONEOS_DEPLOYMENT_TARGET `{target}`")
-        })?;
-    if !device.supports_deployment_target(&deployment_target) {
+    if let Some(deployment_target) = target.deployment_target(LibTargetPlatform::IOS).await?
+        && !device.supports_deployment_target(&deployment_target)
+    {
         bail!(
             "{} runs {}, but this app requires iOS {deployment_target} (IPHONEOS_DEPLOYMENT_TARGET)",
             device.name(),
@@ -1521,13 +1860,15 @@ async fn select_physical_ios(
         );
     }
 
-    // A device build must be signed; check the team resolves now rather than
-    // after a multi-minute build.
-    waterui_cli::apple::toolchain::resolve_development_team_id(
-        project.host(),
-        project.manifest().signing().apple_team_id(),
-    )
-    .await?;
+    if let IosSelectionTarget::Project(project) = target {
+        // A device build must be signed; check the team resolves now rather
+        // than after a multi-minute build.
+        waterui_cli::apple::toolchain::resolve_development_team_id(
+            host,
+            project.manifest().signing().apple_team_id(),
+        )
+        .await?;
+    }
 
     Ok(Some(device.clone()))
 }
@@ -1855,7 +2196,8 @@ mod tests {
             theme: None,
             painter: None,
             device: None,
-            path: PathBuf::from("."),
+            artifact: None,
+            path: Some(PathBuf::from(".")),
             logs: None,
             native_logs: false,
             env: vec![
@@ -1869,11 +2211,143 @@ mod tests {
             no_dev_server: false,
             offline: false,
             yes: false,
+            arguments: Vec::new(),
         };
         let debug = format!("{args:?}");
         assert!(debug.contains("env_declarations: 2"), "{debug}");
         for secret in ["SECRET_NAME", "secret-value", "OTHER_DECL"] {
             assert!(!debug.contains(secret), "{debug}");
+        }
+    }
+
+    #[test]
+    fn artifact_args_parse_launch_arguments_and_suppress_project_dir() {
+        let args = run_args(&[
+            "--artifact",
+            "./Reminders.app",
+            "--platform",
+            "ios",
+            "--device",
+            "SIM-UDID",
+            "--logs",
+            "debug",
+            "--env",
+            "WATERUI_TRACE",
+            "--",
+            "--route",
+            "inbox",
+        ]);
+        assert_eq!(args.artifact, Some(PathBuf::from("./Reminders.app")));
+        assert_eq!(args.platform, Some(TargetPlatform::Ios));
+        assert_eq!(args.device.as_deref(), Some("SIM-UDID"));
+        assert_eq!(args.arguments, vec!["--route", "inbox"]);
+        assert_eq!(args.project_dir(), None);
+
+        let project_args = run_args(&[]);
+        assert_eq!(project_args.project_dir(), Some(std::path::Path::new(".")));
+    }
+
+    #[test]
+    fn artifact_rejects_build_and_project_flags() {
+        for conflict in [
+            ["--artifact", "./App.app", "--path", "./app"].as_slice(),
+            ["--artifact", "./App.app", "--features", "gpu"].as_slice(),
+            ["--artifact", "./App.app", "--backend", "apple"].as_slice(),
+            ["--artifact", "./App.app", "--release"].as_slice(),
+            ["--artifact", "./App.app", "--debug"].as_slice(),
+            ["--artifact", "./App.app", "--offline"].as_slice(),
+        ] {
+            let mut full = vec!["water-run"];
+            full.extend_from_slice(conflict);
+            assert!(
+                TestCli::try_parse_from(full).is_err(),
+                "expected conflict error for {conflict:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn populate_run_options_forwards_arguments_and_logs() {
+        let args = run_args(&[
+            "--artifact",
+            "./App.app",
+            "--logs",
+            "debug",
+            "--native-logs",
+            "--",
+            "--first",
+            "second",
+        ]);
+        let host = waterui_cli::toolchain::Host::new(
+            std::iter::empty::<PathBuf>(),
+            std::iter::empty::<(&str, &str)>(),
+        );
+        let mut options = waterui_cli::device::RunOptions::new();
+        super::populate_run_options(&host, &args, &mut options).expect("populate run options");
+        assert_eq!(
+            options.log_level(),
+            Some(waterui_cli::device::LogLevel::Debug)
+        );
+        assert!(options.native_logs());
+        assert_eq!(options.arguments(), &["--first", "second"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn artifact_ios_device_selection_honors_simulator_target_and_min_os() {
+        use super::{IosSelectionTarget, select_ios_device_for};
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let bin = temp.path().join("bin");
+        std::fs::create_dir_all(&bin).expect("bin dir");
+        let sim_data = temp.path().join("sim-data");
+        std::fs::create_dir_all(&sim_data).expect("sim data");
+        let xcrun = bin.join("xcrun");
+        let sim_json = format!(
+            "{{\"runtimes\":[{{\"identifier\":\"com.apple.CoreSimulator.SimRuntime.iOS-17-0\",\"version\":\"17.0\"}},{{\"identifier\":\"com.apple.CoreSimulator.SimRuntime.iOS-18-0\",\"version\":\"18.0\"}}],\"devices\":{{\"com.apple.CoreSimulator.SimRuntime.iOS-17-0\":[{{\"dataPath\":\"{sim}\",\"logPath\":\"{sim}\",\"udid\":\"OLD-SIM\",\"isAvailable\":true,\"deviceTypeIdentifier\":\"com.apple.CoreSimulator.SimDeviceType.iPhone-15\",\"state\":\"Shutdown\",\"name\":\"iPhone 15\"}}],\"com.apple.CoreSimulator.SimRuntime.iOS-18-0\":[{{\"dataPath\":\"{sim}\",\"logPath\":\"{sim}\",\"udid\":\"NEW-SIM\",\"isAvailable\":true,\"deviceTypeIdentifier\":\"com.apple.CoreSimulator.SimDeviceType.iPhone-16\",\"state\":\"Shutdown\",\"name\":\"iPhone 16\"}}]}}}}",
+            sim = sim_data.display()
+        );
+        std::fs::write(
+            &xcrun,
+            format!(
+                "#!/bin/sh\n\
+                 if [ \"$1\" = \"simctl\" ] && [ \"$2\" = \"list\" ]; then\n\
+                   printf '%s\\n' '{sim_json}'\n\
+                   exit 0\n\
+                 fi\n\
+                 exit 1\n"
+            ),
+        )
+        .expect("write fake xcrun");
+        std::fs::set_permissions(&xcrun, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod xcrun");
+
+        let home = temp.path().join("home");
+        std::fs::create_dir_all(&home).expect("home");
+        let host = waterui_cli::toolchain::Host::new(
+            [bin],
+            [
+                ("HOME", home.as_os_str()),
+                ("USERPROFILE", home.as_os_str()),
+            ],
+        );
+        let shell = crate::shell::Shell::new(false);
+        let min_os = semver::Version::new(18, 0, 0);
+        let selected = smol::block_on(select_ios_device_for(
+            &shell,
+            &host,
+            IosSelectionTarget::Artifact {
+                min_os: Some(&min_os),
+                target_kind: Some(waterui_cli::artifact::IosArtifactTarget::Simulator),
+            },
+            None,
+            None,
+        ))
+        .expect("must pick iOS 18 simulator");
+        match selected {
+            SelectedDevice::AppleSimulator(sim) => assert_eq!(sim.udid(), "NEW-SIM"),
+            _ => panic!("expected simulator"),
         }
     }
 
@@ -2099,15 +2573,15 @@ mod tests {
         })
         .detach();
 
-        let backend = TargetBackend::Hydrolysis;
+        let log_label = super::backend_name(TargetBackend::Hydrolysis);
         let host = waterui_cli::toolchain::Host::current();
         #[cfg(target_os = "macos")]
         let result = smol::block_on(stream_running_events(
-            &shell, &host, running, interrupts, backend, &mut None,
+            &shell, &host, running, interrupts, log_label, &mut None,
         ));
         #[cfg(not(target_os = "macos"))]
         let result = smol::block_on(stream_running_events(
-            &shell, &host, running, interrupts, backend,
+            &shell, &host, running, interrupts, log_label,
         ));
 
         let request = request_rx.try_recv().ok().flatten();

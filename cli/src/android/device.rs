@@ -507,6 +507,11 @@ async fn run_on_android(
     artifact: Artifact,
     options: RunOptions,
 ) -> Result<Running, FailToRun> {
+    if !options.arguments().is_empty() {
+        return Err(FailToRun::Launch(eyre!(
+            "Android does not support application launch arguments"
+        )));
+    }
     // The device was found before the build; a server that died while the
     // build ran is restarted here, detached, before any command needs it.
     adb.start_server(host)
@@ -2401,6 +2406,23 @@ mod tests {
     #[cfg(unix)]
     fn artifact() -> Artifact {
         Artifact::new("com.example.app", PathBuf::from("/tmp/app.apk"))
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn android_run_rejects_launch_arguments() {
+        let (_machine, host, adb) = handoff_machine(&[]);
+        let mut options = super::RunOptions::new();
+        options.push_argument("--route".to_owned());
+        let err = smol::block_on(super::run_on_android(
+            &host,
+            &adb,
+            "emulator-5554",
+            artifact(),
+            options,
+        ))
+        .expect_err("Android must reject launch arguments");
+        assert!(err.to_string().contains("launch arguments"), "{err}");
     }
 
     #[test]

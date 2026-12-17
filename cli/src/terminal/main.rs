@@ -103,7 +103,7 @@ impl Commands {
     /// that opens no project.
     fn project_dir(&self) -> Option<&std::path::Path> {
         match self {
-            Self::Run(args) => Some(args.project_dir()),
+            Self::Run(args) => args.project_dir(),
             Self::Bench(args) => Some(args.project_dir()),
             Self::Build(args) => Some(args.project_dir()),
             Self::Package(args) => Some(args.project_dir()),

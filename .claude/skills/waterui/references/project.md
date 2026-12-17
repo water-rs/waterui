@@ -431,6 +431,8 @@ water run --backend hydrolysis --theme glass   # one run overrides [hydrolysis] 
 water run --platform android --painter hwui  # Android + hydrolysis only: the painter (gpu | hwui)
 water run --no-dev-server              # an include_web! mount renders the staged bundle, not the dev server
 water run --tui                        # run in this terminal on the experimental TUI backend
+water run --artifact ./Reminders.app --platform ios --device <id>  # launch an existing package without rebuilding
+water run -- --flag                    # forward launch arguments after `--` to the app
 
 water build --platform ios             # compile the Rust library for a platform (--platform is required)
 water package --platform ios           # package the production (release) build; --debug for an unoptimized one
