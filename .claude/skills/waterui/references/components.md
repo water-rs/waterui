@@ -395,6 +395,7 @@ stepper("Items", &count).range(0..=100).step(5)   // range and step accept signa
 stepper("Items", &count).value_formatter(|n| format!("{n} items"))   // inline value text; T: Into<StyledStr>
 field("Email", &address)                    // &Binding<Str>; supports .size(ControlSize)
 field("Search", &query).on_submit(handler)  // Return in a line-limited field runs it
+field("Search", &query).plain()             // borderless, chromeless field (or .style(TextFieldStyle::Plain))
 TextField::new("Username", &name).prompt("Enter your username")   // placeholder ≠ label
 TextField::new("Notes", &notes).line_limit(None::<NonZeroUsize>) // multi-line: Return inserts a line break
 use waterui::component::text_field::{
@@ -435,7 +436,7 @@ pointing-hand cursor on pointer platforms. `.size(ControlSize)` is available on
 from the surrounding subtree (`ControlSize` is a `Plugin` with concrete variants
 `ExtraSmall`..=`ExtraLarge`) before falling back to each control's default (`ExtraSmall`
 for `Slider`, `Small` for the other seven). `TextField::line_limit(impl IntoSignal<Option<NonZeroUsize>>)` caps the
-lines (pass `None` for unlimited multi-line input, or a signal to toggle it); `TextField::new(label, &value)` accepts both `&Binding<Str>` and `&Binding<StyledStr>` via `TextFieldValue`. `Switch` and `checkbox` map to different accessibility roles (`SWITCH` vs `CHECKBOX`), which matters to
+lines (pass `None` for unlimited multi-line input, or a signal to toggle it); `TextField::new(label, &value)` accepts both `&Binding<Str>` and `&Binding<StyledStr>` via `TextFieldValue`. `TextField::style(TextFieldStyle)` (shorthand `.plain()` for `TextFieldStyle::Plain`, or subtree `.text_field_style(TextFieldStyle)`) drops platform bezel, border, and fill while keeping input, focus, and accessibility intact. `Switch` and `checkbox` map to different accessibility roles (`SWITCH` vs `CHECKBOX`), which matters to
 tests. `ToggleStyle::Automatic` reads the ambient `ToggleStyle` installed in the environment
 (`.with(ToggleStyle::...)`) first, then the backend's platform default (`Switch` on
 Hydrolysis and iOS, `Checkbox` on macOS AppKit). On Hydrolysis, `Role::toggle(ToggleStyle::Automatic)`

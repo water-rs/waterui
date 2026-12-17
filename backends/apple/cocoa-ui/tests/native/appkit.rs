@@ -204,6 +204,10 @@ pub fn trials() -> Vec<Trial> {
         ),
         case!(
             "appkit::text_field",
+            a_plain_field_drops_chrome_while_keeping_editing_and_focus
+        ),
+        case!(
+            "appkit::text_field",
             the_edit_menu_handler_appends_to_the_field_editors_menu
         ),
         case!(
@@ -3024,6 +3028,65 @@ fn a_single_line_fields_replacement_keeps_its_line_invariant() {
         "a single-line field admitted a newline: {:?}",
         field.string()
     );
+    window.close();
+}
+
+/// `set_plain(true)` removes the rounded bezel, border, background fill, and
+/// focus ring while keeping editing, change notifications, and focus intact;
+/// `set_plain(false)` restores the platform chrome.
+fn a_plain_field_drops_chrome_while_keeping_editing_and_focus() {
+    use cocoa_ui::objc2_app_kit::NSFocusRingType;
+
+    let mtm = marker();
+    let window = Window::new(mtm, Rect::new(0.0, 0.0, 400.0, 300.0), WindowStyle::TITLED);
+    let host = HostView::new(mtm, window.content_rect());
+    window.set_content_view(&host);
+    let field = TextField::new(mtm, Some(1));
+    cocoa_ui::view::set_frame(&field, Rect::new(10.0, 10.0, 200.0, 24.0));
+    host.add_subview(&field);
+
+    assert!(field.isBezeled(), "new fields start with the rounded bezel");
+
+    field.set_plain(true);
+    assert!(!field.isBezeled(), "a plain field drops its bezel");
+    assert!(!field.isBordered(), "a plain field drops its border");
+    assert!(
+        !field.drawsBackground(),
+        "a plain field drops its background fill"
+    );
+    assert_eq!(
+        field.focusRingType(),
+        NSFocusRingType::None,
+        "a plain field drops the platform focus ring"
+    );
+    assert!(field.isEditable(), "a plain field stays editable");
+    assert!(field.isSelectable(), "a plain field stays selectable");
+
+    let changes = Rc::new(RefCell::new(Vec::<String>::new()));
+    field.on_change({
+        let changes = Rc::clone(&changes);
+        move |field| changes.borrow_mut().push(field.string())
+    });
+    assert!(
+        field.begin_editing(),
+        "a plain field still takes first-responder focus"
+    );
+    field.replace_range(NSRange::new(0, 0), &NSString::from_str("hello"));
+    assert_eq!(field.string(), "hello");
+    assert_eq!(changes.borrow().as_slice(), ["hello"]);
+
+    field.set_plain(false);
+    assert!(field.isBezeled(), "set_plain(false) restores the bezel");
+    assert!(
+        field.drawsBackground(),
+        "set_plain(false) restores background drawing"
+    );
+    assert_eq!(
+        field.focusRingType(),
+        NSFocusRingType::Default,
+        "set_plain(false) restores the default focus ring"
+    );
+
     window.close();
 }
 

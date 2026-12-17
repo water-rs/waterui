@@ -23,7 +23,7 @@ use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_se
 use objc2_core_foundation::{CGFloat, CGRect, CGSize};
 use objc2_foundation::{NSArray, NSAttributedString, NSObjectProtocol, NSRange, NSString, NSValue};
 use objc2_ui_kit::{
-    NSTextAlignment, UICommand, UIKeyboardType, UIMenu, UIMenuElement,
+    NSTextAlignment, UIColor, UICommand, UIKeyboardType, UIMenu, UIMenuElement,
     UITextAutocapitalizationType, UITextAutocorrectionType, UITextBorderStyle,
     UITextContentTypePassword, UITextField, UITextFieldDelegate, UITextInput,
 };
@@ -220,6 +220,18 @@ impl TextField {
         // `delegate` is assign; self-delegation retains nothing.
         this.setDelegate(Some(ProtocolObject::from_ref(&*this)));
         this
+    }
+
+    /// Ensures the field carries no platform border or fill when `plain` is
+    /// `true` (`UITextBorderStyle::None` with a clear background).
+    ///
+    /// [`Self::new`] already leaves `borderStyle` at `UITextBorderStyle::None`,
+    /// so `plain == false` keeps the existing `UIKit` default.
+    pub fn set_plain(&self, plain: bool) {
+        if plain {
+            self.setBorderStyle(UITextBorderStyle::None);
+            self.setBackgroundColor(Some(&UIColor::clearColor()));
+        }
     }
 
     /// The committed plain text the field currently shows.

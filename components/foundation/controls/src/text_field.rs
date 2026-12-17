@@ -1,7 +1,7 @@
 //! A text input component wired to a reactive string binding.
 //!
 //! ![`TextField`](https://raw.githubusercontent.com/water-rs/waterui/dev/docs/illustrations/text_field.svg)
-pub use crate::input::{Capitalization, ContentType, KeyboardType, SubmitLabel};
+pub use crate::input::{Capitalization, ContentType, KeyboardType, SubmitLabel, TextFieldStyle};
 
 use core::num::NonZeroUsize;
 
@@ -72,6 +72,8 @@ pub struct TextFieldConfig<S> {
     line_limit: Computed<Option<NonZeroUsize>>,
     /// How large the text field is drawn.
     size: ControlSize,
+    /// The visual style of the text field.
+    style: TextFieldStyle,
 }
 
 impl<S> TextFieldConfig<S> {
@@ -160,6 +162,12 @@ impl<S> TextFieldConfig<S> {
         self.size
     }
 
+    /// The visual style of the text field.
+    #[must_use]
+    pub const fn style(&self) -> TextFieldStyle {
+        self.style
+    }
+
     /// Takes the value apart into its fields, in declaration order.
     #[must_use]
     #[expect(
@@ -227,6 +235,7 @@ impl<S: 'static> MapSlots<S> for TextFieldConfig<S> {
                 .computed(),
             line_limit: self.line_limit,
             size: self.size,
+            style: self.style,
         }
     }
 }
@@ -260,6 +269,8 @@ pub struct TextField<L> {
     line_limit: Computed<Option<NonZeroUsize>>,
     /// Explicit control size override; when `None`, inherits the nearest ambient [`ControlSize`].
     size: Option<ControlSize>,
+    /// Explicit visual style override; when `None`, inherits the nearest ambient [`TextFieldStyle`].
+    style: Option<TextFieldStyle>,
 }
 
 impl<L> TextField<L> {
@@ -284,6 +295,7 @@ impl<L> TextField<L> {
             selection_menu: Computed::constant(Vec::new()),
             line_limit: Computed::constant(NonZeroUsize::new(1)),
             size: None,
+            style: None,
         }
     }
 
@@ -383,6 +395,22 @@ impl<L> TextField<L> {
         self.size = Some(size);
         self
     }
+
+    /// Sets the visual style of the text field.
+    ///
+    /// When omitted, the field inherits the nearest ambient [`TextFieldStyle`]
+    /// from the environment, or defaults to [`TextFieldStyle::Automatic`].
+    pub const fn style(mut self, style: TextFieldStyle) -> Self {
+        self.style = Some(style);
+        self
+    }
+
+    /// Sets the field's style to [`TextFieldStyle::Plain`], removing platform
+    /// bezel, border, and fill while keeping input, focus, and accessibility
+    /// behavior intact.
+    pub const fn plain(self) -> Self {
+        self.style(TextFieldStyle::Plain)
+    }
 }
 
 impl<L: LabelKind> TextField<L> {
@@ -401,6 +429,11 @@ impl<L: LabelKind> TextField<L> {
             .autocorrect
             .or_else(|| content_type.map(ContentType::default_autocorrect))
             .unwrap_or_else(|| keyboard.default_autocorrect());
+        let style = self.style.unwrap_or_else(|| {
+            env.get::<TextFieldStyle>()
+                .copied()
+                .unwrap_or(TextFieldStyle::Automatic)
+        });
         TextFieldConfig {
             label: self.label.into_control_label::<S>(env),
             value: self.value,
@@ -411,6 +444,7 @@ impl<L: LabelKind> TextField<L> {
             selection_menu,
             line_limit: self.line_limit,
             size: ControlSize::resolve(self.size, env, ControlSize::Small),
+            style,
         }
     }
 }
@@ -626,6 +660,45 @@ mod tests {
                 .into_config::<AnyView>(&ambient_env)
                 .size(),
             ControlSize::Large
+        );
+    }
+
+    #[test]
+    fn text_field_style_defaults_inherits_from_environment_and_explicit_style_wins() {
+        use super::TextFieldStyle;
+        use waterui_core::plugin::Plugin as _;
+        use waterui_core::{AnyView, Environment};
+
+        let value = Binding::container(Str::from(""));
+        let base_env = Environment::new();
+        let mut plain_env = Environment::new();
+        TextFieldStyle::Plain.install(&mut plain_env);
+
+        assert_eq!(
+            TextField::new("Search", &value)
+                .into_config::<AnyView>(&base_env)
+                .style(),
+            TextFieldStyle::Automatic
+        );
+        assert_eq!(
+            TextField::new("Search", &value)
+                .plain()
+                .into_config::<AnyView>(&base_env)
+                .style(),
+            TextFieldStyle::Plain
+        );
+        assert_eq!(
+            TextField::new("Search", &value)
+                .into_config::<AnyView>(&plain_env)
+                .style(),
+            TextFieldStyle::Plain
+        );
+        assert_eq!(
+            TextField::new("Search", &value)
+                .style(TextFieldStyle::Automatic)
+                .into_config::<AnyView>(&plain_env)
+                .style(),
+            TextFieldStyle::Automatic
         );
     }
 }

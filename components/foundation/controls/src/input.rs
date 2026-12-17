@@ -2,7 +2,28 @@
 
 use waterui_core::Environment;
 use waterui_core::handler::{Handler, SharedAction};
+use waterui_core::plugin::Plugin;
 use waterui_text::{IntoText, Text, TextConfig};
+
+/// Visual style options for `TextField`.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TextFieldStyle {
+    /// The platform or installed theme's default field appearance.
+    #[default]
+    Automatic,
+    /// A borderless, chromeless field with no platform bezel, border, or fill.
+    ///
+    /// Keeps input, focus, and accessibility behavior intact so the field can
+    /// sit inside its own container (for example an in-content search bar or
+    /// an inline editor in a list row) without platform chrome drawing inside
+    /// it.
+    Plain,
+}
+
+/// A text field style installed on a subtree becomes the default for text
+/// fields that did not specify an explicit `.style(...)`.
+impl Plugin for TextFieldStyle {}
 
 /// Shared authoring-time input configuration carried by both
 /// `TextField` and `SecureField`: placeholder prompt, autofill content type,

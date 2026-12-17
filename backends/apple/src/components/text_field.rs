@@ -33,7 +33,7 @@ use waterui_controls::ControlSize;
 #[cfg(target_os = "ios")]
 use waterui_controls::input::{Capitalization, KeyboardType};
 use waterui_controls::menu::ResolvedMenuItem;
-use waterui_controls::text_field::TextFieldConfig;
+use waterui_controls::text_field::{TextFieldConfig, TextFieldStyle};
 use waterui_controls::text_selection::{CustomTextSelection, TextSelection};
 use waterui_controls::theme::color::Foreground;
 use waterui_core::State;
@@ -351,6 +351,21 @@ impl SubView for TextFieldSubView {
     }
 }
 
+/// Whether `style` drops platform field chrome (bezel, border, fill, and
+/// focus ring on `AppKit`; clear borderless field on `UIKit`).
+fn is_plain_style(style: TextFieldStyle) -> bool {
+    match style {
+        TextFieldStyle::Automatic => false,
+        TextFieldStyle::Plain => true,
+        other => {
+            waterui_core::contract_violation!(
+                "unsupported WaterUI TextFieldStyle {other:?}; using Automatic"
+            );
+            false
+        }
+    }
+}
+
 /// Applies the field's resolved input-trait configuration (`keyboard`,
 /// `autocapitalization`, `autocorrect`, `submit_label`, `content_type`) onto
 /// the platform text field.
@@ -391,6 +406,9 @@ pub fn realize_text_field_config(
 
     let control_size = platform_control_size(config.size(), ControlSize::Small);
     field.set_control_size(control_size);
+    if is_plain_style(config.style()) {
+        field.set_plain(true);
+    }
     configure_input_traits(&field, &config);
 
     let field_view: &PlatformView = &field;
@@ -729,6 +747,12 @@ mod tests {
     fn measure_constants_match_the_swift_values() {
         assert_eq!(VERTICAL_SPACING.to_bits(), 4.0_f64.to_bits());
         assert_eq!(MIN_WIDTH.to_bits(), 100.0_f64.to_bits());
+    }
+
+    #[test]
+    fn text_field_style_maps_automatic_and_plain() {
+        assert!(!is_plain_style(TextFieldStyle::Automatic));
+        assert!(is_plain_style(TextFieldStyle::Plain));
     }
 
     #[cfg(target_os = "ios")]

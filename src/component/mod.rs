@@ -33,7 +33,7 @@ pub use waterui_controls::{Slider, SliderValue, slider};
 pub use waterui_controls::{Stepper, StepperValue, stepper};
 #[cfg(feature = "text-field")]
 #[doc(inline)]
-pub use waterui_controls::{TextField, TextFieldValue, field, text_field};
+pub use waterui_controls::{TextField, TextFieldStyle, TextFieldValue, field, text_field};
 
 pub mod badge;
 pub mod focus;

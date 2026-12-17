@@ -74,7 +74,7 @@ pub mod table;
 #[cfg(feature = "text-field")]
 pub mod text_field;
 #[cfg(feature = "text-field")]
-pub use text_field::{TextField, TextFieldValue, field};
+pub use text_field::{TextField, TextFieldStyle, TextFieldValue, field};
 pub mod text_selection;
 pub use text_selection::{CustomTextSelection, TextSelection};
 pub mod theme;
