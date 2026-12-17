@@ -61,6 +61,9 @@ record="${RECORD:-0}"
 prebuilt_dir="${PREBUILT_DIR:-}"
 reference_dir="${workspace}/backends/apple/Tests/E2EReference"
 receipts_file="${logs_dir}/command-receipts-${platform}-${shard_index}.jsonl"
+diagnostic_parser="${workspace}/.github/scripts/parse-apple-diagnostics.py"
+first_paint_profile_threshold_ms="${FIRST_PAINT_PROFILE_THRESHOLD_MS:-5000}"
+crash_reports_dir="${logs_dir}/crash-reports"
 
 if [[ "${platform}" != "ios" && "${platform}" != "macos" ]]; then
   echo "::error::Unsupported platform '${platform}'. Expected ios or macos."
@@ -89,9 +92,13 @@ fi
 
 mkdir -p "${logs_dir}" "${shots_dir}"
 startup_entries="${logs_dir}/.startup-${platform}-${shard_index}.entries"
+phase_entries="${logs_dir}/.phases-${platform}-${shard_index}.entries"
+layout_stats_entries="${logs_dir}/.layout-stats-${platform}-${shard_index}.entries"
 memory_entries="${logs_dir}/.memory-${platform}-${shard_index}.entries"
 size_entries="${logs_dir}/.size-${platform}-${shard_index}.entries"
 : > "${startup_entries}"
+: > "${phase_entries}"
+: > "${layout_stats_entries}"
 : > "${memory_entries}"
 : > "${size_entries}"
 : > "${receipts_file}"
@@ -148,6 +155,8 @@ fi
 if (( ${#shard_examples[@]} == 0 )); then
   echo "Shard ${shard_index}/${shard_total} has no examples for ${platform}."
   echo "{}" > "${logs_dir}/startup-times-${platform}-${shard_index}.json"
+  echo "{}" > "${logs_dir}/startup-phases-${platform}-${shard_index}.json"
+  echo "{}" > "${logs_dir}/layout-stats-${platform}-${shard_index}.json"
   echo "{}" > "${logs_dir}/memory-${platform}-${shard_index}.json"
   if [[ -z "${prebuilt_dir}" ]]; then
     echo "{}" > "${logs_dir}/package-sizes-${platform}-${shard_index}.json"
@@ -881,6 +890,82 @@ marker_value() {
   sed -n "s/.*\[${pid}:[0-9a-f]*\] .*${key}=\([0-9][0-9]*\).*/\1/p" "${log}" 2>/dev/null | head -1
 }
 
+record_null_diagnostics() {
+  local ex="$1"
+  printf '  "%s": null,\n' "${ex}" >> "${phase_entries}"
+  printf '  "%s": null,\n' "${ex}" >> "${layout_stats_entries}"
+}
+
+record_parsed_diagnostics() {
+  local ex="$1"
+  local log_file="$2"
+  local pid="$3"
+  if [[ ! -x "${diagnostic_parser}" && ! -f "${diagnostic_parser}" ]]; then
+    record_null_diagnostics "${ex}"
+    return 0
+  fi
+  local parsed phases_json layout_json
+  parsed="$(python3 "${diagnostic_parser}" parse-log --log "${log_file}" --pid "${pid}")"
+  phases_json="$(python3 -c 'import json,sys; print(json.dumps(json.loads(sys.stdin.read())["phases"], sort_keys=True))' <<< "${parsed}")"
+  layout_json="$(python3 -c 'import json,sys; print(json.dumps(json.loads(sys.stdin.read())["layout_stats"], sort_keys=True))' <<< "${parsed}")"
+  printf '  "%s": %s,\n' "${ex}" "${phases_json}" >> "${phase_entries}"
+  printf '  "%s": %s,\n' "${ex}" "${layout_json}" >> "${layout_stats_entries}"
+}
+
+collect_crash_reports() {
+  local ex="$1"
+  local bid="$2"
+  local prod="${3:-}"
+  local diag_root="${HOME}/Library/Logs/DiagnosticReports"
+  local dest="${crash_reports_dir}/${platform}-${ex}"
+  local copied=0
+  [[ -d "${diag_root}" ]] || return 0
+  while IFS= read -r -d '' ips_file; do
+    local base match=0
+    base="$(basename "${ips_file}")"
+    if [[ -n "${prod}" && "${base}" == *"${prod}"* ]] || \
+       [[ -n "${bid}" && "${base}" == *"${bid}"* ]] || \
+       [[ "${base}" == *"${ex}"* ]]; then
+      match=1
+    elif [[ -n "${bid}" ]] && grep -qF "${bid}" "${ips_file}" 2>/dev/null; then
+      match=1
+    fi
+    if (( match == 1 )); then
+      mkdir -p "${dest}"
+      cp -f "${ips_file}" "${dest}/" 2>/dev/null || true
+      copied=$((copied + 1))
+    fi
+  done < <(find "${diag_root}" -maxdepth 2 -type f -name '*.ips' -mmin -10 -print0 2>/dev/null || true)
+  if (( copied > 0 )); then
+    echo "::notice::${ex}: collected ${copied} crash report(s) into ${dest}"
+  fi
+}
+
+capture_ios_threshold_sample() {
+  local sample_out="${logs_dir}/${platform}-${example}.sample.txt"
+  echo "::warning::${example} first paint (${startup_ms} ms) exceeded ${first_paint_profile_threshold_ms} ms; capturing simulator sample"
+  if ! "${command_deadline}" run --label "profile:simctl-sample" \
+      --max-seconds 20 --receipt "${receipts_file}" \
+      -- xcrun simctl spawn "${SIMULATOR_UDID}" sample "${app_pid}" 3 1 \
+      > "${sample_out}" 2>&1; then
+    sample "${app_pid}" 3 1 -file "${sample_out}" >/dev/null 2>&1 || true
+  fi
+}
+
+capture_macos_threshold_trace() {
+  local trace_out="${logs_dir}/${platform}-${example}.trace"
+  rm -rf "${trace_out}"
+  echo "::warning::${example} first paint (${startup_ms} ms) exceeded ${first_paint_profile_threshold_ms} ms; recording xctrace App Launch profile"
+  if ! "${command_deadline}" run --label "profile:xctrace-app-launch" \
+      --max-seconds 25 --receipt "${receipts_file}" \
+      -- xcrun xctrace record --template 'App Launch' --time-limit 8s \
+      --no-prompt --output "${trace_out}" --launch -- "${executable}" \
+      >/dev/null 2>&1; then
+    echo "::warning::${example}: xctrace App Launch profile did not complete; skipping trace artifact."
+    rm -rf "${trace_out}"
+  fi
+}
+
 wait_for_reference_first_paint() {
   local marker_log="$1" pid="$2"
   for _ in $(seq 1 60); do
@@ -1169,6 +1254,7 @@ for example in ${shard_examples[@]+"${shard_examples[@]}"}; do
       fi
     fi
     printf '  "%s": null,\n' "${example}" >> "${startup_entries}"
+    record_null_diagnostics "${example}"
     printf '  "%s": null,\n' "${example}" >> "${memory_entries}"
     if [[ -z "${prebuilt_dir}" ]]; then
       printf '  "%s": null,\n' "${example}" >> "${size_entries}"
@@ -1199,10 +1285,12 @@ for example in ${shard_examples[@]+"${shard_examples[@]}"}; do
         --max-seconds "${LAUNCH_DEADLINE_S}" --receipt "${receipts_file}" \
         -- "${swift_tools_dir}/launch-app" "${app_path}" "${macos_capture_args[@]}")"; then
       kill "${stream_pid}" 2>/dev/null || true
+      collect_crash_reports "${example}" "${bundle_id}" "${product}"
       echo "::error::${example} packaged app failed to launch (${platform})."
       failures+=("${example}: launch")
       report+=("| \`${example}\` | launch failed | — | — | ${size_cell} | ${mem_cell} |")
       printf '  "%s": null,\n' "${example}" >> "${startup_entries}"
+      record_null_diagnostics "${example}"
       printf '  "%s": null,\n' "${example}" >> "${memory_entries}"
       echo "::endgroup::"
       continue
@@ -1210,10 +1298,12 @@ for example in ${shard_examples[@]+"${shard_examples[@]}"}; do
     sleep 1
     if ! kill -0 "${app_pid}" 2>/dev/null; then
       kill "${stream_pid}" 2>/dev/null || true
+      collect_crash_reports "${example}" "${bundle_id}" "${product}"
       echo "::error::${example} packaged app exited during launch (${platform})."
       failures+=("${example}: launch")
       report+=("| \`${example}\` | launch failed | — | — | ${size_cell} | ${mem_cell} |")
       printf '  "%s": null,\n' "${example}" >> "${startup_entries}"
+      record_null_diagnostics "${example}"
       printf '  "%s": null,\n' "${example}" >> "${memory_entries}"
       echo "::endgroup::"
       continue
@@ -1224,9 +1314,11 @@ for example in ${shard_examples[@]+"${shard_examples[@]}"}; do
       # the host CoreSimulator log is read while that window is recent.
       echo "::error::${example} packaged app failed to install in the simulator (device state: $(simulator_state))."
       collect_simulator_stall_diagnostics "simctl install failed for ${example}"
+      collect_crash_reports "${example}" "${bundle_id}" "${product}"
       failures+=("${example}: install")
       report+=("| \`${example}\` | install failed | — | — | ${size_cell} | ${mem_cell} |")
       printf '  "%s": null,\n' "${example}" >> "${startup_entries}"
+      record_null_diagnostics "${example}"
       printf '  "%s": null,\n' "${example}" >> "${memory_entries}"
       echo "::endgroup::"
       continue
@@ -1239,10 +1331,12 @@ for example in ${shard_examples[@]+"${shard_examples[@]}"}; do
     app_pid="$(xcrun simctl launch "${SIMULATOR_UDID}" "${bundle_id}" | awk -F': ' '{print $2}')"
     if [[ -z "${app_pid}" ]]; then
       kill "${stream_pid}" 2>/dev/null || true
+      collect_crash_reports "${example}" "${bundle_id}" "${product}"
       echo "::error::${example} packaged app failed to launch in the simulator."
       failures+=("${example}: launch")
       report+=("| \`${example}\` | launch failed | — | — | ${size_cell} | ${mem_cell} |")
       printf '  "%s": null,\n' "${example}" >> "${startup_entries}"
+      record_null_diagnostics "${example}"
       printf '  "%s": null,\n' "${example}" >> "${memory_entries}"
       echo "::endgroup::"
       continue
@@ -1279,10 +1373,12 @@ for example in ${shard_examples[@]+"${shard_examples[@]}"}; do
     printf '  "%s": null,\n' "${example}" >> "${startup_entries}"
     no_first_paint=1
   fi
+  record_parsed_diagnostics "${example}" "${marker_log}" "${app_pid}"
 
   if ! capture_settled "${shot}"; then
     echo "::error::Could not capture a screenshot for ${example}."
     kill "${stream_pid}" 2>/dev/null || true
+    collect_crash_reports "${example}" "${bundle_id}" "${product}"
     failures+=("${example}: capture")
     if [[ "${platform}" == "ios" ]]; then
       # A capture that never landed on iOS is the channel-stall class #1539
@@ -1305,6 +1401,7 @@ for example in ${shard_examples[@]+"${shard_examples[@]}"}; do
   # record the example as failed instead of "launched".
   if (( no_first_paint )); then
     kill "${stream_pid}" 2>/dev/null || true
+    collect_crash_reports "${example}" "${bundle_id}" "${product}"
     failures+=("${example}: no first paint")
     if [[ "${platform}" == "ios" ]]; then
       collect_no_first_paint_diagnostics
@@ -1337,6 +1434,11 @@ for example in ${shard_examples[@]+"${shard_examples[@]}"}; do
     mem_cell="—"
   fi
 
+  if [[ "${platform}" == "ios" && -n "${startup_ms}" ]] && \
+     (( startup_ms > first_paint_profile_threshold_ms )); then
+    capture_ios_threshold_sample
+  fi
+
   kill "${stream_pid}" 2>/dev/null || true
   app_terminated=1
   if [[ "${platform}" == "ios" ]]; then
@@ -1350,6 +1452,10 @@ for example in ${shard_examples[@]+"${shard_examples[@]}"}; do
       app_terminated=0
       failures+=("${example}: cleanup terminate")
     }
+    if (( app_terminated )) && [[ -n "${startup_ms}" ]] && \
+       (( startup_ms > first_paint_profile_threshold_ms )); then
+      capture_macos_threshold_trace
+    fi
   fi
 
   if ! run_comparison "${example}:decode" "${shots_dir}/${platform}-${example}-capture.json" \
@@ -1475,6 +1581,20 @@ done
   echo "}"
 } > "${logs_dir}/startup-times-${platform}-${shard_index}.json"
 rm -f "${startup_entries}"
+
+{
+  echo "{"
+  sed '$ s/,$//' "${phase_entries}"
+  echo "}"
+} > "${logs_dir}/startup-phases-${platform}-${shard_index}.json"
+rm -f "${phase_entries}"
+
+{
+  echo "{"
+  sed '$ s/,$//' "${layout_stats_entries}"
+  echo "}"
+} > "${logs_dir}/layout-stats-${platform}-${shard_index}.json"
+rm -f "${layout_stats_entries}"
 
 {
   echo "{"

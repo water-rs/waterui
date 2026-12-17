@@ -400,6 +400,7 @@ pub unsafe fn mount<W: Windows, M: AppMenuBar>(
         #[cfg(waterui_feature = "menu")]
         keepalive.keep(parts.into_menu_bar());
     }
+    crate::first_paint::record_phase(crate::first_paint::StartupPhase::RootViewMaterialized);
     cocoa_ui::view::layout_immediately(&root);
     crate::first_paint::mark(&root, &env);
     keepalive.keep(env);
