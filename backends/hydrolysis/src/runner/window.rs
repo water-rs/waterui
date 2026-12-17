@@ -3956,9 +3956,8 @@ pub(super) fn sync_platform_input<P: PlatformWindow, E: crate::text::TextEngine>
     if let Some((x, y)) = runtime.pointer_position
         && !runtime.renderer.hosted_owns_cursor(x, y)
     {
-        runtime
-            .platform
-            .set_cursor_style(runtime.renderer.cursor_style_at(x, y));
+        let (style, bounds) = runtime.renderer.cursor_target_at(x, y);
+        runtime.platform.set_cursor_target(style, bounds);
     }
 }
 

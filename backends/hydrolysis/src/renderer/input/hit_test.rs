@@ -1599,31 +1599,44 @@ impl<E: crate::text::TextEngine> HitTestState<E> {
             .map(|(_, bounds)| bounds)
     }
 
-    pub(crate) fn cursor_style_at(&self, point: kurbo::Point) -> CursorStyle {
+    pub(crate) fn cursor_target_at(
+        &self,
+        point: kurbo::Point,
+    ) -> (CursorStyle, Option<kurbo::Rect>) {
         self.cursor_targets
             .iter()
             .rev()
             .find(|target| target.bounds.contains(point))
-            .map_or(CursorStyle::Arrow, |target| target.style)
+            .map_or((CursorStyle::Arrow, None), |target| {
+                (target.style, Some(target.bounds))
+            })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cursor_style_at(&self, point: kurbo::Point) -> CursorStyle {
+        self.cursor_target_at(point).0
     }
 }
 
 impl<E: crate::text::TextEngine> SemanticCore<E> {
-    pub(crate) fn cursor_style_at_point(&self, point: kurbo::Point) -> CursorStyle {
+    pub(crate) fn cursor_target_at_point(
+        &self,
+        point: kurbo::Point,
+    ) -> (CursorStyle, Option<kurbo::Rect>) {
         if let Some(target) = &self.hit_test.active_embedded_target
             && self.embedded_target_is_modal_live(target)
             && let Some(style) = target.sink.cursor_style()
         {
-            return style;
+            return (style, None);
         }
         if let Some((index, _)) = self.topmost_embedded_target_at(point)
             && let Some(style) = self.hit_test.embedded_input_targets[index]
                 .sink
                 .cursor_style()
         {
-            return style;
+            return (style, None);
         }
-        self.hit_test.cursor_style_at(point)
+        self.hit_test.cursor_target_at(point)
     }
 }
 
@@ -6375,6 +6388,36 @@ mod tests {
         assert_eq!(
             state.cursor_style_at(kurbo::Point::new(10.0, 10.0)),
             CursorStyle::PointingHand
+        );
+    }
+
+    #[test]
+    fn cursor_target_propagates_hovered_bounds_for_non_text_targets() {
+        let mut state = HitTestState::<crate::text::ParleyEngine>::default();
+        let link_bounds = rect(12.0, 24.0, 132.0, 56.0);
+        let text_bounds = rect(40.0, 30.0, 90.0, 48.0);
+        state.cursor_targets.push(CursorTarget {
+            bounds: link_bounds,
+            style: CursorStyle::PointingHand,
+            owner: Weak::new(),
+        });
+        state.cursor_targets.push(CursorTarget {
+            bounds: text_bounds,
+            style: CursorStyle::IBeam,
+            owner: Weak::new(),
+        });
+
+        assert_eq!(
+            state.cursor_target_at(kurbo::Point::new(2.0, 2.0)),
+            (CursorStyle::Arrow, None)
+        );
+        assert_eq!(
+            state.cursor_target_at(kurbo::Point::new(20.0, 35.0)),
+            (CursorStyle::PointingHand, Some(link_bounds))
+        );
+        assert_eq!(
+            state.cursor_target_at(kurbo::Point::new(60.0, 40.0)),
+            (CursorStyle::IBeam, Some(text_bounds))
         );
     }
 }

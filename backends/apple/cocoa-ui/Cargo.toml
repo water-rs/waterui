@@ -675,6 +675,7 @@ objc2-ui-kit = { version = "0.3", default-features = false, features = [
     "UITouch",
     "UITextInput",
     "UIPasteboard",
+    "UIBezierPath",
     "objc2-quartz-core",
     "objc2-core-graphics",
     "block2",
