@@ -879,7 +879,11 @@ impl ValueEqArgs {
     }
 }
 
-/// Capture the current frame as a PNG image.
+/// Capture the current frame as a PNG image, including any open popup windows.
+///
+/// When an open popup window (such as a context menu or submenu) extends
+/// beyond the main window's bounds, the image expands to the union of the main
+/// window and all open popups so nothing visible is clipped.
 ///
 /// The capture is itself a pump: every `screenshot` advances the virtual
 /// animation clock by one 16ms frame.

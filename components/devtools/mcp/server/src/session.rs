@@ -754,7 +754,7 @@ impl<'a> Session<'a> {
     }
 
     fn screenshot(&mut self) -> ToolResult {
-        let mut snapshot = self.app.snapshot();
+        let mut snapshot = self.app.snapshot_with_popups();
         crate::png::flatten_alpha_over_white(snapshot.rgba8_mut());
         match crate::png::encode(&snapshot) {
             Ok(bytes) => ToolResult::image(bytes, "image/png"),
