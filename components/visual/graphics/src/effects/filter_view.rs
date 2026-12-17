@@ -24,9 +24,8 @@
 //!
 //! With the `gpu` feature, [`WithEffect`] pairs a view with an arbitrary
 //! [`Effect`](filtrate::Effect) — a [`filtrate::ShaderEffect`], whose
-//! [`param`](WithEffect::param) and [`animated`](WithEffect::animated)
-//! bindings feed the same [`Reactive`] slots — and erases to the same
-//! [`FilteredView`].
+//! [`param`](WithEffect::param) bindings feed the same [`Reactive`] slots
+//! — and erases to the same [`FilteredView`].
 
 extern crate alloc;
 
@@ -1320,8 +1319,7 @@ macro_rules! define_filter_shortcuts {
             /// An arbitrary effect has no portable description, so only a backend
             /// that runs effects on a GPU can realize it. For a
             /// [`filtrate::ShaderEffect`], the returned [`WithEffect`] binds
-            /// reactive parameters through [`WithEffect::param`] and
-            /// [`WithEffect::animated`].
+            /// reactive parameters through [`WithEffect::param`].
             #[cfg(feature = "gpu")]
             fn effect<E: filtrate::Effect + RenderTransfer>(self, effect: E) -> WithEffect<Self, E> {
                 WithEffect::new(self, effect)
