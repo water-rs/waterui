@@ -135,6 +135,74 @@ pub fn navigation_tabs_prose() -> impl View {
 }
 
 // ---------------------------------------------------------------------------
+// navigation.md § "### Standalone tab strip (`TabStrip`)"
+// ---------------------------------------------------------------------------
+pub fn navigation_block_tab_strip() -> impl View {
+    use waterui::navigation::{TabMove, TabStrip, TabStripItem};
+    use waterui::reactive::collection::BindingList;
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct DocTab {
+        id: u64,
+        title: Str,
+        pinned: bool,
+    }
+    impl Identifiable for DocTab {
+        type Id = u64;
+        fn id(&self) -> u64 {
+            self.id
+        }
+    }
+
+    let docs = BindingList::from(vec![
+        DocTab {
+            id: 1,
+            title: Str::from("main.rs"),
+            pinned: true,
+        },
+        DocTab {
+            id: 2,
+            title: Str::from("lib.rs"),
+            pinned: false,
+        },
+    ]);
+    let active = binding(1_u64);
+
+    let close_docs = docs.clone();
+    let move_docs = docs.clone();
+    let add_docs = docs.clone();
+
+    TabStrip::new(
+        &active,
+        ForEach::new(docs, |doc: DocTab| {
+            TabStripItem::new(doc.title).closable(!doc.pinned)
+        }),
+    )
+    .on_close(move |id: u64| {
+        if let Some(pos) = close_docs.snapshot().iter().position(|d| d.id == id) {
+            let _ = close_docs.clone().remove(pos);
+        }
+    })
+    .on_move(move |mv: TabMove<u64>| {
+        let _ = (mv.id(), mv.target());
+        if mv.from() < move_docs.snapshot().len() {
+            let mut list = move_docs.clone();
+            let item = list.remove(mv.from());
+            list.insert(mv.to().min(list.snapshot().len()), item);
+        }
+    })
+    .leading(button("Tabs").borderless().action(|| {}))
+    .trailing(button("+").borderless().action(move || {
+        let next = add_docs.snapshot().len() as u64 + 1;
+        add_docs.clone().push(DocTab {
+            id: next,
+            title: Str::from("untitled.rs"),
+            pinned: false,
+        });
+    }))
+}
+
+// ---------------------------------------------------------------------------
 // navigation.md § "## Navigation stacks and routes" — rust block 2/16
 // ---------------------------------------------------------------------------
 pub mod navigation_block_02 {

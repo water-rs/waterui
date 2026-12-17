@@ -22,6 +22,7 @@ pub mod metadata;
 pub mod nav_view;
 pub mod split;
 pub mod stack;
+pub mod tab_strip;
 pub mod tabs;
 
 /// Layout face for navigation containers (`Tabs`, `NavigationStack`,

@@ -77,6 +77,71 @@ its own container is what makes it remember where you left it: push twice in Inb
 Settings, come back, and both pushed pages are still there. A single-page tab can return
 a `NavigationView` or any plain `impl View` directly.
 
+### Standalone tab strip (`TabStrip`)
+
+When the tab strip is decoupled from the content area — an editor document strip, browser
+tab bar, or terminal session bar whose active pane is rendered elsewhere — use
+`TabStrip::new(&selection, items)` with `TabStripItem::new(label)`. It accepts the same
+collection shapes as `Tabs` (tuples, arrays, `Vec`, or a reactive `ForEach` over a
+`BindingList`), keeps its height compact (`StretchAxis::Horizontal`), scrolls horizontally
+on overflow, and supports per-tab close affordances, drag-to-reorder, and pinned leading /
+trailing action slots:
+
+```rust
+use waterui::navigation::{TabMove, TabStrip, TabStripItem};
+use waterui::reactive::collection::BindingList;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DocTab {
+    id: u64,
+    title: Str,
+    pinned: bool,
+}
+impl Identifiable for DocTab {
+    type Id = u64;
+    fn id(&self) -> u64 { self.id }
+}
+
+let docs = BindingList::from(vec![
+    DocTab { id: 1, title: Str::from("main.rs"), pinned: true },
+    DocTab { id: 2, title: Str::from("lib.rs"), pinned: false },
+]);
+let active = binding(1_u64);
+
+let close_docs = docs.clone();
+let move_docs = docs.clone();
+let add_docs = docs.clone();
+
+TabStrip::new(
+    &active,
+    ForEach::new(docs, |doc: DocTab| {
+        TabStripItem::new(doc.title).closable(!doc.pinned)
+    }),
+)
+.on_close(move |id: u64| {
+    if let Some(pos) = close_docs.snapshot().iter().position(|d| d.id == id) {
+        let _ = close_docs.clone().remove(pos);
+    }
+})
+.on_move(move |mv: TabMove<u64>| {
+    if mv.from() < move_docs.snapshot().len() {
+        let mut list = move_docs.clone();
+        let item = list.remove(mv.from());
+        list.insert(mv.to().min(list.snapshot().len()), item);
+    }
+})
+.trailing(button("+").borderless().action(move || {
+    let next = add_docs.snapshot().len() as u64 + 1;
+    add_docs.clone().push(DocTab { id: next, title: Str::from("untitled.rs"), pinned: false });
+}))
+```
+
+Per-tab `.on_close(..)` overrides the strip-level `.on_close(id)` callback for one item,
+`.closable(signal)` hides the close affordance reactively (e.g. for pinned tabs), and
+`.leading(view)` / `.trailing(view)` pin action chrome outside the horizontally scrolling
+tab track. `TabMove<T>` exposes `mv.id()`, `mv.target()`, `mv.from()`, and `mv.to()` (the
+post-removal insertion index, matching `list::Move`).
+
 ## Navigation stacks and routes
 
 A stack is a typed route enum plus a `destination` mapping. Pushing is a value, not a view.
