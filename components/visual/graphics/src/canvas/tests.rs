@@ -1294,7 +1294,7 @@ fn canvas_cursor_style_updates_on_pointer_position_and_modifiers() {
                 let ctrl_held = Rc::clone(&ctrl_held);
                 move |event| match event {
                     SurfaceInputEvent::PointerMove { position } => {
-                        *pointer.borrow_mut() = *position
+                        *pointer.borrow_mut() = *position;
                     }
                     SurfaceInputEvent::Modifiers(modifiers) => {
                         ctrl_held.set(modifiers.contains(Modifiers::CONTROL));

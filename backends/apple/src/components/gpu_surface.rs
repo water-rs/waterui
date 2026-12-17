@@ -95,6 +95,7 @@ trait HostedView {
     /// The view's text caret, in logical view-local coordinates.
     fn ime_caret(&self) -> Option<kurbo::Rect>;
     /// The view's requested pointer cursor style while hovered, if any.
+    #[cfg(target_os = "macos")]
     fn cursor_style(&self) -> Option<waterui_interaction::cursor::CursorStyle>;
     /// Runs the view's per-frame UI hook before the engine pass.
     fn before_frame(&self);
@@ -326,6 +327,7 @@ impl HostedView for GpuContentLeaf {
         Self::ime_caret(self)
     }
 
+    #[cfg(target_os = "macos")]
     fn cursor_style(&self) -> Option<waterui_interaction::cursor::CursorStyle> {
         Self::cursor_style(self)
     }
@@ -395,6 +397,7 @@ impl HostedView for ExternalFrameView {
         Self::ime_caret(self)
     }
 
+    #[cfg(target_os = "macos")]
     fn cursor_style(&self) -> Option<waterui_interaction::cursor::CursorStyle> {
         Self::cursor_style(self)
     }

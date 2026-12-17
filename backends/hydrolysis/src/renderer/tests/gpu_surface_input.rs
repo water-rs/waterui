@@ -2390,16 +2390,16 @@ fn gpu_surface_cursor_style_updates_from_pointer_and_modifiers() {
     settled(&mut runtime, start);
 
     // Move over the surface cell region: surface cursor overrides the outer `.cursor(...)`.
-    let (cell_wx, cell_wy) = window_point(50.0, 40.0);
+    let cell = window_point(50.0, 40.0);
     runtime.push_input_event(InputEvent::PointerMove {
         id: POINTER_ID,
         kind: PointerKind::Mouse,
-        x: cell_wx,
-        y: cell_wy,
+        x: cell.0,
+        y: cell.1,
     });
     let _ = runtime.pump_at(false, start + Duration::from_millis(20));
     assert_eq!(
-        runtime.renderer().cursor_style_at(cell_wx, cell_wy),
+        runtime.renderer().cursor_style_at(cell.0, cell.1),
         CursorStyle::IBeam
     );
 
@@ -2414,7 +2414,7 @@ fn gpu_surface_cursor_style_updates_from_pointer_and_modifiers() {
     }));
     let _ = runtime.pump_at(false, start + Duration::from_millis(60));
     assert_eq!(
-        runtime.renderer().cursor_style_at(cell_wx, cell_wy),
+        runtime.renderer().cursor_style_at(cell.0, cell.1),
         CursorStyle::PointingHand
     );
 
@@ -2422,21 +2422,21 @@ fn gpu_surface_cursor_style_updates_from_pointer_and_modifiers() {
     runtime.push_input_event(InputEvent::ModifiersChanged(Modifiers::default()));
     let _ = runtime.pump_at(false, start + Duration::from_millis(80));
     assert_eq!(
-        runtime.renderer().cursor_style_at(cell_wx, cell_wy),
+        runtime.renderer().cursor_style_at(cell.0, cell.1),
         CursorStyle::IBeam
     );
 
     // Moving onto padding inside the surface where `on_cursor_style` returns `None` falls back to `.cursor(...)`.
-    let (pad_wx, pad_wy) = window_point(5.0, 5.0);
+    let pad = window_point(5.0, 5.0);
     runtime.push_input_event(InputEvent::PointerMove {
         id: POINTER_ID,
         kind: PointerKind::Mouse,
-        x: pad_wx,
-        y: pad_wy,
+        x: pad.0,
+        y: pad.1,
     });
     let _ = runtime.pump_at(false, start + Duration::from_millis(100));
     assert_eq!(
-        runtime.renderer().cursor_style_at(pad_wx, pad_wy),
+        runtime.renderer().cursor_style_at(pad.0, pad.1),
         CursorStyle::Crosshair
     );
 }
@@ -2485,29 +2485,29 @@ fn canvas_cursor_style_updates_from_pointer_and_falls_back_to_arrow() {
     let start = Instant::now();
     settled(&mut runtime, start);
 
-    let (cell_wx, cell_wy) = window_point(50.0, 40.0);
+    let cell = window_point(50.0, 40.0);
     runtime.push_input_event(InputEvent::PointerMove {
         id: POINTER_ID,
         kind: PointerKind::Mouse,
-        x: cell_wx,
-        y: cell_wy,
+        x: cell.0,
+        y: cell.1,
     });
     let _ = runtime.pump_at(false, start + Duration::from_millis(20));
     assert_eq!(
-        runtime.renderer().cursor_style_at(cell_wx, cell_wy),
+        runtime.renderer().cursor_style_at(cell.0, cell.1),
         CursorStyle::IBeam
     );
 
-    let (pad_wx, pad_wy) = window_point(5.0, 5.0);
+    let pad = window_point(5.0, 5.0);
     runtime.push_input_event(InputEvent::PointerMove {
         id: POINTER_ID,
         kind: PointerKind::Mouse,
-        x: pad_wx,
-        y: pad_wy,
+        x: pad.0,
+        y: pad.1,
     });
     let _ = runtime.pump_at(false, start + Duration::from_millis(40));
     assert_eq!(
-        runtime.renderer().cursor_style_at(pad_wx, pad_wy),
+        runtime.renderer().cursor_style_at(pad.0, pad.1),
         CursorStyle::Arrow
     );
 }
