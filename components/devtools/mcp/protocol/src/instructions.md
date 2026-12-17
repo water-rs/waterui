@@ -13,7 +13,8 @@ screen; everything you see and do goes through its accessibility tree.
   inside one element with `within` (descendants) or `children_of` (direct
   children), each taking a node id.
 - Call `screenshot` when layout or appearance matters — it returns a PNG of
-  the current frame.
+  the current frame, including open popup windows (expanding the image bounds
+  when a popup extends beyond the main window).
 
 ## Acting on the app
 

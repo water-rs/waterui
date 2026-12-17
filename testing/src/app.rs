@@ -1043,6 +1043,27 @@ impl OffscreenApp {
         self.app.capture_frame()
     }
 
+    /// Captures the latest RGBA snapshot from the offscreen renderer,
+    /// expanding the image bounds when open popup windows extend beyond the
+    /// main window.
+    ///
+    /// When no popup overflows the main window, the returned snapshot matches
+    /// [`Self::snapshot`] exactly. Areas outside the main window and all open
+    /// popups are transparent (`rgba(0, 0, 0, 0)`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if a capture frame carries no snapshot and no device loss
+    /// skipped it, or the device is lost past the runtime's recovery budget.
+    #[track_caller]
+    pub fn snapshot_with_popups(&mut self) -> Snapshot {
+        let prev = self.app.runtime.expand_snapshot_for_popups();
+        self.app.runtime.set_expand_snapshot_for_popups(true);
+        let snapshot = self.app.capture_frame();
+        self.app.runtime.set_expand_snapshot_for_popups(prev);
+        snapshot
+    }
+
     /// Captures the latest extended linear Display P3 HDR snapshot from the
     /// offscreen renderer.
     ///

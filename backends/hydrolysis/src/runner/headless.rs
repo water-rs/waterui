@@ -657,6 +657,9 @@ struct HeadlessRuntimeInner {
     /// The colour format every window of this runtime captures in — shared by
     /// the main window and any popup windows it vends.
     color_format: HeadlessColorFormat,
+    /// When `true`, captured snapshots expand beyond the main window's bounds
+    /// to cover the union of the main window and every open popup window.
+    expand_snapshot_for_popups: bool,
     /// The application's font collection, the same one the environment carries.
     /// Popup windows get their own renderer, which is seeded from this so it
     /// shapes with the same faces as the main one.
@@ -988,6 +991,24 @@ impl HeadlessRuntime {
         }
     }
 
+    /// Returns whether captured snapshots expand beyond the main window's
+    /// bounds to include open popup windows that overflow them.
+    #[must_use]
+    pub fn expand_snapshot_for_popups(&self) -> bool {
+        self.inner.expand_snapshot_for_popups
+    }
+
+    /// Controls whether captured snapshots expand beyond the main window's
+    /// bounds to include open popup windows that overflow them.
+    ///
+    /// When `false` (the default), snapshots always match the main window's
+    /// physical dimensions and popup pixels outside it are clipped. When
+    /// `true`, the snapshot canvas expands to the union of the main window and
+    /// every open popup window, leaving areas outside all windows transparent.
+    pub fn set_expand_snapshot_for_popups(&mut self, expand: bool) {
+        self.inner.expand_snapshot_for_popups = expand;
+    }
+
     /// Creates a headless runtime for `WaterUI` test hosts.
     ///
     /// It selects its adapter exactly as [`Self::new`] does; what differs is
@@ -1225,6 +1246,7 @@ impl HeadlessRuntime {
 
     #[expect(
         clippy::too_many_arguments,
+        clippy::too_many_lines,
         reason = "internal constructor forwarding the runtime's window, painter, style, font, and capture format configuration"
     )]
     fn on_painter(
@@ -1335,6 +1357,7 @@ impl HeadlessRuntime {
                 _main_thread_context: main_thread_context,
                 painter,
                 color_format,
+                expand_snapshot_for_popups: false,
                 local_executor,
                 #[cfg(feature = "accessibility")]
                 announcement_channel,
@@ -2137,19 +2160,12 @@ impl HeadlessRuntime {
             .and_then(|result| result.snapshot.as_mut())
         {
             let scale_factor = inner.runtime.platform.scale_factor();
-            for (_, frame, popup_snapshot) in popup_snapshots {
-                match (&mut *snapshot, &popup_snapshot) {
-                    (CapturedSnapshot::Sdr(target), CapturedSnapshot::Sdr(source)) => {
-                        composite_popup_snapshot(target, source, frame, scale_factor);
-                    }
-                    (CapturedSnapshot::Hdr(target), CapturedSnapshot::Hdr(source)) => {
-                        composite_popup_hdr_snapshot(target, source, frame, scale_factor);
-                    }
-                    _ => {
-                        unreachable!("main window and popup windows share one HeadlessColorFormat")
-                    }
-                }
-            }
+            composite_popup_snapshots(
+                snapshot,
+                &popup_snapshots,
+                scale_factor,
+                inner.expand_snapshot_for_popups,
+            );
         }
         let executor_after_started_at = Instant::now();
         let drained_after = inner.local_executor.drain();
@@ -2226,17 +2242,90 @@ impl HeadlessRuntime {
     }
 }
 
-fn composite_popup_snapshot(
-    target: &mut HeadlessSnapshot,
-    source: &HeadlessSnapshot,
-    frame: waterui_core::layout::Rect,
-    scale_factor: f64,
-) {
+fn popup_pixel_offset(frame: Rect, scale_factor: f64) -> (i32, i32) {
     // The frame is in logical units and both snapshots are physical pixels:
     // the origin lands on the pixel grid the way the window's own surface
     // size does (`resize_to_logical` rounds the scaled value).
-    let offset_x = crate::num_cast::f64_as_i32((f64::from(frame.x()) * scale_factor).round());
-    let offset_y = crate::num_cast::f64_as_i32((f64::from(frame.y()) * scale_factor).round());
+    (
+        f64_as_i32((f64::from(frame.x()) * scale_factor).round()),
+        f64_as_i32((f64::from(frame.y()) * scale_factor).round()),
+    )
+}
+
+const fn captured_snapshot_dimensions(snapshot: &CapturedSnapshot) -> (u32, u32) {
+    match snapshot {
+        CapturedSnapshot::Sdr(snap) => (snap.width(), snap.height()),
+        CapturedSnapshot::Hdr(snap) => (snap.width(), snap.height()),
+    }
+}
+
+fn composite_popup_snapshots(
+    snapshot: &mut CapturedSnapshot,
+    popup_snapshots: &[(usize, Rect, CapturedSnapshot)],
+    scale_factor: f64,
+    expand_for_popups: bool,
+) {
+    if popup_snapshots.is_empty() {
+        return;
+    }
+    let (origin_x, origin_y) = if expand_for_popups {
+        let (main_w, main_h) = captured_snapshot_dimensions(snapshot);
+        let main_width = i32::try_from(main_w).expect("main width should fit i32");
+        let main_height = i32::try_from(main_h).expect("main height should fit i32");
+        let mut min_x = 0_i32;
+        let mut min_y = 0_i32;
+        let mut max_x = main_width;
+        let mut max_y = main_height;
+        for (_, frame, popup_snapshot) in popup_snapshots {
+            let (ox, oy) = popup_pixel_offset(*frame, scale_factor);
+            let (pw, ph) = captured_snapshot_dimensions(popup_snapshot);
+            let popup_width = i32::try_from(pw).expect("popup width should fit i32");
+            let popup_height = i32::try_from(ph).expect("popup height should fit i32");
+            min_x = min_x.min(ox);
+            min_y = min_y.min(oy);
+            max_x = max_x.max(ox.saturating_add(popup_width));
+            max_y = max_y.max(oy.saturating_add(popup_height));
+        }
+        if min_x < 0 || min_y < 0 || max_x > main_width || max_y > main_height {
+            let canvas_w = u32::try_from(max_x - min_x).expect("union width should be positive");
+            let canvas_h = u32::try_from(max_y - min_y).expect("union height should be positive");
+            match snapshot {
+                CapturedSnapshot::Sdr(target) => {
+                    target.expand_canvas(min_x, min_y, canvas_w, canvas_h);
+                }
+                CapturedSnapshot::Hdr(target) => {
+                    target.expand_canvas(min_x, min_y, canvas_w, canvas_h);
+                }
+            }
+        }
+        (min_x, min_y)
+    } else {
+        (0, 0)
+    };
+    for (_, frame, popup_snapshot) in popup_snapshots {
+        let (ox, oy) = popup_pixel_offset(*frame, scale_factor);
+        let offset_x = ox - origin_x;
+        let offset_y = oy - origin_y;
+        match (&mut *snapshot, popup_snapshot) {
+            (CapturedSnapshot::Sdr(target), CapturedSnapshot::Sdr(source)) => {
+                composite_popup_snapshot(target, source, offset_x, offset_y);
+            }
+            (CapturedSnapshot::Hdr(target), CapturedSnapshot::Hdr(source)) => {
+                composite_popup_hdr_snapshot(target, source, offset_x, offset_y);
+            }
+            _ => {
+                unreachable!("main window and popup windows share one HeadlessColorFormat")
+            }
+        }
+    }
+}
+
+fn composite_popup_snapshot(
+    target: &mut HeadlessSnapshot,
+    source: &HeadlessSnapshot,
+    offset_x: i32,
+    offset_y: i32,
+) {
     for source_y in 0..source.height() {
         let target_y = offset_y + i32::try_from(source_y).expect("source y should fit i32");
         if target_y < 0
@@ -2287,11 +2376,9 @@ fn composite_pixel(target: &mut [u8], source: &[u8]) {
 fn composite_popup_hdr_snapshot(
     target: &mut HeadlessHdrSnapshot,
     source: &HeadlessHdrSnapshot,
-    frame: Rect,
-    scale_factor: f64,
+    offset_x: i32,
+    offset_y: i32,
 ) {
-    let offset_x = f64_as_i32((f64::from(frame.x()) * scale_factor).round());
-    let offset_y = f64_as_i32((f64::from(frame.y()) * scale_factor).round());
     for source_y in 0..source.height() {
         let target_y = offset_y + i32::try_from(source_y).expect("source y should fit i32");
         if target_y < 0
@@ -3035,5 +3122,106 @@ mod engine_next_tests {
         // 5. Press outside any drag region does not start a drag.
         press_and_release(&mut runtime, 120.0, 102.0, PointerButton::Primary);
         assert_eq!(runtime.inner.runtime.platform.window_drag_requests(), 1);
+    }
+
+    #[test]
+    fn composite_popup_snapshots_expands_union_bounds_for_overflowing_popups() {
+        use waterui_core::layout::{Point, Rect, Size};
+
+        let make_rgba8 = |w: u32, h: u32, px: [u8; 4]| {
+            let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+            for _ in 0..(w * h) {
+                rgba.extend_from_slice(&px);
+            }
+            CapturedSnapshot::Sdr(HeadlessSnapshot::from_parts_for_test(
+                w,
+                h,
+                rgba,
+                cherenkov::OutputAlpha::Straight,
+            ))
+        };
+
+        // Clipped mode keeps main dimensions when popup overflows.
+        let mut clipped = make_rgba8(4, 4, [10, 20, 30, 255]);
+        let popup_below = make_rgba8(2, 3, [200, 10, 10, 255]);
+        let popups = vec![(
+            0,
+            Rect::new(Point::new(2.0, 3.0), Size::new(2.0, 3.0)),
+            popup_below,
+        )];
+        composite_popup_snapshots(&mut clipped, &popups, 1.0, false);
+        let CapturedSnapshot::Sdr(clipped_snap) = clipped else {
+            unreachable!();
+        };
+        assert_eq!((clipped_snap.width(), clipped_snap.height()), (4, 4));
+
+        // Expanded mode grows to the union of main [0..4, 0..4], a popup
+        // overflowing bottom-right [2..4, 3..6], and a popup overflowing
+        // top-left [-2..0, -1..1]: union is [-2..4, -1..6] => 6x7.
+        let mut expanded = make_rgba8(4, 4, [10, 20, 30, 255]);
+        let popups = vec![
+            (
+                0,
+                Rect::new(Point::new(2.0, 3.0), Size::new(2.0, 3.0)),
+                make_rgba8(2, 3, [200, 10, 10, 255]),
+            ),
+            (
+                1,
+                Rect::new(Point::new(-2.0, -1.0), Size::new(2.0, 2.0)),
+                make_rgba8(2, 2, [10, 220, 10, 255]),
+            ),
+        ];
+        composite_popup_snapshots(&mut expanded, &popups, 1.0, true);
+        let CapturedSnapshot::Sdr(snap) = expanded else {
+            unreachable!();
+        };
+        assert_eq!((snap.width(), snap.height()), (6, 7));
+        let pixel = |x: u32, y: u32| -> &[u8] {
+            let i = ((y * snap.width() + x) * 4) as usize;
+            &snap.rgba8()[i..i + 4]
+        };
+        // Top-left popup sits at (0, 0) in expanded coordinates.
+        assert_eq!(pixel(0, 0), &[10, 220, 10, 255]);
+        // Main window sits at (2, 1) in expanded coordinates.
+        assert_eq!(pixel(2, 1), &[10, 20, 30, 255]);
+        // Bottom-right popup overflow sits at (4, 6) in expanded coordinates.
+        assert_eq!(pixel(4, 6), &[200, 10, 10, 255]);
+        // Area outside main window and both popups stays transparent.
+        assert_eq!(pixel(0, 6), &[0, 0, 0, 0]);
+        assert_eq!(pixel(5, 0), &[0, 0, 0, 0]);
+
+        // HDR follows the same union-bounds expansion, preserving headroom.
+        let make_hdr = |w: u32, h: u32, px: [f32; 4]| {
+            let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+            for _ in 0..(w * h) {
+                rgba.extend_from_slice(&px);
+            }
+            CapturedSnapshot::Hdr(HeadlessHdrSnapshot::from_parts_for_test(
+                w,
+                h,
+                rgba,
+                2.0,
+                cherenkov::OutputAlpha::Straight,
+            ))
+        };
+        let mut hdr = make_hdr(2, 2, [0.5, 0.5, 0.5, 1.0]);
+        let hdr_popups = vec![(
+            0,
+            Rect::new(Point::new(1.0, 2.0), Size::new(2.0, 2.0)),
+            make_hdr(2, 2, [1.5, 0.25, 0.0, 1.0]),
+        )];
+        composite_popup_snapshots(&mut hdr, &hdr_popups, 1.0, true);
+        let CapturedSnapshot::Hdr(hdr_snap) = hdr else {
+            unreachable!();
+        };
+        assert_eq!((hdr_snap.width(), hdr_snap.height()), (3, 4));
+        assert!((hdr_snap.headroom() - 2.0).abs() < f32::EPSILON);
+        let hdr_px = |x: u32, y: u32| -> &[f32] {
+            let i = ((y * hdr_snap.width() + x) * 4) as usize;
+            &hdr_snap.rgba_f32()[i..i + 4]
+        };
+        assert_eq!(hdr_px(0, 0), &[0.5, 0.5, 0.5, 1.0]);
+        assert_eq!(hdr_px(2, 3), &[1.5, 0.25, 0.0, 1.0]);
+        assert_eq!(hdr_px(0, 3), &[0.0, 0.0, 0.0, 0.0]);
     }
 }

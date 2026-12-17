@@ -1253,6 +1253,46 @@ impl HeadlessSnapshot {
     pub fn into_parts(self) -> (u32, u32, Vec<u8>, OutputAlpha) {
         (self.width, self.height, self.rgba8, self.output_alpha)
     }
+
+    /// Reallocates the snapshot onto a larger `(width, height)` transparent
+    /// canvas whose top-left sits at `(origin_x, origin_y)` in this snapshot's
+    /// pixel coordinates (`origin_x <= 0`, `origin_y <= 0`).
+    pub(crate) fn expand_canvas(&mut self, origin_x: i32, origin_y: i32, width: u32, height: u32) {
+        debug_assert!(origin_x <= 0 && origin_y <= 0);
+        let dst_x = usize::try_from(-origin_x).expect("canvas origin_x must be non-positive");
+        let dst_y = usize::try_from(-origin_y).expect("canvas origin_y must be non-positive");
+        let old_w = self.width as usize;
+        let old_h = self.height as usize;
+        let new_w = width as usize;
+        let new_h = height as usize;
+        debug_assert!(dst_x + old_w <= new_w && dst_y + old_h <= new_h);
+        let mut rgba8 = vec![0_u8; new_w * new_h * 4];
+        let row_bytes = old_w * 4;
+        for row in 0..old_h {
+            let src_start = row * row_bytes;
+            let dst_start = ((dst_y + row) * new_w + dst_x) * 4;
+            rgba8[dst_start..dst_start + row_bytes]
+                .copy_from_slice(&self.rgba8[src_start..src_start + row_bytes]);
+        }
+        self.width = width;
+        self.height = height;
+        self.rgba8 = rgba8;
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn from_parts_for_test(
+        width: u32,
+        height: u32,
+        rgba8: Vec<u8>,
+        output_alpha: OutputAlpha,
+    ) -> Self {
+        Self {
+            width,
+            height,
+            rgba8,
+            output_alpha,
+        }
+    }
 }
 
 /// A captured extended dynamic range headless frame: unclamped linear Display
@@ -1321,6 +1361,48 @@ impl HeadlessHdrSnapshot {
             self.headroom,
             self.output_alpha,
         )
+    }
+
+    /// Reallocates the HDR snapshot onto a larger `(width, height)` transparent
+    /// canvas whose top-left sits at `(origin_x, origin_y)` in this snapshot's
+    /// pixel coordinates (`origin_x <= 0`, `origin_y <= 0`).
+    pub(crate) fn expand_canvas(&mut self, origin_x: i32, origin_y: i32, width: u32, height: u32) {
+        debug_assert!(origin_x <= 0 && origin_y <= 0);
+        let dst_x = usize::try_from(-origin_x).expect("canvas origin_x must be non-positive");
+        let dst_y = usize::try_from(-origin_y).expect("canvas origin_y must be non-positive");
+        let old_w = self.width as usize;
+        let old_h = self.height as usize;
+        let new_w = width as usize;
+        let new_h = height as usize;
+        debug_assert!(dst_x + old_w <= new_w && dst_y + old_h <= new_h);
+        let mut rgba_f32 = vec![0.0_f32; new_w * new_h * 4];
+        let row_floats = old_w * 4;
+        for row in 0..old_h {
+            let src_start = row * row_floats;
+            let dst_start = ((dst_y + row) * new_w + dst_x) * 4;
+            rgba_f32[dst_start..dst_start + row_floats]
+                .copy_from_slice(&self.rgba_f32[src_start..src_start + row_floats]);
+        }
+        self.width = width;
+        self.height = height;
+        self.rgba_f32 = rgba_f32;
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn from_parts_for_test(
+        width: u32,
+        height: u32,
+        rgba_f32: Vec<f32>,
+        headroom: f32,
+        output_alpha: OutputAlpha,
+    ) -> Self {
+        Self {
+            width,
+            height,
+            rgba_f32,
+            headroom,
+            output_alpha,
+        }
     }
 }
 
