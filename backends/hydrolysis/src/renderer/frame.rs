@@ -283,6 +283,32 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         counters
     }
 
+    /// Starts collecting per-view measure and layout timings for the current
+    /// frame.
+    #[cfg(hydrolysis_inspector)]
+    pub(crate) fn begin_layout_cost_capture(&mut self) {
+        self.core.state.layout_costs = Some(LayoutCostCollector::default());
+    }
+
+    /// Discards any in-flight per-view layout timing capture.
+    #[cfg(hydrolysis_inspector)]
+    pub(crate) fn clear_layout_cost_capture(&mut self) {
+        self.core.state.layout_costs = None;
+    }
+
+    /// Finalizes and returns the ranked per-view layout timings collected for
+    /// this frame.
+    #[cfg(hydrolysis_inspector)]
+    pub(crate) fn take_layout_costs(
+        &mut self,
+    ) -> Vec<waterui_inspector_protocol::event::ViewLayoutCost> {
+        self.core
+            .state
+            .layout_costs
+            .take()
+            .map_or_default(LayoutCostCollector::finish)
+    }
+
     /// Drops the recorded scene and the hit-test state derived from it.
     ///
     /// The hit registries are retained: clearing them would lose what the
