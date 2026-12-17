@@ -63,6 +63,12 @@ pub(crate) async fn install_simulator_artifact(
 }
 
 fn simulator_process_name(artifact: &Artifact) -> Result<String, FailToRun> {
+    if let Some(executable) =
+        crate::workflows::artifact::read_apple_bundle_executable(artifact.path())
+            .map_err(FailToRun::Run)?
+    {
+        return Ok(executable);
+    }
     artifact
         .path()
         .file_stem()
@@ -1513,15 +1519,40 @@ impl AppleSimulator {
         let deployment_target = parse_semver_version(&target).wrap_err_with(|| {
             format!("Failed to parse the project's IPHONEOS_DEPLOYMENT_TARGET `{target}`")
         })?;
+        Self::select_ios_with_target(host, Some(&deployment_target), device).await
+    }
+
+    /// Select an iOS simulator on `host`, optionally enforcing `deployment_target`.
+    ///
+    /// # Errors
+    /// Returns an error when `simctl` cannot be queried, when a `device` query
+    /// matches nothing or only simulators below `deployment_target` or several
+    /// qualifying ones, or when no simulator satisfies `deployment_target`.
+    pub async fn select_ios_with_target(
+        host: &Host,
+        deployment_target: Option<&Version>,
+        device: Option<&str>,
+    ) -> eyre::Result<Self> {
         let simulators = Self::scan_ios(host).await?;
-        Self::select(&simulators, &deployment_target, device)
+        Self::select_with_target(&simulators, deployment_target, device)
     }
 
     /// Select a simulator from `simulators` able to run an app that requires
     /// `deployment_target`.
+    #[cfg_attr(not(test), expect(dead_code))]
     fn select(
         simulators: &[Self],
         deployment_target: &Version,
+        device: Option<&str>,
+    ) -> eyre::Result<Self> {
+        Self::select_with_target(simulators, Some(deployment_target), device)
+    }
+
+    /// Select a simulator from `simulators` able to run an app that requires
+    /// `deployment_target` (when `Some`).
+    fn select_with_target(
+        simulators: &[Self],
+        deployment_target: Option<&Version>,
         device: Option<&str>,
     ) -> eyre::Result<Self> {
         if let Some(query) = device {
@@ -1530,17 +1561,24 @@ impl AppleSimulator {
 
         simulators
             .iter()
-            .filter(|sim| sim.supports_deployment_target(deployment_target))
+            .filter(|sim| {
+                deployment_target.is_none_or(|target| sim.supports_deployment_target(target))
+            })
             .min_by_key(|sim| usize::from(sim.state != "Booted"))
             .cloned()
-            .ok_or_else(|| no_qualifying_simulator_error(simulators, deployment_target))
+            .ok_or_else(|| {
+                deployment_target.map_or_else(
+                    || eyre!("No iOS simulators available. Create one in Xcode."),
+                    |target| no_qualifying_simulator_error(simulators, target),
+                )
+            })
     }
 
     /// Resolve an explicit `--device` query — a UDID or a device name — against
-    /// `simulators`, honoring `deployment_target`.
+    /// `simulators`, honoring `deployment_target` when `Some`.
     fn select_matching(
         simulators: &[Self],
-        deployment_target: &Version,
+        deployment_target: Option<&Version>,
         query: &str,
     ) -> eyre::Result<Self> {
         let matches: Vec<&Self> = simulators
@@ -1554,20 +1592,27 @@ impl AppleSimulator {
         let qualifying: Vec<&Self> = matches
             .iter()
             .copied()
-            .filter(|sim| sim.supports_deployment_target(deployment_target))
+            .filter(|sim| {
+                deployment_target.is_none_or(|target| sim.supports_deployment_target(target))
+            })
             .collect();
         match qualifying.as_slice() {
             [sim] => Ok((*sim).clone()),
-            [] => Err(unqualified_simulator_error(
-                &matches,
-                deployment_target,
-                query,
-            )),
-            candidates => Err(ambiguous_simulator_error(
-                candidates,
-                deployment_target,
-                query,
-            )),
+            [] => {
+                let target = deployment_target
+                    .expect("without a deployment target every matched simulator qualifies");
+                Err(unqualified_simulator_error(&matches, target, query))
+            }
+            candidates => deployment_target.map_or_else(
+                || {
+                    Err(eyre!(
+                        "Device \"{query}\" matches {} simulators; select one by UDID:{}",
+                        candidates.len(),
+                        simulator_candidates(candidates.iter().copied()),
+                    ))
+                },
+                |target| Err(ambiguous_simulator_error(candidates, target, query)),
+            ),
         }
     }
 

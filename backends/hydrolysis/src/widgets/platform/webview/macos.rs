@@ -1084,6 +1084,7 @@ impl crate::HostedContent for MacSystemWebViewHandle {
             contract_violation!(
                 "WKWebView is already mounted in another node; the new mount takes the web view over"
             );
+            previous.set_accessibility_parent(None);
             previous.stop_observing();
             previous.removeFromSuperview();
         }
@@ -1109,6 +1110,7 @@ impl crate::HostedContent for MacSystemWebViewHandle {
         {
             window.makeFirstResponder(window.contentView().as_deref().map(|view| &**view));
         }
+        port.set_accessibility_parent(None);
         port.stop_observing();
         self.inner.web_view.removeFromSuperview();
         port.removeFromSuperview();
@@ -1127,6 +1129,16 @@ impl crate::HostedContent for MacSystemWebViewHandle {
             return;
         };
         port.request_focus();
+    }
+
+    fn accessibility_element(&self) -> Option<Retained<objc2_app_kit::NSView>> {
+        Some(Retained::into_super(self.inner.web_view.clone()))
+    }
+
+    fn set_accessibility_parent(&self, parent: Option<&AnyObject>) {
+        if let Some(port) = self.inner.port.borrow().as_ref() {
+            port.set_accessibility_parent(parent);
+        }
     }
 }
 

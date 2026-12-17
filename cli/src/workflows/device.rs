@@ -1764,6 +1764,7 @@ async fn run_macos_app_with_grace(
     for (key, value) in options.env_vars() {
         command.env(key, value);
     }
+    command.args(options.arguments());
     // Match the environment `open` gave the app: no inherited stdin and `/`
     // as the working directory.
     command
@@ -1888,6 +1889,7 @@ fn spawn_local_child(
     for (key, value) in options.env_vars() {
         cmd.env(key, value);
     }
+    cmd.args(options.arguments());
 
     cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::piped());
@@ -4298,5 +4300,40 @@ mod tests {
             );
             assert!(events.next().await.is_none(), "then the stream ends");
         });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_run_forwards_launch_arguments() {
+        use super::Device as _;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let machine = crate::toolchain::testing::TestMachine::new();
+        let args_out = machine.root().join("args.txt");
+        let script = machine.file(
+            "echo-args",
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\n",
+                args_out.display()
+            ),
+        );
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fixture");
+        let host = machine.host(std::iter::empty::<(&str, &str)>());
+        let artifact = super::Artifact::new("dev.waterui.fixture", script);
+        let mut options = super::RunOptions::new();
+        options.push_argument("--flag".to_owned());
+        options.push_argument("hello world".to_owned());
+
+        let running = smol::block_on(super::Local.run(&host, artifact, options))
+            .expect("local binary launch");
+        let (_interrupt_tx, interrupt_rx) = async_channel::unbounded();
+        let mut events = Box::pin(running.supervise(interrupt_rx));
+        smol::block_on(async {
+            while let Some(_event) = smol::stream::StreamExt::next(&mut events).await {}
+        });
+
+        let recorded = std::fs::read_to_string(&args_out).expect("args output");
+        assert_eq!(recorded, "--flag\nhello world\n");
     }
 }

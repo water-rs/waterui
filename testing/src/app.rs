@@ -2521,6 +2521,29 @@ impl SemanticApp<HeadlessRuntime> {
             .push_input_event(driver::pointer_up_event(PointerKind::Mouse, x, y));
     }
 
+    /// Dispatches a primary pointer press, holds it on the virtual clock for
+    /// `duration`, releases it, and settles resulting updates.
+    pub fn long_press_at(&mut self, x: f32, y: f32, duration: Duration) {
+        self.dispatch_long_press(x, y, duration);
+        self.settle();
+    }
+
+    /// Dispatches a primary pointer press held for `duration` and released
+    /// without the final semantic settle used by [`Self::long_press_at`].
+    pub fn queue_long_press_at(&mut self, x: f32, y: f32, duration: Duration) {
+        self.dispatch_long_press(x, y, duration);
+    }
+
+    fn dispatch_long_press(&mut self, x: f32, y: f32, duration: Duration) {
+        self.runtime
+            .push_input_event(driver::pointer_down_event(PointerKind::Mouse, x, y));
+        let _ = self.pump_once();
+        self.pump_for(duration);
+        self.runtime
+            .push_input_event(driver::pointer_up_event(PointerKind::Mouse, x, y));
+        let _ = self.pump_held();
+    }
+
     /// Dispatches a primary pointer-down event at viewport coordinates.
     pub fn pointer_down_at(&mut self, x: f32, y: f32) {
         self.queue_pointer_down_at(x, y);

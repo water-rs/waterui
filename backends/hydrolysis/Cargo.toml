@@ -217,6 +217,9 @@ cookie = { version = "0.18", optional = true }
 futures = { workspace = true, optional = true }
 objc2 = { workspace = true, optional = true }
 objc2-app-kit = { version = "0.3", optional = true, features = [
+    "NSAccessibility",
+    "NSAccessibilityConstants",
+    "NSAccessibilityProtocols",
     "NSApplication",
     "NSEvent",
     "NSFont",

@@ -1221,6 +1221,104 @@ pub mod webview {
     pub fn open(mtm: MainThreadMarker) -> waterui_webview::WebView {
         waterui_webview::open_webview(&controller(mtm))
     }
+
+    /// An iOS [`WebViewController`](waterui_webview::WebViewController) that
+    /// hosts every opened `WKWebView` inside a visible `UIWindow` in the
+    /// `native_app` harness application's active `UIWindowScene`.
+    ///
+    /// On iOS, `WebKit`'s out-of-process `WebContent` and `Networking` helpers
+    /// receive foreground `RunningBoard` assertions only while the host is a
+    /// live foreground `UIApplication` and the `WKWebView` sits in an active
+    /// window hierarchy; mounting each opened view with a non-zero frame keeps
+    /// multi-origin navigations and back/forward-cache restores from stalling
+    /// under background suspension.
+    #[cfg(target_os = "ios")]
+    #[derive(Debug)]
+    pub struct HostedController {
+        window: cocoa_ui::Retained<cocoa_ui::objc2_ui_kit::UIWindow>,
+        mounted: core::cell::RefCell<alloc::vec::Vec<cocoa_ui::Retained<cocoa_ui::PlatformView>>>,
+    }
+
+    #[cfg(target_os = "ios")]
+    impl HostedController {
+        fn new(mtm: MainThreadMarker) -> Self {
+            let window = cocoa_ui::uikit::native_test::window(
+                mtm,
+                cocoa_ui::Rect::new(0.0, 0.0, 390.0, 844.0),
+            );
+            window.makeKeyAndVisible();
+            window.layoutIfNeeded();
+            Self {
+                window,
+                mounted: core::cell::RefCell::new(alloc::vec::Vec::new()),
+            }
+        }
+
+        fn attach(&self, webview: &cocoa_ui::PlatformView) {
+            let mut mounted = self.mounted.borrow_mut();
+            self.window.addSubview(webview);
+            mounted.push(objc2::Message::retain(webview));
+            let bounds = cocoa_ui::view::bounds(&self.window);
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "a webview test opens only a handful of views"
+            )]
+            let slice_height = bounds.size.height / mounted.len() as f64;
+            for (index, subview) in mounted.iter().enumerate() {
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "a webview test opens only a handful of views"
+                )]
+                let y = slice_height * index as f64;
+                cocoa_ui::view::set_frame(
+                    subview,
+                    cocoa_ui::Rect::new(
+                        bounds.origin.x,
+                        bounds.origin.y + y,
+                        bounds.size.width,
+                        slice_height,
+                    ),
+                );
+            }
+            self.window.layoutIfNeeded();
+        }
+    }
+
+    #[cfg(target_os = "ios")]
+    impl Drop for HostedController {
+        fn drop(&mut self) {
+            for subview in self.mounted.get_mut().drain(..) {
+                subview.removeFromSuperview();
+            }
+            self.window.setHidden(true);
+        }
+    }
+
+    #[cfg(target_os = "ios")]
+    impl waterui_webview::WebViewController for HostedController {
+        type Handle = crate::components::webview::WkWebViewHandle;
+
+        fn open(
+            &self,
+            config: waterui_webview::WebViewConfig,
+        ) -> Result<Self::Handle, waterui_webview::WebViewOpenError> {
+            let handle = crate::components::webview::AppleWebViewController.open(config)?;
+            self.attach(handle.controller().view());
+            Ok(handle)
+        }
+
+        fn asset_origin(&self) -> Option<waterui_webview::Url> {
+            crate::components::webview::AppleWebViewController.asset_origin()
+        }
+    }
+
+    /// Creates a [`HostedController`] attached to the harness application's
+    /// active `UIWindowScene`.
+    #[cfg(target_os = "ios")]
+    #[must_use]
+    pub fn hosted_controller(mtm: MainThreadMarker) -> HostedController {
+        HostedController::new(mtm)
+    }
 }
 
 /// Counts `tracing` ERROR events one module emits — a settle contract

@@ -2521,6 +2521,57 @@ pub(super) fn emit_graphics_image_accessibility<E: crate::text::TextEngine>(
     renderer.register_accessibility_leaf(ctx, node, env, None)
 }
 
+/// Emits the accessibility node for a hosted platform plane (`HostedView`,
+/// such as a macOS `WKWebView` or a web `<iframe>`).
+///
+/// Unlike self-drawn graphics leaves (`emit_graphics_image_accessibility`), a
+/// hosted plane owns a platform accessibility subtree of its own, so its
+/// default role is `Group` rather than `Image` (honoring any explicit
+/// `.a11y_role(...)`). On macOS, unless `.a11y_children(ExcludeDescendants)` is
+/// scoped, the node carries the hosted runtime's delegation token so
+/// `accesskit_macos` forwards child traversal, hit-testing, and focus queries
+/// into the hosted `NSView` while wiring `accessibilityParent` back to this
+/// node.
+#[cfg(all(feature = "accessibility", hydrolysis_hosted, hydrolysis_gpu))]
+pub(super) fn emit_hosted_accessibility<E: crate::text::TextEngine>(
+    renderer: &mut crate::renderer::SemanticCore<E>,
+    ctx: Option<RenderContext>,
+    runtime: &crate::hosted::HostedRuntime,
+    env: &Environment,
+) -> Option<AccessibilityNodeId> {
+    if renderer.is_accessibility_hidden(env) {
+        return None;
+    }
+    let label = renderer.resolve_accessibility_label(env, None);
+    let value = renderer.resolve_accessibility_value(env, None);
+    let mut node = AccessibilityNode::new(SemanticCore::<E>::resolve_accessibility_role(
+        env,
+        AccessibilityNodeRole::Group,
+    ));
+    node.add_action(AccessibilityAction::Focus);
+    if let Some(label) = label {
+        node.set_label(label);
+    }
+    if let Some(value) = value {
+        node.set_value(value);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let excludes_descendants = env
+            .get::<waterui_accessibility::AccessibilityChildren>()
+            .is_some_and(waterui_accessibility::AccessibilityChildren::excludes_descendants);
+        if !excludes_descendants
+            && runtime.content.accessibility_element().is_some()
+            && let Some(registration) = runtime.accessibility_registration.borrow().as_ref()
+        {
+            node.set_html_id(registration.html_id());
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = runtime;
+    renderer.register_accessibility_leaf(ctx, node, env, None)
+}
+
 /// Emits accessibility nodes for a [`CanvasView`]: preserves the single-leaf
 /// `Image` behavior when no child elements are declared, or emits a container
 /// node (defaulting to `Group`, honoring any explicit `.a11y_role(...)`) with

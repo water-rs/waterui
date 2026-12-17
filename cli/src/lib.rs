@@ -33,4 +33,6 @@ pub use project_model::{
 pub(crate) use project_model::{assets, patch_tables, support_app, templates};
 pub use runtime::{build_info, utils};
 pub(crate) use runtime::{runtime_compat, runtime_fingerprint};
-pub use workflows::{build, capture, debug, device, diff, elf, environment, gesture, inspector};
+pub use workflows::{
+    artifact, build, capture, debug, device, diff, elf, environment, gesture, inspector,
+};
