@@ -11,6 +11,7 @@ use waterui_icons_lucide as lucide;
 use crate::connection::SubscriptionSender;
 use crate::model::{Connection, Model, Section};
 
+mod audit;
 mod frames;
 mod logs;
 mod overview;
@@ -34,12 +35,13 @@ pub fn inspector(model: Model, subscriptions: SubscriptionSender) -> impl View {
 /// Exposed so each pane can be mounted and reviewed on its own.
 pub fn pane(section: Section, model: Model, subscriptions: SubscriptionSender) -> impl View {
     match section {
-        Section::Overview => OneOf6::A(overview::view(model, subscriptions)),
-        Section::Frames => OneOf6::B(frames::view(model)),
-        Section::Tree => OneOf6::C(tree::view(model)),
-        Section::Tasks => OneOf6::D(tasks::view(model)),
-        Section::Logs => OneOf6::E(logs::view(model)),
-        Section::Signals => OneOf6::F(signals::view(model)),
+        Section::Overview => OneOf7::A(overview::view(model, subscriptions)),
+        Section::Frames => OneOf7::B(frames::view(model)),
+        Section::Tree => OneOf7::C(tree::view(model)),
+        Section::Audit => OneOf7::D(audit::view(model)),
+        Section::Tasks => OneOf7::E(tasks::view(model)),
+        Section::Logs => OneOf7::F(logs::view(model)),
+        Section::Signals => OneOf7::G(signals::view(model)),
     }
 }
 
@@ -106,6 +108,7 @@ fn section_icon(section: Section) -> impl View {
         Section::Overview => lucide::gauge(),
         Section::Frames => lucide::activity(),
         Section::Tree => lucide::list_tree(),
+        Section::Audit => lucide::accessibility(),
         Section::Tasks => lucide::cpu(),
         Section::Logs => lucide::scroll_text(),
         Section::Signals => lucide::radio(),

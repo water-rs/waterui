@@ -687,11 +687,11 @@ fn build_parley_layout(
     });
 
     let mut layout = builder.build(&input.plain);
-    layout.break_all_lines(max_width);
-    layout.align(
+    layout.set_alignment(
         parley_alignment(input.alignment, input.right_to_left),
         parley::AlignmentOptions::default(),
     );
+    layout.break_all_lines(max_width);
     layout
 }
 
