@@ -1,0 +1,233 @@
+name: Hydrolysis Bench
+
+# Two-tier regression gate:
+#
+# `water bench` enforces deterministic counter budgets in-process (rebuild
+# ratio, scene/clip/gpu-surface layer counts, cache misses, and similar
+# environment-independent numbers). A budget violation is a hard failure —
+# `water bench` exits nonzero and fails the job — because those counters do
+# not depend on runner hardware or load.
+#
+# Wall-clock timings on shared runners are noisy, so trends are published once
+# a day to `gh-pages` (`dev/bench`) via `github-action-benchmark` with
+# `fail-on-alert: false` rather than acting as a merge gate.
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, synchronize]
+    paths:
+      - "backends/hydrolysis/**"
+      - "graphics/cherenkov/**"
+      - "examples/stress/**"
+      - "examples/list/**"
+      - "cli/src/bench/**"
+      - "cli/src/terminal/commands/bench.rs"
+      - ".github/workflows/hydrolysis-bench.yml"
+  # Off-peak UTC, staggered against nightly.yml, apple-e2e.yml, and apple-bench.yml.
+  schedule:
+    - cron: "41 5 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: hydrolysis-bench-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Read-only by default; only the scheduled `bench-history` job elevates to
+# `contents: write` to commit daily trend points to `gh-pages`.
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_NET_RETRY: "10"
+  RUSTUP_MAX_RETRIES: "10"
+  # Compilation caching runs through `water-rs/stow@main` inside `setup-rust`.
+  CARGO_INCREMENTAL: 0
+  # The nextest `test-fonts` setup script fetches its pinned GitHub-hosted
+  # sources as authenticated traffic with the job token (#3942).
+  GITHUB_TOKEN: ${{ github.token }}
+
+jobs:
+  bench:
+    name: Hydrolysis Bench (${{ matrix.series }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        # macOS (`xcode-27`) runs on a real paravirtualized Metal GPU with the
+        # full default measurement shape. Ubuntu (Mesa Lavapipe) and Windows
+        # (WARP) rasterize in software, so they use a reduced sample shape to
+        # stay within the job budget while still exercising counter budgets.
+        include:
+          - os: ubuntu-latest
+            series: ubuntu-latest
+            bench-shape: "--warmups 2 --samples 24 --repetitions 3"
+          - os: xcode-27
+            series: macos-latest
+            bench-shape: ""
+          - os: windows-latest
+            series: windows-latest
+            bench-shape: "--warmups 2 --samples 24 --repetitions 3"
+    steps:
+      - uses: actions/checkout@v4
+      # Populate MSVC/Windows SDK PATH (`link.exe`, `rc.exe`, `mt.exe`) ahead
+      # of Git's GNU `link.exe` before stow and CMake/Ninja crates.
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+      - uses: ./.github/actions/setup-rust
+        with:
+          shared-key: hydrolysis-bench-${{ matrix.os }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'merge_group' }}
+      # `shaderloom`'s build script compiles WGSL shaders with `xcrun metal`.
+      - name: Install the Metal toolchain
+        if: runner.os == 'macOS'
+        uses: ./.github/actions/metal-toolchain
+      # Provision Mesa Lavapipe, Vulkan ICD loader, and fallback runtime fonts.
+      - name: Install native dependencies
+        if: runner.os == 'Linux'
+        uses: ./.github/actions/setup-linux-deps
+        with:
+          gpu: "true"
+      - uses: ./.github/actions/spirv-tools-windows
+        if: runner.os == 'Windows'
+      - name: Install DirectX Shader Compiler
+        if: runner.os == 'Windows'
+        uses: ./.github/actions/install-dxc
+      - uses: ./.github/actions/install-tool
+        with:
+          tool: cargo-nextest@0.9.145
+          path: ~/.cargo/bin/cargo-nextest*
+      # `stress-example` and `list-example` run the `test-fonts` setup script
+      # via `uv run` (`.config/nextest.toml`).
+      - uses: astral-sh/setup-uv@v6
+      - uses: ./.github/actions/test-fonts-cache
+      - name: Force WARP software adapter (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: echo "WATER_HYDROLYSIS_FORCE_SOFTWARE_GPU_ADAPTER=1" >> "$GITHUB_ENV"
+      # Prebuild the example test binaries so NuGet WARP 1.0.21 is staged beside
+      # them before `water bench` executes (`windows.yml`, #3093).
+      - name: Build Windows bench binaries for WARP staging
+        if: runner.os == 'Windows'
+        shell: bash
+        run: cargo nextest run --no-run --locked -p stress-example -p list-example
+      - name: Install current WARP
+        if: runner.os == 'Windows'
+        uses: ./.github/actions/install-warp
+        with:
+          profile-dirs: target/debug
+      - name: Build the water CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked --timings -p waterui-cli --bin water
+          mkdir -p "$RUNNER_TEMP/water-cli/bin"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            cp target/debug/water.exe "$RUNNER_TEMP/water-cli/bin/water.exe"
+            cygpath --windows "$RUNNER_TEMP/water-cli/bin" >> "$GITHUB_PATH"
+          else
+            cp target/debug/water "$RUNNER_TEMP/water-cli/bin/water"
+            echo "$RUNNER_TEMP/water-cli/bin" >> "$GITHUB_PATH"
+          fi
+      - name: Bench examples/stress
+        shell: bash
+        env:
+          BENCH_SHAPE: ${{ matrix.bench-shape }}
+        run: |
+          set -euo pipefail
+          shape_args=()
+          if [ -n "${BENCH_SHAPE}" ]; then
+            read -ra shape_args <<< "${BENCH_SHAPE}"
+          fi
+          water bench --path examples/stress ${shape_args[@]+"${shape_args[@]}"} \
+            --report-dir bench-reports/stress \
+            --gha bench-gha-stress.json
+      - name: Bench examples/list
+        shell: bash
+        env:
+          BENCH_SHAPE: ${{ matrix.bench-shape }}
+        run: |
+          set -euo pipefail
+          shape_args=()
+          if [ -n "${BENCH_SHAPE}" ]; then
+            read -ra shape_args <<< "${BENCH_SHAPE}"
+          fi
+          water bench --path examples/list ${shape_args[@]+"${shape_args[@]}"} \
+            --report-dir bench-reports/list \
+            --gha bench-gha-list.json
+      - name: Merge per-suite benchmark JSON
+        shell: bash
+        run: jq -s 'add' bench-gha-stress.json bench-gha-list.json > bench-gha.json
+      - name: Upload bench reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-reports-${{ matrix.series }}
+          path: bench-reports/**
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Upload benchmark JSON
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-gha-${{ matrix.series }}
+          path: bench-gha.json
+          retention-days: 14
+      - uses: ./.github/actions/upload-cargo-timings
+        if: always()
+        with:
+          name: hydrolysis-bench-${{ matrix.series }}
+
+  bench-history:
+    name: Bench history
+    needs: bench
+    if: ${{ !cancelled() && github.event_name == 'schedule' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bench-gha-*
+          path: bench-gha
+      - name: Track benchmark history (ubuntu)
+        if: hashFiles('bench-gha/bench-gha-ubuntu-latest/bench-gha.json') != ''
+        uses: benchmark-action/github-action-benchmark@v1
+        with:
+          name: WaterUI Bench (ubuntu-latest)
+          tool: customSmallerIsBetter
+          output-file-path: bench-gha/bench-gha-ubuntu-latest/bench-gha.json
+          benchmark-data-dir-path: dev/bench
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          auto-push: true
+          comment-on-alert: true
+          alert-threshold: "150%"
+          fail-on-alert: false
+      - name: Track benchmark history (macos)
+        if: hashFiles('bench-gha/bench-gha-macos-latest/bench-gha.json') != ''
+        uses: benchmark-action/github-action-benchmark@v1
+        with:
+          name: WaterUI Bench (macos-latest)
+          tool: customSmallerIsBetter
+          output-file-path: bench-gha/bench-gha-macos-latest/bench-gha.json
+          benchmark-data-dir-path: dev/bench
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          auto-push: true
+          comment-on-alert: true
+          alert-threshold: "150%"
+          fail-on-alert: false
+      - name: Track benchmark history (windows)
+        if: hashFiles('bench-gha/bench-gha-windows-latest/bench-gha.json') != ''
+        uses: benchmark-action/github-action-benchmark@v1
+        with:
+          name: WaterUI Bench (windows-latest)
+          tool: customSmallerIsBetter
+          output-file-path: bench-gha/bench-gha-windows-latest/bench-gha.json
+          benchmark-data-dir-path: dev/bench
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          auto-push: true
+          comment-on-alert: true
+          alert-threshold: "150%"
+          fail-on-alert: false
