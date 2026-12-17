@@ -19,7 +19,7 @@ use tracing_subscriber::EnvFilter;
 use commands::test_runner;
 use commands::{
     bench, build, channel, clean, completions, create, device, devices, doctor, fetch, gc, init,
-    inspector, mcp, package, preview, run, skill, update,
+    inspector, mcp, ota, package, preview, run, skill, update,
 };
 
 /// `WaterUI` command line interface.
@@ -85,6 +85,9 @@ enum Commands {
     /// Serve the app to an agent over MCP.
     Mcp(mcp::Args),
 
+    /// Manage OTA bundle signing keys and publish signed TypeScript view releases.
+    Ota(ota::Args),
+
     /// Install or refresh the `WaterUI` agent skill for the project.
     Skill(skill::Args),
 
@@ -115,6 +118,7 @@ impl Commands {
             Self::Preview(args) => Some(args.project_dir()),
             Self::Inspector(args) => Some(args.project_dir()),
             Self::Mcp(args) => Some(args.project_dir()),
+            Self::Ota(args) => Some(args.project_dir()),
             Self::Skill(args) => Some(args.project_dir()),
             Self::Channel(args) => Some(args.project_dir()),
             Self::Create(_)
@@ -204,68 +208,7 @@ fn main() -> Result<()> {
                 | Commands::Completions(_)
         ) && !is_test_runner(&cli.command);
 
-        let result = match cli.command {
-            Commands::Run(args) => Box::pin(run::run(&shell, args, interrupt_rx))
-                .await
-                .map(Some),
-            Commands::Create(args) => {
-                Box::pin(until_interrupt(create::run(&shell, args), &interrupt_rx)).await
-            }
-            Commands::Init(args) => {
-                Box::pin(until_interrupt(init::run(&shell, args), &interrupt_rx)).await
-            }
-            Commands::Channel(args) => {
-                Box::pin(until_interrupt(channel::run(&shell, args), &interrupt_rx)).await
-            }
-            Commands::Bench(args) => until_interrupt(bench::run(&shell, args), &interrupt_rx).await,
-            Commands::Build(args) => {
-                until_interrupt(Box::pin(build::run(&shell, args)), &interrupt_rx).await
-            }
-            Commands::Package(args) => {
-                until_interrupt(Box::pin(package::run(&shell, args)), &interrupt_rx).await
-            }
-            Commands::Clean(args) => {
-                Box::pin(until_interrupt(clean::run(&shell, args), &interrupt_rx)).await
-            }
-            Commands::Doctor(args) => {
-                until_interrupt(doctor::run(&shell, args), &interrupt_rx).await
-            }
-            Commands::Device(args) => {
-                until_interrupt(device::run(&shell, args), &interrupt_rx).await
-            }
-            Commands::Devices(args) => {
-                until_interrupt(Box::pin(devices::run(&shell, args)), &interrupt_rx).await
-            }
-            Commands::Gc(args) => until_interrupt(gc::run(&shell, args), &interrupt_rx).await,
-            Commands::Fetch(args) => {
-                Box::pin(until_interrupt(fetch::run(&shell, args), &interrupt_rx)).await
-            }
-            Commands::Preview(args) => {
-                until_interrupt(Box::pin(preview::run(&shell, *args)), &interrupt_rx).await
-            }
-            Commands::Inspector(args) => Box::pin(inspector::run(&shell, args, interrupt_rx))
-                .await
-                .map(Some),
-            Commands::Mcp(args) => until_interrupt(mcp::run(&shell, args), &interrupt_rx).await,
-            Commands::Skill(args) => {
-                Box::pin(until_interrupt(skill::run(&shell, args), &interrupt_rx)).await
-            }
-            Commands::Update(args) => {
-                until_interrupt(update::run(&shell, args), &interrupt_rx).await
-            }
-            Commands::Completions(args) => {
-                until_interrupt(async { completions::run(&args) }, &interrupt_rx).await
-            }
-            #[cfg(target_os = "macos")]
-            Commands::TestRunner(args) => match test_runner::run(&args, interrupt_rx).await {
-                Ok(status) => std::process::exit(i32::from(status)),
-                Err(error) => {
-                    let _ = shell.error(format!("water test-runner: {error:#}"));
-                    std::process::exit(1);
-                }
-            },
-        }
-        .map(|_: Option<()>| ());
+        let result = Box::pin(dispatch_command(cli.command, &shell, interrupt_rx)).await;
 
         // Clear progress bars to ensure clean exit
         shell.clear();
@@ -282,6 +225,72 @@ fn main() -> Result<()> {
 
         result
     })
+}
+
+async fn dispatch_command(
+    command: Commands,
+    shell: &shell::Shell,
+    interrupt_rx: async_channel::Receiver<()>,
+) -> Result<()> {
+    match command {
+        Commands::Run(args) => Box::pin(run::run(shell, args, interrupt_rx))
+            .await
+            .map(Some),
+        Commands::Create(args) => {
+            Box::pin(until_interrupt(create::run(shell, args), &interrupt_rx)).await
+        }
+        Commands::Init(args) => {
+            Box::pin(until_interrupt(init::run(shell, args), &interrupt_rx)).await
+        }
+        Commands::Channel(args) => {
+            Box::pin(until_interrupt(channel::run(shell, args), &interrupt_rx)).await
+        }
+        Commands::Bench(args) => until_interrupt(bench::run(shell, args), &interrupt_rx).await,
+        Commands::Build(args) => {
+            until_interrupt(Box::pin(build::run(shell, args)), &interrupt_rx).await
+        }
+        Commands::Package(args) => {
+            until_interrupt(Box::pin(package::run(shell, args)), &interrupt_rx).await
+        }
+        Commands::Clean(args) => {
+            Box::pin(until_interrupt(clean::run(shell, args), &interrupt_rx)).await
+        }
+        Commands::Doctor(args) => until_interrupt(doctor::run(shell, args), &interrupt_rx).await,
+        Commands::Device(args) => until_interrupt(device::run(shell, args), &interrupt_rx).await,
+        Commands::Devices(args) => {
+            until_interrupt(Box::pin(devices::run(shell, args)), &interrupt_rx).await
+        }
+        Commands::Gc(args) => until_interrupt(gc::run(shell, args), &interrupt_rx).await,
+        Commands::Fetch(args) => {
+            Box::pin(until_interrupt(fetch::run(shell, args), &interrupt_rx)).await
+        }
+        Commands::Preview(args) => {
+            until_interrupt(Box::pin(preview::run(shell, *args)), &interrupt_rx).await
+        }
+        Commands::Inspector(args) => Box::pin(inspector::run(shell, args, interrupt_rx))
+            .await
+            .map(Some),
+        Commands::Mcp(args) => until_interrupt(mcp::run(shell, args), &interrupt_rx).await,
+        Commands::Ota(args) => {
+            Box::pin(until_interrupt(ota::run(shell, args), &interrupt_rx)).await
+        }
+        Commands::Skill(args) => {
+            Box::pin(until_interrupt(skill::run(shell, args), &interrupt_rx)).await
+        }
+        Commands::Update(args) => until_interrupt(update::run(shell, args), &interrupt_rx).await,
+        Commands::Completions(args) => {
+            until_interrupt(async { completions::run(&args) }, &interrupt_rx).await
+        }
+        #[cfg(target_os = "macos")]
+        Commands::TestRunner(args) => match test_runner::run(&args, interrupt_rx).await {
+            Ok(status) => std::process::exit(i32::from(status)),
+            Err(error) => {
+                let _ = shell.error(format!("water test-runner: {error:#}"));
+                std::process::exit(1);
+            }
+        },
+    }
+    .map(|_: Option<()>| ())
 }
 
 /// Race `command` against the interrupt channel; an interrupt ends it with

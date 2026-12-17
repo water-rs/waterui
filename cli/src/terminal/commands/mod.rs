@@ -32,7 +32,7 @@ pub struct FeatureArgs {
 }
 
 impl FeatureArgs {
-    fn values(&self) -> impl Iterator<Item = &str> {
+    pub(crate) fn values(&self) -> impl Iterator<Item = &str> {
         self.features.iter().flat_map(|value| {
             value
                 .split(|character: char| character == ',' || character.is_whitespace())
@@ -226,6 +226,7 @@ pub mod gc;
 pub mod init;
 pub mod inspector;
 pub mod mcp;
+pub mod ota;
 pub mod package;
 pub mod preview;
 pub mod run;

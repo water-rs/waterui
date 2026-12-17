@@ -235,9 +235,13 @@ impl Backend for HydrolysisBackend {
         .await
         .map_err(crate::backend::FailToInitBackend::Io)?;
 
-        crate::ts::sync_leaf_ts_requirement(&backend_dir, &ts_meta)
-            .await
-            .map_err(crate::backend::FailToInitBackend::Config)?;
+        crate::ts::sync_leaf_ts_requirement_with_ota(
+            &backend_dir,
+            &ts_meta,
+            project.manifest().ota(),
+        )
+        .await
+        .map_err(crate::backend::FailToInitBackend::Config)?;
 
         Ok(Self { project_path })
     }
