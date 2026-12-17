@@ -18,6 +18,7 @@ use waterui_graphics::backend::{
 };
 
 use super::HwuiError;
+use super::backdrop::{Backdrops, HwuiBackdropGroup, MaterialBackdropSpec};
 use super::effects::Effects;
 use super::fonts::FontInfo;
 use super::protocol::{bitmap_format, color_space};
@@ -77,6 +78,7 @@ pub struct HwuiResources {
     platform: Box<dyn ResourcePlatform>,
     registry: SharedRegistry,
     effects: Effects,
+    backdrops: Backdrops,
 }
 
 impl fmt::Debug for HwuiResources {
@@ -125,12 +127,28 @@ impl HwuiResources {
         platform: Box<dyn ResourcePlatform>,
         registry: SharedRegistry,
         effects: Effects,
+        backdrops: Backdrops,
     ) -> Self {
         Self {
             platform,
             registry,
             effects,
+            backdrops,
         }
+    }
+
+    /// Registers a within-window `Material` backdrop group on this target's
+    /// tables.
+    ///
+    /// # Errors
+    ///
+    /// [`HwuiError::Unsupported`] on non-finite or non-positive parameters, or
+    /// [`HwuiError::IdsExhausted`] when backdrop or effect ids are exhausted.
+    pub(crate) fn register_material_backdrop(
+        &self,
+        spec: MaterialBackdropSpec,
+    ) -> Result<HwuiBackdropGroup, HwuiError> {
+        self.backdrops.register(spec)
     }
 
     /// Registers `source` as a native `RenderEffect` chain on this target's
@@ -521,6 +539,7 @@ pub(in crate::hwui) mod tests {
             Box::new(fake.clone()),
             encoder.registry().clone(),
             encoder.effects().clone(),
+            encoder.backdrops().clone(),
         );
         (encoder, resources)
     }
@@ -671,6 +690,7 @@ pub(in crate::hwui) mod tests {
             Box::new(refusing),
             encoder.registry().clone(),
             encoder.effects().clone(),
+            encoder.backdrops().clone(),
         )
         .register_font(FontSource::Bytes { data, index: 0 })
         .unwrap_err();

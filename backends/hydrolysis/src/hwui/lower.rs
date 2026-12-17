@@ -71,6 +71,13 @@ pub struct Owned {
     pictures: Vec<PictureKey>,
 }
 
+impl Owned {
+    /// Tracks `node` for release when this recording is replaced or dropped.
+    pub fn push_node(&mut self, node: u32) {
+        self.nodes.push(node);
+    }
+}
+
 type PathKey = (usize, bool);
 
 /// A shared picture's identity and the density its filtered groups' nodes
@@ -381,9 +388,27 @@ impl Lower<'_> {
         self.buffer.op(Op::EndRecord, &[])
     }
 
+    /// `Save`.
+    pub fn save(&mut self) -> Result<(), HwuiError> {
+        self.buffer.op(Op::Save, &[])
+    }
+
+    /// `Restore`.
+    pub fn restore(&mut self) -> Result<(), HwuiError> {
+        self.buffer.op(Op::Restore, &[])
+    }
+
     /// `Concat`.
     pub fn concat(&mut self, matrix: &Matrix) -> Result<(), HwuiError> {
         self.buffer.op(Op::Concat, &[Field::Fs("matrix", matrix)])
+    }
+
+    /// Fills `rect` with solid `color`.
+    pub fn fill_solid_rect(&mut self, rect: Rect, color: WorkingColor) -> Result<(), HwuiError> {
+        let mut fields = Fields::new();
+        Wire::Rect(rect4(rect)).fields(&mut fields);
+        WirePaint::Color(color_long(color, 1.0)).fields(&mut fields);
+        self.buffer.op(Op::Fill, fields.as_slice())
     }
 
     /// `DrawNode`, under `matrix` unless it is `None`.
@@ -1611,11 +1636,11 @@ fn shape_path(shape: &ShapeData) -> BezPath {
     }
 }
 
-/// The `BlurMaskFilter` radius of a Gaussian `sigma`: Skia's
-/// `sigma = 0.57735 * radius + 0.5`, inverted. A sigma at or below 0.5
-/// (sub-pixel) takes the smallest positive radius, since radius 0 means no
-/// blur at all; zero sigma is a hard shadow.
-fn blur_radius(sigma: f64) -> f64 {
+/// The `BlurMaskFilter` / `RenderEffect.createBlurEffect` radius of a Gaussian
+/// `sigma`: Skia's `sigma = 0.57735 * radius + 0.5`, inverted. A sigma at or
+/// below 0.5 (sub-pixel) takes the smallest positive radius, since radius 0
+/// means no blur at all; zero sigma is a hard edge.
+pub(in crate::hwui) fn blur_radius(sigma: f64) -> f64 {
     if sigma <= 0.0 {
         0.0
     } else {

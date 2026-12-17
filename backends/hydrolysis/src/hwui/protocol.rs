@@ -427,6 +427,11 @@ codes! {
         /// e, f]`, the viewport's `width, height`, HWUI's stretch direction
         /// `x, y` and the interpolation strength, in `values[0..11]`.
         OVERSCROLL_STRETCH = 2;
+        /// The encoded-sRGB luma-curve colour stage of a within-window
+        /// `Material`: cubic Bézier control values `v0..v3`, curve blend
+        /// `amount`, chroma gain `chroma` and scalar `offset`, in
+        /// `values[0..7]`.
+        LUMA_CURVE = 3;
     }
 }
 

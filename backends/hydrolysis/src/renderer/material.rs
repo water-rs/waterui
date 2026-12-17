@@ -39,8 +39,7 @@ use waterui_shape::background::Material;
 /// The fraction of device resolution a material's backdrop is captured at.
 ///
 /// Source: the measured treatment recorded on water-rs/waterui#1854.
-#[cfg_attr(hydrolysis_hwui, expect(dead_code))]
-const CAPTURE_SCALE: f32 = 0.25;
+pub const CAPTURE_SCALE: f32 = 0.25;
 
 /// [`CAPTURE_SCALE`] as the engine's capture scale.
 #[cfg_attr(hydrolysis_hwui, expect(dead_code))]
@@ -107,7 +106,6 @@ impl WithinWindowLevel {
     }
 
     /// The level's measured treatment.
-    #[cfg_attr(hydrolysis_hwui, expect(dead_code))]
     const fn treatment(self) -> Treatment {
         match self {
             Self::Regular => REGULAR,
@@ -121,7 +119,6 @@ impl WithinWindowLevel {
 /// `f(Y) = (1 − amount)·Y + amount·bezier(Y; curve) + brightness` and
 /// `k = saturation·(1 − amount)`.
 #[derive(Debug, Clone, Copy)]
-#[cfg_attr(hydrolysis_hwui, expect(dead_code))]
 struct Tone {
     /// The luminance curve's Bézier control values `v0..v3`.
     curve: [f32; 4],
@@ -135,7 +132,6 @@ struct Tone {
 
 impl Tone {
     /// The chroma gain `k`.
-    #[cfg_attr(hydrolysis_hwui, expect(dead_code))]
     fn chroma(self) -> f32 {
         self.saturation * (1.0 - self.amount)
     }
@@ -144,7 +140,6 @@ impl Tone {
 /// A within-window level's treatment: the colour stage per appearance and
 /// the blur radius.
 #[derive(Debug, Clone, Copy)]
-#[cfg_attr(hydrolysis_hwui, expect(dead_code))]
 struct Treatment {
     light: Tone,
     dark: Tone,
@@ -153,7 +148,6 @@ struct Treatment {
 }
 
 impl Treatment {
-    #[cfg_attr(hydrolysis_hwui, expect(dead_code))]
     const fn tone(self, scheme: ColorScheme) -> Tone {
         match scheme {
             ColorScheme::Light => self.light,
@@ -166,7 +160,6 @@ impl Treatment {
 // curve values, amount, saturation, brightness and σ.
 // Source: the measurement recorded on water-rs/waterui#1854.
 
-#[cfg_attr(hydrolysis_hwui, expect(dead_code))]
 const REGULAR: Treatment = Treatment {
     light: Tone {
         curve: [0.9, 0.83, 0.925, 0.815],
@@ -183,7 +176,6 @@ const REGULAR: Treatment = Treatment {
     sigma: 29.5,
 };
 
-#[cfg_attr(hydrolysis_hwui, expect(dead_code))]
 const THICK: Treatment = Treatment {
     light: Tone {
         curve: [0.99, 0.95, 0.98, 0.905],
@@ -200,7 +192,6 @@ const THICK: Treatment = Treatment {
     sigma: 45.0,
 };
 
-#[cfg_attr(hydrolysis_hwui, expect(dead_code))]
 const ULTRA_THICK: Treatment = Treatment {
     light: Tone {
         curve: [0.8, 0.9, 1.1, 0.825],
@@ -231,7 +222,7 @@ impl BehindWindowLevel {
     /// The level's measured Gaussian σ, in points — the blur the compositor
     /// applies behind the window, from the same water-rs/waterui#1854 table
     /// the within-window [`Treatment`]s read.
-    #[cfg(all(target_os = "android", not(hydrolysis_hwui)))]
+    #[cfg(target_os = "android")]
     pub(crate) const fn sigma(self) -> f32 {
         match self {
             Self::UltraThin => 22.5,
@@ -318,16 +309,13 @@ pub type MaterialChain = Chain<LumaCurve<f32>, GaussianBlur<f32>>;
 /// the new appearance — it does not animate.
 #[derive(Clone, Copy, Debug)]
 pub struct MaterialRuntime {
-    #[cfg_attr(hydrolysis_hwui, expect(dead_code))]
     tone: LumaCurve<f32>,
     /// The Gaussian σ, in points.
-    #[cfg_attr(hydrolysis_hwui, expect(dead_code))]
     sigma: f32,
 }
 
 impl MaterialRuntime {
     /// The treatment of `level` under `scheme`, resolved once.
-    #[cfg_attr(hydrolysis_hwui, expect(dead_code))]
     pub(crate) fn new(level: WithinWindowLevel, scheme: ColorScheme) -> Self {
         let treatment = level.treatment();
         let tone = treatment.tone(scheme);
@@ -340,6 +328,18 @@ impl MaterialRuntime {
             },
             sigma: treatment.sigma,
         }
+    }
+
+    /// The resolved colour stage (`LumaCurve` in encoded sRGB).
+    #[cfg(any(hydrolysis_hwui, test))]
+    pub(crate) const fn tone(&self) -> LumaCurve<f32> {
+        self.tone
+    }
+
+    /// The Gaussian σ, in logical points.
+    #[cfg(any(hydrolysis_hwui, test))]
+    pub(crate) const fn sigma(&self) -> f32 {
+        self.sigma
     }
 
     /// The colour stage's resolved parameters — a test-facing answer.

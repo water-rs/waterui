@@ -19,6 +19,7 @@ macro_rules! code_metadata {
 #[macro_use]
 mod codes;
 
+pub(crate) mod backdrop;
 mod buffer;
 mod color;
 #[cfg(test)]
@@ -44,11 +45,14 @@ pub mod text;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use cherenkov_record::{ChangeSet, ProjectiveError, ProjectiveLayers, Queue, Target};
+use cherenkov_record::{
+    BackdropSampling, ChangeSet, ProjectiveError, ProjectiveLayers, Queue, Target,
+};
 
 #[cfg(hydrolysis_hwui)]
 mod jni_painter;
 
+pub use backdrop::{HwuiBackdropGroup, MaterialBackdropSpec};
 pub use encoder::{Encoder, Frame, HostEntry, PlatformViewBinding, Recycle};
 #[cfg(hydrolysis_hwui)]
 pub use jni_painter::JniPainter;
@@ -57,9 +61,12 @@ pub use platform::HwuiResources;
 pub use profile::FrameStats;
 pub use surface::HwuiSurface;
 
-/// The HWUI render target. It samples projective layers
-/// ([`ProjectiveLayers`]); it does not sample backdrops and installs no GPU
-/// producers, so neither edit exists for it.
+/// The HWUI render target.
+///
+/// It samples projective layers ([`ProjectiveLayers`]) and within-window
+/// `Material` backdrops ([`BackdropSampling`]; per-member backdrop shaders and
+/// outer extents are refused — see [`backdrop`]); it installs no GPU producers,
+/// so that edit does not exist for it.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct HwuiTarget;
@@ -71,6 +78,7 @@ impl Target for HwuiTarget {
 }
 
 impl ProjectiveLayers for HwuiTarget {}
+impl BackdropSampling for HwuiTarget {}
 
 /// The HWUI target's queue endpoint. A visible surface schedules a frame
 /// through its waker; a hidden one keeps each drained change set for the

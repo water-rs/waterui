@@ -111,4 +111,44 @@ class RenderNodeSinkEffectTest {
         // And a fresh definition can reuse the slot afterwards.
         define(7, 4f)
     }
+
+    @Test
+    fun material_luma_curve_then_blur_builds_rebinds_and_releases_cleanly() {
+        // Measured Regular Light parameters from water-rs/waterui#1854 followed
+        // by Gaussian blur radius (colour-then-blur).
+        val lightValues = FloatArray(24).apply {
+            this[0] = 0.9f
+            this[1] = 0.83f
+            this[2] = 0.925f
+            this[3] = 0.815f
+            this[4] = 0.75f
+            this[5] = 0.375f
+            this[6] = 0.1f
+            this[12] = 24.68f
+        }
+        val kinds = intArrayOf(EffectKind.LUMA_CURVE, EffectKind.BLUR)
+        sink.defineEffect(9, 2, kinds, lightValues)
+        sink.setEffect(1, 9)
+        val lightEffect = last(nodes[0])
+        assertTrue("material effect is bound on capture node", lightEffect != null)
+
+        // Density/appearance redefinition rebinds the live capture node.
+        val darkValues = FloatArray(24).apply {
+            this[0] = 0.16f
+            this[1] = 0.26f
+            this[2] = 0.1f
+            this[3] = 0.1f
+            this[4] = 0.75f
+            this[5] = 0.375f
+            this[6] = 0.0f
+            this[12] = 37.46f
+        }
+        sink.defineEffect(9, 2, kinds, darkValues)
+        val darkEffect = last(nodes[0])
+        assertTrue("redefinition replaces the RenderEffect", darkEffect != null && darkEffect !== lightEffect)
+
+        // Releasing the capture node unbinds the effect so releaseEffect succeeds.
+        sink.releaseNode(1)
+        sink.releaseEffect(9)
+    }
 }

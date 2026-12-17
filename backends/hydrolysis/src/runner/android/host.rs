@@ -742,11 +742,9 @@ pub struct AndroidHostWindow {
     /// The window's last compositing request: `translucent` composites the
     /// window with what lies behind it, `blur_behind` is the behind-window
     /// material level asking the compositor to blur that content — the pair
-    /// the host callback carries. The HWUI painter rejects behind-window
-    /// material outright, so the blur half exists only on the GPU build.
+    /// the host callback carries.
     translucent: bool,
     color_mode_pushed: Option<i32>,
-    #[cfg(not(hydrolysis_hwui))]
     blur_behind: Option<crate::renderer::material::BehindWindowLevel>,
     frame_transaction: FrameTransaction,
 }
@@ -838,9 +836,6 @@ impl AndroidHostWindow {
     /// `setBackgroundBlurRadius` expects — Skia relates them as
     /// `σ = radius·0.57735 + 0.5`.
     fn sync_translucency(&self) {
-        #[cfg(hydrolysis_hwui)]
-        let (blur_behind, blur_radius_px) = (false, 0);
-        #[cfg(not(hydrolysis_hwui))]
         let (blur_behind, blur_radius_px) = self.blur_behind.map_or((false, 0), |level| {
             let sigma_px = f64::from(level.sigma()) * self.metrics.density;
             (
@@ -850,6 +845,21 @@ impl AndroidHostWindow {
         });
         self.bridge
             .set_translucency(self.translucent, blur_behind, blur_radius_px);
+    }
+
+    /// The compositor blur a behind-window material asks for — the host's
+    /// `Window.setBackgroundBlurRadius`, applied while the platform's
+    /// cross-window blur stays enabled. An unchanged request repeats
+    /// nothing.
+    pub(super) fn set_blur_behind(
+        &mut self,
+        level: Option<crate::renderer::material::BehindWindowLevel>,
+    ) {
+        if self.blur_behind == level {
+            return;
+        }
+        self.blur_behind = level;
+        self.sync_translucency();
     }
 }
 
@@ -1096,11 +1106,7 @@ impl PaintedWindow for AndroidHostWindow {
     /// cross-window blur stays enabled. An unchanged request repeats
     /// nothing.
     fn set_blur_behind(&mut self, level: Option<crate::renderer::material::BehindWindowLevel>) {
-        if self.blur_behind == level {
-            return;
-        }
-        self.blur_behind = level;
-        self.sync_translucency();
+        Self::set_blur_behind(self, level);
     }
 }
 
@@ -1894,7 +1900,6 @@ fn android_host_window(
         platform_view_focus,
         translucent: false,
         color_mode_pushed: None,
-        #[cfg(not(hydrolysis_hwui))]
         blur_behind: None,
         // The session mounts parked — hidden until `onStart` and the
         // surface attach report it visible — so the wake's gate opens

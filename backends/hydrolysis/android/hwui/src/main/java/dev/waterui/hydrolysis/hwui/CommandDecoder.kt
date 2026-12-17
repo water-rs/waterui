@@ -265,7 +265,8 @@ class CommandDecoder(private val sink: CommandSink) {
                     val kind = word()
                     if (kind != EffectKind.BLUR &&
                         kind != EffectKind.LINEAR_COLOR &&
-                        kind != EffectKind.OVERSCROLL_STRETCH
+                        kind != EffectKind.OVERSCROLL_STRETCH &&
+                        kind != EffectKind.LUMA_CURVE
                     ) {
                         fail("effect ${unsigned(effect)} stage $i kind ${unsigned(kind)} is unknown")
                     }

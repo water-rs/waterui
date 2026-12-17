@@ -493,7 +493,6 @@ impl<E: crate::text::TextEngine> NodeLayers<E> {
         clippy::unnecessary_wraps,
         reason = "a join resolver answers `Option` because a member may be absent; a material member is always its node's frame layer"
     )]
-    #[cfg_attr(hydrolysis_hwui, expect(dead_code))]
     pub(crate) const fn frame_layer(layers: &Self, _: LayerId) -> Option<&Layer> {
         Some(layers.frame())
     }
