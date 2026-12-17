@@ -26,9 +26,10 @@ use waterui_core::views::ForEach;
 use waterui_core::{AnyView, Dynamic, Environment, Metadata, Retain, View};
 use waterui_layout::stack::{HStack, VStack, ZStack};
 
-use waterui_controls::list::{List, ListDelete, ListMove};
+use waterui_controls::list::{List, ListDelete, ListMove, Section};
+use waterui_text::Text;
 
-use crate::catalog::ListAttributes;
+use crate::catalog::{ListAttributes, SectionAttributes, TextContent};
 use waterui_ts::engine::{JsError, JsFunction, JsValue};
 
 use super::control_flow::Branch;
@@ -295,7 +296,7 @@ impl EachState {
 }
 
 /// One item's view, rendered when the collection realizes that position.
-struct ItemView {
+pub(super) struct ItemView {
     state: Rc<EachState>,
     key: ItemKey,
 }
@@ -365,6 +366,99 @@ pub fn into_vstack(
         stack = stack.spacing(spacing);
     }
     AnyView::new(Metadata::new(stack, collection.retain()))
+}
+
+type SectionRows = Vec<
+    ForEach<SignalCollection<Binding<Vec<ItemKey>>>, Box<dyn Fn(ItemKey) -> ItemView>, ItemView>,
+>;
+
+/// The concrete sectioned [`List`] type produced by [`into_sectioned_list`].
+#[cfg(test)]
+pub(super) type SectionedList =
+    List<waterui_controls::list::ContentRows<Vec<Section<SectionRows>>, ItemView>>;
+
+/// A `<Section>` carried from JSX into `<List>`, paired with the `<For>`
+/// guards that keep its reactive item lists subscribed.
+pub struct ScriptSection {
+    section: Section<SectionRows>,
+    retains: Vec<Retain>,
+}
+
+/// Builds a [`ScriptSection`] from `<Section>` attributes and `<For>` children.
+///
+/// # Errors
+///
+/// Returns [`JsError`] when any child is not a `<For>` collection.
+pub fn into_section(
+    attributes: SectionAttributes,
+    children: Vec<AnyView>,
+) -> Result<ScriptSection, JsError> {
+    let (title, footer, expanded) = attributes.into_parts();
+    let mut for_eaches = Vec::with_capacity(children.len());
+    let mut retains = Vec::with_capacity(children.len());
+    for child in children {
+        match child.downcast::<Collection>() {
+            Ok(collection) => {
+                for_eaches.push(ForEach::new(collection.keys(), collection.items()));
+                retains.push(collection.retain());
+            }
+            Err(_) => {
+                return Err(JsError::conversion(
+                    "<Section> takes <For each={…}> children. A list realizes rows again \
+                     whenever it needs them — after a scroll recycles them, after an edit — and \
+                     a view written straight into a section can be realized only once, so the \
+                     rows come from <For each={…}>, which renders each one on demand",
+                ));
+            }
+        }
+    }
+    let section = title.map_or_else(Section::unlabeled, |title| {
+        Section::new(Text::new(TextContent::flatten_computed(&title)))
+    });
+    let section = match footer {
+        Some(footer) => section.footer(Text::new(TextContent::flatten_computed(&footer))),
+        None => section,
+    };
+    let section = match expanded {
+        Some(expanded) => section.expanded(&expanded),
+        None => section,
+    };
+    Ok(ScriptSection {
+        section: section.content(for_eaches),
+        retains,
+    })
+}
+
+/// Builds a sectioned native [`List`] from carried [`ScriptSection`] values.
+///
+/// # Errors
+///
+/// Returns [`JsError`] when list-wide `onDelete` or `onMove` handlers are
+/// attached to a sectioned list.
+pub fn into_sectioned_list(
+    sections: Vec<ScriptSection>,
+    attributes: ListAttributes,
+) -> Result<AnyView, JsError> {
+    let (editing, on_delete, on_move) = attributes.into_parts();
+    if on_delete.is_some() || on_move.is_some() {
+        return Err(JsError::conversion(
+            "<List> with <Section> children does not support list-level `onDelete` or `onMove`",
+        ));
+    }
+    let mut retains = Vec::new();
+    let list_sections: Vec<_> = sections
+        .into_iter()
+        .map(|entry| {
+            retains.extend(entry.retains);
+            entry.section
+        })
+        .collect();
+    let list = List::content(list_sections);
+    let retain = Retain::new(retains);
+    match editing {
+        Some(editing) => Ok(AnyView::new(Metadata::new(list.editing(editing), retain))),
+        None => Ok(AnyView::new(Metadata::new(list, retain))),
+    }
 }
 
 /// A native list over a collection.

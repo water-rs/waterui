@@ -56,16 +56,18 @@ pub use attributes::{
     AvatarAttributes, BadgeAttributes, ButtonAttributes, CardAttributes, ColumnAttributes,
     DisclosureAttributes, DividerAttributes, HStackAttributes, LabelAttributes, LinkAttributes,
     ListAttributes, Modifiers, NavigationLinkAttributes, NavigationStackAttributes,
-    PickerAttributes, ProgressAttributes, ScrollViewAttributes, SliderAttributes, SpacerAttributes,
-    StepperAttributes, TabAttributes, TableAttributes, TabsAttributes, TextAttributes,
-    TextFieldAttributes, ToggleAttributes, VStackAttributes, ZStackAttributes,
+    PickerAttributes, ProgressAttributes, ScrollViewAttributes, SectionAttributes,
+    SecureFieldAttributes, SliderAttributes, SpacerAttributes, StepperAttributes, TabAttributes,
+    TableAttributes, TabsAttributes, TextAttributes, TextFieldAttributes, ToggleAttributes,
+    VStackAttributes, ZStackAttributes,
 };
 pub(crate) use values::ResolvedTextPart;
 pub use values::color_of;
 pub use values::{
     A11yCheckedKeyword, A11yCheckedValue, A11yChildrenValue, A11yHeadingRole, A11yInvalidValue,
     A11yRoleName, A11yRoleValue, A11yStateValue, ActionArguments, BackgroundValue, BorderValue,
-    ColorValue, EdgeValues, HorizontalAlign, JsAction, LocalizedArgs, PaddingValue, PickerOption,
+    ColorValue, DialogActionValue, DialogButtonRoleValue, DialogValue, EdgeValues, FontStyleValue,
+    FontWeightValue, HorizontalAlign, JsAction, LocalizedArgs, PaddingValue, PickerOption,
     PickerStyleValue, ProgressStyleValue, RoundedShape, ScrollAxis, ShadowValue, ShapeName,
     ShapeValue, StackAlign, TextContent, UrlValue, VerticalAlign,
 };
@@ -74,7 +76,7 @@ pub use values::{
 pub const CATALOG: CatalogSchema = CatalogSchema::new(&COMPONENTS, &MODIFIERS);
 
 /// The components every build carries.
-const CORE: [ComponentSchema; 27] = [
+const CORE: [ComponentSchema; 29] = [
     component::<VStackAttributes>(
         "VStack",
         "Stacks its children top to bottom.",
@@ -206,6 +208,16 @@ const CORE: [ComponentSchema; 27] = [
         "One page of a `<Tabs>`, whose children are its label.",
         ChildrenSlot::Label,
     ),
+    component::<SectionAttributes>(
+        "Section",
+        "A grouped section of rows inside a `<List>`.",
+        ChildrenSlot::Content,
+    ),
+    component::<SecureFieldAttributes>(
+        "SecureField",
+        "A masked text field for passwords and sensitive input.",
+        ChildrenSlot::Label,
+    ),
 ];
 
 /// The components a feature adds.
@@ -241,7 +253,7 @@ const fn with(extra: ComponentSchema) -> [ComponentSchema; CORE.len() + 1] {
 }
 
 /// The modifiers, which apply to every component because `ViewExt` does.
-const MODIFIERS: [ModifierSchema; 23] = [
+const MODIFIERS: [ModifierSchema; 24] = [
     modifier(
         "padding",
         "Insets the view, in written order with the rest of the chain.",
@@ -279,6 +291,10 @@ const MODIFIERS: [ModifierSchema; 23] = [
     modifier(
         "pickerStyle",
         "Sets the default picker style for pickers in this subtree.",
+    ),
+    modifier(
+        "dialog",
+        "Presents a window-modal confirmation or alert dialog while bound.",
     ),
 ];
 

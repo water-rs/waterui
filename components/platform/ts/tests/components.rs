@@ -24,18 +24,23 @@
 
 mod support;
 
+use core::num::NonZeroUsize;
+
 use nami::Binding;
 use nami::collection::{BindingList, SignalCollection};
-use waterui::component::list::List;
+use waterui::component::list::{List, Section};
 use waterui::component::table::{col, table};
 use waterui::component::{Link, button, field, label, progress, slider, stepper, toggle};
+use waterui::dialog::{Dialog, DialogAction};
 use waterui::form::picker::{Picker, PickerItem};
+use waterui::form::secure::{Secure, SecureField};
 use waterui::layout::padding::EdgeInsets;
 use waterui::layout::scroll::Axis;
 use waterui::layout::stack::{HStack, HStackLayout, VStack, VStackLayout, ZStack};
 use waterui::layout::{Divider, ScrollView, Spacer};
 use waterui::navigation::tab::{Tab, Tabs};
 use waterui::navigation::{NavigationLink, NavigationStack, NavigationView};
+use waterui::text::font::{FontWeight, Title};
 use waterui::text::text;
 use waterui::widget::{Avatar, Card, Disclosure};
 use waterui::{AnyView, Str, ViewExt as _};
@@ -2469,4 +2474,182 @@ fn ts_for_retained_key_update_preserves_unchanged_siblings_and_releases_replaced
         baseline,
         "replacing a retained key's branch releases what the old branch exported"
     );
+}
+
+#[test]
+fn ts_text_typography_matches_rust_text() {
+    assert_same_pixels(
+        "Text font, weight and lineLimit",
+        &Module::mount(&module(
+            r#"waterui.jsx("Text", {
+                font: "title",
+                weight: "bold",
+                lineLimit: 2,
+                children: "Title\nSecond\nThird",
+            })"#,
+        ))
+        .pixels(),
+        &rust_pixels(
+            text("Title\nSecond\nThird")
+                .font(Title)
+                .weight(FontWeight::Bold)
+                .line_limit(NonZeroUsize::new(2)),
+        ),
+    );
+}
+
+#[test]
+fn ts_label_with_icon_matches_rust_label() {
+    assert_same(
+        "Label with icon",
+        &module(
+            r#"waterui.jsx("Label", {
+                icon: () => waterui.jsx("Text", { children: "*" }),
+                children: "Settings",
+            })"#,
+        ),
+        label("Settings").icon(text("*")),
+    );
+}
+
+#[test]
+fn ts_slider_range_and_step_match_rust_slider() {
+    let amount = Binding::container(25.0_f64);
+    assert_same(
+        "Slider with range and step",
+        &stateful(
+            "globalThis.amount = waterui.createSignal(25);",
+            r#"waterui.jsx("Slider", {
+                value: globalThis.amount,
+                range: [0, 100],
+                step: 5,
+                children: "Volume",
+            })"#,
+        ),
+        slider("Volume", &amount).range(0.0..=100.0).step(5.0),
+    );
+}
+
+#[test]
+fn ts_stepper_range_matches_rust_stepper() {
+    let count = Binding::container(3_i32);
+    assert_same(
+        "Stepper with range",
+        &stateful(
+            "globalThis.count = waterui.createSignal(3);",
+            r#"waterui.jsx("Stepper", {
+                value: globalThis.count,
+                range: [1, 10],
+                step: 2,
+                children: "Guests",
+            })"#,
+        ),
+        stepper("Guests", &count).range(1..=10).step(2),
+    );
+}
+
+#[test]
+fn ts_sectioned_list_matches_rust_sectioned_list() {
+    let rows = Binding::container(vec![
+        SelfId::new(Str::from("one")),
+        SelfId::new(Str::from("two")),
+    ]);
+    assert_same(
+        "List with Section",
+        &stateful(
+            r#"globalThis.rows = ["one", "two"];"#,
+            r#"waterui.jsx("List", {
+                children: waterui.jsx("Section", {
+                    title: "Account",
+                    footer: "Signed in",
+                    children: waterui.jsx(waterui.For, {
+                        each: globalThis.rows,
+                        children: (row) => waterui.jsx("Text", { children: row }),
+                    }),
+                }),
+            })"#,
+        ),
+        List::content(vec![Section::new("Account").footer("Signed in").content(
+            vec![ForEach::new(
+                SignalCollection::new(rows),
+                |row: SelfId<Str>| text(row.into_inner()),
+            )],
+        )]),
+    );
+}
+
+#[test]
+fn ts_secure_field_is_a_secure_field() {
+    let secret = Binding::container(Secure::new(String::from("hunter2")));
+    assert_same(
+        "SecureField",
+        &stateful(
+            r#"globalThis.secret = waterui.createSignal("hunter2");"#,
+            r#"waterui.jsx("SecureField", {
+                value: globalThis.secret,
+                prompt: "Enter password",
+                children: "Passcode",
+            })"#,
+        ),
+        SecureField::new("Passcode", &secret).prompt(text("Enter password")),
+    );
+}
+
+#[test]
+fn ts_dialog_modifier_matches_rust_dialog_and_invokes_action() {
+    let presented = Binding::container(false);
+    assert_same(
+        "dialog modifier",
+        &stateful(
+            "globalThis.open = waterui.createSignal(false);",
+            r#"waterui.jsx("Button", {
+                onTap: () => globalThis.open.set(true),
+                dialog: {
+                    presented: globalThis.open,
+                    title: "Confirm",
+                    message: "Delete item?",
+                    actions: [
+                        { label: "Cancel", role: "cancel", onTap: () => {} },
+                        { label: "Delete", role: "destructive", onTap: () => {} },
+                    ],
+                },
+                children: "Open",
+            })"#,
+        ),
+        button("Open").action(|| {}).dialog(
+            Dialog::new(&presented, "Confirm")
+                .message("Delete item?")
+                .action(DialogAction::cancel("Cancel", || {}))
+                .action(DialogAction::destructive("Delete", || {})),
+        ),
+    );
+
+    let module = Module::mount(&stateful(
+        r"globalThis.open = waterui.createSignal(false);
+           globalThis.choice = null;",
+        r#"waterui.jsx("Button", {
+            onTap: () => globalThis.open.set(true),
+            dialog: {
+                presented: globalThis.open,
+                title: "Confirm",
+                message: "Delete item?",
+                actions: [
+                    { label: "Cancel", role: "cancel", onTap: () => { globalThis.choice = "cancel"; } },
+                    { label: "Delete", role: "destructive", onTap: () => { globalThis.choice = "delete"; } },
+                ],
+            },
+            children: "Open",
+        })"#,
+    ));
+    let mut app = module.app();
+    app.query().label("Open").tap();
+    app.settle();
+    assert_eq!(module.eval("globalThis.open()"), JsValue::Bool(true));
+    app.query().label("Delete").tap();
+    app.settle();
+    assert_eq!(
+        module.eval("globalThis.choice"),
+        JsValue::String(String::from("delete"))
+    );
+    assert_eq!(module.eval("globalThis.open()"), JsValue::Bool(false));
 }
