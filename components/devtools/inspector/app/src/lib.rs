@@ -13,6 +13,7 @@ use waterui::prelude::*;
 
 pub mod connection;
 pub mod model;
+pub mod previews;
 pub mod ui;
 
 pub use model::Model;
