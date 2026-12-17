@@ -1944,6 +1944,56 @@ impl<R: OffscreenSession> SessionApp<R> {
         self.runtime.perform_accessibility_action(request)
     }
 
+    /// Performs an accessibility scroll-down action on `node_id` and settles.
+    pub fn scroll_down(&mut self, node_id: NodeId) -> bool {
+        self.perform_action(node_id, AccessibilityAction::ScrollDown, None)
+    }
+
+    /// Queues an accessibility scroll-down action on `node_id` without settling.
+    pub fn queue_scroll_down(&mut self, node_id: NodeId) -> bool {
+        self.queue_action(node_id, AccessibilityAction::ScrollDown, None)
+    }
+
+    /// Performs an accessibility scroll-up action on `node_id` and settles.
+    pub fn scroll_up(&mut self, node_id: NodeId) -> bool {
+        self.perform_action(node_id, AccessibilityAction::ScrollUp, None)
+    }
+
+    /// Queues an accessibility scroll-up action on `node_id` without settling.
+    pub fn queue_scroll_up(&mut self, node_id: NodeId) -> bool {
+        self.queue_action(node_id, AccessibilityAction::ScrollUp, None)
+    }
+
+    /// Performs an accessibility scroll-left action on `node_id` and settles.
+    pub fn scroll_left(&mut self, node_id: NodeId) -> bool {
+        self.perform_action(node_id, AccessibilityAction::ScrollLeft, None)
+    }
+
+    /// Queues an accessibility scroll-left action on `node_id` without settling.
+    pub fn queue_scroll_left(&mut self, node_id: NodeId) -> bool {
+        self.queue_action(node_id, AccessibilityAction::ScrollLeft, None)
+    }
+
+    /// Performs an accessibility scroll-right action on `node_id` and settles.
+    pub fn scroll_right(&mut self, node_id: NodeId) -> bool {
+        self.perform_action(node_id, AccessibilityAction::ScrollRight, None)
+    }
+
+    /// Queues an accessibility scroll-right action on `node_id` without settling.
+    pub fn queue_scroll_right(&mut self, node_id: NodeId) -> bool {
+        self.queue_action(node_id, AccessibilityAction::ScrollRight, None)
+    }
+
+    /// Performs an accessibility scroll-into-view action on `node_id` and settles.
+    pub fn scroll_into_view(&mut self, node_id: NodeId) -> bool {
+        self.perform_action(node_id, AccessibilityAction::ScrollIntoView, None)
+    }
+
+    /// Queues an accessibility scroll-into-view action on `node_id` without settling.
+    pub fn queue_scroll_into_view(&mut self, node_id: NodeId) -> bool {
+        self.queue_action(node_id, AccessibilityAction::ScrollIntoView, None)
+    }
+
     #[track_caller]
     pub(crate) fn perform_action_expect(
         &mut self,

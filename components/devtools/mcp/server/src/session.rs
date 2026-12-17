@@ -508,24 +508,29 @@ impl<'a> Session<'a> {
         let Some(node_snapshot) = self.app.tree().node(node_id).cloned() else {
             return ToolResult::error(format!("unknown node #{node} at revision {revision}"));
         };
-        let (action, data) = match act_request(args, &node_snapshot) {
-            Ok(request) => request,
+        let handled = match act_request(args, &node_snapshot) {
+            Ok(ActDispatch::Scroll(scroll)) => {
+                if !scroll.is_supported(&node_snapshot) {
+                    return unsupported_action_error(
+                        &node_snapshot,
+                        self.app.tree().focus() == node_id,
+                        args.action().as_str(),
+                    );
+                }
+                scroll.queue(&mut self.app, node_id)
+            }
+            Ok(ActDispatch::Accessibility(action, data)) => {
+                if !node_snapshot.actions().contains(&action) {
+                    return unsupported_action_error(
+                        &node_snapshot,
+                        self.app.tree().focus() == node_id,
+                        args.action().as_str(),
+                    );
+                }
+                self.app.queue_action(node_id, action, data)
+            }
             Err(error) => return ToolResult::error(error),
         };
-        if !node_snapshot.actions().contains(&action) {
-            let supported = node_snapshot
-                .actions()
-                .iter()
-                .map(|action| tree::snake_case(&format!("{action:?}")))
-                .collect::<Vec<_>>()
-                .join(", ");
-            return ToolResult::error(format!(
-                "node {} does not support `{}`; supported actions: {supported}",
-                tree::node_line(&node_snapshot, self.app.tree().focus() == node_id),
-                args.action().as_str(),
-            ));
-        }
-        let handled = self.app.queue_action(node_id, action, data);
         if !handled {
             return ToolResult::error(format!(
                 "the runtime did not handle `{}` on node #{node}",
@@ -770,7 +775,61 @@ fn apply_inverted(
     }
 }
 
-/// Maps an `act` request onto an AccessKit action and its optional data.
+fn unsupported_action_error(
+    node_snapshot: &waterui_testing::NodeSnapshot,
+    focused: bool,
+    action_name: &str,
+) -> ToolResult {
+    let supported = node_snapshot
+        .actions()
+        .iter()
+        .map(|action| tree::snake_case(&format!("{action:?}")))
+        .collect::<Vec<_>>()
+        .join(", ");
+    ToolResult::error(format!(
+        "node {} does not support `{action_name}`; supported actions: {supported}",
+        tree::node_line(node_snapshot, focused),
+    ))
+}
+
+#[derive(Clone, Copy)]
+enum ScrollAct {
+    Down,
+    Up,
+    Left,
+    Right,
+    IntoView,
+}
+
+impl ScrollAct {
+    fn is_supported(self, node: &waterui_testing::NodeSnapshot) -> bool {
+        match self {
+            Self::Down => node.supports_scroll_down(),
+            Self::Up => node.supports_scroll_up(),
+            Self::Left => node.supports_scroll_left(),
+            Self::Right => node.supports_scroll_right(),
+            Self::IntoView => node.supports_scroll_into_view(),
+        }
+    }
+
+    fn queue(self, app: &mut OffscreenApp, node_id: NodeId) -> bool {
+        match self {
+            Self::Down => app.queue_scroll_down(node_id),
+            Self::Up => app.queue_scroll_up(node_id),
+            Self::Left => app.queue_scroll_left(node_id),
+            Self::Right => app.queue_scroll_right(node_id),
+            Self::IntoView => app.queue_scroll_into_view(node_id),
+        }
+    }
+}
+
+enum ActDispatch {
+    Scroll(ScrollAct),
+    Accessibility(Action, Option<ActionData>),
+}
+
+/// Maps an `act` request onto either a `waterui-testing` scroll call or an
+/// AccessKit action and its optional data.
 ///
 /// # Errors
 ///
@@ -780,27 +839,27 @@ fn apply_inverted(
 fn act_request(
     args: &ActArgs,
     node: &waterui_testing::NodeSnapshot,
-) -> Result<(Action, Option<ActionData>), String> {
+) -> Result<ActDispatch, String> {
     let value = || {
         args.value()
             .ok_or_else(|| format!("action `{}` requires `value`", args.action().as_str()))
     };
     match args.action() {
-        ActAction::Click => Ok((Action::Click, None)),
-        ActAction::Focus => Ok((Action::Focus, None)),
-        ActAction::Increment => Ok((Action::Increment, None)),
-        ActAction::Decrement => Ok((Action::Decrement, None)),
-        ActAction::Expand => Ok((Action::Expand, None)),
-        ActAction::Collapse => Ok((Action::Collapse, None)),
-        ActAction::ScrollForward => Ok((Action::ScrollDown, None)),
-        ActAction::ScrollBackward => Ok((Action::ScrollUp, None)),
-        ActAction::ScrollLeft => Ok((Action::ScrollLeft, None)),
-        ActAction::ScrollRight => Ok((Action::ScrollRight, None)),
-        ActAction::ScrollIntoView => Ok((Action::ScrollIntoView, None)),
+        ActAction::Click => Ok(ActDispatch::Accessibility(Action::Click, None)),
+        ActAction::Focus => Ok(ActDispatch::Accessibility(Action::Focus, None)),
+        ActAction::Increment => Ok(ActDispatch::Accessibility(Action::Increment, None)),
+        ActAction::Decrement => Ok(ActDispatch::Accessibility(Action::Decrement, None)),
+        ActAction::Expand => Ok(ActDispatch::Accessibility(Action::Expand, None)),
+        ActAction::Collapse => Ok(ActDispatch::Accessibility(Action::Collapse, None)),
+        ActAction::ScrollForward => Ok(ActDispatch::Scroll(ScrollAct::Down)),
+        ActAction::ScrollBackward => Ok(ActDispatch::Scroll(ScrollAct::Up)),
+        ActAction::ScrollLeft => Ok(ActDispatch::Scroll(ScrollAct::Left)),
+        ActAction::ScrollRight => Ok(ActDispatch::Scroll(ScrollAct::Right)),
+        ActAction::ScrollIntoView => Ok(ActDispatch::Scroll(ScrollAct::IntoView)),
         ActAction::ClearFocus => {
             unreachable!("clear_focus is dispatched before node resolution")
         }
-        ActAction::ReplaceText => Ok((
+        ActAction::ReplaceText => Ok(ActDispatch::Accessibility(
             Action::ReplaceSelectedText,
             Some(ActionData::Value(value()?.into())),
         )),
@@ -816,7 +875,7 @@ fn act_request(
             } else {
                 ActionData::Value(value.into())
             };
-            Ok((Action::SetValue, Some(data)))
+            Ok(ActDispatch::Accessibility(Action::SetValue, Some(data)))
         }
     }
 }

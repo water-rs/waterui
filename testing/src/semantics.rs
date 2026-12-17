@@ -419,6 +419,36 @@ impl NodeSnapshot {
         &self.actions
     }
 
+    /// Returns whether the node advertises support for scrolling down.
+    #[must_use]
+    pub fn supports_scroll_down(&self) -> bool {
+        self.actions.contains(&AccessibilityAction::ScrollDown)
+    }
+
+    /// Returns whether the node advertises support for scrolling up.
+    #[must_use]
+    pub fn supports_scroll_up(&self) -> bool {
+        self.actions.contains(&AccessibilityAction::ScrollUp)
+    }
+
+    /// Returns whether the node advertises support for scrolling left.
+    #[must_use]
+    pub fn supports_scroll_left(&self) -> bool {
+        self.actions.contains(&AccessibilityAction::ScrollLeft)
+    }
+
+    /// Returns whether the node advertises support for scrolling right.
+    #[must_use]
+    pub fn supports_scroll_right(&self) -> bool {
+        self.actions.contains(&AccessibilityAction::ScrollRight)
+    }
+
+    /// Returns whether the node advertises support for scrolling into view.
+    #[must_use]
+    pub fn supports_scroll_into_view(&self) -> bool {
+        self.actions.contains(&AccessibilityAction::ScrollIntoView)
+    }
+
     /// Returns the horizontal scroll offset the node reported, in the
     /// coordinate space the backend exposes — a semantic list reports row
     /// units — or `None` when the node reports no scroll position.
