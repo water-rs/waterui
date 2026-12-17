@@ -100,22 +100,20 @@ fn live_photo_long_press_plays_motion_once_and_recovers(ui: UiBuilder) {
         (bounds.width() - 120.0).abs() < 0.5 && (bounds.height() - 80.0).abs() < 0.5,
         "the live photo still must fill its proposed 120x80 bounds, got {bounds:?}"
     );
-    let (center_x, center_y) = bounds.center();
 
-    app.tap_at(center_x, center_y);
+    app.query().role(Role::IMAGE).tap_at(0.5, 0.5);
     app.query()
         .role(Role::IMAGE)
         .label("Video content")
         .assert_not_exists();
 
-    // The motion is a transient: settling after the press would wait for the
-    // playback it starts, so queue the press and observe the tree instead.
-    app.queue_pointer_down_at(center_x, center_y);
+    app.query()
+        .role(Role::IMAGE)
+        .long_press(Duration::from_millis(40));
     app.query()
         .role(Role::IMAGE)
         .label("Video content")
         .assert_exists_within_frames(MOUNT_FRAME_BUDGET);
-    app.queue_pointer_up_at(center_x, center_y);
 
     app.query()
         .role(Role::IMAGE)
@@ -124,14 +122,13 @@ fn live_photo_long_press_plays_motion_once_and_recovers(ui: UiBuilder) {
     app.query().role(Role::IMAGE).assert_exists();
     assert_motion_played(&motion_outcomes, 1);
 
-    let bounds = app.query().role(Role::IMAGE).single().bounds();
-    let (center_x, center_y) = bounds.center();
-    app.queue_pointer_down_at(center_x, center_y);
+    app.query()
+        .role(Role::IMAGE)
+        .long_press(Duration::from_millis(40));
     app.query()
         .role(Role::IMAGE)
         .label("Video content")
         .assert_exists_within_frames(MOUNT_FRAME_BUDGET);
-    app.queue_pointer_up_at(center_x, center_y);
     app.query()
         .role(Role::IMAGE)
         .label("Video content")

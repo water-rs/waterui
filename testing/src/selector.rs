@@ -1,6 +1,8 @@
 use core::borrow::Borrow;
 use core::marker::PhantomData;
 use core::ops::Index;
+#[cfg(feature = "harness")]
+use core::time::Duration;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
@@ -922,6 +924,73 @@ impl ElementRef<HeadlessRuntime> {
         app.assert_current_element(self, "tap_at");
         let (x, y) = self.pointer_point(app, "tap_at", normalized_x, normalized_y);
         app.tap_at(x, y);
+    }
+
+    /// Performs a long press held for `duration` at the element's reachable
+    /// center.
+    ///
+    /// # Panics
+    ///
+    /// Panics when no reachable point exists — a fully clipped element
+    /// reports itself as not visible instead of pressing inside the clip.
+    #[track_caller]
+    pub fn long_press(&self, app: &mut SemanticApp<HeadlessRuntime>, duration: Duration) {
+        app.assert_current_element(self, "long_press");
+        let (x, y) = self.pointer_point(app, "long_press", 0.5, 0.5);
+        app.long_press_at(x, y, duration);
+    }
+
+    /// Performs a long press held for `duration` at the provided normalized
+    /// coordinates inside the element's visible fragment.
+    ///
+    /// # Panics
+    ///
+    /// Panics if either coordinate is non-finite or outside `[0, 1]`, or
+    /// when no reachable point exists.
+    #[track_caller]
+    pub fn long_press_at(
+        &self,
+        app: &mut SemanticApp<HeadlessRuntime>,
+        normalized_x: f32,
+        normalized_y: f32,
+        duration: Duration,
+    ) {
+        app.assert_current_element(self, "long_press_at");
+        let (x, y) = self.pointer_point(app, "long_press_at", normalized_x, normalized_y);
+        app.long_press_at(x, y, duration);
+    }
+
+    /// Performs a secondary (right-button) click at the element's reachable
+    /// center.
+    ///
+    /// # Panics
+    ///
+    /// Panics when no reachable point exists — a fully clipped element
+    /// reports itself as not visible instead of clicking inside the clip.
+    #[track_caller]
+    pub fn secondary_click(&self, app: &mut SemanticApp<HeadlessRuntime>) {
+        app.assert_current_element(self, "secondary_click");
+        let (x, y) = self.pointer_point(app, "secondary_click", 0.5, 0.5);
+        app.secondary_click_at(x, y);
+    }
+
+    /// Performs a secondary (right-button) click at the provided normalized
+    /// coordinates inside the element's visible fragment.
+    ///
+    /// # Panics
+    ///
+    /// Panics if either coordinate is non-finite or outside `[0, 1]`, or
+    /// when no reachable point exists.
+    #[track_caller]
+    pub fn secondary_click_at(
+        &self,
+        app: &mut SemanticApp<HeadlessRuntime>,
+        normalized_x: f32,
+        normalized_y: f32,
+    ) {
+        app.assert_current_element(self, "secondary_click_at");
+        let (x, y) = self.pointer_point(app, "secondary_click_at", normalized_x, normalized_y);
+        app.secondary_click_at(x, y);
     }
 
     /// Moves hover to the point a pointer can reach at the element's

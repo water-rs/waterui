@@ -214,6 +214,9 @@ pub use wait::{Expectation, WaitOptions, WaitResult};
 /// Scroll axis vocabulary used by `Query::scroll_by` and `ElementRef::scroll_by`.
 #[cfg(feature = "harness")]
 pub use waterui::layout::scroll::Axis;
+/// Default framework hold duration for long-press gestures.
+#[cfg(feature = "harness")]
+pub use waterui_backend_core::gesture::DEFAULT_LONG_PRESS_DURATION;
 #[cfg(feature = "session")]
 pub use waterui_backend_core::input::{KeyCode, Modifiers, PointerKind};
 #[cfg(feature = "session")]

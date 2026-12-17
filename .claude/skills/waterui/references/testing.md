@@ -200,7 +200,8 @@ pointer events:
 
 ```rust
 .tap()   .focus()   .set_text("hello")   .increment()   .decrement()
-.scroll_down()   .expand()   .collapse()
+.scroll_down()   .scroll_up()   .scroll_left()   .scroll_right()   .scroll_into_view()
+.expand()   .collapse()
 ```
 
 Pointer gestures resolve coordinates against the element's rendered bounds, so they
@@ -208,6 +209,9 @@ exist only on a rendered (`offscreen`) session's elements:
 
 ```rust
 .tap_at(nx, ny)   .hover()   .hover_at(nx, ny)
+.long_press(duration)   .long_press_at(nx, ny, duration)
+.secondary_click()   .secondary_click_at(nx, ny)
+.scroll_by(Axis::Horizontal, 240.0)
 .drag_by(dx, dy)   .drag_by_with(dx, dy, DragOptions::default().with_steps(12).with_frame_per_step(true))
 .drag_between(fx, fy, tx, ty)   .magnify(1.5)
 ```

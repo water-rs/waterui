@@ -170,6 +170,8 @@ pub trait RenderedQueryMode: QueryMode {
     #[doc(hidden)]
     fn tap_at(app: &mut SemanticApp<HeadlessRuntime>, x: f32, y: f32);
     #[doc(hidden)]
+    fn secondary_click_at(app: &mut SemanticApp<HeadlessRuntime>, x: f32, y: f32);
+    #[doc(hidden)]
     #[track_caller]
     fn drag_from_to_with(
         app: &mut SemanticApp<HeadlessRuntime>,
@@ -211,6 +213,10 @@ impl RenderedQueryMode for Settled {
 
     fn tap_at(app: &mut SemanticApp<HeadlessRuntime>, x: f32, y: f32) {
         app.tap_at(x, y);
+    }
+
+    fn secondary_click_at(app: &mut SemanticApp<HeadlessRuntime>, x: f32, y: f32) {
+        app.secondary_click_at(x, y);
     }
 
     #[track_caller]
@@ -260,6 +266,10 @@ impl RenderedQueryMode for Queued {
 
     fn tap_at(app: &mut SemanticApp<HeadlessRuntime>, x: f32, y: f32) {
         app.queue_tap_at(x, y);
+    }
+
+    fn secondary_click_at(app: &mut SemanticApp<HeadlessRuntime>, x: f32, y: f32) {
+        app.queue_secondary_click(x, y);
     }
 
     #[track_caller]
@@ -822,6 +832,41 @@ impl<M: RenderedQueryMode> Query<'_, HeadlessRuntime, M> {
         M::tap_at(self.app, x, y);
     }
 
+    /// Performs a secondary (right-button) click at the matching element's
+    /// reachable center.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the element has no visible fragment a pointer can reach —
+    /// a fully clipped element reports not visible rather than clicking into
+    /// whatever lies under the clip.
+    #[track_caller]
+    pub fn secondary_click(self) {
+        let element = M::resolve_single(self.app, &self.selector);
+        let (x, y) = M::pointer_point(&element, self.app, "secondary_click", 0.5, 0.5);
+        M::secondary_click_at(self.app, x, y);
+    }
+
+    /// Performs a secondary (right-button) click at a normalized point inside
+    /// the matching element's visible fragment.
+    ///
+    /// # Panics
+    ///
+    /// Panics if either coordinate is non-finite or outside `[0, 1]`, or
+    /// when the element has no visible fragment a pointer can reach.
+    #[track_caller]
+    pub fn secondary_click_at(self, normalized_x: f32, normalized_y: f32) {
+        let element = M::resolve_single(self.app, &self.selector);
+        let (x, y) = M::pointer_point(
+            &element,
+            self.app,
+            "secondary_click_at",
+            normalized_x,
+            normalized_y,
+        );
+        M::secondary_click_at(self.app, x, y);
+    }
+
     /// Drags from the matching element center by a delta.
     #[track_caller]
     pub fn drag_by(self, dx: f32, dy: f32) {
@@ -875,5 +920,45 @@ impl<M: RenderedQueryMode> Query<'_, HeadlessRuntime, M> {
         let element = M::resolve_single(self.app, &self.selector);
         let (x, y) = M::pointer_point(&element, self.app, "scroll_by", 0.5, 0.5);
         M::scroll_at(self.app, x, y, dx, dy, false);
+    }
+}
+
+/// Settled geometry terminals that advance the virtual clock across multiple
+/// frames and therefore exist only on [`Settled`] rendered queries.
+#[cfg(feature = "harness")]
+impl Query<'_, HeadlessRuntime, Settled> {
+    /// Performs a long press held for `duration` at the matching element's
+    /// reachable center.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the element has no visible fragment a pointer can reach —
+    /// a fully clipped element reports not visible rather than pressing into
+    /// whatever lies under the clip.
+    #[track_caller]
+    pub fn long_press(self, duration: Duration) {
+        let element = Settled::resolve_single(self.app, &self.selector);
+        let (x, y) = Settled::pointer_point(&element, self.app, "long_press", 0.5, 0.5);
+        self.app.long_press_at(x, y, duration);
+    }
+
+    /// Performs a long press held for `duration` at a normalized point inside
+    /// the matching element's visible fragment.
+    ///
+    /// # Panics
+    ///
+    /// Panics if either coordinate is non-finite or outside `[0, 1]`, or
+    /// when the element has no visible fragment a pointer can reach.
+    #[track_caller]
+    pub fn long_press_at(self, normalized_x: f32, normalized_y: f32, duration: Duration) {
+        let element = Settled::resolve_single(self.app, &self.selector);
+        let (x, y) = Settled::pointer_point(
+            &element,
+            self.app,
+            "long_press_at",
+            normalized_x,
+            normalized_y,
+        );
+        self.app.long_press_at(x, y, duration);
     }
 }
