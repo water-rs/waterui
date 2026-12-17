@@ -1786,3 +1786,127 @@ fn plane_size(frame: &ExternalFrame) -> (u32, u32) {
     };
     (plane.width(), plane.height())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::preferred_surface_format;
+    use alloc::vec;
+    use wgpu::{SurfaceCapabilities, TextureFormat};
+
+    fn caps(formats: alloc::vec::Vec<TextureFormat>) -> SurfaceCapabilities {
+        SurfaceCapabilities {
+            formats,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn preferred_surface_format_returns_none_when_surface_offers_no_formats() {
+        let empty = caps(vec![]);
+        assert_eq!(preferred_surface_format(&empty, false), None);
+        assert_eq!(preferred_surface_format(&empty, true), None);
+    }
+
+    #[test]
+    fn preferred_surface_format_selects_hdr_on_hdr_capable_surface_when_preferred() {
+        let capabilities = caps(vec![
+            TextureFormat::Bgra8Unorm,
+            TextureFormat::Bgra8UnormSrgb,
+            TextureFormat::Rgba8UnormSrgb,
+            TextureFormat::Rgba16Float,
+        ]);
+
+        // Prefer-HDR selects Rgba16Float even when sRGB formats appear earlier.
+        assert_eq!(
+            preferred_surface_format(&capabilities, true),
+            Some(TextureFormat::Rgba16Float)
+        );
+        // Prefer-SDR / default skips Rgba16Float and selects the first sRGB-suffixed format.
+        assert_eq!(
+            preferred_surface_format(&capabilities, false),
+            Some(TextureFormat::Bgra8UnormSrgb)
+        );
+    }
+
+    #[test]
+    fn preferred_surface_format_does_not_treat_rgba32float_as_hdr_over_srgb() {
+        let srgb_and_f32 = caps(vec![
+            TextureFormat::Rgba32Float,
+            TextureFormat::Bgra8UnormSrgb,
+        ]);
+        assert_eq!(
+            preferred_surface_format(&srgb_and_f32, true),
+            Some(TextureFormat::Bgra8UnormSrgb)
+        );
+        assert_eq!(
+            preferred_surface_format(&srgb_and_f32, false),
+            Some(TextureFormat::Bgra8UnormSrgb)
+        );
+
+        let f32_f16_srgb = caps(vec![
+            TextureFormat::Rgba32Float,
+            TextureFormat::Rgba16Float,
+            TextureFormat::Rgba8UnormSrgb,
+        ]);
+        assert_eq!(
+            preferred_surface_format(&f32_f16_srgb, true),
+            Some(TextureFormat::Rgba16Float)
+        );
+        assert_eq!(
+            preferred_surface_format(&f32_f16_srgb, false),
+            Some(TextureFormat::Rgba8UnormSrgb)
+        );
+    }
+
+    #[test]
+    fn preferred_surface_format_falls_back_to_srgb_then_first_on_sdr_only_surface() {
+        let sdr_mixed = caps(vec![
+            TextureFormat::Bgra8Unorm,
+            TextureFormat::Rgba8UnormSrgb,
+            TextureFormat::Bgra8UnormSrgb,
+        ]);
+        // Both prefer-HDR and prefer-SDR select the first sRGB format when no Rgba16Float exists.
+        assert_eq!(
+            preferred_surface_format(&sdr_mixed, true),
+            Some(TextureFormat::Rgba8UnormSrgb)
+        );
+        assert_eq!(
+            preferred_surface_format(&sdr_mixed, false),
+            Some(TextureFormat::Rgba8UnormSrgb)
+        );
+
+        let linear_only = caps(vec![TextureFormat::Bgra8Unorm, TextureFormat::Rgba8Unorm]);
+        // Without an sRGB-suffixed format, both preferences fall back to the first listed format.
+        assert_eq!(
+            preferred_surface_format(&linear_only, true),
+            Some(TextureFormat::Bgra8Unorm)
+        );
+        assert_eq!(
+            preferred_surface_format(&linear_only, false),
+            Some(TextureFormat::Bgra8Unorm)
+        );
+    }
+
+    #[test]
+    fn preferred_surface_format_falls_back_to_first_when_hdr_is_first_and_no_srgb_exists() {
+        let hdr_and_linear = caps(vec![TextureFormat::Rgba16Float, TextureFormat::Bgra8Unorm]);
+        assert_eq!(
+            preferred_surface_format(&hdr_and_linear, true),
+            Some(TextureFormat::Rgba16Float)
+        );
+        assert_eq!(
+            preferred_surface_format(&hdr_and_linear, false),
+            Some(TextureFormat::Rgba16Float)
+        );
+
+        let linear_then_hdr = caps(vec![TextureFormat::Bgra8Unorm, TextureFormat::Rgba16Float]);
+        assert_eq!(
+            preferred_surface_format(&linear_then_hdr, true),
+            Some(TextureFormat::Rgba16Float)
+        );
+        assert_eq!(
+            preferred_surface_format(&linear_then_hdr, false),
+            Some(TextureFormat::Bgra8Unorm)
+        );
+    }
+}

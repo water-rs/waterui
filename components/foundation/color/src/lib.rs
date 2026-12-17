@@ -1048,4 +1048,107 @@ mod tests {
             "signal with identity() == None but non-() Guard must stay reactive"
         );
     }
+
+    #[test]
+    fn color_with_headroom_preserves_extended_range_above_one() {
+        let env = Environment::new();
+
+        let hdr_white = Color::srgb(255, 255, 255)
+            .with_headroom(1.5)
+            .resolve(&env)
+            .snapshot();
+        assert!(approx_eq(hdr_white.components[0], 2.5, EPSILON));
+        assert!(approx_eq(hdr_white.components[1], 2.5, EPSILON));
+        assert!(approx_eq(hdr_white.components[2], 2.5, EPSILON));
+        assert!(approx_eq(hdr_white.components[3], 1.0, EPSILON));
+
+        let hdr_p3 = Color::p3(1.0, 0.0, 0.0)
+            .with_headroom(2.0)
+            .resolve(&env)
+            .snapshot();
+        assert!(approx_eq(hdr_p3.components[0], 3.0, EPSILON));
+        assert!(approx_eq(hdr_p3.components[1], 0.0, EPSILON));
+        assert!(approx_eq(hdr_p3.components[2], 0.0, EPSILON));
+        assert!(approx_eq(hdr_p3.components[3], 1.0, EPSILON));
+
+        let extended_srgb = Color::srgb_f32(1.2, 0.5, 0.0)
+            .with_headroom(0.5)
+            .resolve(&env)
+            .snapshot();
+        assert!(extended_srgb.components[0] > 1.5);
+    }
+
+    #[test]
+    fn color_with_headroom_sanitizes_zero_negative_and_non_finite_inputs() {
+        let env = Environment::new();
+        let base = Color::srgb(255, 128, 64);
+        let baseline = base.resolve(&env).snapshot();
+
+        for headroom in [
+            0.0,
+            -0.0,
+            -0.5,
+            -100.0,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ] {
+            let resolved = base.clone().with_headroom(headroom).resolve(&env).snapshot();
+            for (actual, expected) in resolved.components.iter().zip(baseline.components) {
+                assert!(actual.is_finite(), "channel must be finite for {headroom:?}");
+                assert!(
+                    approx_eq(*actual, expected, EPSILON),
+                    "headroom {headroom:?} altered component: {actual} vs {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn color_with_headroom_respects_sdr_and_opacity_clamping_boundaries() {
+        let env = Environment::new();
+
+        // Zero headroom keeps SDR white at 1.0.
+        let sdr_white = Color::srgb(255, 255, 255)
+            .with_headroom(0.0)
+            .resolve(&env)
+            .snapshot();
+        assert!(approx_eq(sdr_white.components[0], 1.0, EPSILON));
+        assert!(approx_eq(sdr_white.components[1], 1.0, EPSILON));
+        assert!(approx_eq(sdr_white.components[2], 1.0, EPSILON));
+
+        // Pure black stays 0.0 regardless of headroom.
+        let black = Color::srgb(0, 0, 0)
+            .with_headroom(3.0)
+            .resolve(&env)
+            .snapshot();
+        assert!(approx_eq(black.components[0], 0.0, EPSILON));
+        assert!(approx_eq(black.components[1], 0.0, EPSILON));
+        assert!(approx_eq(black.components[2], 0.0, EPSILON));
+
+        // Opacity remains clamped to [0, 1] when combined with headroom in either order.
+        let over_opaque = Color::srgb(255, 255, 255)
+            .with_opacity(1.5)
+            .with_headroom(1.0)
+            .resolve(&env)
+            .snapshot();
+        assert!(approx_eq(over_opaque.components[0], 2.0, EPSILON));
+        assert!(approx_eq(over_opaque.components[3], 1.0, EPSILON));
+
+        let under_opaque = Color::srgb(255, 255, 255)
+            .with_opacity(-0.5)
+            .with_headroom(1.0)
+            .resolve(&env)
+            .snapshot();
+        assert!(approx_eq(under_opaque.components[0], 2.0, EPSILON));
+        assert!(approx_eq(under_opaque.components[3], 0.0, EPSILON));
+
+        let reversed_order = Color::srgb(255, 255, 255)
+            .with_headroom(1.0)
+            .with_opacity(0.5)
+            .resolve(&env)
+            .snapshot();
+        assert!(approx_eq(reversed_order.components[0], 2.0, EPSILON));
+        assert!(approx_eq(reversed_order.components[3], 0.5, EPSILON));
+    }
 }
