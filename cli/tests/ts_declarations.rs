@@ -8,7 +8,8 @@ use waterui_cli::artifact_symbols::ArtifactSymbols;
 use waterui_cli::project::{ManagedBackends, Project};
 use waterui_cli::toolchain::Host;
 use waterui_cli::ts::{
-    MountedModuleSchema, TsBuildMetadata, prepare_project_ts_artifacts, sync_leaf_ts_requirement,
+    MountedModuleSchema, TsBuildMetadata, build_components_catalog_report,
+    prepare_project_ts_artifacts, read_project_ts_catalog, sync_leaf_ts_requirement,
 };
 
 fn workspace_root() -> PathBuf {
@@ -177,6 +178,14 @@ fn three_rlib_join_writes_manifest_and_dts_matching_expected() {
             && mount_checks.contains("const _verifyMount1: (props: Props1) => Element = Module1;")
     );
     assert!(requirement_rs.contains("pub const REQUIREMENT: Requirement = Requirement::new("));
+
+    let catalog = metadata.catalog().expect("decoded host catalog");
+    let catalog_report =
+        build_components_catalog_report(catalog).expect("render components catalog JSON");
+    assert_eq!(catalog_report.kind, "components");
+    assert_eq!(catalog_report.components[0].name, "VStack");
+    assert_eq!(catalog_report.modifiers[0].name, "padding");
+    assert_eq!(catalog_report.modifiers[0].signature, "boolean | number");
 
     let expected_dir = fixture_dir().join("expected");
     if std::env::var_os("UPDATE_TS_EXPECTED").is_some() {
@@ -368,4 +377,14 @@ pub fn render_views() {
     assert!(leaf_dir.join("requirement.json").is_file());
     assert!(decls_dir.join("waterui/index.d.ts").is_file());
     assert!(decls_dir.join("modules/src/views/promo.d.ts").is_file());
+
+    let report = smol::block_on(async {
+        let project = Project::open(&host, app_dir, ManagedBackends::NONE).await?;
+        let catalog = read_project_ts_catalog(&project, &[]).await?;
+        build_components_catalog_report(&catalog)
+    })
+    .expect("read catalog from host rlib and build components report");
+    assert_eq!(report.kind, "components");
+    assert!(report.components.iter().any(|c| c.name == "VStack"));
+    assert!(report.modifiers.iter().any(|m| m.name == "padding"));
 }
