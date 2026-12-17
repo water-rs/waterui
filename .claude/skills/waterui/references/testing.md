@@ -313,6 +313,8 @@ let shot = app.snapshot();                       // pumps a frame; shot.width(),
 shot.save_png("/tmp/my_view.png").expect("snapshot must be writable");
 ```
 
+To compare against stored golden baselines, use `GoldenStore` (`GoldenStore::new(root).with_threshold(GoldenThreshold::perceptual_display_p3()).assert_match(case, stage, &shot)`), `Snapshot::assert_golden`, or `TestArtifacts::assert_snapshot`. Use `GoldenThreshold::exact()` / `GoldenThreshold::tolerant(...)` for byte-level checks or `GoldenThreshold::perceptual_display_p3()` for FLIP perceptual checks; set `WATERUI_UPDATE_GOLDENS=1` when recording or updating baselines (mismatches write `.actual.png` and `.diff.png` beneath `WATERUI_TEST_ARTIFACTS_DIR` without overwriting the baseline).
+
 `WATERUI_TEST_ARTIFACTS_DIR` defaults to a `waterui-testing-artifacts` directory under
 the system temp dir. `ui().theme(style).scale_factor(2.0)` captures at 2 physical pixels
 per logical pixel: a `200x100` viewport then yields a `400x200` snapshot.
