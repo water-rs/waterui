@@ -30,6 +30,21 @@ const HOST_FONT_PLATFORM: FontPlatform = FontPlatform::Android;
 /// Suffix appended to the test executable's file name to name its cache.
 const CACHE_SUFFIX: &str = ".waterui-declared-fonts.json";
 
+/// Environment variable naming a JSON manifest listing pre-resolved declared
+/// font files for a standalone bench or test artifact.
+const DECLARED_FONTS_MANIFEST_ENV: &str = "WATERUI_DECLARED_FONTS_MANIFEST";
+
+/// Suffix appended to a packaged executable's file name for its bundled
+/// declared-fonts manifest sidecar.
+const BUNDLED_SUFFIX: &str = ".waterui-bundled-fonts.json";
+
+/// Pre-resolved declared font paths carried by a standalone bench or test
+/// artifact, resolved relative to the manifest's directory when relative.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct BundledDeclaredFonts {
+    fonts: Vec<PathBuf>,
+}
+
 /// The resolved declared font files of one test executable, keyed by the
 /// identity of the executable, the package it was resolved for, and the
 /// manifests of the graph's path packages.
@@ -103,22 +118,28 @@ pub fn install_declared_fonts(env: &mut waterui_core::Environment) {
 /// or if any I/O on the executable, the cache file, or a path package's
 /// manifest other than its absence fails, naming the path.
 fn package_declared_fonts() -> DeclaredFonts {
-    let manifest_dir = PathBuf::from(cargo_variable("CARGO_MANIFEST_DIR"));
+    if let Some(manifest) = std::env::var_os(DECLARED_FONTS_MANIFEST_ENV) {
+        assert!(
+            !manifest.is_empty(),
+            "`{DECLARED_FONTS_MANIFEST_ENV}` is set to an empty path"
+        );
+        return load_bundled_declared_fonts(Path::new(&manifest));
+    }
+
     let executable = std::env::current_exe()
         .unwrap_or_else(|error| panic!("cannot locate the running test executable: {error}"));
+    let bundled_path = exe_sidecar_path(&executable, BUNDLED_SUFFIX);
+    if bundled_path
+        .try_exists()
+        .unwrap_or_else(|error| cache_io_failed(&bundled_path, "stat", &error))
+    {
+        return load_bundled_declared_fonts(&bundled_path);
+    }
+
+    let manifest_dir = PathBuf::from(cargo_variable("CARGO_MANIFEST_DIR"));
     let (executable_len, executable_modified_nanos) = executable_identity(&executable);
 
-    let mut cache_name = executable
-        .file_name()
-        .unwrap_or_else(|| {
-            panic!(
-                "test executable path `{}` has no file name",
-                executable.display()
-            )
-        })
-        .to_os_string();
-    cache_name.push(CACHE_SUFFIX);
-    let cache_path = executable.with_file_name(cache_name);
+    let cache_path = exe_sidecar_path(&executable, CACHE_SUFFIX);
 
     let mut file = OpenOptions::new()
         .read(true)
@@ -289,9 +310,268 @@ fn cargo_variable(name: &str) -> std::ffi::OsString {
     })
 }
 
+fn exe_sidecar_path(executable: &Path, suffix: &str) -> PathBuf {
+    let mut file_name = executable
+        .file_name()
+        .unwrap_or_else(|| {
+            panic!(
+                "test executable path `{}` has no file name",
+                executable.display()
+            )
+        })
+        .to_os_string();
+    file_name.push(suffix);
+    executable.with_file_name(file_name)
+}
+
+fn load_bundled_declared_fonts(manifest_path: &Path) -> DeclaredFonts {
+    let contents = std::fs::read(manifest_path).unwrap_or_else(|error| {
+        panic!(
+            "cannot read bundled declared font manifest `{}`: {error}",
+            manifest_path.display()
+        )
+    });
+    let manifest: BundledDeclaredFonts =
+        serde_json::from_slice(&contents).unwrap_or_else(|error| {
+            panic!(
+                "cannot parse bundled declared font manifest `{}`: {error}",
+                manifest_path.display()
+            )
+        });
+    let base_dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
+    let mut fonts = Vec::with_capacity(manifest.fonts.len());
+    for entry in manifest.fonts {
+        let resolved = if entry.is_relative() {
+            base_dir.join(&entry)
+        } else {
+            entry
+        };
+        let metadata = std::fs::metadata(&resolved).unwrap_or_else(|error| {
+            panic!(
+                "bundled declared font `{}` referenced by `{}` is inaccessible: {error}",
+                resolved.display(),
+                manifest_path.display()
+            )
+        });
+        assert!(
+            metadata.is_file(),
+            "bundled declared font `{}` referenced by `{}` is not a regular file",
+            resolved.display(),
+            manifest_path.display()
+        );
+        fonts.push(resolved);
+    }
+    DeclaredFonts::new(fonts)
+}
+
 fn cache_io_failed(path: &Path, action: &str, error: &std::io::Error) -> ! {
     panic!(
         "cannot {action} the declared font cache `{}`: {error}",
         path.display()
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+
+    struct ScratchDir(PathBuf);
+
+    impl ScratchDir {
+        fn new() -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "waterui-testing-declared-fonts-{}-{id}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create scratch dir");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const SUBPROCESS_ENV: &str = "WATERUI_TEST_BUNDLED_FONTS_CHILD";
+    const EXPECTED_FONT_ENV: &str = "WATERUI_TEST_EXPECTED_FONT";
+
+    fn assert_child_installs_expected_font() {
+        let expected =
+            PathBuf::from(std::env::var_os(EXPECTED_FONT_ENV).expect("expected font env in child"));
+        let mut env = waterui_core::Environment::new();
+        install_declared_fonts(&mut env);
+        let installed = env
+            .get::<DeclaredFonts>()
+            .expect("DeclaredFonts must be installed");
+        assert_eq!(installed.paths(), &[expected]);
+    }
+
+    #[test]
+    fn bundled_manifest_resolves_relative_fonts() {
+        let dir = ScratchDir::new();
+        let font = dir.path().join("fonts/TestSans.ttf");
+        std::fs::create_dir_all(font.parent().expect("font dir")).expect("create font dir");
+        std::fs::write(&font, b"font-bytes").expect("write font");
+
+        let manifest_path = dir.path().join("bin/app.waterui-bundled-fonts.json");
+        std::fs::create_dir_all(manifest_path.parent().expect("bin dir")).expect("create bin dir");
+        let manifest = BundledDeclaredFonts {
+            fonts: vec![PathBuf::from("../fonts/TestSans.ttf")],
+        };
+        std::fs::write(
+            &manifest_path,
+            serde_json::to_vec(&manifest).expect("serialize manifest"),
+        )
+        .expect("write manifest");
+
+        let declared = load_bundled_declared_fonts(&manifest_path);
+        assert_eq!(
+            declared.paths(),
+            &[manifest_path
+                .parent()
+                .expect("bin dir")
+                .join("../fonts/TestSans.ttf")]
+        );
+    }
+
+    #[test]
+    fn missing_bundled_font_panics_with_path() {
+        let dir = ScratchDir::new();
+        let manifest_path = dir.path().join("manifest.json");
+        let manifest = BundledDeclaredFonts {
+            fonts: vec![PathBuf::from("fonts/Missing.ttf")],
+        };
+        std::fs::write(
+            &manifest_path,
+            serde_json::to_vec(&manifest).expect("serialize manifest"),
+        )
+        .expect("write manifest");
+
+        let err = std::panic::catch_unwind(|| load_bundled_declared_fonts(&manifest_path))
+            .expect_err("missing bundled font must panic");
+        let message = err
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| err.downcast_ref::<&'static str>().copied())
+            .unwrap_or_default();
+        assert!(
+            message.contains("Missing.ttf"),
+            "panic message should name the missing font: {message}"
+        );
+    }
+
+    #[test]
+    fn bundled_manifest_env_works_without_cargo_or_manifest_dir() {
+        if std::env::var_os(SUBPROCESS_ENV).is_some() {
+            assert_child_installs_expected_font();
+            return;
+        }
+
+        let dir = ScratchDir::new();
+        let font = dir.path().join("fonts/EnvSans.ttf");
+        std::fs::create_dir_all(font.parent().expect("font dir")).expect("create font dir");
+        std::fs::write(&font, b"font-bytes").expect("write font");
+
+        let manifest_path = dir.path().join("bin/bundled.json");
+        std::fs::create_dir_all(manifest_path.parent().expect("bin dir")).expect("create bin dir");
+        let manifest = BundledDeclaredFonts {
+            fonts: vec![PathBuf::from("../fonts/EnvSans.ttf")],
+        };
+        std::fs::write(
+            &manifest_path,
+            serde_json::to_vec(&manifest).expect("serialize manifest"),
+        )
+        .expect("write manifest");
+
+        let expected = manifest_path
+            .parent()
+            .expect("bin dir")
+            .join("../fonts/EnvSans.ttf");
+        let exe = std::env::current_exe().expect("current_exe");
+        let test_name =
+            "declared_fonts::tests::bundled_manifest_env_works_without_cargo_or_manifest_dir";
+        let output = Command::new(exe)
+            .args([test_name, "--exact", "--nocapture"])
+            .current_dir(dir.path())
+            .env_remove("CARGO")
+            .env_remove("CARGO_MANIFEST_DIR")
+            .env(DECLARED_FONTS_MANIFEST_ENV, &manifest_path)
+            .env(SUBPROCESS_ENV, "env")
+            .env(EXPECTED_FONT_ENV, &expected)
+            .output()
+            .expect("spawn subprocess test");
+        assert!(
+            output.status.success(),
+            "subprocess failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn sidecar_bundled_manifest_works_without_cargo_or_manifest_dir() {
+        if std::env::var_os(SUBPROCESS_ENV).is_some() {
+            assert_child_installs_expected_font();
+            return;
+        }
+
+        let dir = ScratchDir::new();
+        let font = dir.path().join("fonts/SidecarSans.ttf");
+        std::fs::create_dir_all(font.parent().expect("font dir")).expect("create font dir");
+        std::fs::write(&font, b"font-bytes").expect("write font");
+
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).expect("create bin dir");
+        let exe_copy = bin_dir.join(format!("bench_harness{}", std::env::consts::EXE_SUFFIX));
+        let current = std::env::current_exe().expect("current_exe");
+        std::fs::copy(&current, &exe_copy).expect("copy test executable");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let perms = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(&exe_copy, perms).expect("chmod copied executable");
+        }
+
+        let sidecar = exe_sidecar_path(&exe_copy, BUNDLED_SUFFIX);
+        let manifest = BundledDeclaredFonts {
+            fonts: vec![PathBuf::from("../fonts/SidecarSans.ttf")],
+        };
+        std::fs::write(
+            &sidecar,
+            serde_json::to_vec(&manifest).expect("serialize sidecar"),
+        )
+        .expect("write sidecar");
+
+        let expected = bin_dir.join("../fonts/SidecarSans.ttf");
+        let test_name =
+            "declared_fonts::tests::sidecar_bundled_manifest_works_without_cargo_or_manifest_dir";
+        let output = Command::new(&exe_copy)
+            .args([test_name, "--exact", "--nocapture"])
+            .current_dir(dir.path())
+            .env_remove("CARGO")
+            .env_remove("CARGO_MANIFEST_DIR")
+            .env_remove(DECLARED_FONTS_MANIFEST_ENV)
+            .env(SUBPROCESS_ENV, "sidecar")
+            .env(EXPECTED_FONT_ENV, &expected)
+            .output()
+            .expect("spawn copied executable");
+        assert!(
+            output.status.success(),
+            "copied executable subprocess failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }

@@ -393,6 +393,9 @@ water bench --gha bench.json            # github-action-benchmark JSON
 water bench --max-p95-us 8000           # tighten from the CLI (tighter of the two wins);
                                         # also --max-mean-us, --max-rebuild-ratio, --max-scene-layers,
                                         # --max-gpu-surface-layers, --max-clip-layers
+water bench --path examples/stress --build-artifact stress-bench.zip
+                                        # package bench binaries + declared fonts for another host
+water bench --artifact stress-bench.zip # run packaged benches without source, cargo, or network
 ```
 
 ## Running tests

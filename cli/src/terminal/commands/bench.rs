@@ -3,7 +3,7 @@
 //! Thin terminal front end: argument parsing, format selection, and the human
 //! summary. The bench engine itself lives in `waterui_cli::bench`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::{Args as ClapArgs, ValueEnum};
 use eyre::{Result, bail};
@@ -14,7 +14,10 @@ use waterui_cli::bench::report::{
     bench_target_label, micros_label, write_bench_gha_json, write_bench_html,
     write_bench_output_json, write_bench_stdout_json,
 };
-use waterui_cli::bench::{BenchRunOptions, BenchSuiteRun, run_bench_suite};
+use waterui_cli::bench::{
+    BenchArtifactBuildOptions, BenchArtifactRunOptions, BenchRunOptions, BenchSuiteRun,
+    build_bench_artifact, run_bench_artifact, run_bench_suite,
+};
 use waterui_preview_protocol::bench::{BenchBudgets, BenchReport, BenchRunConfig, PerfMeasurement};
 
 /// Arguments for the bench command.
@@ -25,8 +28,18 @@ pub struct Args {
 
     /// Project or crate directory containing the benches (defaults to the
     /// current directory).
-    #[arg(long, default_value = ".")]
-    path: PathBuf,
+    #[arg(long, conflicts_with = "artifact")]
+    path: Option<PathBuf>,
+
+    /// Build a self-contained bench artifact archive at PATH instead of
+    /// running measurements locally.
+    #[arg(long, value_name = "PATH", conflicts_with = "artifact")]
+    build_artifact: Option<PathBuf>,
+
+    /// Run benches from a prebuilt bench artifact archive or extracted
+    /// directory instead of building with Cargo.
+    #[arg(long, value_name = "PATH")]
+    artifact: Option<PathBuf>,
 
     /// Recorded frame count per measurement.
     #[arg(long, default_value_t = 120)]
@@ -85,8 +98,8 @@ pub struct Args {
 
 impl Args {
     /// The project directory this command works on.
-    pub(crate) fn project_dir(&self) -> &std::path::Path {
-        &self.path
+    pub(crate) fn project_dir(&self) -> &Path {
+        self.path.as_deref().unwrap_or_else(|| Path::new("."))
     }
 }
 
@@ -106,39 +119,89 @@ enum BenchOutputFormat {
 /// Returns an error if the bench suite cannot run, a report cannot be
 /// written, or the nextest run failed (which includes budget violations).
 pub async fn run(shell: &Shell, args: Args) -> Result<()> {
+    let host = waterui_cli::toolchain::Host::current();
+    if let Some(output_path) = args.build_artifact {
+        if args.report_dir.is_some() || args.output.is_some() || args.gha.is_some() {
+            bail!(
+                "`--report-dir`, `--output`, and `--gha` apply only when running benches, not `--build-artifact`."
+            );
+        }
+        let project_path = crate::project_path::canonicalize(
+            args.path.as_deref().unwrap_or_else(|| Path::new(".")),
+        )?;
+        header!(shell, "Bench artifact build: {}", project_path.display());
+        let built = build_bench_artifact(
+            &host,
+            BenchArtifactBuildOptions::new(project_path, output_path, args.filter),
+        )
+        .await?;
+        success!(
+            shell,
+            "Built bench artifact at {} ({} binary/binaries, {} bench{}, {} declared font{})",
+            built.output().display(),
+            built.binary_count(),
+            built.bench_count(),
+            if built.bench_count() == 1 { "" } else { "es" },
+            built.font_count(),
+            if built.font_count() == 1 { "" } else { "s" }
+        );
+        return Ok(());
+    }
+
     if args.samples == 0 {
         bail!("`water bench --samples` must be greater than zero.");
     }
     if args.repetitions == 0 {
         bail!("`water bench --repetitions` must be greater than zero.");
     }
-    let path = crate::project_path::canonicalize(&args.path)?;
-    header!(shell, "Bench: {}", path.display());
-    note!(
-        shell,
-        "Running `cargo nextest` with {} warmups, {} samples, {} repetitions",
-        args.warmups,
-        args.samples,
-        args.repetitions
-    );
 
-    let suite = run_bench_suite(
-        &waterui_cli::toolchain::Host::current(),
-        BenchRunOptions::new(
-            path,
-            args.filter,
-            BenchRunConfig::new(args.warmups, args.samples, args.repetitions),
-            args.report_dir,
-            BenchBudgets::default()
-                .with_max_p95_us(args.max_p95_us)
-                .with_max_mean_us(args.max_mean_us)
-                .with_max_rebuild_ratio(args.max_rebuild_ratio)
-                .with_max_scene_layers(args.max_scene_layers)
-                .with_max_gpu_surface_layers(args.max_gpu_surface_layers)
-                .with_max_clip_layers(args.max_clip_layers),
-        ),
-    )
-    .await?;
+    let config = BenchRunConfig::new(args.warmups, args.samples, args.repetitions);
+    let budget_caps = BenchBudgets::default()
+        .with_max_p95_us(args.max_p95_us)
+        .with_max_mean_us(args.max_mean_us)
+        .with_max_rebuild_ratio(args.max_rebuild_ratio)
+        .with_max_scene_layers(args.max_scene_layers)
+        .with_max_gpu_surface_layers(args.max_gpu_surface_layers)
+        .with_max_clip_layers(args.max_clip_layers);
+
+    let suite = if let Some(artifact_path) = args.artifact {
+        header!(shell, "Bench artifact: {}", artifact_path.display());
+        note!(
+            shell,
+            "Running packaged benches with {} warmups, {} samples, {} repetitions",
+            args.warmups,
+            args.samples,
+            args.repetitions
+        );
+        run_bench_artifact(
+            &host,
+            BenchArtifactRunOptions::new(
+                artifact_path,
+                args.filter,
+                config,
+                args.report_dir,
+                budget_caps,
+            ),
+        )
+        .await?
+    } else {
+        let path = crate::project_path::canonicalize(
+            args.path.as_deref().unwrap_or_else(|| Path::new(".")),
+        )?;
+        header!(shell, "Bench: {}", path.display());
+        note!(
+            shell,
+            "Running `cargo nextest` with {} warmups, {} samples, {} repetitions",
+            args.warmups,
+            args.samples,
+            args.repetitions
+        );
+        run_bench_suite(
+            &host,
+            BenchRunOptions::new(path, args.filter, config, args.report_dir, budget_caps),
+        )
+        .await?
+    };
 
     render_reports(shell, &suite, args.format, args.output.as_deref()).await?;
     if let Some(gha_path) = args.gha.as_deref() {
@@ -322,4 +385,74 @@ fn rebuild_ratio(measurement: &PerfMeasurement) -> f64 {
         return 0.0;
     }
     measurement.rebuilt_frames as f64 / measurement.samples as f64
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::*;
+
+    #[derive(Parser, Debug)]
+    struct TestCli {
+        #[command(flatten)]
+        args: Args,
+    }
+
+    #[test]
+    fn parses_build_artifact_and_artifact_flags() {
+        let build = TestCli::try_parse_from([
+            "bench",
+            "scroll",
+            "--path",
+            "examples/list",
+            "--build-artifact",
+            "/tmp/list.zip",
+        ])
+        .expect("build-artifact args parse");
+        assert_eq!(build.args.filter.as_deref(), Some("scroll"));
+        assert_eq!(build.args.project_dir(), Path::new("examples/list"));
+        assert_eq!(
+            build.args.build_artifact.as_deref(),
+            Some(Path::new("/tmp/list.zip"))
+        );
+        assert!(build.args.artifact.is_none());
+
+        let run = TestCli::try_parse_from([
+            "bench",
+            "--artifact",
+            "/tmp/list.zip",
+            "scroll",
+            "--samples",
+            "30",
+        ])
+        .expect("artifact run args parse");
+        assert_eq!(run.args.filter.as_deref(), Some("scroll"));
+        assert_eq!(
+            run.args.artifact.as_deref(),
+            Some(Path::new("/tmp/list.zip"))
+        );
+        assert_eq!(run.args.samples, 30);
+
+        assert!(
+            TestCli::try_parse_from([
+                "bench",
+                "--artifact",
+                "/tmp/list.zip",
+                "--build-artifact",
+                "/tmp/out.zip",
+            ])
+            .is_err()
+        );
+        assert!(
+            TestCli::try_parse_from([
+                "bench",
+                "--artifact",
+                "/tmp/list.zip",
+                "--path",
+                "examples/list",
+            ])
+            .is_err()
+        );
+    }
 }
