@@ -32,7 +32,7 @@ fn install_locale_value(env: &mut Environment, locale: Locale) {
 
 /// Installs an explicit preview `locale` override without starting a host
 /// locale observer that could overwrite it.
-#[cfg(any(target_os = "macos", ios_sim_preview))]
+#[cfg(preview_entry)]
 pub fn install_override(env: &mut Environment, locale: Locale) {
     install_locale_value(env, locale);
 }
