@@ -16,6 +16,7 @@
 
 use cherenkov_record::Paint;
 use waterui_controls::ControlSize;
+use waterui_controls::input::TextFieldStyle;
 use waterui_core::layout::LayoutDirection;
 use waterui_graphics::color::Color;
 
@@ -31,18 +32,20 @@ use super::{Border, Chrome, Driven, InputFieldMetrics, Label, TextCaretMotion, V
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextFieldSpec {
     size: ControlSize,
+    style: TextFieldStyle,
     direction: LayoutDirection,
     tint: SpecTint,
 }
 
 impl TextFieldSpec {
     /// The spec of a field laid out `direction`, drawn with `tint` at its
-    /// default [`ControlSize::Small`]. Chain [`Self::with_size`] for another
-    /// size.
+    /// default [`ControlSize::Small`] and [`TextFieldStyle::Automatic`]. Chain
+    /// [`Self::with_size`] or [`Self::with_style`] for another size or style.
     #[must_use]
     pub const fn new(direction: LayoutDirection, tint: SpecTint) -> Self {
         Self {
             size: ControlSize::Small,
+            style: TextFieldStyle::Automatic,
             direction,
             tint,
         }
@@ -55,10 +58,23 @@ impl TextFieldSpec {
         self
     }
 
+    /// Sets the field's visual style.
+    #[must_use]
+    pub const fn with_style(mut self, style: TextFieldStyle) -> Self {
+        self.style = style;
+        self
+    }
+
     /// The field's control size.
     #[must_use]
     pub const fn size(&self) -> ControlSize {
         self.size
+    }
+
+    /// The field's visual style.
+    #[must_use]
+    pub const fn style(&self) -> TextFieldStyle {
+        self.style
     }
 
     /// The layout direction the field is laid out in.

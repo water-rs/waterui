@@ -284,6 +284,17 @@ pub trait ViewExt: View + Sized {
         Installed::new(self, style)
     }
 
+    /// Sets the default [`TextFieldStyle`](crate::component::TextFieldStyle) for
+    /// [`TextField`](crate::component::TextField) views in this subtree that did
+    /// not specify an explicit `.style(...)`.
+    #[cfg(feature = "text-field")]
+    fn text_field_style(
+        self,
+        style: crate::component::TextFieldStyle,
+    ) -> Installed<Self, crate::component::TextFieldStyle> {
+        Installed::new(self, style)
+    }
+
     /// Sets this view as the content of a navigation view with the specified title.
     ///
     /// # Arguments

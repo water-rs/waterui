@@ -726,3 +726,213 @@ fn the_value_lays_out_with_the_looks_font() {
         plain.rect().height()
     );
 }
+
+/// A chrome-heavy look (opaque fill, border, state layer, focus ring, and
+/// active indicator) used to verify that `TextFieldStyle::Plain` strips all
+/// container chrome even when a theme ignores `TextFieldSpec::style`.
+fn chromed_look() -> TextFieldLook {
+    use crate::theme::{
+        Chrome, CornerShape, FocusIndicator, Motion, PressFeedback, StateLayer, Surface,
+    };
+    use cherenkov_record::WorkingColor;
+    use std::time::Duration;
+    use waterui_animation::animation::Animation;
+
+    let surface = Surface::new(
+        CornerShape::radius(8.0),
+        WorkingColor::new([0.9, 0.1, 0.1, 1.0]),
+    )
+    .border(Border::new(2.0, WorkingColor::new([0.1, 0.8, 0.1, 1.0])));
+    let state_layer =
+        StateLayer::new(waterui::Color::srgb(120, 120, 120)).opacities(0.12, 0.12, 0.16, 0.16);
+    let chrome = Chrome::new(
+        surface,
+        state_layer,
+        PressFeedback::new().tint(),
+        FocusIndicator::Ring {
+            color: waterui::Color::srgb(0, 0, 255),
+            width: 3.0,
+            offset: 2.0,
+        },
+        Motion::uniform(Animation::linear(Duration::from_millis(15))),
+    );
+    let indicator = StateValue::new(Border::new(2.0, WorkingColor::new([0.9, 0.9, 0.0, 1.0])))
+        .when(
+            InteractionState::FOCUSED,
+            Border::new(4.0, WorkingColor::new([0.0, 0.0, 1.0, 1.0])),
+        );
+    plain_text_field_look(chrome, METRICS).active_indicator(Driven::from(indicator))
+}
+
+/// Counts pixels carrying a chromatic hue (red fill, green border, yellow
+/// indicator, or blue focus ring — distinct from the neutral canvas background
+/// and achromatic caret/glyphs).
+fn count_chromed_pixels(fixture: &mut Fixture) -> usize {
+    let at = fixture.frames.start + std::time::Duration::from_secs(20);
+    let snapshot = fixture
+        .runtime
+        .pump_at(true, at)
+        .into_snapshot()
+        .expect("headless snapshot");
+    snapshot
+        .rgba8()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| {
+            px[3] > 0
+                && (px[0].abs_diff(px[1]) > 20
+                    || px[1].abs_diff(px[2]) > 20
+                    || px[0].abs_diff(px[2]) > 20)
+        })
+        .count()
+}
+
+/// `TextFieldStyle::Plain` delivers `TextFieldStyle::Plain` to the theme's
+/// `TextFieldSpec`, drops container fill, border, state layer, focus ring, and
+/// active indicator (even when the theme returns chrome), and keeps typing,
+/// keyboard focus, and accessibility intact.
+#[test]
+fn plain_text_field_strips_container_chrome_while_keeping_input_focus_and_accessibility() {
+    use nami::Signal as _;
+    use waterui_controls::TextFieldStyle;
+
+    let chromed = chromed_look();
+
+    // Control: `Automatic` renders the theme's fill/border/indicator chrome.
+    let auto_value = Binding::container(Str::from(""));
+    let mut auto_fixture = Fixture::mount(
+        AnyView::new(vstack(
+            (TextField::new("Search", &auto_value).hide_label(),),
+        )),
+        LayoutDirection::LeftToRight,
+        chromed.clone(),
+        4,
+    );
+    assert!(
+        auto_fixture
+            .specs
+            .borrow()
+            .iter()
+            .all(|spec| spec.style() == TextFieldStyle::Automatic)
+    );
+    let auto_pixels = count_chromed_pixels(&mut auto_fixture);
+    assert!(
+        auto_pixels > 100,
+        "an Automatic field under a chromed theme draws visible chrome (got {auto_pixels} pixels)"
+    );
+
+    // Subject: `Plain` under the exact same chromed theme draws no chrome.
+    let plain_value = Binding::container(Str::from(""));
+    let mut fixture = Fixture::mount(
+        AnyView::new(vstack((TextField::new("Search", &plain_value)
+            .hide_label()
+            .plain(),))),
+        LayoutDirection::LeftToRight,
+        chromed,
+        4,
+    );
+    assert!(
+        !fixture.specs.borrow().is_empty()
+            && fixture
+                .specs
+                .borrow()
+                .iter()
+                .all(|spec| spec.style() == TextFieldStyle::Plain),
+        "the theme receives TextFieldStyle::Plain in TextFieldSpec"
+    );
+    assert_eq!(
+        LiveChrome::custom_steps(&fixture.chrome()).count(),
+        0,
+        "a Plain field drops the theme's active indicator"
+    );
+
+    let rest_pixels = count_chromed_pixels(&mut fixture);
+    assert_eq!(
+        rest_pixels, 0,
+        "a Plain field draws no container fill, border, or indicator at rest"
+    );
+
+    // Hover + focus must still draw no focus ring, border, state layer, or indicator.
+    let center = fixture.rect().center();
+    fixture.pointer(center, |id, kind, x, y| InputEvent::PointerMove {
+        id,
+        kind,
+        x,
+        y,
+    });
+    fixture.focus_field();
+    fixture.settle();
+    assert!(
+        fixture.chrome().state().contains(InteractionState::FOCUSED),
+        "a Plain field still takes keyboard focus"
+    );
+    let focused_pixels = count_chromed_pixels(&mut fixture);
+    assert_eq!(
+        focused_pixels, 0,
+        "a hovered/focused Plain field draws no container fill, border, focus ring, or indicator"
+    );
+
+    // Input writes through to the binding.
+    fixture.input(InputEvent::TextInput {
+        text: "hello".to_owned(),
+    });
+    fixture.settle();
+    assert_eq!(
+        plain_value.snapshot().as_str(),
+        "hello",
+        "a Plain field keeps text input"
+    );
+
+    // Accessibility keeps the TextInput role, label, and live value.
+    #[cfg(feature = "accessibility")]
+    {
+        let tree = fixture
+            .runtime
+            .accessibility_tree()
+            .expect("accessibility tree update");
+        let node = tree
+            .nodes
+            .iter()
+            .map(|(_, node)| node)
+            .find(|node| node.role() == accesskit::Role::TextInput)
+            .expect("a Plain field keeps its TextInput accessibility node");
+        assert_eq!(node.label(), Some("Search"));
+        assert_eq!(node.value(), Some("hello"));
+    }
+}
+
+/// An ambient `TextFieldStyle` installed on a subtree applies to nested fields
+/// and can be overridden back to `Automatic` on an individual field.
+#[test]
+fn ambient_text_field_style_propagates_and_explicit_style_overrides() {
+    use waterui::ViewExt as _;
+    use waterui_controls::TextFieldStyle;
+
+    let first = Binding::container(Str::from(""));
+    let second = Binding::container(Str::from(""));
+    let fixture = Fixture::mount(
+        AnyView::new(
+            vstack((
+                TextField::new("First", &first).hide_label(),
+                TextField::new("Second", &second)
+                    .hide_label()
+                    .style(TextFieldStyle::Automatic),
+            ))
+            .text_field_style(TextFieldStyle::Plain),
+        ),
+        LayoutDirection::LeftToRight,
+        chromed_look(),
+        4,
+    );
+    let styles: Vec<TextFieldStyle> = fixture
+        .specs
+        .borrow()
+        .iter()
+        .map(TextFieldSpec::style)
+        .collect();
+    assert!(
+        styles.contains(&TextFieldStyle::Plain) && styles.contains(&TextFieldStyle::Automatic),
+        "expected both ambient Plain and explicit Automatic specs, got {styles:?}"
+    );
+}

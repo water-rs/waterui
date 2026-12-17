@@ -1,11 +1,13 @@
 //! The `AppKit` text field: an `NSTextField` driving single-line text input.
 //!
-//! The control draws the native rounded bezel — platform fill, hairline
-//! border, and focus ring. The field is its own `NSTextFieldDelegate`: user edits
-//! surface through `on_change` (`controlTextDidChange`) and Return through
-//! `on_submit` (`doCommandBySelector:`), and the handlers live on the
-//! class's ivars rather than on a target-action pair because editing
-//! notifications only reach a delegate.
+//! By default the control draws the native rounded bezel — platform fill,
+//! hairline border, and focus ring — and [`TextField::set_plain`] drops that
+//! chrome for borderless inline or container-hosted fields. The field is its
+//! own `NSTextFieldDelegate`: user edits surface through `on_change`
+//! (`controlTextDidChange`) and Return through `on_submit`
+//! (`doCommandBySelector:`), and the handlers live on the class's ivars rather
+//! than on a target-action pair because editing notifications only reach a
+//! delegate.
 //!
 //! # Safety
 //!
@@ -26,9 +28,10 @@ use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::sel;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send};
 use objc2_app_kit::{
-    NSControlSize, NSControlTextEditingDelegate, NSEvent, NSMenu, NSSecureTextField,
-    NSTextAlignment, NSTextContent, NSTextDelegate, NSTextField, NSTextFieldBezelStyle,
-    NSTextFieldDelegate, NSTextInputClient, NSTextView, NSTextViewDelegate, NSView,
+    NSColor, NSControlSize, NSControlTextEditingDelegate, NSEvent, NSFocusRingType, NSMenu,
+    NSSecureTextField, NSTextAlignment, NSTextContent, NSTextDelegate, NSTextField,
+    NSTextFieldBezelStyle, NSTextFieldDelegate, NSTextInputClient, NSTextView, NSTextViewDelegate,
+    NSView,
 };
 use objc2_core_foundation::CGRect;
 use objc2_foundation::{
@@ -337,6 +340,29 @@ impl TextField {
         // SAFETY: `delegate` is assign; self-delegation retains nothing.
         unsafe { this.setDelegate(Some(ProtocolObject::from_ref(&*this))) };
         this
+    }
+
+    /// Switches between the platform rounded-bezel chrome (`false`) and a
+    /// plain, chromeless field (`true` — no bezel, no border, no background
+    /// fill, and no focus ring) while keeping editing, focus, and accessibility
+    /// intact.
+    pub fn set_plain(&self, plain: bool) {
+        if plain {
+            self.setBezeled(false);
+            self.setBordered(false);
+            self.setDrawsBackground(false);
+            self.setBackgroundColor(Some(&NSColor::clearColor()));
+            self.setFocusRingType(NSFocusRingType::None);
+        } else {
+            self.setBezeled(true);
+            self.setBezelStyle(NSTextFieldBezelStyle::RoundedBezel);
+            self.setDrawsBackground(true);
+            self.setBackgroundColor(Some(&NSColor::textBackgroundColor()));
+            self.setFocusRingType(NSFocusRingType::Default);
+        }
+        self.invalidateIntrinsicContentSize();
+        self.setNeedsLayout(true);
+        NSView::setNeedsDisplay(self, true);
     }
 
     /// Applies `line_limit`: a single-line field scrolls inside its one

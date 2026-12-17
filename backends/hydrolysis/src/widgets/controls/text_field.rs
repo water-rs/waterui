@@ -234,7 +234,10 @@ pub fn render_text_field_parts<E: crate::text::TextEngine>(
     let theme = ctx.theme();
     let mut state = state.borrow_mut();
     let state = &mut *state;
-    let look = state.field.look(&theme, state.config.size(), env).clone();
+    let look = state
+        .field
+        .look_with_style(&theme, state.config.size(), state.config.style(), env)
+        .clone();
     let input_metrics = look.metrics();
     ctx.renderer_mut()
         .set_text_caret_motion(look.caret().blink());
@@ -996,9 +999,12 @@ pub fn measure_text_field_node<E: crate::text::TextEngine>(
         label_size,
         state,
         env,
-        &render_state
-            .field
-            .peek(theme, render_state.config.size(), env),
+        &render_state.field.peek_with_style(
+            theme,
+            render_state.config.size(),
+            render_state.config.style(),
+            env,
+        ),
         proposal,
     ))
 }
