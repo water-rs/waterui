@@ -35,6 +35,7 @@ members = [
     # The Android debug app's Rust half is a package nested inside the
     # backend's directory, so it joins the workspace explicitly.
     "backends/hydrolysis/android/test-app/rust",
+    "backends/hydrolysis/scripts/smoke",
     # The engine family under `graphics/` (#1449): the `cherenkov` crates in
     # `graphics/cherenkov/` and the `filtrate` family in `graphics/filtrate/`.
     # The iOS bench project under `graphics/cherenkov/bench/ios/` carries

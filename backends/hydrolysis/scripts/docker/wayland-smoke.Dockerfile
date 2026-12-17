@@ -1,4 +1,4 @@
-FROM rust:1.93-trixie
+FROM rust:1.100-trixie
 
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     weston \
@@ -27,4 +27,9 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
+COPY backends/hydrolysis/scripts/smoke /opt/hydrolysis-smoke
+RUN cargo install --path /opt/hydrolysis-smoke --root /usr/local \
+    && rm -rf /opt/hydrolysis-smoke
+
 WORKDIR /work
+CMD ["hydrolysis-smoke"]
