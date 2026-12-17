@@ -104,7 +104,6 @@ impl BackdropGroupKey {
 
     /// The group's treatment terms: the level's blur and colour stage
     /// under the key's scheme, resolved once per join.
-    #[cfg_attr(hydrolysis_hwui, expect(dead_code))]
     pub(crate) fn runtime(&self) -> MaterialRuntime {
         MaterialRuntime::new(self.level, self.scheme)
     }
@@ -230,7 +229,6 @@ pub struct ChromeParams {
 /// follows to re-point the member's frame layer at the replacement group
 /// without waiting for the member's own commit.
 pub struct MaterialMembership<E: crate::text::TextEngine> {
-    #[cfg_attr(hydrolysis_hwui, expect(dead_code))]
     marker: Rc<MemberMarker>,
     owner: Weak<NodeCell<E>>,
 }
@@ -264,7 +262,6 @@ struct MemberEntry<K, M, E: crate::text::TextEngine> {
     /// The member's own binding payload — its shader handle and live
     /// effect — kept so a group rebuild rebinds each member's own
     /// sample, never the joining member's.
-    #[cfg_attr(hydrolysis_hwui, expect(dead_code))]
     payload: M,
     /// Set when a group rebuild could not reach the member's live layer
     /// to re-bind it (its cell was mid-commit): the member's next join
@@ -286,7 +283,6 @@ struct MountedBackdrop<P, G> {
     /// the entry still holds the membership, every member is left
     /// unbound, and the next display-scale change rebuilds it and binds
     /// them all.
-    #[cfg_attr(hydrolysis_hwui, expect(dead_code))]
     group: Option<G>,
     /// The terms the group's chain runs: kept so a display-scale
     /// rebuild re-runs the same treatment and the test accessors answer
@@ -315,7 +311,6 @@ struct MountedBackdrop<P, G> {
 /// no member, or the member is left unbound, rather than drawn with a
 /// clamped or substituted term.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(hydrolysis_hwui, expect(dead_code))]
 pub struct Unbound;
 
 /// When [`BackdropGroups::join`] binds the joining member's sample.
@@ -473,7 +468,6 @@ impl SpecCarrier for cherenkov::BackdropGroup {
 /// The member side of a [`BackdropGroups::join`]: the joining layer, its
 /// node's membership hold, and the resolver a group rebuild re-points
 /// the other members' live layers with.
-#[cfg_attr(hydrolysis_hwui, expect(dead_code))]
 pub struct MemberJoin<'a, R, F, E: crate::text::TextEngine> {
     /// The member's frame layer.
     pub layer: &'a Layer,
@@ -597,7 +591,6 @@ impl<K: Copy + Eq + std::hash::Hash, P: Copy, G, M, E: crate::text::TextEngine>
         clippy::too_many_arguments,
         reason = "one join hands the member, the group terms and the target's hooks at once"
     )]
-    #[cfg_attr(hydrolysis_hwui, expect(dead_code))]
     pub(crate) fn join<T: cherenkov_record::BackdropSampling>(
         &mut self,
         tx: &mut Transaction<'_, T>,
@@ -720,7 +713,6 @@ impl<K: Copy + Eq + std::hash::Hash, P: Copy, G, M, E: crate::text::TextEngine>
     /// releases the old object all the same — its chain was built for the
     /// old terms — and every member it reaches is cleared instead. The
     /// hooks are [`join`](Self::join)'s.
-    #[cfg_attr(hydrolysis_hwui, expect(dead_code))]
     fn rebuild<T: cherenkov_record::BackdropSampling>(
         &mut self,
         tx: &mut Transaction<'_, T>,

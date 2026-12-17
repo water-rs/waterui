@@ -20,15 +20,16 @@ use cherenkov_record::color::WorkingColor;
 use cherenkov_record::kurbo::{Affine, Rect, Vec2};
 use cherenkov_record::tree::Sampling;
 use cherenkov_record::{
-    BlendMode, ChangeSet, ContentOp, LayerId, LayerNode, LayerOp, Op as TreeOp, Picture, Realize,
-    ShapeData, SurfaceTree,
+    BackdropSample, BlendMode, ChangeSet, ContentOp, LayerId, LayerNode, LayerOp, Op as TreeOp,
+    Picture, Realize, ShapeData, SurfaceTree,
 };
 use cherenkov_record::{ResourceId, TextLayoutId};
 
+use super::backdrop::Backdrops;
 use super::buffer::{CommandBuffer, Field};
 use super::effects::Effects;
 use super::geometry::{
-    Decomposed, Tilted, affine_matrix, ceil_i32, decompose, floor_i32, homography_matrix,
+    Decomposed, Matrix, Tilted, affine_matrix, ceil_i32, decompose, floor_i32, homography_matrix,
     intersect, is_integral, multiply, project_rect, tilt, union,
 };
 use super::lower::{
@@ -52,6 +53,8 @@ pub enum HostEntry {
     PlatformView(u64),
 }
 
+#[path = "backdrop_capture.rs"]
+mod backdrop_capture;
 #[path = "hit.rs"]
 mod hit;
 
@@ -239,11 +242,14 @@ struct LayerState {
     platform: Option<PlatformNode>,
     inner: Option<u32>,
     content: Content,
+    content_version: u64,
     content_ink: Option<Rect>,
     parent: Option<LayerId>,
     children: Vec<LayerId>,
     clip: Option<ShapeData>,
     clip_mode: ClipMode,
+    backdrop: Option<BackdropSample>,
+    backdrop_draw: Option<(u32, Matrix)>,
     scroll: Vec2,
     placement: Placement,
     ink: Option<Rect>,
@@ -313,11 +319,14 @@ impl LayerState {
             platform: None,
             inner: None,
             content: Content::None,
+            content_version: 0,
             content_ink: None,
             parent: None,
             children: Vec::new(),
             clip: None,
             clip_mode: ClipMode::None,
+            backdrop: None,
+            backdrop_draw: None,
             scroll: Vec2::ZERO,
             placement: Placement::Node(IDENTITY_PARTS),
             ink: None,
@@ -417,6 +426,8 @@ pub struct Encoder {
     clear: Option<WorkingColor>,
     content_animating: bool,
     effects: Effects,
+    backdrops: Backdrops,
+    captures: BTreeMap<u32, backdrop_capture::CaptureState>,
     /// The `frame-profile` counters this surface's clients share.
     stats: FrameStats,
 }
@@ -432,6 +443,7 @@ impl Encoder {
         let root = tree.root();
         let registry = SharedRegistry::new();
         let effects = Effects::new(registry.clone());
+        let backdrops = Backdrops::new(registry.clone());
         let stats = FrameStats::new();
         let mut encoder = Self {
             tree,
@@ -452,6 +464,8 @@ impl Encoder {
             clear: None,
             content_animating: false,
             effects,
+            backdrops,
+            captures: BTreeMap::new(),
             stats,
         };
         encoder.create_layer(root)?;
@@ -476,6 +490,13 @@ impl Encoder {
     #[must_use]
     pub(crate) const fn effects(&self) -> &Effects {
         &self.effects
+    }
+
+    /// The within-window `Material` backdrop registrations, shared with the
+    /// resource owner ([`HwuiResources`](super::HwuiResources)).
+    #[must_use]
+    pub(crate) const fn backdrops(&self) -> &Backdrops {
+        &self.backdrops
     }
 
     /// The platform text layout ids, shared with every layout the text
@@ -707,6 +728,7 @@ impl Encoder {
                 )
             }
         };
+        state.content_version = state.content_version.wrapping_add(1);
         state.record_dirty = true;
         state.ink_dirty = true;
         Ok(())
@@ -763,6 +785,7 @@ impl Encoder {
         self.effects.set_density(scale);
         let sampling = self.tree.sample(time, scale);
         self.content_animating |= self.effects.encode(time, &mut self.buffer)?;
+        self.backdrops.encode(scale, &mut self.buffer)?;
         let mut pending = std::mem::take(&mut self.pending);
         let layers = self.encode_layers(&mut pending);
         pending.reset();
@@ -804,6 +827,9 @@ impl Encoder {
                 self.properties(raw)?;
             }
         }
+        let active_backdrops = self.prepare_backdrops(pending)?;
+        pending.touched.sort_unstable();
+        pending.touched.dedup();
         for &raw in &pending.touched {
             if self
                 .layers
@@ -814,6 +840,7 @@ impl Encoder {
                 self.stats.node_rerecorded();
             }
         }
+        self.release_unused_backdrops(&active_backdrops)?;
         self.emit_platform_views()?;
         if self.host_dirty {
             self.host_order()?;
@@ -1226,16 +1253,7 @@ impl Encoder {
 
     /// Refuses what the target cannot mount in layer `id`'s own space.
     fn refuse(&self, id: LayerId) -> Result<(), HwuiError> {
-        let raw = id.raw();
-        let node = self.tree.layer(id);
-        if node.backdrop.is_some() {
-            return Err(HwuiError::Unsupported {
-                layer: raw,
-                what: "samples a backdrop; the HWUI target does not implement BackdropSampling"
-                    .to_owned(),
-            });
-        }
-        Ok(())
+        self.validate_backdrop(id)
     }
 
     /// Where layer `id` sits in its parent.
@@ -1351,10 +1369,15 @@ impl Encoder {
         }
         let state = self.layers.get_mut(&id.raw()).expect("checked above");
         let shifted = inner.map(|rect| rect - state.scroll);
-        let outer = state
+        let mut outer = state
             .clip
             .as_ref()
             .map_or(shifted, |clip| intersect(shifted, clip.bounds()));
+        if state.backdrop.is_some()
+            && let Some(clip) = &state.clip
+        {
+            outer = union(outer, Some(clip.bounds()));
+        }
         state.ink = outer;
         state.inner_ink = inner;
         state.ink_dirty = false;
@@ -1483,6 +1506,9 @@ impl Encoder {
         {
             lower.clip(clip, &mut owned)?;
         }
+        if let Some((capture_node, matrix)) = state.backdrop_draw {
+            lower.draw_node(capture_node, Some(&matrix))?;
+        }
         if let Some(inner) = state.inner {
             lower.draw_node(inner, None)?;
             lower.close()?;
@@ -1584,6 +1610,14 @@ fn diff_inner(id: LayerId, state: &mut LayerState, node: &LayerNode, pending: &m
         }
         state.clip.clone_from(&node.clip);
         state.clip_mode = mode;
+        pending.ink_dirty.push(id);
+    }
+    if node.backdrop != state.backdrop {
+        state.backdrop.clone_from(&node.backdrop);
+        if state.backdrop.is_none() {
+            state.backdrop_draw = None;
+        }
+        state.record_dirty = true;
         pending.ink_dirty.push(id);
     }
     if node.scroll_offset != state.scroll {

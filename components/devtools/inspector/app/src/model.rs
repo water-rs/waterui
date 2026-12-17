@@ -287,6 +287,9 @@ pub struct LogRow {
     message: Str,
     /// Source location, when the record carried one.
     origin: Option<Str>,
+    /// Structured fields carried by the record (including semantic ids such as
+    /// `node`, `signal`, and `task`).
+    fields: Vec<(Str, Str)>,
 }
 
 impl LogRow {
@@ -318,6 +321,12 @@ impl LogRow {
     #[must_use]
     pub const fn origin(&self) -> Option<&Str> {
         self.origin.as_ref()
+    }
+
+    /// Structured fields carried by the record.
+    #[must_use]
+    pub const fn fields(&self) -> &[(Str, Str)] {
+        self.fields.as_slice()
     }
 
     /// Takes the value apart into its fields, in declaration order.
@@ -710,6 +719,11 @@ impl Model {
                 origin: record
                     .file
                     .map(|file| Str::from(format!("{file}:{}", record.line.unwrap_or(0)))),
+                fields: record
+                    .fields
+                    .into_iter()
+                    .map(|(key, value)| (Str::from(key), Str::from(value)))
+                    .collect(),
             });
         });
     }

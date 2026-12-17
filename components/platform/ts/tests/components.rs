@@ -1535,6 +1535,96 @@ fn ts_a11y_children_combine_matches_rust() {
 }
 
 #[test]
+fn ts_a11y_role_matches_rust_and_rejects_out_of_range_heading() {
+    assert_same(
+        "a11yRole button with combine",
+        &module(
+            r#"waterui.jsx("HStack", {
+                onTapGesture: () => {},
+                a11yRole: "button",
+                a11yChildren: "combine",
+                children: [
+                    waterui.jsx("Text", { children: "Alice" }),
+                    waterui.jsx("Text", { children: "Open" }),
+                ],
+            })"#,
+        ),
+        waterui::component::hstack((text("Alice"), text("Open")))
+            .on_tap(|| {})
+            .a11y_role(waterui::accessibility::AccessibilityRole::Button)
+            .a11y_children(waterui::accessibility::AccessibilityChildren::Combine),
+    );
+
+    assert_same(
+        "a11yRole heading level",
+        &module(r#"waterui.jsx("Text", { a11yRole: { heading: 2 }, children: "Section" })"#),
+        text("Section").a11y_role(waterui::accessibility::AccessibilityRole::Heading(2)),
+    );
+
+    let err = mount_error(&module(
+        r#"waterui.jsx("Text", { a11yRole: { heading: 7 }, children: "Bad" })"#,
+    ));
+    assert!(
+        err.contains("heading level"),
+        "expected out-of-range heading error, got: {err}"
+    );
+}
+
+#[test]
+fn ts_a11y_state_matches_rust_and_updates_reactively() {
+    assert_same(
+        "a11yState static overrides",
+        &module(
+            r#"waterui.jsx("HStack", {
+                a11yRole: "checkbox",
+                a11yLabel: "Consent",
+                a11yState: {
+                    selected: true,
+                    checked: "mixed",
+                    expanded: true,
+                    busy: true,
+                    invalid: "Required",
+                },
+                children: waterui.jsx("Text", { children: "Terms" }),
+            })"#,
+        ),
+        waterui::component::hstack((text("Terms"),))
+            .a11y_role(waterui::accessibility::AccessibilityRole::Checkbox)
+            .a11y_label("Consent")
+            .a11y_state(
+                waterui::accessibility::AccessibilityState::new()
+                    .selected(true)
+                    .mixed()
+                    .expanded(true)
+                    .busy(true)
+                    .invalid(Some("Required")),
+            ),
+    );
+
+    let module = Module::mount(&stateful(
+        "globalThis.selected = waterui.createSignal(false);",
+        r#"waterui.jsx("HStack", {
+            a11yRole: "button",
+            a11yLabel: "Row",
+            a11yState: () => ({ selected: globalThis.selected() }),
+            children: waterui.jsx("Text", { children: "Item" }),
+        })"#,
+    ));
+    let mut app = module.app();
+    assert!(
+        !app.query().label("Row").single().node().selected(),
+        "initial reactive a11yState should be unselected"
+    );
+
+    module.eval("globalThis.selected.set(true)");
+    app.settle();
+    assert!(
+        app.query().label("Row").single().node().selected(),
+        "reactive a11yState should update selected when signal changes"
+    );
+}
+
+#[test]
 fn ts_on_tap_gesture_is_the_rust_gesture() {
     assert_same(
         "onTapGesture",

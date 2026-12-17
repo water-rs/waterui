@@ -51,6 +51,10 @@ pub fn trials() -> Vec<Trial> {
             a_label_draws_its_text_at_the_top_of_an_oversized_frame
         ),
         case!(
+            "uikit::text_field",
+            a_plain_field_keeps_borderless_chrome_and_clear_background
+        ),
+        case!(
             "uikit::host_view",
             a_child_invalidation_inside_layout_does_not_reenter_the_pass
         ),
@@ -1993,4 +1997,36 @@ fn render_server_captures_uikit_glass_without_windows() {
         "prominent glass UIButton white glyphs: {white_glyph}"
     );
     close_capture_window(&window);
+}
+
+/// `set_plain(true)` keeps `UITextBorderStyle::None` and installs a clear
+/// background while keeping the field enabled and editable.
+fn a_plain_field_keeps_borderless_chrome_and_clear_background() {
+    use cocoa_ui::objc2_core_foundation::CGFloat;
+    use cocoa_ui::objc2_foundation::NSAttributedString;
+    use cocoa_ui::objc2_ui_kit::UITextBorderStyle;
+    use cocoa_ui::uikit::TextField;
+
+    let mtm = marker();
+    let field = TextField::new(mtm);
+    field.set_plain(true);
+    assert_eq!(field.borderStyle(), UITextBorderStyle::None);
+    let bg = field
+        .backgroundColor()
+        .expect("set_plain(true) installs a clear background");
+    let mut r: CGFloat = 1.0;
+    let mut g: CGFloat = 1.0;
+    let mut b: CGFloat = 1.0;
+    let mut a: CGFloat = 1.0;
+    // SAFETY: `getRed:green:blue:alpha:` writes four `CGFloat`s to valid stack pointers.
+    let ok = unsafe { bg.getRed_green_blue_alpha(&raw mut r, &raw mut g, &raw mut b, &raw mut a) };
+    assert!(
+        ok && a.abs() <= CGFloat::EPSILON,
+        "expected clear background, got alpha={a}"
+    );
+    assert!(field.isEnabled());
+
+    let text = NSAttributedString::from_nsstring(&NSString::from_str("hello"));
+    field.set_attributed_text(&text);
+    assert_eq!(field.string(), "hello");
 }

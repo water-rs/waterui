@@ -64,9 +64,9 @@ const MAX_EFFECT_STAGES: usize = (u16::MAX as usize - 2) / 13;
 
 /// One stage of the wire payload: kind + 12 floats.
 #[derive(Clone, PartialEq)]
-struct EffectStage {
-    kind: u32,
-    values: [f32; 12],
+pub(in crate::hwui) struct EffectStage {
+    pub(in crate::hwui) kind: u32,
+    pub(in crate::hwui) values: [f32; 12],
 }
 
 /// A live registration's sampled state.
@@ -735,7 +735,7 @@ fn sample(
 
 /// One `DefineEffect` record: `effect, stage_count`, then per stage
 /// `kind` + 12 floats — `2 + 13 * count` words.
-fn emit_effect(
+pub(in crate::hwui) fn emit_effect(
     buffer: &mut CommandBuffer,
     effect: u32,
     stages: &[EffectStage],

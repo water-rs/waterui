@@ -7,12 +7,13 @@ import dev.waterui.hydrolysis.OverscrollStretchShader
 
 /**
  * Builds the platform `RenderEffect` chain a `DefineEffect` record describes:
- * `createBlurEffect` stages, one linear-light matrix shader per colour run
- * and the overscroll stretch shader, chained inner-to-outer in application
- * order. Every stage runs on the API floor; the checks here keep a malformed
- * replay honest.
+ * `createBlurEffect` stages, one linear-light matrix shader per colour run,
+ * the overscroll stretch shader, and the encoded-sRGB luma-curve shader,
+ * chained inner-to-outer in application order. Every stage runs on the API
+ * floor; the checks here keep a malformed replay honest.
  */
 private const val LINEAR_COLOR_SHADER = "dev/waterui/hydrolysis/hwui/linear_color.agsl"
+private const val LUMA_CURVE_SHADER = "dev/waterui/hydrolysis/hwui/luma_curve.agsl"
 
 /**
  * The values of `overscroll_stretch.agsl`'s uniforms for one stretch stage:
@@ -41,6 +42,7 @@ internal class StretchStageUniforms(values: FloatArray, base: Int) {
 
 internal class NativeEffects {
     private var source: String? = null
+    private var lumaCurveSource: String? = null
     private var stretchSource: String? = null
 
     /**
@@ -51,15 +53,23 @@ internal class NativeEffects {
      */
     private val stretchShaders = HashMap<Int, ArrayList<RuntimeShader>>()
 
-    private fun linearShader(): RuntimeShader {
+    private fun readResource(path: String, label: String): String {
         val loader = checkNotNull(NativeEffects::class.java.classLoader) {
             "HWUI replay: NativeEffects has no class loader to read its AGSL resource"
         }
-        val cached = source ?: loader
-            .getResourceAsStream(LINEAR_COLOR_SHADER)
+        return loader
+            .getResourceAsStream(path)
             ?.use { it.readBytes().toString(Charsets.UTF_8) }
-            ?: throw CommandBufferException("HWUI replay: the linear-color AGSL resource is missing")
-        source = cached
+            ?: throw CommandBufferException("HWUI replay: the $label AGSL resource is missing")
+    }
+
+    private fun linearShader(): RuntimeShader {
+        val cached = source ?: readResource(LINEAR_COLOR_SHADER, "linear-color").also { source = it }
+        return RuntimeShader(cached)
+    }
+
+    private fun lumaCurveShader(): RuntimeShader {
+        val cached = lumaCurveSource ?: readResource(LUMA_CURVE_SHADER, "luma-curve").also { lumaCurveSource = it }
         return RuntimeShader(cached)
     }
 
@@ -105,6 +115,15 @@ internal class NativeEffects {
                     val shader = stretchShader(effect, stretches++)
                     StretchStageUniforms(values, i * 12).applyTo(shader)
                     RenderEffect.createRuntimeShaderEffect(shader, "content")
+                }
+                EffectKind.LUMA_CURVE -> {
+                    val shader = lumaCurveShader()
+                    val base = i * 12
+                    shader.setFloatUniform("curve", values[base], values[base + 1], values[base + 2], values[base + 3])
+                    shader.setFloatUniform("amount", values[base + 4])
+                    shader.setFloatUniform("chroma", values[base + 5])
+                    shader.setFloatUniform("offset", values[base + 6])
+                    RenderEffect.createRuntimeShaderEffect(shader, "inputImage")
                 }
                 else -> throw CommandBufferException("HWUI replay: effect $effect has unknown stage kind ${kinds[i]}")
             }

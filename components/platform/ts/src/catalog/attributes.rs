@@ -27,9 +27,9 @@ use waterui_ts::schema::TsType;
 use waterui_ts::JsViewBuilder;
 
 use super::values::{
-    A11yChildrenValue, BackgroundValue, BorderValue, ColorValue, HorizontalAlign, JsAction,
-    PaddingValue, PickerOption, PickerStyleValue, ProgressStyleValue, ScrollAxis, ShadowValue,
-    ShapeValue, StackAlign, TextContent, UrlValue, VerticalAlign,
+    A11yChildrenValue, A11yRoleValue, A11yStateValue, BackgroundValue, BorderValue, ColorValue,
+    HorizontalAlign, JsAction, PaddingValue, PickerOption, PickerStyleValue, ProgressStyleValue,
+    ScrollAxis, ShadowValue, ShapeValue, StackAlign, TextContent, UrlValue, VerticalAlign,
 };
 
 /// `<VStack>`: children stacked top to bottom.
@@ -891,6 +891,10 @@ pub struct Modifiers {
     a11y_hidden: bool,
     /// Controls how descendant views contribute to accessibility.
     a11y_children: A11yChildrenValue,
+    /// Sets the view's semantic accessibility role.
+    a11y_role: A11yRoleValue,
+    /// Sets static or reactive accessibility state flags on the view.
+    a11y_state: Computed<A11yStateValue>,
     /// Sets the default picker style for pickers in this subtree.
     picker_style: PickerStyleValue,
 }
@@ -1018,6 +1022,18 @@ impl Modifiers {
     #[must_use]
     pub const fn a11y_children(&self) -> A11yChildrenValue {
         self.a11y_children
+    }
+
+    /// Sets the view's semantic accessibility role.
+    #[must_use]
+    pub const fn a11y_role(&self) -> A11yRoleValue {
+        self.a11y_role
+    }
+
+    /// Sets static or reactive accessibility state flags on the view.
+    #[must_use]
+    pub const fn a11y_state(&self) -> &Computed<A11yStateValue> {
+        &self.a11y_state
     }
 
     /// Sets the default picker style for pickers in this subtree.

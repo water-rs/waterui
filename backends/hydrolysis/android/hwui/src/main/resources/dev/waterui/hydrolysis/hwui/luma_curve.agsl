@@ -1,0 +1,39 @@
+uniform shader inputImage;
+uniform float4 curve;
+uniform float amount;
+uniform float chroma;
+uniform float offset;
+
+float3 srgbEncode(float3 linear) {
+    float3 absLin = abs(linear);
+    float3 low = 12.92 * absLin;
+    float3 high = 1.055 * pow(max(absLin, float3(0.0)), float3(1.0 / 2.4)) - 0.055;
+    float3 encoded = mix(high, low, step(absLin, float3(0.0031308)));
+    return sign(linear) * encoded;
+}
+
+float3 srgbDecode(float3 encoded) {
+    float3 absEnc = abs(encoded);
+    float3 low = absEnc / 12.92;
+    float3 high = pow(max((absEnc + 0.055) / 1.055, float3(0.0)), float3(2.4));
+    float3 linear = mix(high, low, step(absEnc, float3(0.04045)));
+    return sign(encoded) * linear;
+}
+
+half4 main(float2 position) {
+    half4 c = inputImage.eval(position);
+    if (c.a <= 0.0) return half4(0.0);
+    float3 linear = toLinearSrgb(float3(c.rgb) / float(c.a));
+    float3 srgb = srgbEncode(linear);
+    float luma = dot(srgb, float3(0.2126, 0.7152, 0.0722));
+    float t = clamp(luma, 0.0, 1.0);
+    float u = 1.0 - t;
+    float curved = u * u * u * curve.x
+        + 3.0 * t * u * u * curve.y
+        + 3.0 * t * t * u * curve.z
+        + t * t * t * curve.w;
+    float tone = mix(luma, curved, amount) + offset;
+    float3 adjusted = float3(tone) + chroma * (srgb - float3(luma));
+    float3 outLinear = srgbDecode(adjusted);
+    return half4(fromLinearSrgb(outLinear) * c.a, c.a);
+}

@@ -547,6 +547,9 @@ pub fn components_block_14() {
         field("Search", &query).on_submit(handler)
     };
     let _ = {
+        field("Search", &query).plain() // borderless, chromeless field (or .style(TextFieldStyle::Plain))
+    };
+    let _ = {
         // placeholder ≠ label
         TextField::new("Username", &name).prompt("Enter your username")
     };
@@ -629,6 +632,9 @@ pub fn components_button_style_shorthands() {
     let styled_value = Binding::container(StyledStr::default());
     let _ = TextField::new("a", &text_value).line_limit(NonZeroUsize::new(3));
     let _ = TextField::new("a", &text_value).line_limit(None::<NonZeroUsize>);
+    let _ = TextField::new("a", &text_value).plain();
+    let _ = TextField::new("a", &text_value).style(TextFieldStyle::Plain);
+    let _ = TextField::new("a", &text_value).text_field_style(TextFieldStyle::Plain);
     let _ = TextField::new("a", &styled_value);
 }
 

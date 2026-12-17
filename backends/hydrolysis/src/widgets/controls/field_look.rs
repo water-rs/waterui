@@ -79,17 +79,25 @@ use crate::renderer::{InteractionKey, InteractionLayerHandles, PressSlot, Widget
     feature = "secure-field",
     feature = "color-picker"
 ))]
-use crate::theme::{Border, Chrome, Custom, Driven};
+use crate::theme::{
+    Border, Chrome, CornerShape, Custom, Driven, FocusIndicator, PressFeedback, StateLayer, Surface,
+};
 use crate::theme::{SpecTint, TextFieldLook, TextFieldSpec, WidgetTheme};
 use waterui_controls::ControlSize;
+use waterui_controls::input::TextFieldStyle;
 
-/// The spec of a field of `size` in `env`.
-pub fn field_spec(size: ControlSize, env: &Environment) -> TextFieldSpec {
+/// The spec of a field of `size` and `style` in `env`.
+pub fn field_spec_with_style(
+    size: ControlSize,
+    style: TextFieldStyle,
+    env: &Environment,
+) -> TextFieldSpec {
     TextFieldSpec::new(
         waterui_layout::layout_direction(env).snapshot(),
         SpecTint::resolve(env),
     )
     .with_size(size)
+    .with_style(style)
 }
 
 /// The look `theme` gives a field of `size` in `env`, for a measurement that
@@ -100,17 +108,38 @@ pub fn field_look(
     size: ControlSize,
     env: &Environment,
 ) -> TextFieldLook {
-    theme.text_field(&field_spec(size, env), env)
+    theme.text_field(
+        &field_spec_with_style(size, TextFieldStyle::Automatic, env),
+        env,
+    )
 }
 
 /// The container's chrome with the look's active indicator drawn along its
 /// bottom edge, over the surface and beneath the state layer.
+///
+/// [`TextFieldStyle::Plain`] strips the container's surface, border, fill,
+/// focus ring, state layer, and active indicator so a plain field never draws
+/// platform or theme chrome inside a custom container, even when a style
+/// package does not branch on [`TextFieldSpec::style`].
 #[cfg(any(
     feature = "text-field",
     feature = "secure-field",
     feature = "color-picker"
 ))]
-fn container_of(look: &TextFieldLook) -> Chrome {
+fn container_of(look: &TextFieldLook, style: TextFieldStyle) -> Chrome {
+    if style == TextFieldStyle::Plain {
+        let theme_chrome = look.container();
+        return Chrome::new(
+            Surface::clear(CornerShape::radius(0.0)),
+            StateLayer::new(waterui_graphics::color::Color::new(
+                waterui_controls::theme::color::Foreground,
+            )),
+            PressFeedback::new(),
+            FocusIndicator::Tint,
+            theme_chrome.motion().clone(),
+        )
+        .hit(*theme_chrome.get_hit());
+    }
     let chrome = look.container().clone();
     let Some(indicator) = look.get_active_indicator() else {
         return chrome;
@@ -305,16 +334,29 @@ impl FieldChrome {
 
     /// The look for the field's spec of `size` in `env`: the one already held
     /// when the spec is unchanged, otherwise requested again.
+    #[cfg(any(feature = "secure-field", feature = "color-picker", test))]
     pub(crate) fn look(
         &mut self,
         theme: &Rc<dyn WidgetTheme>,
         size: ControlSize,
         env: &Environment,
     ) -> &TextFieldLook {
-        let spec = field_spec(size, env);
+        self.look_with_style(theme, size, TextFieldStyle::Automatic, env)
+    }
+
+    /// The look for the field's spec of `size` and `style` in `env`: the one
+    /// already held when the spec is unchanged, otherwise requested again.
+    pub(crate) fn look_with_style(
+        &mut self,
+        theme: &Rc<dyn WidgetTheme>,
+        size: ControlSize,
+        style: TextFieldStyle,
+        env: &Environment,
+    ) -> &TextFieldLook {
+        let spec = field_spec_with_style(size, style, env);
         if self.held.as_ref().is_none_or(|held| held.spec != spec) {
             let look = theme.text_field(&spec, env);
-            let container = container_of(&look);
+            let container = container_of(&look, style);
             #[cfg(any(feature = "text-field", feature = "secure-field"))]
             {
                 self.label_font_stale = true;
@@ -375,13 +417,27 @@ impl FieldChrome {
     /// The look for the field's spec of `size` in `env` without holding it: the
     /// held one, or a fresh one for a measurement ahead of the render that
     /// holds it.
+    #[cfg(any(feature = "secure-field", feature = "color-picker", test))]
     pub(crate) fn peek(
         &self,
         theme: &Rc<dyn WidgetTheme>,
         size: ControlSize,
         env: &Environment,
     ) -> TextFieldLook {
-        let spec = field_spec(size, env);
+        self.peek_with_style(theme, size, TextFieldStyle::Automatic, env)
+    }
+
+    /// The look for the field's spec of `size` and `style` in `env` without
+    /// holding it: the held one, or a fresh one for a measurement ahead of the
+    /// render that holds it.
+    pub(crate) fn peek_with_style(
+        &self,
+        theme: &Rc<dyn WidgetTheme>,
+        size: ControlSize,
+        style: TextFieldStyle,
+        env: &Environment,
+    ) -> TextFieldLook {
+        let spec = field_spec_with_style(size, style, env);
         self.held
             .as_ref()
             .filter(|held| held.spec == spec)

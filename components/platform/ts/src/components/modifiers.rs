@@ -22,7 +22,7 @@ use nami::{Computed, SignalExt as _};
 use suiteki::Str;
 use waterui_accessibility::{
     AccessibilityChildren, AccessibilityHidden, AccessibilityIdentifier, AccessibilityLabel,
-    AccessibilityState, AccessibilityStateSignal, AccessibilityValue,
+    AccessibilityRole, AccessibilityState, AccessibilityStateSignal, AccessibilityValue,
 };
 use waterui_controls::theme::ForegroundOverride;
 use waterui_core::env::Installed;
@@ -44,8 +44,8 @@ use waterui_ts::engine::{JsError, JsValue};
 use waterui_ts::{Bridge, FromJs as _};
 
 use crate::catalog::{
-    A11yChildrenValue, BackgroundValue, BorderValue, JsAction, PaddingValue, PickerStyleValue,
-    ShadowValue, ShapeValue, TextContent, color_of,
+    A11yChildrenValue, A11yRoleValue, A11yStateValue, BackgroundValue, BorderValue, JsAction,
+    PaddingValue, PickerStyleValue, ShadowValue, ShapeValue, TextContent, color_of,
 };
 
 struct DisabledScope(Computed<bool>);
@@ -116,6 +116,35 @@ pub fn apply(
                 GestureObserver::without_event(TapGesture::new(), move || action.call(())),
             )))
         }
+        "a11yLabel" | "a11yValue" | "a11yId" | "a11yHidden" | "a11yChildren" | "a11yRole"
+        | "a11yState" => apply_accessibility(bridge, view, name, value),
+        "pickerStyle" => {
+            let style = PickerStyleValue::from_js(value, bridge)?;
+            Ok(AnyView::new(Installed::new(
+                view,
+                waterui_form::picker::PickerStyle::from(style),
+            )))
+        }
+        other => Err(JsError::conversion(format!(
+            "`{other}` is not a view modifier. The catalog's modifiers are: {}",
+            crate::catalog::CATALOG
+                .modifiers()
+                .iter()
+                .map(waterui_ts::schema::ModifierSchema::name)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))),
+    }
+}
+
+/// Applies one accessibility modifier (`a11y*`) and returns the wrapped view.
+fn apply_accessibility(
+    bridge: &Bridge,
+    view: AnyView,
+    name: &str,
+    value: &JsValue,
+) -> Result<AnyView, JsError> {
+    match name {
         "a11yLabel" => semantic(bridge, view, value, A11yTextKind::Label),
         "a11yValue" => semantic(bridge, view, value, A11yTextKind::Value),
         "a11yId" => {
@@ -139,22 +168,22 @@ pub fn apply(
                 AccessibilityChildren::from(behavior),
             )))
         }
-        "pickerStyle" => {
-            let style = PickerStyleValue::from_js(value, bridge)?;
-            Ok(AnyView::new(Installed::new(
+        "a11yRole" => {
+            let role = A11yRoleValue::from_js(value, bridge)?;
+            Ok(AnyView::new(Metadata::new(
                 view,
-                waterui_form::picker::PickerStyle::from(style),
+                AccessibilityRole::from(role),
             )))
         }
-        other => Err(JsError::conversion(format!(
-            "`{other}` is not a view modifier. The catalog's modifiers are: {}",
-            crate::catalog::CATALOG
-                .modifiers()
-                .iter()
-                .map(waterui_ts::schema::ModifierSchema::name)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ))),
+        "a11yState" => {
+            let state: Computed<A11yStateValue> = bridge.materialize_computed(value)?;
+            let accessibility_state = state.map(AccessibilityState::from);
+            Ok(AnyView::new(Metadata::new(
+                view,
+                AccessibilityStateSignal::new(accessibility_state),
+            )))
+        }
+        _ => unreachable!("apply_accessibility is only called for known a11y* modifiers"),
     }
 }
 
@@ -287,5 +316,159 @@ impl From<BorderValue> for Border {
             value.width(),
         )
         .corner_radius(value.corner_radius().unwrap_or_default())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nami::Signal as _;
+    use waterui_accessibility::{
+        AccessibilityChildren, AccessibilityRole, AccessibilityState, AccessibilityStateSignal,
+    };
+    use waterui_core::{AnyView, Environment, Metadata};
+    use waterui_ts::TsRuntime;
+    use waterui_ts::engine::{JsRuntime as _, JsValue};
+
+    use super::apply;
+    use crate::components::Components;
+
+    const RUNTIME_FIXTURE: &str = include_str!("../../tests/fixtures/runtime.js");
+
+    fn runtime_with_fixture() -> TsRuntime {
+        let runtime = TsRuntime::new(Environment::new(), Components).expect("runtime constructs");
+        runtime.load(RUNTIME_FIXTURE).expect("fixture bundle loads");
+        runtime
+    }
+
+    #[test]
+    fn a11y_role_applies_unit_and_heading_roles_and_rejects_invalid_levels() {
+        let runtime = runtime_with_fixture();
+        let bridge = runtime.bridge();
+
+        let button_view = apply(
+            bridge,
+            AnyView::new(()),
+            "a11yRole",
+            &JsValue::String(String::from("button")),
+        )
+        .expect("unit role applies");
+        let button_meta = button_view
+            .downcast::<Metadata<AccessibilityRole, AnyView>>()
+            .expect("wraps view in AccessibilityRole metadata");
+        assert_eq!(button_meta.value, AccessibilityRole::Button);
+
+        let heading_view = apply(
+            bridge,
+            AnyView::new(()),
+            "a11yRole",
+            &JsValue::Object(vec![(String::from("heading"), JsValue::Number(3.0))]),
+        )
+        .expect("heading role applies");
+        let heading_meta = heading_view
+            .downcast::<Metadata<AccessibilityRole, AnyView>>()
+            .expect("wraps view in AccessibilityRole metadata");
+        assert_eq!(heading_meta.value, AccessibilityRole::Heading(3));
+
+        for invalid in [0.0, 7.0] {
+            let Err(err) = apply(
+                bridge,
+                AnyView::new(()),
+                "a11yRole",
+                &JsValue::Object(vec![(String::from("heading"), JsValue::Number(invalid))]),
+            ) else {
+                panic!("heading level {invalid} must be rejected")
+            };
+            assert!(
+                err.message().contains("heading level"),
+                "unexpected error for level {invalid}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a11y_children_applies_all_variants() {
+        let runtime = runtime_with_fixture();
+        let bridge = runtime.bridge();
+
+        for (js_name, expected) in [
+            ("automatic", AccessibilityChildren::Automatic),
+            (
+                "excludeDescendants",
+                AccessibilityChildren::ExcludeDescendants,
+            ),
+            ("combine", AccessibilityChildren::Combine),
+        ] {
+            let view = apply(
+                bridge,
+                AnyView::new(()),
+                "a11yChildren",
+                &JsValue::String(String::from(js_name)),
+            )
+            .expect("a11yChildren applies");
+            let meta = view
+                .downcast::<Metadata<AccessibilityChildren, AnyView>>()
+                .expect("wraps view in AccessibilityChildren metadata");
+            assert_eq!(meta.value, expected);
+        }
+    }
+
+    #[test]
+    fn a11y_state_applies_static_overrides_and_tracks_reactive_signal() {
+        let runtime = runtime_with_fixture();
+        let bridge = runtime.bridge();
+
+        let static_obj = JsValue::Object(vec![
+            (String::from("disabled"), JsValue::Bool(false)),
+            (String::from("selected"), JsValue::Bool(true)),
+            (
+                String::from("checked"),
+                JsValue::String(String::from("mixed")),
+            ),
+            (String::from("expanded"), JsValue::Bool(true)),
+            (String::from("busy"), JsValue::Bool(true)),
+            (String::from("hidden"), JsValue::Bool(false)),
+            (
+                String::from("invalid"),
+                JsValue::String(String::from("Required")),
+            ),
+        ]);
+        let static_view = apply(bridge, AnyView::new(()), "a11yState", &static_obj)
+            .expect("static state applies");
+        let static_meta = static_view
+            .downcast::<Metadata<AccessibilityStateSignal, AnyView>>()
+            .expect("wraps view in AccessibilityStateSignal");
+        assert_eq!(
+            static_meta.value.state().snapshot(),
+            AccessibilityState::new()
+                .disabled(false)
+                .selected(true)
+                .mixed()
+                .expanded(true)
+                .busy(true)
+                .hidden(false)
+                .invalid(Some("Required"))
+        );
+
+        let _scope = bridge.open_scope();
+        let accessor = bridge
+            .engine()
+            .eval(
+                "globalThis.__sel = globalThis.__waterui_runtime.createSignal(false); \
+                 () => ({ selected: globalThis.__sel() })",
+                "a11y_state_test",
+            )
+            .expect("evaluate reactive a11yState accessor");
+        let reactive_view = apply(bridge, AnyView::new(()), "a11yState", &accessor)
+            .expect("reactive state applies");
+        let reactive_meta = reactive_view
+            .downcast::<Metadata<AccessibilityStateSignal, AnyView>>()
+            .expect("wraps view in AccessibilityStateSignal");
+        assert!(!reactive_meta.value.state().snapshot().is_selected());
+
+        bridge
+            .engine()
+            .eval("globalThis.__sel.set(true)", "a11y_state_update")
+            .expect("update JS signal");
+        assert!(reactive_meta.value.state().snapshot().is_selected());
     }
 }
