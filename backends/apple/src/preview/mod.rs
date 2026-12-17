@@ -127,6 +127,17 @@ pub enum PreviewError {
         "the preview process must hold the Prohibited activation policy before AppKit finishes launching"
     )]
     ActivationPolicyRefused,
+    /// The preview's locale override was not a valid BCP 47 tag.
+    #[error("invalid preview locale `{tag}`: {reason}")]
+    InvalidLocale {
+        /// Requested locale tag.
+        tag: String,
+        /// Reason the tag failed validation.
+        reason: String,
+    },
+    /// Apple macOS previews run in `AppKit` windows without container safe-area insets.
+    #[error("Apple macOS previews do not support non-zero window safe-area overrides")]
+    UnsupportedMacOsSafeArea,
     /// Headless iOS Simulator runtime bootstrap failed before entering `UIApplicationMain`.
     #[cfg(ios_sim_preview)]
     #[error("{0}")]

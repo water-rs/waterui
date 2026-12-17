@@ -5,6 +5,7 @@
 //! names, so a capture shows the frame at its instant however long the
 //! machine took to get there.
 
+use std::str::FromStr as _;
 use std::time::{Duration, Instant};
 
 use cocoa_ui::appkit::{ActivationPolicy, Application};
@@ -16,7 +17,9 @@ use waterui_backend_core::inspector::{InspectorRuntime, install as install_inspe
 use waterui_backend_core::offscreen::{
     CapturedFrame, MountRequest, MountedSession as _, OffscreenMount as _,
 };
-use waterui_preview_protocol::run::{PreviewColorScheme, PreviewRunConfig};
+use waterui_layout::AutomaticLayoutDirection;
+use waterui_locale::{Locale, layout_direction_computed};
+use waterui_preview_protocol::run::{PreviewColorScheme, PreviewEdgeInsets, PreviewRunConfig};
 use waterui_resources::ResourceContext;
 use waterui_text::install_system_font_collection;
 
@@ -67,6 +70,7 @@ fn launch(
     compose: ComposeFn,
     resources: ResourceContext,
     color_scheme: Option<ColorScheme>,
+    locale_override: Option<Locale>,
 ) -> Result<Launched, PreviewError> {
     let mtm = MainThreadMarker::new().ok_or(PreviewError::NotMainThread)?;
     #[cfg(feature = "inspector")]
@@ -85,6 +89,7 @@ fn launch(
         mtm,
         resources,
         color_scheme,
+        locale_override,
         &mut keepers,
         #[cfg(feature = "inspector")]
         inspector,
@@ -106,7 +111,7 @@ pub(super) fn drive_hdr(
     scheme: Option<PreviewColorScheme>,
     content_deadline: Duration,
 ) -> Result<HdrRaster, PreviewError> {
-    let launched = launch(compose, resources, scheme.map(color_scheme))?;
+    let launched = launch(compose, resources, scheme.map(color_scheme), None)?;
     let mut session = launched.mount(view, request)?;
     let at = Instant::now();
     session.await_content(at, content_deadline)?;
@@ -123,8 +128,28 @@ pub(super) fn drive(
     config: PreviewRunConfig,
     drive: DriveFn,
 ) -> Result<(), PreviewError> {
+    if config
+        .safe_area()
+        .is_some_and(|insets| insets != PreviewEdgeInsets::all(0.0))
+    {
+        return Err(PreviewError::UnsupportedMacOsSafeArea);
+    }
+    let locale_override = config
+        .locale()
+        .map(|tag| {
+            Locale::from_str(tag).map_err(|error| PreviewError::InvalidLocale {
+                tag: tag.to_owned(),
+                reason: error.to_string(),
+            })
+        })
+        .transpose()?;
     let load_started = Instant::now();
-    let launched = launch(compose, resources, config.color_scheme().map(color_scheme))?;
+    let launched = launch(
+        compose,
+        resources,
+        config.color_scheme().map(color_scheme),
+        locale_override,
+    )?;
     tracing::info!(
         phase = "load",
         elapsed_ms = load_started.elapsed().as_millis(),
@@ -139,6 +164,7 @@ fn prepare(
     mtm: MainThreadMarker,
     resources: ResourceContext,
     color_scheme: Option<ColorScheme>,
+    locale_override: Option<Locale>,
     keepers: &mut KeepAlive,
     #[cfg(feature = "inspector")] inspector: Option<InspectorRuntime>,
 ) -> Result<Environment, PreviewError> {
@@ -168,8 +194,13 @@ fn prepare(
     }
     keepers.keep(installed_theme);
 
-    let locale = install_locale(&mut env, mtm);
-    keepers.keep(locale);
+    if let Some(locale) = locale_override {
+        crate::locale::install_override(&mut env, locale);
+        env.insert(AutomaticLayoutDirection(layout_direction_computed(&env)));
+    } else {
+        let locale = install_locale(&mut env, mtm);
+        keepers.keep(locale);
+    }
     keepers.keep(install_reduce_motion(&mut env, mtm));
     crate::accessibility_announcer::install(&mut env);
     keepers.keep(fonts);

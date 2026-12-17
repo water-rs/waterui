@@ -58,6 +58,8 @@ async fn run_preview_test(shell: &Shell, args: PreviewTestArgs) -> Result<()> {
         request::parse_frame(args.frame.as_deref().unwrap_or(request::DEFAULT_FRAME))?;
     let scale = request::parse_scale(args.scale)?;
     let color_scheme = args.color_scheme.map(Into::into);
+    let locale = request::parse_locale(args.locale.as_deref())?;
+    let safe_area = request::parse_safe_area(args.safe_area.as_deref())?;
     let crate_name = read_project_crate_name(&project_path).await?;
     let stow_path = super::detect_stow_path(shell, &host).await;
     let targets = Box::pin(resolve_test_targets(
@@ -99,7 +101,9 @@ async fn run_preview_test(shell: &Shell, args: PreviewTestArgs) -> Result<()> {
                     explicit_frame,
                     content_deadline: request::DEFAULT_CONTENT_DEADLINE,
                     color_scheme,
+                    locale: locale.clone(),
                     scale,
+                    safe_area,
                     hdr: args.hdr,
                     stow_path: stow_path.clone(),
                     progress: Some(shell.build_progress()),
@@ -120,7 +124,9 @@ async fn run_preview_test(shell: &Shell, args: PreviewTestArgs) -> Result<()> {
                     explicit_frame,
                     content_deadline: request::DEFAULT_CONTENT_DEADLINE,
                     color_scheme,
+                    locale: locale.clone(),
                     scale,
+                    safe_area,
                     hdr: args.hdr,
                     stow_path: stow_path.clone(),
                     progress: Some(shell.build_progress()),
@@ -142,7 +148,9 @@ async fn run_preview_test(shell: &Shell, args: PreviewTestArgs) -> Result<()> {
                     explicit_frame,
                     content_deadline: request::DEFAULT_CONTENT_DEADLINE,
                     color_scheme,
+                    locale: locale.clone(),
                     scale,
+                    safe_area,
                     hdr: args.hdr,
                     stow_path: stow_path.clone(),
                     progress: Some(shell.build_progress()),
@@ -214,9 +222,17 @@ pub struct Args {
     #[arg(long, value_enum)]
     color_scheme: Option<CliPreviewColorScheme>,
 
+    /// BCP 47 locale tag override (for example `en-US`, `ar`, `ja-JP`).
+    #[arg(long)]
+    locale: Option<String>,
+
     /// Display scale factor applied to the captured image (default: `2.0`).
     #[arg(long)]
     scale: Option<f32>,
+
+    /// Window safe-area inset override (`all`, `vertical,horizontal`, or `top,leading,bottom,trailing`).
+    #[arg(long, value_name = "INSETS")]
+    safe_area: Option<String>,
 
     /// Frame size `WIDTHxHEIGHT` (default: `#[preview]` frame or `375x667`).
     #[arg(short, long)]
@@ -323,7 +339,9 @@ impl Args {
             backend: self.backend.clone(),
             theme: self.theme,
             color_scheme: self.color_scheme,
+            locale: self.locale.clone(),
             scale: self.scale,
+            safe_area: self.safe_area.clone(),
             platform: self.platform,
             device: self.device.clone(),
             content_timeout: Some(self.content_timeout),
@@ -371,9 +389,17 @@ struct PreviewTestArgs {
     #[arg(long, value_enum)]
     color_scheme: Option<CliPreviewColorScheme>,
 
+    /// BCP 47 locale tag override (for example `en-US`, `ar`, `ja-JP`).
+    #[arg(long)]
+    locale: Option<String>,
+
     /// Display scale factor applied to the preview test runtime (default: `2.0`).
     #[arg(long)]
     scale: Option<f32>,
+
+    /// Window safe-area inset override (`all`, `vertical,horizontal`, or `top,leading,bottom,trailing`).
+    #[arg(long, value_name = "INSETS")]
+    safe_area: Option<String>,
 
     /// Frame size `WIDTHxHEIGHT` (default: `#[preview]` frame or `375x667`).
     #[arg(short, long)]
@@ -516,7 +542,9 @@ pub async fn run(shell: &Shell, args: Args) -> Result<()> {
                 explicit_frame: request.explicit_frame(),
                 content_deadline: request.content_deadline(),
                 color_scheme: request.color_scheme(),
+                locale: request.locale().map(str::to_owned),
                 scale: request.scale(),
+                safe_area: request.safe_area(),
                 hdr: request.hdr(),
                 stow_path,
                 progress: Some(shell.build_progress()),
@@ -547,7 +575,9 @@ pub async fn run(shell: &Shell, args: Args) -> Result<()> {
                 explicit_frame: request.explicit_frame(),
                 content_deadline: request.content_deadline(),
                 color_scheme: request.color_scheme(),
+                locale: request.locale().map(str::to_owned),
                 scale: request.scale(),
+                safe_area: request.safe_area(),
                 hdr: request.hdr(),
                 stow_path,
                 progress: Some(shell.build_progress()),
@@ -576,7 +606,9 @@ pub async fn run(shell: &Shell, args: Args) -> Result<()> {
             explicit_frame: request.explicit_frame(),
             content_deadline: request.content_deadline(),
             color_scheme: request.color_scheme(),
+            locale: request.locale().map(str::to_owned),
             scale: request.scale(),
+            safe_area: request.safe_area(),
             hdr: request.hdr(),
             stow_path,
             progress: Some(shell.build_progress()),
@@ -698,7 +730,9 @@ async fn run_preview_all(shell: &Shell, args: Args) -> Result<()> {
         backend: args.backend.clone(),
         theme: args.theme,
         color_scheme: None,
+        locale: args.locale.clone(),
         scale: args.scale,
+        safe_area: args.safe_area.clone(),
         platform: args.platform,
         device: args.device.clone(),
         content_timeout: Some(args.content_timeout),
@@ -715,7 +749,9 @@ async fn run_preview_all(shell: &Shell, args: Args) -> Result<()> {
                 backend: Some(reference_backend.clone()),
                 theme: args.reference_theme.or(args.theme),
                 color_scheme: None,
+                locale: args.locale.clone(),
                 scale: args.scale,
+                safe_area: args.safe_area.clone(),
                 platform: args.reference_platform.or(args.platform),
                 device: None,
                 content_timeout: Some(args.content_timeout),
@@ -772,6 +808,8 @@ async fn run_preview_all(shell: &Shell, args: Args) -> Result<()> {
         default_height: primary_request.height(),
         explicit_frame: primary_request.explicit_frame(),
         scale: primary_request.scale(),
+        locale: primary_request.locale().map(str::to_owned),
+        safe_area: primary_request.safe_area(),
         hdr: primary_request.hdr(),
         content_deadline: primary_request.content_deadline(),
         case_timeout: std::time::Duration::from_secs_f64(args.case_timeout),
@@ -1357,6 +1395,60 @@ mod tests {
         );
         assert_eq!(cli_request.color_scheme(), Some(PreviewColorScheme::Dark));
         assert!((cli_request.scale() - 2.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn cli_and_mcp_args_resolve_locale_and_safe_area_identically() {
+        use waterui_cli::preview::{PreviewEdgeInsets, PreviewTarget};
+
+        let platform = match std::env::consts::OS {
+            "macos" => "macos",
+            "linux" => "linux",
+            "windows" => "windows",
+            other => panic!("test host {other} has no native preview platform"),
+        };
+        let cli_args = parse(&[
+            "preview",
+            "views::rtl_card",
+            "--backend",
+            "hydrolysis",
+            "--platform",
+            platform,
+            "--locale",
+            "ar",
+            "--safe-area",
+            "44,12,34,8",
+        ]);
+        let cli_request = cli_args
+            .preview_args(cli_args.target.as_deref().expect("target"))
+            .resolve(&project_manifest(), "demo_app")
+            .expect("cli resolve");
+
+        let mcp_args: PreviewArgs = serde_json::from_value(serde_json::json!({
+            "target": "views::rtl_card",
+            "backend": "hydrolysis",
+            "platform": platform,
+            "locale": "ar",
+            "safe_area": "44,12,34,8",
+        }))
+        .expect("mcp args parse");
+        let mcp_request = mcp_args
+            .resolve(&project_manifest(), "demo_app")
+            .expect("mcp resolve");
+
+        assert_eq!(cli_request, mcp_request);
+        assert_eq!(
+            cli_request.target(),
+            &PreviewTarget::Function {
+                function_path: "views::rtl_card".to_string(),
+                symbol: "waterui_preview_demo_app::views::rtl_card".to_string(),
+            }
+        );
+        assert_eq!(cli_request.locale(), Some("ar"));
+        assert_eq!(
+            cli_request.safe_area(),
+            Some(PreviewEdgeInsets::new(44.0, 12.0, 34.0, 8.0))
+        );
     }
 
     #[test]

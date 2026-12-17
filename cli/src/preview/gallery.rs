@@ -15,7 +15,9 @@ use std::time::Duration;
 use eyre::{Context as _, Result, bail};
 use waterui_meta::PreviewMeta;
 use waterui_meta::catalog::{CatalogEntry, ComponentKind};
-use waterui_preview_protocol::run::{PreviewColorScheme, PreviewRunConfig, PreviewRunMode};
+use waterui_preview_protocol::run::{
+    PreviewColorScheme, PreviewEdgeInsets, PreviewRunConfig, PreviewRunMode,
+};
 use waterui_testing::{
     BlankFrameAnalysis, CaseReport, CatalogCoverageEntry, CatalogCoverageReport,
     CatalogCoverageStatus, GalleryArtifactPaths, GalleryReport, RgbaImage, StageComparison,
@@ -86,6 +88,8 @@ struct RenderCaseRequest<'a> {
     height: f32,
     scale: f32,
     color_scheme: PreviewColorScheme,
+    locale: Option<&'a str>,
+    safe_area: Option<PreviewEdgeInsets>,
     hdr: bool,
     content_deadline: Duration,
     case_timeout: Duration,
@@ -198,7 +202,9 @@ impl PreparedBatchPreview {
             request.content_deadline,
         )
         .with_color_scheme(request.color_scheme)
+        .with_optional_locale(request.locale.map(str::to_owned))
         .with_scale(request.scale)
+        .with_optional_safe_area(request.safe_area)
         .with_hdr(request.hdr);
         let config_path = write_run_config(working_dir, &config).await?;
         let label = format!("{} preview", self.backend_label);
@@ -270,6 +276,10 @@ pub struct BatchGalleryOptions<'a> {
     pub explicit_frame: bool,
     /// Display scale factor applied to every capture.
     pub scale: f32,
+    /// Optional BCP 47 locale tag override.
+    pub locale: Option<String>,
+    /// Optional window safe-area inset override.
+    pub safe_area: Option<PreviewEdgeInsets>,
     /// Whether to capture HDR output.
     pub hdr: bool,
     /// Deadline for views owing async content per case.
@@ -426,6 +436,8 @@ async fn render_planned_case(
                     height: plan.height,
                     scale: options.scale,
                     color_scheme: scheme,
+                    locale: options.locale.as_deref(),
+                    safe_area: options.safe_area,
                     hdr: options.hdr,
                     content_deadline: options.content_deadline,
                     case_timeout: options.case_timeout,
@@ -546,6 +558,8 @@ async fn render_reference_comparison(
                 height: plan.height,
                 scale: options.scale,
                 color_scheme: scheme,
+                locale: options.locale.as_deref(),
+                safe_area: options.safe_area,
                 hdr: options.hdr,
                 content_deadline: options.content_deadline,
                 case_timeout: options.case_timeout,
