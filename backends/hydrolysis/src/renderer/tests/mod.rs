@@ -83,6 +83,7 @@ mod interactive_dynamics;
 mod layer_occlusion;
 mod layout_contract;
 mod lazy_cross;
+mod lazy_grid;
 #[cfg(all(feature = "accessibility", not(target_arch = "wasm32")))]
 mod list_remeasure;
 #[cfg(all(feature = "accessibility", not(target_arch = "wasm32")))]

@@ -194,10 +194,10 @@ impl Axis {
 /// virtualized along, together with the spacing and cross-axis alignment the
 /// stack was configured with.
 ///
-/// Only the two stacks scroll in one direction with a well-defined item order,
-/// which is what viewport virtualization needs; every other layout — a grid, a
-/// `ZStack`, an absolute overlay — lays out its whole membership and returns
-/// `None` here.
+/// Only the two 1-D stacks return an axis here; grids use
+/// [`lazy_grid_config`](crate::grid::lazy_grid_config) and every other layout
+/// (`ZStack`, an absolute overlay) lays out its whole membership and returns
+/// `None`.
 #[derive(Debug, Clone)]
 #[expect(
     clippy::exhaustive_enums,
