@@ -55,7 +55,10 @@ impl<E: crate::text::TextEngine> HydroProvidedRenderHost for HydrolysisRenderer<
             focus.content.request_focus();
             true
         });
-        emit_graphics_image_accessibility(self, Some(ctx), env, None, None, true);
+        #[cfg(feature = "accessibility")]
+        if let Some(node_id) = emit_hosted_accessibility(self, Some(ctx), &runtime, env) {
+            self.register_accessibility_focus_link(&key, node_id);
+        }
         self.register_retained(
             NativeViewOcclusion {
                 bounds: ctx.bounds(),
@@ -76,14 +79,23 @@ impl<E: crate::text::TextEngine> HydroProvidedRenderHost for HydrolysisRenderer<
 /// Non-generic accessibility-pass operations for backend-provided leaves.
 #[cfg(all(feature = "accessibility", hydrolysis_cherenkov))]
 pub trait HydroProvidedA11yHost {
-    #[cfg_attr(not(all(hydrolysis_hosted, hydrolysis_gpu)), expect(dead_code))]
-    fn emit_graphics_image_accessibility(&mut self, env: &Environment, focusable: bool);
+    #[cfg(all(hydrolysis_hosted, hydrolysis_gpu))]
+    fn emit_hosted_accessibility(
+        &mut self,
+        runtime: &Rc<crate::hosted::HostedRuntime>,
+        env: &Environment,
+    );
 }
 
 #[cfg(all(feature = "accessibility", hydrolysis_cherenkov))]
 impl<E: crate::text::TextEngine> HydroProvidedA11yHost for SemanticCore<E> {
-    fn emit_graphics_image_accessibility(&mut self, env: &Environment, focusable: bool) {
-        emit_graphics_image_accessibility(self, None, env, None, None, focusable);
+    #[cfg(all(hydrolysis_hosted, hydrolysis_gpu))]
+    fn emit_hosted_accessibility(
+        &mut self,
+        runtime: &Rc<crate::hosted::HostedRuntime>,
+        env: &Environment,
+    ) {
+        let _ = emit_hosted_accessibility(self, None, runtime, env);
     }
 }
 

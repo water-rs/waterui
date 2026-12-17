@@ -1,11 +1,12 @@
 //! The accessibility tree publish and action routing of an Apple view.
 //!
-//! One platform `SubclassingAdapter` (`accesskit_ios` on iOS, `accesskit_macos`
-//! on macOS) per window serves the view's accessibility elements from the
-//! renderer's tree. The adapter's handlers only stash: the initial tree is the
-//! last published update, and an action joins a queue the next frame
-//! transaction performs, so no handler enters the session while a transaction
-//! runs. The module exists only under the `accessibility` feature.
+//! One platform subclassing adapter (`accesskit_ios` on iOS, and a hosted-aware
+//! wrapper around `accesskit_macos::Adapter` on macOS) per window serves the
+//! view's accessibility elements from the renderer's tree. The adapter's
+//! handlers only stash: the initial tree is the last published update, and an
+//! action joins a queue the next frame transaction performs, so no handler
+//! enters the session while a transaction runs. The module exists only under
+//! the `accessibility` feature.
 
 #[cfg(feature = "accessibility")]
 pub(super) use enabled::AccessibilityBridge;
@@ -20,12 +21,12 @@ mod enabled {
     use accesskit::{ActionHandler, ActionRequest, ActivationHandler, TreeUpdate};
     #[cfg(target_os = "ios")]
     use accesskit_ios::SubclassingAdapter;
-    #[cfg(target_os = "macos")]
-    use accesskit_macos::SubclassingAdapter;
     use cocoa_ui::PlatformView;
     use waterui_core::Environment;
 
     use crate::platform::PlatformWindow;
+    #[cfg(target_os = "macos")]
+    use crate::renderer::accessibility::MacosSubclassingAdapter;
     use crate::runner::window::RuntimeWindow;
     #[cfg(any(feature = "menu", feature = "color-picker"))]
     use crate::runner::window::runtime_window_origin;
@@ -86,7 +87,7 @@ mod enabled {
         #[cfg(target_os = "ios")]
         adapter: SubclassingAdapter,
         #[cfg(target_os = "macos")]
-        adapter: RefCell<SubclassingAdapter>,
+        adapter: MacosSubclassingAdapter,
         mailbox: Rc<Mailbox>,
     }
 
@@ -101,7 +102,6 @@ mod enabled {
             active: Option<Rc<Cell<bool>>>,
         ) -> Self {
             let mailbox = Rc::new(Mailbox::default());
-            let pointer = std::ptr::from_ref(view).cast_mut().cast();
             let activation = Activation {
                 mailbox: Rc::clone(&mailbox),
                 request_frame: Rc::clone(request_frame),
@@ -112,15 +112,14 @@ mod enabled {
                 request_frame: Rc::clone(request_frame),
             };
             #[cfg(target_os = "ios")]
-            // SAFETY: `pointer` names the live view the caller borrows, and
-            // the adapter retains it.
-            let adapter =
-                unsafe { SubclassingAdapter::new(pointer, activation, actions, Deactivation) };
+            let adapter = {
+                let pointer = std::ptr::from_ref(view).cast_mut().cast();
+                // SAFETY: `pointer` names the live view the caller borrows, and
+                // the adapter retains it.
+                unsafe { SubclassingAdapter::new(pointer, activation, actions, Deactivation) }
+            };
             #[cfg(target_os = "macos")]
-            // SAFETY: `pointer` names the live view the caller borrows, and
-            // the adapter retains it.
-            let adapter =
-                RefCell::new(unsafe { SubclassingAdapter::new(pointer, activation, actions) });
+            let adapter = MacosSubclassingAdapter::new(view, activation, actions);
             Self { adapter, mailbox }
         }
 
@@ -128,7 +127,7 @@ mod enabled {
         /// resulting accessibility focus events.
         #[cfg(target_os = "macos")]
         pub(in crate::runner::apple) fn update_focus_state(&self, focused: bool) {
-            let events = self.adapter.borrow_mut().update_view_focus_state(focused);
+            let events = self.adapter.update_view_focus_state(focused);
             if let Some(events) = events {
                 events.raise();
             }
@@ -174,7 +173,7 @@ mod enabled {
             #[cfg(target_os = "ios")]
             let events = self.adapter.update_if_active(|| update);
             #[cfg(target_os = "macos")]
-            let events = self.adapter.borrow_mut().update_if_active(|| update);
+            let events = self.adapter.update_if_active(|| update);
             if let Some(events) = events {
                 events.raise();
             }
