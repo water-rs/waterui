@@ -87,4 +87,22 @@ pub enum VisualDiffError {
     #[cfg(feature = "gallery")]
     #[error("failed to render HTML gallery template: {0}")]
     RenderTemplate(#[from] askama::Error),
+
+    /// Expected golden baseline PNG did not exist on disk.
+    #[error("golden baseline not found at {path} (set {update_env}=1 to record it)")]
+    MissingBaseline {
+        /// Path where the golden baseline PNG was expected.
+        path: PathBuf,
+        /// Environment variable enabling baseline recording/updates.
+        update_env: &'static str,
+    },
+
+    /// Baseline regeneration environment variable held an unrecognized value.
+    #[error("invalid {env} value {value:?} (expected 1/true/yes/all or 0/false/no)")]
+    InvalidUpdateFlag {
+        /// Environment variable name.
+        env: &'static str,
+        /// Raw value read from the environment.
+        value: String,
+    },
 }

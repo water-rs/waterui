@@ -7,10 +7,29 @@ use image::{ImageError, ImageResult};
 use crate::error::VisualDiffError;
 #[cfg(feature = "flip")]
 use crate::flip::{FlipConfig, FlipResult, compare_flip_rgba8};
+use crate::golden::{
+    GoldenReport, GoldenThreshold, assert_golden_baseline, compare_golden_baseline,
+    default_golden_diff_dir,
+};
 use crate::image::{
     BlankFrameAnalysis, RgbaImage, analyze_blank_rgba8, encode_png_display_p3_pq_rgba16,
     encode_png_display_p3_rgba8, validate_rgba8_len,
 };
+
+/// Pixel-by-pixel RGBA8 comparison summary between two [`Snapshot`]s.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct ExactDiff {
+    /// Total pixels compared (`width * height`).
+    pub total_pixels: usize,
+    /// Number of pixels whose RGBA channels differed by more than
+    /// `max_channel_delta`.
+    pub differing_pixels: usize,
+    /// Fraction of pixels exceeding `max_channel_delta` (`0.0..=1.0`).
+    pub differing_fraction: f64,
+    /// Maximum per-channel absolute difference observed across all pixels.
+    pub max_channel_delta: u8,
+}
 
 /// RGBA8 frame captured from a headless hydrolysis render pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,6 +172,186 @@ impl Snapshot {
             &candidate.rgba8,
             config,
         )
+    }
+
+    /// Compares this reference snapshot against `candidate` pixel-by-pixel,
+    /// counting pixels where any RGBA channel differs by more than
+    /// `max_channel_delta`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VisualDiffError::InvalidImageBuffer`] if either buffer length
+    /// does not match `width * height * 4`,
+    /// [`VisualDiffError::DimensionMismatch`] if dimensions differ, or
+    /// [`VisualDiffError::EmptyImage`] if either dimension is zero.
+    pub fn compare_exact(
+        &self,
+        candidate: &Self,
+        max_channel_delta: u8,
+    ) -> Result<ExactDiff, VisualDiffError> {
+        self.validate_comparison_pair(candidate)?;
+        let total_pixels = (self.width as usize) * (self.height as usize);
+        let mut differing_pixels = 0usize;
+        let mut observed_max_delta = 0u8;
+
+        for (lhs, rhs) in self
+            .rgba8
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(candidate.rgba8.as_chunks::<4>().0.iter())
+        {
+            let pixel_delta = lhs[0]
+                .abs_diff(rhs[0])
+                .max(lhs[1].abs_diff(rhs[1]))
+                .max(lhs[2].abs_diff(rhs[2]))
+                .max(lhs[3].abs_diff(rhs[3]));
+            observed_max_delta = observed_max_delta.max(pixel_delta);
+            if pixel_delta > max_channel_delta {
+                differing_pixels += 1;
+            }
+        }
+
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "pixel counts fit well below f64 exact-integer limits for snapshot viewports"
+        )]
+        let differing_fraction = differing_pixels as f64 / total_pixels as f64;
+
+        Ok(ExactDiff {
+            total_pixels,
+            differing_pixels,
+            differing_fraction,
+            max_channel_delta: observed_max_delta,
+        })
+    }
+
+    /// Builds a visual pixel-diff [`Snapshot`] highlighting pixels that differ
+    /// beyond `max_channel_delta` in high-contrast magenta over a dimmed
+    /// grayscale rendering of `self`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VisualDiffError::InvalidImageBuffer`],
+    /// [`VisualDiffError::DimensionMismatch`], or
+    /// [`VisualDiffError::EmptyImage`] on invalid or mismatched snapshots.
+    pub fn pixel_diff_snapshot(
+        &self,
+        candidate: &Self,
+        max_channel_delta: u8,
+    ) -> Result<Self, VisualDiffError> {
+        self.validate_comparison_pair(candidate)?;
+        let mut diff_rgba = Vec::with_capacity(self.rgba8.len());
+        for (lhs, rhs) in self
+            .rgba8
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(candidate.rgba8.as_chunks::<4>().0.iter())
+        {
+            let pixel_delta = lhs[0]
+                .abs_diff(rhs[0])
+                .max(lhs[1].abs_diff(rhs[1]))
+                .max(lhs[2].abs_diff(rhs[2]))
+                .max(lhs[3].abs_diff(rhs[3]));
+            if pixel_delta > max_channel_delta {
+                diff_rgba.extend_from_slice(&[255, 0, 128, 255]);
+            } else {
+                let luma =
+                    u8::try_from((u16::from(lhs[0]) + u16::from(lhs[1]) + u16::from(lhs[2])) / 9)
+                        .unwrap_or(u8::MAX);
+                diff_rgba.extend_from_slice(&[luma, luma, luma, 255]);
+            }
+        }
+        Ok(Self::new(self.width, self.height, diff_rgba))
+    }
+
+    /// Compares this candidate snapshot against the golden baseline PNG at
+    /// `baseline_path` under `threshold`, writing failure artifacts beneath
+    /// `WATERUI_TEST_ARTIFACTS_DIR/golden-diffs`.
+    ///
+    /// Respects `WATERUI_UPDATE_GOLDENS=1` to record or update `baseline_path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VisualDiffError`] if `WATERUI_UPDATE_GOLDENS` is invalid, the
+    /// baseline is missing (when not updating), PNG decoding/encoding fails, or
+    /// diff artifact writing fails.
+    pub fn compare_golden(
+        &self,
+        baseline_path: impl AsRef<Path>,
+        threshold: GoldenThreshold,
+    ) -> Result<GoldenReport, VisualDiffError> {
+        let diff_dir = default_golden_diff_dir();
+        self.compare_golden_in(baseline_path, diff_dir, threshold)
+    }
+
+    /// Compares this candidate snapshot against the golden baseline PNG at
+    /// `baseline_path`, writing any failure artifacts (`actual` and `diff`
+    /// PNGs) into `diff_dir`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VisualDiffError`] on I/O, image decoding/encoding, missing
+    /// baseline, or invalid configuration errors.
+    pub fn compare_golden_in(
+        &self,
+        baseline_path: impl AsRef<Path>,
+        diff_dir: impl AsRef<Path>,
+        threshold: GoldenThreshold,
+    ) -> Result<GoldenReport, VisualDiffError> {
+        compare_golden_baseline(
+            baseline_path.as_ref(),
+            diff_dir.as_ref(),
+            self,
+            threshold,
+            None,
+        )
+    }
+
+    /// Asserts that this candidate snapshot matches the golden baseline PNG at
+    /// `baseline_path` under `threshold` (or updates it when
+    /// `WATERUI_UPDATE_GOLDENS=1`), panicking with the metric failures and
+    /// written artifact paths on mismatch.
+    ///
+    /// # Panics
+    ///
+    /// Panics if comparison fails with an error or if any threshold is
+    /// exceeded.
+    #[track_caller]
+    pub fn assert_golden(
+        &self,
+        baseline_path: impl AsRef<Path>,
+        threshold: GoldenThreshold,
+    ) -> GoldenReport {
+        let diff_dir = default_golden_diff_dir();
+        assert_golden_baseline(baseline_path.as_ref(), &diff_dir, self, threshold, None)
+    }
+
+    fn validate_comparison_pair(&self, candidate: &Self) -> Result<(), VisualDiffError> {
+        validate_rgba8_len(self.width, self.height, self.rgba8.len())?;
+        validate_rgba8_len(candidate.width, candidate.height, candidate.rgba8.len())?;
+        if self.width == 0 || self.height == 0 {
+            return Err(VisualDiffError::EmptyImage {
+                width: self.width,
+                height: self.height,
+            });
+        }
+        if candidate.width == 0 || candidate.height == 0 {
+            return Err(VisualDiffError::EmptyImage {
+                width: candidate.width,
+                height: candidate.height,
+            });
+        }
+        if self.width != candidate.width || self.height != candidate.height {
+            return Err(VisualDiffError::DimensionMismatch {
+                ref_width: self.width,
+                ref_height: self.height,
+                test_width: candidate.width,
+                test_height: candidate.height,
+            });
+        }
+        Ok(())
     }
 }
 

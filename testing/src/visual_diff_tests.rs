@@ -494,3 +494,206 @@ fn hdr_snapshot_encodes_16bit_display_p3_pq_png_with_cicp() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn golden_exact_and_tolerant_comparison_and_failure_artifacts() {
+    use crate::{GoldenStore, GoldenThreshold, UPDATE_GOLDENS_ENV};
+
+    let dir = unique_temp_dir("golden-exact");
+    let baseline_root = dir.join("goldens");
+    let diff_root = dir.join("diffs");
+
+    let reference = Snapshot::from(checkerboard_image(
+        16,
+        16,
+        [20, 40, 60, 255],
+        [200, 210, 220, 255],
+    ));
+
+    // Missing baseline errors clearly naming WATERUI_UPDATE_GOLDENS.
+    let store = GoldenStore::new(&baseline_root)
+        .with_diff_root(&diff_root)
+        .with_update(false);
+    let err = store
+        .check("suite", "stage", &reference)
+        .expect_err("missing baseline must fail");
+    assert!(matches!(
+        err,
+        VisualDiffError::MissingBaseline {
+            update_env: UPDATE_GOLDENS_ENV,
+            ..
+        }
+    ));
+
+    // Explicitly record baseline via `.with_update(true)`.
+    let recorded = GoldenStore::new(&baseline_root)
+        .with_diff_root(&diff_root)
+        .with_update(true)
+        .assert_match("suite", "stage", &reference);
+    assert!(recorded.updated_baseline);
+    assert!(recorded.is_match());
+    assert!(store.baseline_path("suite", "stage").is_file());
+
+    // Exact match passes with zero artifacts written.
+    let exact = store
+        .check("suite", "stage", &reference)
+        .expect("check exact match");
+    assert!(exact.is_match());
+    assert!(!exact.updated_baseline);
+    assert!(exact.actual_path.is_none());
+    assert!(exact.diff_path.is_none());
+    assert_eq!(exact.exact.expect("exact diff").differing_pixels, 0);
+
+    // 1-pixel delta fails strict exact, passes tolerant threshold, and emits diff artifacts.
+    let mut shifted_bytes = reference.rgba8().to_vec();
+    shifted_bytes[0] = shifted_bytes[0].saturating_add(4);
+    let shifted = Snapshot::new(16, 16, shifted_bytes);
+
+    let mismatch = store
+        .check("suite", "stage", &shifted)
+        .expect("mismatch produces report");
+    assert!(!mismatch.is_match());
+    assert!(mismatch.actual_path.as_ref().is_some_and(|p| p.is_file()));
+    assert!(mismatch.diff_path.as_ref().is_some_and(|p| p.is_file()));
+    assert_eq!(mismatch.exact.expect("exact diff").differing_pixels, 1);
+
+    let tolerant = GoldenStore::new(&baseline_root)
+        .with_diff_root(&diff_root)
+        .with_threshold(GoldenThreshold::tolerant(4, 0.0))
+        .with_update(false)
+        .check("suite", "stage", &shifted)
+        .expect("tolerant exact check");
+    assert!(tolerant.is_match());
+
+    // Dimension mismatch reports failure and saves candidate `actual.png` without mutating baseline.
+    let wrong_size = Snapshot::from(solid_image(8, 8, [0, 0, 0, 255]));
+    let dim_mismatch = store
+        .check("suite", "stage", &wrong_size)
+        .expect("dimension mismatch produces report");
+    assert!(!dim_mismatch.is_match());
+    assert!(
+        dim_mismatch
+            .actual_path
+            .as_ref()
+            .is_some_and(|p| p.is_file())
+    );
+    assert!(dim_mismatch.diff_path.is_none());
+    assert_eq!(
+        Snapshot::load_png(store.baseline_path("suite", "stage")).expect("baseline intact"),
+        reference
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn golden_env_gated_regeneration_and_invalid_flag_work_in_subprocess() {
+    use crate::{GoldenStore, UPDATE_GOLDENS_ENV};
+
+    const CHILD_ENV: &str = "WATERUI_TEST_GOLDEN_CHILD";
+    const BASELINE_DIR_ENV: &str = "WATERUI_TEST_GOLDEN_DIR";
+    const DIFF_DIR_ENV: &str = "WATERUI_TEST_GOLDEN_DIFF_DIR";
+
+    if let Some(mode) = env::var_os(CHILD_ENV) {
+        let baseline_dir = PathBuf::from(env::var_os(BASELINE_DIR_ENV).expect("baseline dir"));
+        let diff_dir = PathBuf::from(env::var_os(DIFF_DIR_ENV).expect("diff dir"));
+        let store = GoldenStore::new(&baseline_dir).with_diff_root(&diff_dir);
+        let snap = Snapshot::from(solid_image(16, 16, [12, 34, 56, 255]));
+        if mode == "invalid" {
+            let err = store
+                .check("env_case", "initial", &snap)
+                .expect_err("invalid update flag must error");
+            assert!(matches!(err, VisualDiffError::InvalidUpdateFlag { .. }));
+        } else {
+            let report = store.assert_match("env_case", "initial", &snap);
+            assert!(report.updated_baseline);
+        }
+        return;
+    }
+
+    let dir = unique_temp_dir("golden-env");
+    let baseline_dir = dir.join("goldens");
+    let diff_dir = dir.join("diffs");
+    let exe = env::current_exe().expect("current_exe");
+    let test_name =
+        "visual_diff_tests::golden_env_gated_regeneration_and_invalid_flag_work_in_subprocess";
+
+    let record_out = process::Command::new(&exe)
+        .args([test_name, "--exact", "--nocapture"])
+        .env(CHILD_ENV, "record")
+        .env(BASELINE_DIR_ENV, &baseline_dir)
+        .env(DIFF_DIR_ENV, &diff_dir)
+        .env(UPDATE_GOLDENS_ENV, "1")
+        .output()
+        .expect("spawn update subprocess");
+    assert!(
+        record_out.status.success(),
+        "update subprocess failed: {}",
+        String::from_utf8_lossy(&record_out.stderr)
+    );
+    assert!(baseline_dir.join("env_case/initial.png").is_file());
+
+    let bad_out = process::Command::new(&exe)
+        .args([test_name, "--exact", "--nocapture"])
+        .env(CHILD_ENV, "invalid")
+        .env(BASELINE_DIR_ENV, &baseline_dir)
+        .env(DIFF_DIR_ENV, &diff_dir)
+        .env(UPDATE_GOLDENS_ENV, "bogus")
+        .output()
+        .expect("spawn invalid-flag subprocess");
+    assert!(
+        bad_out.status.success(),
+        "invalid-flag subprocess failed: {}",
+        String::from_utf8_lossy(&bad_out.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "flip")]
+#[test]
+fn golden_perceptual_flip_and_test_artifacts_compare_snapshot() {
+    use crate::{GoldenThreshold, TestArtifacts};
+
+    let dir = unique_temp_dir("golden-flip");
+    let baseline_root = dir.join("goldens");
+    let artifacts = TestArtifacts::new("golden-suite");
+
+    let reference = Snapshot::from(checkerboard_image(
+        32,
+        32,
+        [20, 40, 60, 255],
+        [220, 225, 230, 255],
+    ));
+    let baseline_path = baseline_root.join("flip_case/initial.png");
+    reference.save_png(&baseline_path).expect("save baseline");
+
+    let pass = artifacts
+        .compare_snapshot(
+            "flip_case",
+            "initial",
+            &baseline_root,
+            &reference,
+            GoldenThreshold::perceptual(),
+        )
+        .expect("perceptual compare");
+    assert!(pass.is_match());
+    assert_eq!(pass.flip.expect("flip metrics").flip_mean, 0.0);
+
+    let inverted = Snapshot::from(solid_image(32, 32, [255, 0, 0, 255]));
+    let fail = artifacts
+        .compare_snapshot(
+            "flip_case",
+            "initial",
+            &baseline_root,
+            &inverted,
+            GoldenThreshold::perceptual(),
+        )
+        .expect("perceptual mismatch report");
+    assert!(!fail.is_match());
+    assert!(fail.flip.expect("flip metrics").flip_mean > 0.2);
+    assert!(fail.actual_path.as_ref().is_some_and(|p| p.is_file()));
+    assert!(fail.diff_path.as_ref().is_some_and(|p| p.is_file()));
+
+    let _ = fs::remove_dir_all(&dir);
+}
