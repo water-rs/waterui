@@ -1022,6 +1022,8 @@ pub async fn package_apple(
             shared_runtime: built.shared_runtime.clone(),
             app_library: None,
             catalog_library: None,
+            waterui_internal_library: None,
+            waterui_ts_library: None,
             library_rlibs: Vec::new(),
             cef_helper: None,
             services: Vec::new(),

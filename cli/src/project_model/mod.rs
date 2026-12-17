@@ -16,5 +16,6 @@ pub mod project_types;
 pub mod skill;
 pub mod support_app;
 pub mod templates;
+pub mod ts;
 pub mod water_dir;
 pub mod web;

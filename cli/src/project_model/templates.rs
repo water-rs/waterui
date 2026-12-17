@@ -652,6 +652,7 @@ impl BackendDevCheckouts {
 
 /// Context for rendering templates with type-safe substitutions.
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct TemplateContext {
     /// The application display name (e.g., "My App")
     pub app_display_name: String,
@@ -749,6 +750,10 @@ pub struct TemplateContext {
     /// published artifact rather than the companion's sources, so the
     /// Apple companion's Cargo manifest enables `swiftui` only then.
     pub embedded: bool,
+    /// Whether the project's compiled host rlib carries `tsx!` mounts —
+    /// selects `waterui`'s `ts` feature (and target JS engine) in generated
+    /// leaf crates only when TypeScript views are actually mounted.
+    pub ts_enabled: bool,
 }
 
 /// The `hydrolysis_android_embedded` scaffold's parameters: the app entry the
@@ -828,6 +833,7 @@ impl TemplateContext {
             network: crate::network::NetworkConfig::default(),
             links: crate::links::LinksConfig::default(),
             embedded: false,
+            ts_enabled: false,
         }
     }
 
@@ -882,6 +888,7 @@ impl TemplateContext {
                 .unwrap_or_default(),
             network: manifest.network().clone(),
             links: manifest.links().clone(),
+            ts_enabled: false,
         }
     }
 
@@ -939,6 +946,7 @@ impl TemplateContext {
             network: crate::network::NetworkConfig::default(),
             links: crate::links::LinksConfig::default(),
             embedded: false,
+            ts_enabled: false,
         }
     }
 
@@ -947,6 +955,13 @@ impl TemplateContext {
     #[must_use]
     pub fn with_crate_version(mut self, version: impl Into<String>) -> Self {
         self.crate_version = version.into();
+        self
+    }
+
+    /// Enable the `waterui/ts` feature on generated leaf crates.
+    #[must_use]
+    pub const fn with_ts_enabled(mut self, ts_enabled: bool) -> Self {
+        self.ts_enabled = ts_enabled;
         self
     }
 
@@ -1887,6 +1902,7 @@ mod tests {
             links: crate::links::LinksConfig::default(),
             embedded: false,
             launch: LaunchTemplateEntry::default(),
+            ts_enabled: false,
         }
     }
 
@@ -4762,6 +4778,73 @@ mod tests {
         );
     }
 
+    #[test]
+    fn leaf_manifests_select_ts_feature_only_when_enabled() {
+        for enabled in [false, true] {
+            let tempdir = tempdir().expect("temporary scaffold dir");
+            let waterui = tempdir.path().join("waterui");
+            write_fake_framework_checkout(&waterui, &["ts"]);
+            write_fixture_crate(&waterui.join("backends/hydrolysis"), "hydrolysis", &[]);
+            std::fs::write(
+                waterui.join("Cargo.toml"),
+                format!(
+                    "{}\n[workspace]\nmembers = [\"backends/apple\", \"backends/cef\", \"backends/hydrolysis\", \"utils/dylib\"]\n\n[workspace.dependencies]\nwaterui-browser-cef = {{ path = \"backends/cef\" }}\nhydrolysis = {{ path = \"backends/hydrolysis\" }}\nhydrolysis-m3 = \"0.2.0\"\n",
+                    fixture_manifest("waterui", "0.0.0", &["gpu", "video", "ts"]),
+                ),
+            )
+            .expect("write waterui manifest with hydrolysis workspace deps");
+
+            let companion_dir = tempdir.path().join("managed_backends/apple-companion");
+            let hydro_dir = tempdir.path().join("managed_backends/hydrolysis");
+            let ctx = ctx(
+                Some(waterui),
+                Some(companion_dir.clone()),
+                Some(tempdir.path().join("app")),
+            )
+            .with_ts_enabled(enabled);
+
+            smol::block_on(crate::templates::apple_companion::scaffold(
+                &test_facts(&companion_dir),
+                &companion_dir,
+                &ctx,
+                "app-apple",
+            ))
+            .expect("Apple companion scaffold should succeed");
+
+            smol::block_on(crate::templates::hydrolysis::scaffold(
+                &test_facts(&hydro_dir),
+                &hydro_dir,
+                &ctx,
+                "app-hydrolysis",
+            ))
+            .expect("Hydrolysis scaffold should succeed");
+
+            for manifest_path in [
+                companion_dir.join("Cargo.toml"),
+                hydro_dir.join("Cargo.toml"),
+            ] {
+                let manifest: toml::Table = std::fs::read_to_string(&manifest_path)
+                    .expect("leaf Cargo.toml should exist")
+                    .parse()
+                    .expect("leaf Cargo.toml should parse");
+                let has_ts = manifest["dependencies"]["waterui"]
+                    .get("features")
+                    .and_then(toml::Value::as_array)
+                    .is_some_and(|features| {
+                        features
+                            .iter()
+                            .any(|feature| feature.as_str() == Some("ts"))
+                    });
+                assert_eq!(
+                    has_ts,
+                    enabled,
+                    "unexpected `ts` feature state in {}: ts_enabled={enabled}",
+                    manifest_path.display()
+                );
+            }
+        }
+    }
+
     /// Run `git -C dir args` for a fixture checkout and return its trimmed
     /// stdout.
     fn probe_git(dir: &Path, args: &[&str]) -> std::io::Result<String> {
@@ -7455,11 +7538,12 @@ async fn configure_apple_target_tables(
         .features
         .insert("dev".to_string(), vec!["dep:waterui-dylib".to_string()]);
 
+    let waterui_features: &[&str] = if ctx.ts_enabled { &["ts"] } else { &[] };
     let waterui = generated_dependency_from_spec(
         ctx,
         NativeBackendDependencySpec::new(
             "waterui",
-            &[],
+            waterui_features,
             NativeBackendDependencySource::WateruiRoot,
         ),
     )?
@@ -8242,7 +8326,7 @@ pub mod hydrolysis {
                             // unification carries that choice into this graph.
                             // Forcing it here would push the decoder stack
                             // into applications that never render video.
-                            &[],
+                            if ctx.ts_enabled { &["ts"] } else { &[] },
                             NativeBackendDependencySource::WateruiRoot,
                         ),
                     )?

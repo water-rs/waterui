@@ -764,6 +764,14 @@ impl Project {
         managed_backends_root.join("apple-companion")
     }
 
+    /// Out-of-tree directory where generated TypeScript `.d.ts` declarations
+    /// (`waterui` module + per-mount `Props`) are written for `tsconfig.json`
+    /// `paths` resolution.
+    #[must_use]
+    pub fn ts_declarations_dir(&self) -> PathBuf {
+        self.managed_backends_root.join("ts_types")
+    }
+
     /// The directory a project's fact records live in. It is inside the
     /// managed build cache, so the version wipe, garbage collection and
     /// `water clean` that remove the cache remove the records with it.
@@ -2261,9 +2269,17 @@ impl Project {
     pub(crate) async fn scaffold_apple_companion(
         &self,
     ) -> Result<(), crate::backend::FailToInitBackend> {
-        let (ctx, framework) = self
-            .apple_managed_crate_context(self.apple_crate_path(), &apple_companion_targets())
-            .await?;
+        let companion_targets = apple_companion_targets();
+        let ts_decls_dir = self.ts_declarations_dir();
+        let ((ctx, framework), ts_meta) = futures_util::try_join!(
+            self.apple_managed_crate_context(self.apple_crate_path(), &companion_targets),
+            async {
+                crate::ts::prepare_project_ts_artifacts(self, &[], None, Some(&ts_decls_dir))
+                    .await
+                    .map_err(crate::backend::FailToInitBackend::Config)
+            }
+        )?;
+        let ctx = ctx.with_ts_enabled(ts_meta.uses_ts());
 
         let crate_path = self.apple_crate_path();
         smol::fs::create_dir_all(&crate_path)
@@ -2279,6 +2295,10 @@ impl Project {
         )
         .await
         .map_err(crate::backend::FailToInitBackend::Io)?;
+
+        crate::ts::sync_leaf_ts_requirement(&crate_path, &ts_meta)
+            .await
+            .map_err(crate::backend::FailToInitBackend::Config)?;
 
         Ok(())
     }

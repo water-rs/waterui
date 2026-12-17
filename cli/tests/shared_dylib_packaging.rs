@@ -460,6 +460,8 @@ fn packaged_binary_finds_every_shared_library_it_records() -> std::io::Result<()
             shared_runtime: Some(shared_runtime),
             app_library: None,
             catalog_library: None,
+            waterui_internal_library: None,
+            waterui_ts_library: None,
             library_rlibs: Vec::new(),
             cef_helper: None,
             services: Vec::new(),

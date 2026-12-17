@@ -133,6 +133,9 @@ waterui-meta.workspace = true
 # `waterui_meta_widget_*` records carry.
 waterui-widgets.workspace = true
 waterui-preview-protocol.workspace = true
+# TypeScript props contracts, mount metadata, and component catalog decoders
+# without pulling `waterui-core` or any JS engine.
+waterui-ts-schema = { workspace = true, default-features = false }
 # Perceptual FLIP diffing and HTML/JSON gallery reporting for `water preview --all`
 # without pulling `hydrolysis`, `waterui`, or `wgpu`.
 waterui-testing = { workspace = true, default-features = false, features = ["gallery"] }

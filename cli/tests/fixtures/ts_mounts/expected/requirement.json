@@ -1,0 +1,15 @@
+{
+  "runtime": "2-1111222233334444-5555666677778888",
+  "modules": [
+    {
+      "module": "src/views/about.tsx",
+      "props": "NoProps",
+      "contract_hash": "d7d684afa520201f"
+    },
+    {
+      "module": "src/views/promo.tsx",
+      "props": "PromoProps",
+      "contract_hash": "cd78eaddaaa0d588"
+    }
+  ]
+}

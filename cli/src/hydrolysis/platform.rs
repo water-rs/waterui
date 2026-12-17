@@ -314,7 +314,8 @@ pub async fn build_hydrolysis_with_envs_and_features(
     extra_features: &[&str],
     offscreen: bool,
 ) -> eyre::Result<BuiltTarget> {
-    if !is_hydrolysis_binary_platform(platform) {
+    Box::pin(async move {
+        if !is_hydrolysis_binary_platform(platform) {
         bail!("Hydrolysis backend is only supported on macOS, iOS, Linux, and Windows");
     }
 
@@ -437,6 +438,8 @@ pub async fn build_hydrolysis_with_envs_and_features(
     }
 
     Ok(built_target)
+    })
+    .await
 }
 
 /// Stage the shared `WaterUI` runtime and Rust standard library next to a raw
