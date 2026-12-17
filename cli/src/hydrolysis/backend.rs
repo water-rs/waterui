@@ -217,18 +217,27 @@ impl Backend for HydrolysisBackend {
             .resolved_framework()
             .await
             .map_err(crate::backend::FailToInitBackend::Config)?;
-        let ctx = Self::template_context(project, framework)
-            .await
-            .map_err(crate::backend::FailToInitBackend::Config)?;
+        let ts_decls_dir = project.ts_declarations_dir();
+        let (ctx, ts_meta) = futures_util::try_join!(
+            Self::template_context(project, framework),
+            crate::ts::prepare_project_ts_artifacts(project, &[], None, Some(&ts_decls_dir))
+        )
+        .map_err(crate::backend::FailToInitBackend::Config)?;
+        let ctx = ctx.with_ts_enabled(ts_meta.uses_ts());
 
+        let backend_dir = project.backend_path::<Self>();
         templates::hydrolysis::scaffold(
             project.facts(),
-            &project.backend_path::<Self>(),
+            &backend_dir,
             &ctx,
             &project.hydrolysis_backend_crate_name(),
         )
         .await
         .map_err(crate::backend::FailToInitBackend::Io)?;
+
+        crate::ts::sync_leaf_ts_requirement(&backend_dir, &ts_meta)
+            .await
+            .map_err(crate::backend::FailToInitBackend::Config)?;
 
         Ok(Self { project_path })
     }
@@ -305,16 +314,19 @@ pub async fn open_ready(
     host: &crate::toolchain::Host,
     project_path: &Path,
 ) -> eyre::Result<Project> {
-    let project = Project::open(
-        host,
-        project_path,
-        ManagedBackends::for_backend(TargetBackend::Hydrolysis),
-    )
-    .await?;
-    if HydrolysisBackend::requires_regeneration(&project).await? {
-        reinit_backend::<HydrolysisBackend>(&project).await?;
-    }
-    Ok(project)
+    Box::pin(async move {
+        let project = Project::open(
+            host,
+            project_path,
+            ManagedBackends::for_backend(TargetBackend::Hydrolysis),
+        )
+        .await?;
+        if HydrolysisBackend::requires_regeneration(&project).await? {
+            reinit_backend::<HydrolysisBackend>(&project).await?;
+        }
+        Ok(project)
+    })
+    .await
 }
 
 /// Open a project or library crate for Hydrolysis preview rendering, creating
@@ -331,16 +343,19 @@ pub async fn open_ready_for_preview(
     host: &crate::toolchain::Host,
     project_path: &Path,
 ) -> eyre::Result<Project> {
-    let project = Project::open_for_preview_build_with_backends(
-        host,
-        project_path,
-        ManagedBackends::for_backend(TargetBackend::Hydrolysis),
-    )
-    .await?;
-    if HydrolysisBackend::requires_regeneration(&project).await? {
-        reinit_backend::<HydrolysisBackend>(&project).await?;
-    }
-    Ok(project)
+    Box::pin(async move {
+        let project = Project::open_for_preview_build_with_backends(
+            host,
+            project_path,
+            ManagedBackends::for_backend(TargetBackend::Hydrolysis),
+        )
+        .await?;
+        if HydrolysisBackend::requires_regeneration(&project).await? {
+            reinit_backend::<HydrolysisBackend>(&project).await?;
+        }
+        Ok(project)
+    })
+    .await
 }
 
 fn default_hydrolysis_project_path() -> PathBuf {

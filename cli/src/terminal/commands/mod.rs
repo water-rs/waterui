@@ -135,41 +135,44 @@ async fn ensure_generated_backend(
     project: Project,
     backend: TargetBackend,
 ) -> eyre::Result<Project> {
-    let needs_generation = match backend {
-        TargetBackend::Apple => {
-            project.apple_backend().is_some()
-                && AppleBackend::requires_regeneration(&project).await?
+    Box::pin(async move {
+        let needs_generation = match backend {
+            TargetBackend::Apple => {
+                project.apple_backend().is_some()
+                    && AppleBackend::requires_regeneration(&project).await?
+            }
+            TargetBackend::Gtk4 => Gtk4Backend::requires_regeneration(&project).await?,
+            TargetBackend::Hydrolysis => HydrolysisBackend::requires_regeneration(&project).await?,
+            TargetBackend::WinUi => WinUiBackend::requires_regeneration(&project).await?,
+        };
+        if !needs_generation {
+            return Ok(project);
         }
-        TargetBackend::Gtk4 => Gtk4Backend::requires_regeneration(&project).await?,
-        TargetBackend::Hydrolysis => HydrolysisBackend::requires_regeneration(&project).await?,
-        TargetBackend::WinUi => WinUiBackend::requires_regeneration(&project).await?,
-    };
-    if !needs_generation {
-        return Ok(project);
-    }
-    project
-        .require_distributable_backend(backend.lib_backend())
-        .await?;
-    let spinner = shell.spinner(format!("Generating the {} backend...", backend.label()));
-    match backend {
-        TargetBackend::Apple => {
-            reinit_backend::<AppleBackend>(&project).await?;
+        project
+            .require_distributable_backend(backend.lib_backend())
+            .await?;
+        let spinner = shell.spinner(format!("Generating the {} backend...", backend.label()));
+        match backend {
+            TargetBackend::Apple => {
+                reinit_backend::<AppleBackend>(&project).await?;
+            }
+            TargetBackend::Gtk4 => {
+                reinit_backend::<Gtk4Backend>(&project).await?;
+            }
+            TargetBackend::Hydrolysis => {
+                reinit_backend::<HydrolysisBackend>(&project).await?;
+            }
+            TargetBackend::WinUi => {
+                reinit_backend::<WinUiBackend>(&project).await?;
+            }
         }
-        TargetBackend::Gtk4 => {
-            reinit_backend::<Gtk4Backend>(&project).await?;
+        if let Some(pb) = spinner {
+            pb.finish_and_clear();
         }
-        TargetBackend::Hydrolysis => {
-            reinit_backend::<HydrolysisBackend>(&project).await?;
-        }
-        TargetBackend::WinUi => {
-            reinit_backend::<WinUiBackend>(&project).await?;
-        }
-    }
-    if let Some(pb) = spinner {
-        pb.finish_and_clear();
-    }
-    success!(shell, "{} backend generated", backend.label());
-    Ok(project)
+        success!(shell, "{} backend generated", backend.label());
+        Ok(project)
+    })
+    .await
 }
 
 /// Confirm that the user accepts running an experimental backend.

@@ -17,6 +17,23 @@ use object::{File, FileKind, Object, ObjectSection, ObjectSymbol};
 use waterui_assets_planner::BundleMountMeta;
 use waterui_meta::catalog::{CATALOG_META_NAME, CatalogEntry, decode_catalog};
 use waterui_meta::{DIR_SECTION, PREVIEW_META_PREFIX, PreviewMeta, dir_records};
+use waterui_ts_schema::{
+    Catalog as TsCatalog, MountPoint as TsMountPoint, RuntimePart as TsRuntimePart,
+    contract_hash as ts_contract_hash, decode as decode_ts_schema,
+    decode_catalog as decode_ts_catalog, decode_mount as decode_ts_mount,
+    decode_runtime_half as decode_ts_runtime_half, owned as ts_owned,
+};
+
+/// Prefix of `.wmeta` metadata directory records emitted by `tsx!`.
+pub const TSX_META_PREFIX: &str = "waterui_meta_tsx_";
+/// Prefix of `.wmeta` metadata directory records emitted by `#[derive(TsProps)]`.
+pub const TSPROPS_META_PREFIX: &str = "waterui_meta_tsprops_";
+/// Name of the `.wmeta` catalog record emitted by `waterui-internal`.
+pub const TS_CATALOG_META_NAME: &str = "waterui_meta_ts_catalog";
+/// Name of the `.wmeta` library runtime-fingerprint half record emitted by `waterui-ts`.
+pub const TS_RUNTIME_LIBRARY_META_NAME: &str = "waterui_meta_ts_runtime_library";
+/// Name of the `.wmeta` catalog runtime-fingerprint half record emitted by `waterui-internal`.
+pub const TS_RUNTIME_CATALOG_META_NAME: &str = "waterui_meta_ts_runtime_catalog";
 
 /// Symbols of one compiled Rust artifact: an rlib/staticlib archive (every
 /// member parsed) or a single object/dylib.
@@ -139,6 +156,17 @@ impl ArtifactSymbols {
     /// Returns an error when no record has that name or when two records
     /// with that name carry different payloads.
     pub fn meta_record(&self, leaf: &str) -> Result<Vec<u8>> {
+        self.optional_meta_record(leaf)?
+            .ok_or_else(|| eyre::eyre!("no metadata record named `{leaf}` in the artifact"))
+    }
+
+    /// The payload of the metadata-directory record named `leaf`, or `None`
+    /// when the artifact carries no such record.
+    ///
+    /// # Errors
+    /// Returns an error when two records with that name carry different
+    /// payloads.
+    pub fn optional_meta_record(&self, leaf: &str) -> Result<Option<Vec<u8>>> {
         let mut payloads = BTreeSet::new();
         for_each_object(&self.data, |file| {
             for_each_dir_section(&file, |data| {
@@ -151,12 +179,12 @@ impl ArtifactSymbols {
         });
         let mut payloads = payloads.into_iter();
         let Some(payload) = payloads.next() else {
-            bail!("no metadata record named `{leaf}` in the artifact");
+            return Ok(None);
         };
         if payloads.next().is_some() {
             bail!("artifact defines `{leaf}` more than once with different payloads");
         }
-        Ok(payload)
+        Ok(Some(payload))
     }
 
     /// Every `#[preview]` record emitted into the artifact's `.wmeta`
@@ -230,26 +258,140 @@ impl ArtifactSymbols {
     /// Returns an error when the artifact carries conflicting catalog records
     /// or when a catalog record fails to decode.
     pub fn catalog_entries(&self) -> Result<Option<Vec<CatalogEntry>>> {
-        let mut payloads = BTreeSet::new();
-        for_each_object(&self.data, |file| {
-            for_each_dir_section(&file, |data| {
-                payloads.extend(
-                    dir_records(data)
-                        .filter(|record| record.name == CATALOG_META_NAME.as_bytes())
-                        .map(|record| record.payload.to_vec()),
-                );
-            });
-        });
-        let mut payloads = payloads.into_iter();
-        let Some(payload) = payloads.next() else {
+        let Some(payload) = self.optional_meta_record(CATALOG_META_NAME)? else {
             return Ok(None);
         };
-        if payloads.next().is_some() {
-            bail!("artifact defines `{CATALOG_META_NAME}` more than once with different payloads");
-        }
         decode_catalog(&payload)
             .map(Some)
             .map_err(|error| eyre::eyre!("failed to decode `{CATALOG_META_NAME}`: {error}"))
+    }
+
+    /// Every `tsx!` mount record emitted into the artifact's `.wmeta` directory
+    /// under `waterui_meta_tsx_*`, sorted deterministically by module id.
+    ///
+    /// # Errors
+    /// Returns an error when a record fails to decode or two mount records for
+    /// the same module declare conflicting props contracts.
+    pub fn ts_mount_records(&self) -> Result<Vec<TsMountPoint>> {
+        let mut by_module = BTreeMap::<String, TsMountPoint>::new();
+        self.visit_dir_records_with_prefix(TSX_META_PREFIX, |record_name, payload| {
+            let mount = decode_ts_mount(payload).wrap_err_with(|| {
+                format!("failed to decode TS mount metadata record `{record_name}`")
+            })?;
+            if let Some(existing) = by_module.get(mount.module()) {
+                if existing != &mount {
+                    bail!(
+                        "artifact defines conflicting `tsx!` mounts for `{}`: `{}` ({:016x}) vs `{}` ({:016x})",
+                        mount.module(),
+                        existing.props(),
+                        existing.contract_hash(),
+                        mount.props(),
+                        mount.contract_hash()
+                    );
+                }
+            } else {
+                by_module.insert(mount.module().to_owned(), mount);
+            }
+            Ok(())
+        })?;
+        Ok(by_module.into_values().collect())
+    }
+
+    /// Every `#[derive(TsProps)]` / props schema record emitted into the
+    /// artifact's `.wmeta` directory under `waterui_meta_tsprops_*`, keyed by
+    /// its props `CONTRACT_HASH`.
+    ///
+    /// # Errors
+    /// Returns an error when a schema payload fails to decode or two records
+    /// share the same contract hash with different schemas.
+    pub fn ts_props_records(&self) -> Result<BTreeMap<u64, ts_owned::Schema>> {
+        let mut schemas = BTreeMap::<u64, ts_owned::Schema>::new();
+        self.visit_dir_records_with_prefix(TSPROPS_META_PREFIX, |record_name, payload| {
+            let hash = ts_contract_hash(payload);
+            let schema = decode_ts_schema(payload).wrap_err_with(|| {
+                format!("failed to decode TS props schema record `{record_name}`")
+            })?;
+            if let Some(existing) = schemas.get(&hash) {
+                if existing != &schema {
+                    bail!(
+                        "artifact defines conflicting `waterui_meta_tsprops_*` schemas at hash {hash:016x}"
+                    );
+                }
+            } else {
+                schemas.insert(hash, schema);
+            }
+            Ok(())
+        })?;
+        Ok(schemas)
+    }
+
+    /// TypeScript JSX component catalog embedded under `waterui_meta_ts_catalog`,
+    /// when linked into this artifact.
+    ///
+    /// # Errors
+    /// Returns an error when conflicting catalog records exist or the payload fails to decode.
+    pub fn ts_catalog(&self) -> Result<Option<TsCatalog>> {
+        let Some(payload) = self.optional_meta_record(TS_CATALOG_META_NAME)? else {
+            return Ok(None);
+        };
+        decode_ts_catalog(&payload)
+            .map(Some)
+            .wrap_err_with(|| format!("failed to decode `{TS_CATALOG_META_NAME}`"))
+    }
+
+    /// Decodes one half of the TypeScript runtime fingerprint from `leaf`
+    /// (`waterui_meta_ts_runtime_library` or `waterui_meta_ts_runtime_catalog`),
+    /// returning `Ok(None)` when absent.
+    ///
+    /// # Errors
+    /// Returns an error when conflicting records exist, decoding fails, or the
+    /// decoded part tag differs from `expected_part`.
+    pub fn ts_runtime_half(&self, leaf: &str, expected_part: TsRuntimePart) -> Result<Option<u64>> {
+        let Some(payload) = self.optional_meta_record(leaf)? else {
+            return Ok(None);
+        };
+        let half = decode_ts_runtime_half(&payload)
+            .wrap_err_with(|| format!("failed to decode `{leaf}`"))?;
+        if half.part() != expected_part {
+            bail!(
+                "metadata record `{leaf}` carries {:?} instead of {:?}",
+                half.part(),
+                expected_part
+            );
+        }
+        Ok(Some(half.hash()))
+    }
+
+    fn visit_dir_records_with_prefix(
+        &self,
+        prefix: &str,
+        mut visitor: impl FnMut(&str, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let mut visit_error: Option<eyre::Report> = None;
+        for_each_object(&self.data, |file| {
+            if visit_error.is_some() {
+                return;
+            }
+            for_each_dir_section(&file, |data| {
+                if visit_error.is_some() {
+                    return;
+                }
+                for record in dir_records(data) {
+                    if !record.name.starts_with(prefix.as_bytes()) {
+                        continue;
+                    }
+                    let record_name = String::from_utf8_lossy(record.name);
+                    if let Err(error) = visitor(&record_name, record.payload) {
+                        visit_error = Some(error);
+                        return;
+                    }
+                }
+            });
+        });
+        if let Some(error) = visit_error {
+            return Err(error);
+        }
+        Ok(())
     }
 }
 

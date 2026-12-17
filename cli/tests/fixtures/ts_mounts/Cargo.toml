@@ -1,0 +1,18 @@
+[package]
+publish = false
+name = "ts-mounts-fixture"
+version = "0.0.0"
+edition = "2024"
+
+[workspace]
+
+[features]
+default = ["role_app", "role_ts", "role_internal"]
+role_app = []
+role_ts = []
+role_internal = []
+extra_field = []
+
+[dependencies]
+waterui-meta = { path = "../../../../utils/meta" }
+waterui-ts-schema = { path = "../../../../components/platform/ts/schema" }

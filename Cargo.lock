@@ -12780,6 +12780,7 @@ dependencies = [
  "waterui-meta",
  "waterui-preview-protocol",
  "waterui-testing",
+ "waterui-ts-schema",
  "waterui-widgets",
  "which",
  "whoami",

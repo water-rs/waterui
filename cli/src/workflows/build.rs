@@ -220,6 +220,14 @@ pub struct BuiltTarget {
     /// backends can render `waterui-catalog` directly without re-declaring
     /// every preview symbol).
     pub catalog_library: Option<PathBuf>,
+    /// The library artifact Cargo produced for `waterui-internal` when this
+    /// build linked it as a dependency (`waterui_meta_ts_catalog` and
+    /// `waterui_meta_ts_runtime_catalog`).
+    pub waterui_internal_library: Option<PathBuf>,
+    /// The library artifact Cargo produced for `waterui-ts` when this build
+    /// linked it as a dependency (`waterui_meta_ts_runtime_library` and
+    /// `waterui_meta_tsprops_NoProps`).
+    pub waterui_ts_library: Option<PathBuf>,
     /// The `.rlib` artifacts Cargo reported writing for this build's own
     /// library target — the paths `compiler-artifact` named for this crate's
     /// manifest (empty for `--bin` or non-rlib builds).
@@ -311,7 +319,38 @@ impl BuiltTarget {
     /// # Errors
     /// Returns an error when the reported artifact cannot be read or parsed.
     pub async fn catalog_symbols(&self) -> eyre::Result<crate::artifact_symbols::ArtifactSymbols> {
-        let Some(library) = self.catalog_library.clone() else {
+        self.dependency_symbols(self.catalog_library.as_ref()).await
+    }
+
+    /// Symbols of this build's `waterui-internal` dependency library artifact,
+    /// when linked and distinct from [`Self::app_library`].
+    ///
+    /// # Errors
+    /// Returns an error when the reported artifact cannot be read or parsed.
+    pub async fn waterui_internal_symbols(
+        &self,
+    ) -> eyre::Result<crate::artifact_symbols::ArtifactSymbols> {
+        self.dependency_symbols(self.waterui_internal_library.as_ref())
+            .await
+    }
+
+    /// Symbols of this build's `waterui-ts` dependency library artifact, when
+    /// linked and distinct from [`Self::app_library`].
+    ///
+    /// # Errors
+    /// Returns an error when the reported artifact cannot be read or parsed.
+    pub async fn waterui_ts_symbols(
+        &self,
+    ) -> eyre::Result<crate::artifact_symbols::ArtifactSymbols> {
+        self.dependency_symbols(self.waterui_ts_library.as_ref())
+            .await
+    }
+
+    async fn dependency_symbols(
+        &self,
+        library: Option<&PathBuf>,
+    ) -> eyre::Result<crate::artifact_symbols::ArtifactSymbols> {
+        let Some(library) = library.cloned() else {
             return Ok(crate::artifact_symbols::ArtifactSymbols::empty());
         };
         if self.app_library.as_ref() == Some(&library) {
@@ -319,6 +358,34 @@ impl BuiltTarget {
         }
         smol::unblock(move || crate::artifact_symbols::ArtifactSymbols::read(&library)).await
     }
+}
+
+/// Build the project crate's host `.rlib` in the development profile.
+///
+/// The compiled `.rlib` and its linked dependency `.rlib`s expose post-expansion
+/// `waterui_meta_*` statics for metadata extraction.
+///
+/// # Errors
+/// Returns an error when the target directory cannot be prepared or Cargo fails
+/// to build the host `.rlib`.
+pub async fn build_host_rlib(
+    project: &Project,
+    features: &[String],
+) -> Result<BuiltTarget, RustBuildError> {
+    let target_dir = project
+        .water_target_dir(RustLinkage::Static)
+        .await
+        .map_err(|error| {
+            RustBuildError::FailToBuildRustLibrary(io::Error::other(format!("{error:#}")))
+        })?;
+    Box::pin(
+        RustBuild::for_project(project, project.root(), Triple::host())
+            .with_target_dir(target_dir)
+            .with_features(features.iter().cloned())
+            .with_crate_type_override("rlib")
+            .dev_build(),
+    )
+    .await
 }
 
 /// The `<profile>/<name>` uplift a `--bin` build's `executable` report
@@ -2222,7 +2289,11 @@ impl RustBuild {
             Some(project) => app_library_artifact(&reported, &project.root().join("Cargo.toml"))?,
             None => None,
         };
-        let catalog_library = catalog_library_artifact(&reported);
+        let catalog_library =
+            named_library_artifact(&reported, &["waterui-catalog", "waterui_catalog"]);
+        let waterui_internal_library =
+            named_library_artifact(&reported, &["waterui-internal", "waterui_internal"]);
+        let waterui_ts_library = named_library_artifact(&reported, &["waterui-ts", "waterui_ts"]);
         let runner = BuiltTarget {
             build_scripts: cargo_messages(&output.stdout, "build-script-executed")?,
             features: self.features.clone(),
@@ -2236,6 +2307,8 @@ impl RustBuild {
             shared_runtime,
             app_library,
             catalog_library,
+            waterui_internal_library,
+            waterui_ts_library,
             library_rlibs: Vec::new(),
             cef_helper: None,
             services: Vec::new(),
@@ -2435,7 +2508,11 @@ Automatic meson installation failed: {install_err}\n\n{}",
             Some(project) => app_library_artifact(&reported, &project.root().join("Cargo.toml"))?,
             None => None,
         };
-        let catalog_library = catalog_library_artifact(&reported);
+        let catalog_library =
+            named_library_artifact(&reported, &["waterui-catalog", "waterui_catalog"]);
+        let waterui_internal_library =
+            named_library_artifact(&reported, &["waterui-internal", "waterui_internal"]);
+        let waterui_ts_library = named_library_artifact(&reported, &["waterui-ts", "waterui_ts"]);
         Ok(BuiltTarget {
             build_scripts: cargo_messages(&output.stdout, "build-script-executed")?,
             features: self.features.clone(),
@@ -2449,6 +2526,8 @@ Automatic meson installation failed: {install_err}\n\n{}",
             shared_runtime,
             app_library,
             catalog_library,
+            waterui_internal_library,
+            waterui_ts_library,
             library_rlibs,
             cef_helper: None,
             services: Vec::new(),
@@ -2940,19 +3019,33 @@ Automatic meson installation failed: {install_err}\n\n{}",
             return Ok(Vec::new());
         };
         let crate_name = project.crate_name().as_str();
-        let links_catalog = if crate_name == "waterui-catalog" {
-            false
-        } else {
-            project
-                .links_runtime_package(&self.triple, "waterui-catalog")
-                .await
-                .map_err(|error| {
-                    RustBuildError::FailToBuildRustLibrary(std::io::Error::other(error.to_string()))
-                })?
-        };
+        let (links_catalog, links_ts) = futures_util::try_join!(
+            async {
+                if crate_name == "waterui-catalog" {
+                    Ok(false)
+                } else {
+                    project
+                        .links_runtime_package(&self.triple, "waterui-catalog")
+                        .await
+                }
+            },
+            async {
+                if matches!(crate_name, "waterui-ts" | "waterui-internal") {
+                    Ok(false)
+                } else {
+                    project
+                        .links_runtime_package(&self.triple, "waterui-ts")
+                        .await
+                }
+            }
+        )
+        .map_err(|error| {
+            RustBuildError::FailToBuildRustLibrary(std::io::Error::other(error.to_string()))
+        })?;
         Ok(debug_assertions_config_args_for_packages(
             crate_name,
             links_catalog,
+            links_ts,
             release,
         ))
     }
@@ -3548,14 +3641,14 @@ pub(crate) fn app_library_artifact(
     )))
 }
 
-fn catalog_library_artifact(artifacts: &[cargo_metadata::Artifact]) -> Option<PathBuf> {
+fn named_library_artifact(
+    artifacts: &[cargo_metadata::Artifact],
+    names: &[&str],
+) -> Option<PathBuf> {
     let mut candidates: BTreeMap<u8, BTreeSet<PathBuf>> = BTreeMap::new();
     for artifact in artifacts {
-        let is_catalog = matches!(
-            artifact.target.name.as_str(),
-            "waterui-catalog" | "waterui_catalog"
-        );
-        if !is_catalog
+        let is_match = names.contains(&artifact.target.name.as_str());
+        if !is_match
             || !artifact.target.kind.iter().any(|kind| {
                 matches!(
                     kind,
@@ -3590,6 +3683,7 @@ fn catalog_library_artifact(artifacts: &[cargo_metadata::Artifact]) -> Option<Pa
 fn debug_assertions_config_args_for_packages(
     crate_name: &str,
     links_catalog: bool,
+    links_ts: bool,
     release: bool,
 ) -> Vec<String> {
     if release {
@@ -3600,6 +3694,13 @@ fn debug_assertions_config_args_for_packages(
     )];
     if links_catalog && crate_name != "waterui-catalog" {
         args.push("profile.dev.package.waterui-catalog.debug-assertions=true".to_string());
+    }
+    if links_ts {
+        for pkg in ["waterui-internal", "waterui-ts"] {
+            if crate_name != pkg {
+                args.push(format!("profile.dev.package.{pkg}.debug-assertions=true"));
+            }
+        }
     }
     args
 }
@@ -4502,6 +4603,8 @@ mod tests {
             shared_runtime: None,
             app_library: None,
             catalog_library: None,
+            waterui_internal_library: None,
+            waterui_ts_library: None,
             library_rlibs: Vec::new(),
             cef_helper: None,
             services: Vec::new(),
@@ -6812,22 +6915,40 @@ mod tests {
     #[test]
     fn debug_assertions_config_args_enables_linked_waterui_catalog_in_dev() {
         assert_eq!(
-            super::debug_assertions_config_args_for_packages("hydrolysis-gallery", true, false),
+            super::debug_assertions_config_args_for_packages(
+                "hydrolysis-gallery",
+                true,
+                false,
+                false
+            ),
             vec![
                 "profile.dev.package.hydrolysis-gallery.debug-assertions=true".to_string(),
                 "profile.dev.package.waterui-catalog.debug-assertions=true".to_string(),
             ]
         );
         assert_eq!(
-            super::debug_assertions_config_args_for_packages("my-app", false, false),
+            super::debug_assertions_config_args_for_packages("my-app", false, true, false),
+            vec![
+                "profile.dev.package.my-app.debug-assertions=true".to_string(),
+                "profile.dev.package.waterui-internal.debug-assertions=true".to_string(),
+                "profile.dev.package.waterui-ts.debug-assertions=true".to_string(),
+            ]
+        );
+        assert_eq!(
+            super::debug_assertions_config_args_for_packages("my-app", false, false, false),
             vec!["profile.dev.package.my-app.debug-assertions=true".to_string()]
         );
         assert_eq!(
-            super::debug_assertions_config_args_for_packages("waterui-catalog", true, false),
+            super::debug_assertions_config_args_for_packages("waterui-catalog", true, false, false),
             vec!["profile.dev.package.waterui-catalog.debug-assertions=true".to_string()]
         );
         assert_eq!(
-            super::debug_assertions_config_args_for_packages("hydrolysis-gallery", true, true),
+            super::debug_assertions_config_args_for_packages(
+                "hydrolysis-gallery",
+                true,
+                true,
+                true
+            ),
             [] as [std::string::String; 0]
         );
     }
