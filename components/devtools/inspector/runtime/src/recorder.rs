@@ -221,4 +221,53 @@ mod tests {
         assert_eq!(resumed.len(), 1);
         assert!(resumed[0].full, "a new subscriber is owed the whole tree");
     }
+
+    #[test]
+    fn frame_recorder_publishes_per_view_layout_costs() {
+        use waterui_inspector_protocol::event::ViewLayoutCost;
+        use waterui_inspector_protocol::{FrameKind, FrameSample};
+
+        let (hub, receiver) = EventHub::new();
+        hub.set_subscribed(ChannelSet::FRAMES);
+        let recorder = super::FrameRecorder::new(Arc::clone(&hub));
+        assert!(recorder.is_active());
+
+        let costs = vec![
+            ViewLayoutCost {
+                view: String::from("Text"),
+                measure_calls: 4,
+                layout_calls: 2,
+                self_us: 320,
+                total_us: 320,
+            },
+            ViewLayoutCost {
+                view: String::from("VStackLayout"),
+                measure_calls: 1,
+                layout_calls: 1,
+                self_us: 45,
+                total_us: 365,
+            },
+        ];
+        recorder.record(FrameSample {
+            kind: FrameKind::Refresh,
+            layout_us: 365,
+            encode_us: 120,
+            present_us: 40,
+            total_us: 525,
+            budget_us: 8333,
+            refresh_hz: 120.0,
+            layers: 3,
+            clip_depth: 1,
+            view_costs: costs.clone(),
+        });
+
+        let dispatch = receiver.try_recv().expect("frame event");
+        match dispatch {
+            Dispatch::Event(envelope) => match envelope.event {
+                InspectorEvent::Frame(sample) => assert_eq!(sample.view_costs, costs),
+                other => panic!("expected frame event, got {other:?}"),
+            },
+            other => panic!("expected event dispatch, got {other:?}"),
+        }
+    }
 }

@@ -217,6 +217,8 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
             stretch,
             fill_leaf: false,
             env: env.clone(),
+            #[cfg(hydrolysis_inspector)]
+            type_name: core::any::type_name::<S>(),
         })
     }
 

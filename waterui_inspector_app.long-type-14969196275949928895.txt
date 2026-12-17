@@ -1,0 +1,1 @@
+waterui::prelude::List<ForEach<waterui::Binding<Vec<FrameRow>>, fn(FrameRow) -> impl waterui::View {recent_frame_row}, impl waterui::View>>

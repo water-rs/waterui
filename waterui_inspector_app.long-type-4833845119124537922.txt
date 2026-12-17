@@ -1,0 +1,4 @@
+<fn(FrameRow) -> impl waterui::View {recent_frame_row} as FnOnce<(<SignalCollection<waterui::Binding<Vec<FrameRow>>> as Collection>::Item,)>>::Output == impl waterui::View
+SignalCollection<waterui::Binding<Vec<FrameRow>>>: Collection
+<SignalCollection<waterui::Binding<Vec<FrameRow>>> as Collection>::Id: 'static
+ForEach<SignalCollection<waterui::Binding<Vec<FrameRow>>>, fn(FrameRow) -> impl waterui::View {recent_frame_row}, impl waterui::View>

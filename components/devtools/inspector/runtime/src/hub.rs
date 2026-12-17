@@ -226,6 +226,7 @@ mod tests {
             refresh_hz: 120.0,
             layers: 1,
             clip_depth: 1,
+            view_costs: Vec::new(),
         })
     }
 

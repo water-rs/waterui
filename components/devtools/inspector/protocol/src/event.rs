@@ -49,7 +49,7 @@ impl InspectorEvent {
 ///
 /// A renderer that skips work still reports the frame, because "we did nothing"
 /// is the answer to most performance questions.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FrameSample {
     /// How much of the pipeline this frame ran.
     pub kind: FrameKind,
@@ -72,6 +72,31 @@ pub struct FrameSample {
     /// Clip nesting is one of the few structural costs a renderer pays that a
     /// developer can act on directly, by flattening the view tree.
     pub clip_depth: u32,
+    /// Per-view measure and layout timing attribution for this frame.
+    ///
+    /// Empty for idle frames or backends that do not attribute layout cost per
+    /// view.
+    #[serde(default)]
+    pub view_costs: Vec<ViewLayoutCost>,
+}
+
+/// Layout and measurement cost attributed to one view type during a single
+/// frame.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewLayoutCost {
+    /// Human-readable view label (for example `"Text"`, `"VStackLayout"`, or
+    /// `"Button"`).
+    pub view: String,
+    /// Number of measure calls executed for this view during the frame.
+    pub measure_calls: u32,
+    /// Number of layout passes executed for this view during the frame.
+    pub layout_calls: u32,
+    /// Exclusive time spent measuring and laying out this view, excluding
+    /// descendant subtrees, in microseconds.
+    pub self_us: u32,
+    /// Inclusive time spent measuring and laying out this view subtree, in
+    /// microseconds.
+    pub total_us: u32,
 }
 
 impl FrameSample {
@@ -398,10 +423,62 @@ mod tests {
             refresh_hz: 0.0,
             layers: 10,
             clip_depth: 2,
+            view_costs: Vec::new(),
         };
         assert_eq!(sample.budget_usage(), None);
 
         sample.budget_us = 1200;
         assert_eq!(sample.budget_usage(), Some(0.5));
+    }
+
+    #[test]
+    fn frame_sample_view_costs_round_trip_and_default_when_absent() {
+        let sample = FrameSample {
+            kind: FrameKind::Refresh,
+            layout_us: 900,
+            encode_us: 400,
+            present_us: 100,
+            total_us: 1400,
+            budget_us: 8333,
+            refresh_hz: 120.0,
+            layers: 4,
+            clip_depth: 1,
+            view_costs: vec![
+                super::ViewLayoutCost {
+                    view: String::from("Text"),
+                    measure_calls: 6,
+                    layout_calls: 2,
+                    self_us: 520,
+                    total_us: 520,
+                },
+                super::ViewLayoutCost {
+                    view: String::from("VStackLayout"),
+                    measure_calls: 2,
+                    layout_calls: 1,
+                    self_us: 180,
+                    total_us: 840,
+                },
+            ],
+        };
+
+        let json = serde_json::to_string(&sample).expect("serialize FrameSample");
+        let decoded: FrameSample = serde_json::from_str(&json).expect("deserialize FrameSample");
+        assert_eq!(decoded.view_costs, sample.view_costs);
+
+        // Older payloads without `view_costs` deserialize cleanly with an empty list.
+        let legacy = r#"{
+            "kind":"Refresh",
+            "layout_us":100,
+            "encode_us":50,
+            "present_us":25,
+            "total_us":175,
+            "budget_us":16667,
+            "refresh_hz":60.0,
+            "layers":1,
+            "clip_depth":0
+        }"#;
+        let legacy_decoded: FrameSample =
+            serde_json::from_str(legacy).expect("deserialize legacy FrameSample");
+        assert_eq!(legacy_decoded.view_costs, Vec::new());
     }
 }

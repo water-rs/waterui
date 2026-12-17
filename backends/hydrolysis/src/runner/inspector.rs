@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use waterui_backend_core::inspector::FrameRecorder;
 use waterui_core::Environment;
+use waterui_inspector_protocol::event::ViewLayoutCost;
 use waterui_inspector_protocol::{FrameKind, FrameSample};
 
 #[cfg(feature = "accessibility")]
@@ -16,6 +17,14 @@ use waterui_backend_core::inspector::TreeRecorder;
 use waterui_inspector_protocol::{Bounds, NodeId, NodeState, TreeNode};
 
 use super::window::{FrameMode, FrameProfile};
+
+/// Whether an inspector is currently subscribed to frame timings.
+#[cfg(hydrolysis_cherenkov)]
+pub(super) fn frames_active(environment: &Environment) -> bool {
+    environment
+        .get::<FrameRecorder>()
+        .is_some_and(FrameRecorder::is_active)
+}
 
 /// Publishes one frame, if an inspector is attached and wants frames.
 ///
@@ -28,6 +37,7 @@ pub(super) fn publish_frame(
     profile: &FrameProfile,
     total: Duration,
     refresh_rate_hz: Option<f64>,
+    view_costs: Vec<ViewLayoutCost>,
 ) {
     let Some(recorder) = environment.get::<FrameRecorder>() else {
         return;
@@ -58,6 +68,7 @@ pub(super) fn publish_frame(
         refresh_hz: refresh_hz as f32,
         layers: counters.scene_layers(),
         clip_depth: counters.max_clip_depth(),
+        view_costs,
     });
 }
 
