@@ -72,6 +72,62 @@ pub enum TabBarMinimizeBehavior {
     OnScrollUp,
 }
 
+/// A reorder operation in a [`crate::TabStrip`].
+///
+/// Matches `waterui_controls::list::Move` semantics:
+/// - [`TabMove::from`] is the moved tab's index before removal.
+/// - [`TabMove::to`] is the **post-removal** destination index, so for a
+///   backing `Vec` or `BindingList`:
+///   `let item = items.remove(movement.from()); items.insert(movement.to(), item);`
+/// - [`TabMove::id`] is the moved tab's identity.
+/// - [`TabMove::target`] is the identity of the tab that occupied `to` before
+///   the move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TabMove<Id> {
+    id: Id,
+    target: Id,
+    from: usize,
+    to: usize,
+}
+
+impl<Id> TabMove<Id> {
+    /// Creates a new tab reorder operation.
+    #[must_use]
+    pub const fn new(id: Id, target: Id, from: usize, to: usize) -> Self {
+        Self {
+            id,
+            target,
+            from,
+            to,
+        }
+    }
+
+    /// Returns the moved tab's identity.
+    #[must_use]
+    pub const fn id(&self) -> &Id {
+        &self.id
+    }
+
+    /// Returns the identity of the tab occupying the destination slot before
+    /// the move.
+    #[must_use]
+    pub const fn target(&self) -> &Id {
+        &self.target
+    }
+
+    /// Returns the moved tab's index before removal.
+    #[must_use]
+    pub const fn from(&self) -> usize {
+        self.from
+    }
+
+    /// Returns the **post-removal** destination index.
+    #[must_use]
+    pub const fn to(&self) -> usize {
+        self.to
+    }
+}
+
 /// Marker on [`Tab`] when no `.tag(...)` value has been attached.
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -80,7 +136,7 @@ pub struct Untagged;
 /// Marker on [`Tab`] carrying a selection tag `T`.
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy)]
-pub struct TabTag<T>(T);
+pub struct TabTag<T>(pub(crate) T);
 
 /// One stable native tab.
 ///
@@ -179,6 +235,8 @@ where
                 badge,
                 enabled,
                 role,
+                closable: None,
+                on_close: None,
             },
             tag,
         )
@@ -290,6 +348,12 @@ pub struct TabItem<S> {
     enabled: Computed<bool>,
     /// The part the tab plays in the container's chrome.
     role: TabRole,
+    /// Optional reactive override controlling whether this tab can be closed.
+    /// `None` inherits close affordance from the presence of an `on_close`
+    /// callback on the item or strip.
+    closable: Option<Computed<bool>>,
+    /// Optional per-item close callback.
+    on_close: Option<Rc<dyn Fn()>>,
 }
 
 impl<S> Clone for TabItem<S> {
@@ -301,6 +365,8 @@ impl<S> Clone for TabItem<S> {
             badge: self.badge.clone(),
             enabled: self.enabled.clone(),
             role: self.role,
+            closable: self.closable.clone(),
+            on_close: self.on_close.clone(),
         }
     }
 }
@@ -310,11 +376,36 @@ impl<S> Debug for TabItem<S> {
         f.debug_struct("TabItem")
             .field("icon", &self.icon)
             .field("role", &self.role)
+            .field("has_closable_override", &self.closable.is_some())
+            .field("has_on_close", &self.on_close.is_some())
             .finish_non_exhaustive()
     }
 }
 
 impl<S: 'static> TabItem<S> {
+    /// Constructs a [`TabItem`] from its lowered parts (used by [`crate::TabStrip`]).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_strip_parts(
+        label: SlotBuilder<S>,
+        icon: Option<IconSlot<S>>,
+        content: SlotBuilder<S>,
+        badge: Option<Computed<BadgeValue>>,
+        enabled: Computed<bool>,
+        closable: Option<Computed<bool>>,
+        on_close: Option<Rc<dyn Fn()>>,
+    ) -> Self {
+        Self {
+            label,
+            icon,
+            content,
+            badge,
+            enabled,
+            role: TabRole::Regular,
+            closable,
+            on_close,
+        }
+    }
+
     /// The same tab with its parts mapped through `f`.
     #[must_use]
     pub fn map_slot<T: 'static>(self, f: impl Fn(S) -> T + Clone + 'static) -> TabItem<T> {
@@ -325,6 +416,8 @@ impl<S: 'static> TabItem<S> {
             badge,
             enabled,
             role,
+            closable,
+            on_close,
         } = self;
         let icon_f = f.clone();
         let content_f = f.clone();
@@ -335,6 +428,8 @@ impl<S: 'static> TabItem<S> {
             badge,
             enabled,
             role,
+            closable,
+            on_close,
         }
     }
 }
@@ -376,6 +471,40 @@ impl<S> TabItem<S> {
         self.role
     }
 
+    /// Optional reactive override controlling whether this tab exposes a close
+    /// affordance.
+    #[must_use]
+    pub const fn closable(&self) -> Option<&Computed<bool>> {
+        self.closable.as_ref()
+    }
+
+    /// Optional per-item close handler.
+    #[must_use]
+    pub const fn on_close(&self) -> Option<&Rc<dyn Fn()>> {
+        self.on_close.as_ref()
+    }
+
+    /// Returns whether this tab can currently be closed given whether its
+    /// owning strip supplies a fallback close handler.
+    #[must_use]
+    pub fn is_closable(&self, has_strip_on_close: bool) -> bool {
+        let has_handler = self.on_close.is_some() || has_strip_on_close;
+        if !has_handler {
+            return false;
+        }
+        self.closable.as_ref().is_none_or(nami::Signal::snapshot)
+    }
+
+    /// Invokes this tab's close action, preferring the per-item callback over
+    /// the strip-level callback.
+    pub fn invoke_close(&self, id: Id, strip_on_close: Option<&Rc<dyn Fn(Id)>>) {
+        if let Some(callback) = &self.on_close {
+            callback();
+        } else if let Some(callback) = strip_on_close {
+            callback(id);
+        }
+    }
+
     /// Takes the value apart into its fields, in declaration order.
     #[must_use]
     #[expect(
@@ -411,7 +540,6 @@ impl<S> TabItem<S> {
 /// `tabs` is a reactive collection: a backend mounts its snapshot once and
 /// then watches it, applying inserts, removals and moves by tab id so a tab
 /// that survives a change keeps its retained state.
-#[derive(Debug)]
 #[non_exhaustive]
 pub struct TabsLayout<S> {
     /// Currently selected tab identifier.
@@ -424,9 +552,60 @@ pub struct TabsLayout<S> {
     minimize_behavior: TabBarMinimizeBehavior,
     /// A view the platform floats above the tab bar, when it has such a slot.
     bottom_accessory: Option<S>,
+    /// Whether this layout represents a standalone [`crate::TabStrip`]
+    /// without a coupled content container.
+    strip_only: bool,
+    /// Optional strip-level leading action view (standalone strip only).
+    leading_actions: Option<S>,
+    /// Optional strip-level trailing action view (standalone strip only).
+    trailing_actions: Option<S>,
+    /// Optional strip-level close callback receiving the erased tab [`Id`].
+    on_close: Option<Rc<dyn Fn(Id)>>,
+    /// Optional strip-level reorder callback receiving the erased [`TabMove<Id>`].
+    on_move: Option<Rc<dyn Fn(TabMove<Id>)>>,
+}
+
+impl<S: Debug> Debug for TabsLayout<S> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("TabsLayout")
+            .field("selection", &self.selection)
+            .field("tabs", &self.tabs)
+            .field("style", &self.style)
+            .field("minimize_behavior", &self.minimize_behavior)
+            .field("bottom_accessory", &self.bottom_accessory)
+            .field("strip_only", &self.strip_only)
+            .field("leading_actions", &self.leading_actions)
+            .field("trailing_actions", &self.trailing_actions)
+            .field("has_on_close", &self.on_close.is_some())
+            .field("has_on_move", &self.on_move.is_some())
+            .finish()
+    }
 }
 
 impl<S> TabsLayout<S> {
+    /// Creates a standalone tab-strip layout (used by [`crate::TabStrip`]).
+    pub(crate) fn standalone_strip(
+        selection: Binding<Id>,
+        tabs: AnyViews<TabItem<S>>,
+        leading_actions: Option<S>,
+        trailing_actions: Option<S>,
+        on_close: Option<Rc<dyn Fn(Id)>>,
+        on_move: Option<Rc<dyn Fn(TabMove<Id>)>>,
+    ) -> Self {
+        Self {
+            selection,
+            tabs,
+            style: TabStyle::TabBar,
+            minimize_behavior: TabBarMinimizeBehavior::Never,
+            bottom_accessory: None,
+            strip_only: true,
+            leading_actions,
+            trailing_actions,
+            on_close,
+            on_move,
+        }
+    }
+
     /// Currently selected tab identifier.
     #[must_use]
     pub const fn selection(&self) -> &Binding<Id> {
@@ -462,6 +641,47 @@ impl<S> TabsLayout<S> {
         self.bottom_accessory.take()
     }
 
+    /// Whether this layout represents a standalone [`crate::TabStrip`]
+    /// without a coupled content container.
+    #[must_use]
+    pub const fn is_strip_only(&self) -> bool {
+        self.strip_only
+    }
+
+    /// Optional strip-level leading action view.
+    #[must_use]
+    pub const fn leading_actions(&self) -> Option<&S> {
+        self.leading_actions.as_ref()
+    }
+
+    /// Optional strip-level trailing action view.
+    #[must_use]
+    pub const fn trailing_actions(&self) -> Option<&S> {
+        self.trailing_actions.as_ref()
+    }
+
+    /// Takes the leading action view out of the layout, leaving none behind.
+    pub const fn take_leading_actions(&mut self) -> Option<S> {
+        self.leading_actions.take()
+    }
+
+    /// Takes the trailing action view out of the layout, leaving none behind.
+    pub const fn take_trailing_actions(&mut self) -> Option<S> {
+        self.trailing_actions.take()
+    }
+
+    /// Optional strip-level close callback receiving the erased tab [`Id`].
+    #[must_use]
+    pub const fn on_close(&self) -> Option<&Rc<dyn Fn(Id)>> {
+        self.on_close.as_ref()
+    }
+
+    /// Optional strip-level reorder callback receiving the erased [`TabMove<Id>`].
+    #[must_use]
+    pub const fn on_move(&self) -> Option<&Rc<dyn Fn(TabMove<Id>)>> {
+        self.on_move.as_ref()
+    }
+
     /// Takes the value apart into its fields, in declaration order.
     #[must_use]
     pub fn into_parts(
@@ -481,6 +701,32 @@ impl<S> TabsLayout<S> {
             self.bottom_accessory,
         )
     }
+
+    /// Takes a standalone tab-strip layout apart into its strip fields.
+    #[must_use]
+    #[expect(
+        clippy::type_complexity,
+        reason = "the tuple is the strip layout's complete field list"
+    )]
+    pub fn into_strip_parts(
+        self,
+    ) -> (
+        Binding<Id>,
+        AnyViews<TabItem<S>>,
+        Option<S>,
+        Option<S>,
+        Option<Rc<dyn Fn(Id)>>,
+        Option<Rc<dyn Fn(TabMove<Id>)>>,
+    ) {
+        (
+            self.selection,
+            self.tabs,
+            self.leading_actions,
+            self.trailing_actions,
+            self.on_close,
+            self.on_move,
+        )
+    }
 }
 
 impl<S: 'static> TabsLayout<S> {
@@ -494,14 +740,26 @@ impl<S: 'static> TabsLayout<S> {
             style,
             minimize_behavior,
             bottom_accessory,
+            strip_only,
+            leading_actions,
+            trailing_actions,
+            on_close,
+            on_move,
         } = self;
         let bottom_accessory = bottom_accessory.map(f.clone());
+        let leading_actions = leading_actions.map(f.clone());
+        let trailing_actions = trailing_actions.map(f.clone());
         TabsLayout {
             selection,
             tabs: tabs.map_views(move |tab| tab.map_slot(f.clone())),
             style,
             minimize_behavior,
             bottom_accessory,
+            strip_only,
+            leading_actions,
+            trailing_actions,
+            on_close,
+            on_move,
         }
     }
 }
@@ -516,7 +774,11 @@ impl<S: 'static> MapSlots<S> for TabsLayout<S> {
 
 impl<S: 'static> NativeView for TabsLayout<S> {
     fn stretch_axis(&self) -> StretchAxis {
-        StretchAxis::Both
+        if self.strip_only {
+            StretchAxis::Horizontal
+        } else {
+            StretchAxis::Both
+        }
     }
 }
 
@@ -958,6 +1220,11 @@ impl<T: TabSet, A: View> Tabs<T, A> {
             style: self.style,
             minimize_behavior: self.minimize_behavior,
             bottom_accessory: self.bottom_accessory.map(S::from_view),
+            strip_only: false,
+            leading_actions: None,
+            trailing_actions: None,
+            on_close: None,
+            on_move: None,
         }
     }
 }
