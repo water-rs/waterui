@@ -54,7 +54,10 @@ use hub::EventHub;
 /// protocol crate just to say which node it means.
 pub use waterui_inspector_protocol as protocol;
 
-pub use logs::InspectorLayer;
+pub use logs::{
+    FIELD_NODE_ID, FIELD_SIGNAL_ID, FIELD_TASK_NAME, InspectorLayer, node_span, signal_span,
+    task_span,
+};
 pub use recorder::{FrameRecorder, TreeRecorder};
 pub use tasks::TaskProbe;
 
