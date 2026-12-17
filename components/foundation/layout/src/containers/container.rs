@@ -19,6 +19,7 @@ use waterui_core::{
     views::{AnyViews, Views},
 };
 
+use crate::grid::lazy_grid_config;
 use crate::scroll::{Axis as ScrollAxis, ScrollCollectionId, ScrollItemBinder};
 use crate::stack::{LazyStackAxis, lazy_stack_axis};
 use crate::{Layout, StretchAxis, layout_direction};
@@ -44,7 +45,8 @@ impl DirectionalLayout {
 
 /// `frame` reflected about the vertical centre line of `bounds`. Its own
 /// inverse.
-fn mirror_rect(bounds: Rect, frame: Rect) -> Rect {
+#[must_use]
+pub fn mirror_rect(bounds: Rect, frame: Rect) -> Rect {
     Rect::new(
         Point::new(bounds.min_x() + bounds.max_x() - frame.max_x(), frame.y()),
         *frame.size(),
@@ -373,10 +375,12 @@ impl<V: View> LazyContainer<V> {
         C: Views<View = V> + 'static,
     {
         let layout: Box<dyn Layout> = Box::new(layout);
-        let virtualize_axes = lazy_stack_axis(layout.as_ref()).map(|axis| match axis {
-            LazyStackAxis::Vertical { .. } => ScrollAxis::Vertical,
-            LazyStackAxis::Horizontal { .. } => ScrollAxis::Horizontal,
-        });
+        let virtualize_axes = lazy_stack_axis(layout.as_ref())
+            .map(|axis| match axis {
+                LazyStackAxis::Vertical { .. } => ScrollAxis::Vertical,
+                LazyStackAxis::Horizontal { .. } => ScrollAxis::Horizontal,
+            })
+            .or_else(|| lazy_grid_config(layout.as_ref()).map(|_| ScrollAxis::Vertical));
         let (contents, mapping) = AnyViews::new_with_ids(contents);
         let bind_scroll: ScrollBindFn = Box::new(move |env: &Environment| {
             env.get::<ScrollItemBinder<C::Id>>()
@@ -395,7 +399,7 @@ impl<V: View> LazyContainer<V> {
     /// Sets the axes along which this container may virtualize its children.
     ///
     /// `None` forces eager materialization of all items; `Some(axis)` allows
-    /// backends to virtualize along the matching stack axis.
+    /// backends to virtualize along the matching stack or grid axis.
     #[must_use]
     pub const fn virtualize(mut self, axes: Option<ScrollAxis>) -> Self {
         self.virtualize_axes = axes;
@@ -463,8 +467,8 @@ impl<V> LazyContainer<V> {
 
     /// A lazy container cannot enumerate its children without materializing the
     /// collection, which is the one thing it exists to avoid, so its layout
-    /// answers with no children. Every layout that virtualizes — the two stacks —
-    /// is content-sized and ignores them anyway.
+    /// answers with no children. Every layout that virtualizes — the two stacks
+    /// and vertical grids — is measured from its own sampled state.
     const fn child_stretch_axes() -> &'static [StretchAxis] {
         &[]
     }

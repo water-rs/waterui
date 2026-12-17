@@ -2,18 +2,20 @@
 
 use alloc::{vec, vec::Vec};
 use core::num::NonZeroUsize;
-use nami::{Computed, Signal, SignalExt};
+use nami::{Computed, Signal, SignalExt, collection::Collection};
 use num_traits::ToPrimitive;
 use waterui_contract::contract_violation;
 use waterui_core::{
     Environment, View, backend::ChildSlot, layout::LayoutInvalidationCallback, view::ViewSequence,
+    views::ForEach,
 };
 use waterui_signal::IntoSignalF32;
 
 use crate::{
-    Layout, LayoutError, PlacedSubview, PlacementInput, Point, ProposalSize, Rect, Size,
-    StretchAxis, SubView, SubviewPlacement, UnitPoint, ViewDimensions,
+    Layout, LayoutError, LazyContainer, PlacedSubview, PlacementInput, Point, ProposalSize, Rect,
+    Size, StretchAxis, SubView, SubviewPlacement, UnitPoint, ViewDimensions,
     container::FixedContainer,
+    scroll::Axis as ScrollAxis,
     stack::{Alignment, HorizontalAlignment, VerticalAlignment},
 };
 
@@ -52,6 +54,24 @@ impl GridLayout {
         }
     }
 
+    /// Returns the number of columns in this grid layout.
+    #[must_use]
+    pub const fn columns(&self) -> NonZeroUsize {
+        self.columns
+    }
+
+    /// Returns the horizontal (`width`) and vertical (`height`) spacing signal.
+    #[must_use]
+    pub fn spacing(&self) -> Computed<Size> {
+        self.spacing.clone()
+    }
+
+    /// Returns the alignment used for children inside their grid cells.
+    #[must_use]
+    pub const fn alignment(&self) -> Alignment {
+        self.alignment
+    }
+
     fn measure_grid(
         &self,
         proposed_width: Option<f32>,
@@ -67,12 +87,7 @@ impl GridLayout {
 
         let mut column_widths = constrained_width.map_or_else(
             || vec![0.0; num_columns],
-            |width| {
-                let total_spacing = spacing.width * usize_to_f32(num_columns.saturating_sub(1));
-                let width_per_column =
-                    ((width - total_spacing) / usize_to_f32(num_columns)).max(0.0);
-                vec![width_per_column; num_columns]
-            },
+            |width| vec![grid_column_width(self.columns, width, spacing.width); num_columns],
         );
 
         if constrained_width.is_none() {
@@ -197,61 +212,10 @@ impl Layout for GridLayout {
                     Point::new(cursor_x, cursor_y),
                     Size::new(column_width, row_height),
                 );
-
-                // Handle infinite dimensions
-                let child_width = if child_measurement.dimensions.size.width.is_infinite() {
-                    column_width
-                } else {
-                    child_measurement.dimensions.size.width
-                };
-
-                let child_height = if child_measurement.dimensions.size.height.is_infinite() {
-                    row_height
-                } else {
-                    child_measurement.dimensions.size.height
-                };
-
-                let child_size = Size::new(child_width, child_height);
-                let mut adjusted_dimensions = child_measurement.dimensions.clone();
-                adjusted_dimensions.size = child_size;
-
-                // Align the child within its cell
-                let horizontal = self.alignment.horizontal();
-                let target_x = if horizontal == HorizontalAlignment::Leading {
-                    0.0
-                } else if horizontal == HorizontalAlignment::Trailing {
-                    cell_frame.width()
-                } else if horizontal == HorizontalAlignment::Center {
-                    cell_frame.width() * 0.5
-                } else {
-                    adjusted_dimensions
-                        .horizontal(horizontal)
-                        .clamp(0.0, child_size.width)
-                };
-                let child_x = cell_frame.x() + target_x
-                    - adjusted_dimensions
-                        .horizontal(horizontal)
-                        .clamp(0.0, child_size.width);
-
-                let vertical = self.alignment.vertical();
-                let target_y = if vertical == VerticalAlignment::Top {
-                    0.0
-                } else if vertical == VerticalAlignment::Bottom {
-                    cell_frame.height()
-                } else if vertical == VerticalAlignment::Center {
-                    cell_frame.height() * 0.5
-                } else {
-                    adjusted_dimensions
-                        .vertical(vertical)
-                        .clamp(0.0, child_size.height)
-                };
-                let child_y = cell_frame.y() + target_y
-                    - adjusted_dimensions
-                        .vertical(vertical)
-                        .clamp(0.0, child_size.height);
-
+                let child_frame =
+                    align_child_in_cell(cell_frame, &child_measurement.dimensions, self.alignment);
                 placements.push(SubviewPlacement::new(
-                    Rect::new(Point::new(child_x, child_y), child_size),
+                    child_frame,
                     child_measurement.proposal,
                 ));
 
@@ -312,6 +276,156 @@ fn usize_to_f32(value: usize) -> f32 {
     value
         .to_f32()
         .expect("GridLayout: index must be representable as f32")
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn grid_column_width(columns: NonZeroUsize, total_width: f32, horizontal_spacing: f32) -> f32 {
+    let num_columns = columns.get();
+    let total_spacing = horizontal_spacing * usize_to_f32(num_columns.saturating_sub(1));
+    ((total_width.max(0.0) - total_spacing) / usize_to_f32(num_columns)).max(0.0)
+}
+
+fn align_child_in_cell(
+    cell_frame: Rect,
+    dimensions: &ViewDimensions,
+    alignment: Alignment,
+) -> Rect {
+    let child_width = if dimensions.size.width.is_infinite() {
+        cell_frame.width()
+    } else {
+        dimensions.size.width
+    };
+    let child_height = if dimensions.size.height.is_infinite() {
+        cell_frame.height()
+    } else {
+        dimensions.size.height
+    };
+
+    let child_size = Size::new(child_width, child_height);
+    let mut adjusted_dimensions = dimensions.clone();
+    adjusted_dimensions.size = child_size;
+
+    let horizontal = alignment.horizontal();
+    let target_x = if horizontal == HorizontalAlignment::Leading {
+        0.0
+    } else if horizontal == HorizontalAlignment::Trailing {
+        cell_frame.width()
+    } else if horizontal == HorizontalAlignment::Center {
+        cell_frame.width() * 0.5
+    } else {
+        adjusted_dimensions
+            .horizontal(horizontal)
+            .clamp(0.0, child_size.width)
+    };
+    let child_x = cell_frame.x() + target_x
+        - adjusted_dimensions
+            .horizontal(horizontal)
+            .clamp(0.0, child_size.width);
+
+    let vertical = alignment.vertical();
+    let target_y = if vertical == VerticalAlignment::Top {
+        0.0
+    } else if vertical == VerticalAlignment::Bottom {
+        cell_frame.height()
+    } else if vertical == VerticalAlignment::Center {
+        cell_frame.height() * 0.5
+    } else {
+        adjusted_dimensions
+            .vertical(vertical)
+            .clamp(0.0, child_size.height)
+    };
+    let child_y = cell_frame.y() + target_y
+        - adjusted_dimensions
+            .vertical(vertical)
+            .clamp(0.0, child_size.height);
+
+    Rect::new(Point::new(child_x, child_y), child_size)
+}
+
+/// Virtualization configuration resolved from a [`GridLayout`] inside a
+/// [`LazyContainer`](crate::container::LazyContainer).
+#[derive(Debug, Clone)]
+pub struct LazyGridConfig {
+    /// Number of columns per row.
+    pub columns: NonZeroUsize,
+    /// Horizontal (`width`) and vertical (`height`) spacing between cells.
+    pub spacing: Computed<Size>,
+    /// Alignment of each cell inside its grid cell bounds.
+    pub alignment: Alignment,
+}
+
+impl LazyGridConfig {
+    /// Resolves and sanitizes `(horizontal_spacing, vertical_spacing)` from the spacing signal.
+    #[must_use]
+    pub fn resolved_spacing(&self) -> (f32, f32) {
+        let spacing = self.spacing.snapshot();
+        let sanitize = |value: f32, axis: &str| {
+            if value.is_finite() && value >= 0.0 {
+                value
+            } else {
+                contract_violation!(
+                    "virtualized grid {axis} spacing {value} must be finite and non-negative; using 0.0"
+                );
+                0.0
+            }
+        };
+        (
+            sanitize(spacing.width, "horizontal"),
+            sanitize(spacing.height, "vertical"),
+        )
+    }
+
+    /// Computes the equal width of each column for a container width and horizontal spacing.
+    #[must_use]
+    pub fn column_width(&self, total_width: f32, horizontal_spacing: f32) -> f32 {
+        grid_column_width(self.columns, total_width, horizontal_spacing)
+    }
+
+    /// Places a cell at `column_index` in a row starting at `row_origin`.
+    #[must_use]
+    pub fn place_cell(
+        &self,
+        column_index: usize,
+        row_origin: Point,
+        column_width: f32,
+        row_height: f32,
+        horizontal_spacing: f32,
+        dimensions: &ViewDimensions,
+    ) -> Rect {
+        let cell_x =
+            row_origin.x + usize_to_f32(column_index) * (column_width + horizontal_spacing);
+        let cell_frame = Rect::new(
+            Point::new(cell_x, row_origin.y),
+            Size::new(column_width, row_height),
+        );
+        align_child_in_cell(cell_frame, dimensions, self.alignment)
+    }
+}
+
+/// Resolves a layout to a [`LazyGridConfig`] when it is a [`GridLayout`].
+#[must_use]
+pub fn lazy_grid_config(layout: &dyn Layout) -> Option<LazyGridConfig> {
+    (layout as &dyn core::any::Any)
+        .downcast_ref::<GridLayout>()
+        .map(|grid| LazyGridConfig {
+            columns: grid.columns,
+            spacing: grid.spacing.clone(),
+            alignment: grid.alignment,
+        })
+}
+
+/// Resolves a layout to a virtualized grid configuration only when
+/// `virtualize_axes` permits vertical scrolling.
+#[must_use]
+pub fn lazy_grid_config_for(
+    layout: &dyn Layout,
+    virtualize_axes: Option<ScrollAxis>,
+) -> Option<LazyGridConfig> {
+    let virtualize_axes = virtualize_axes?;
+    if !virtualize_axes.allows_vertical() {
+        return None;
+    }
+    lazy_grid_config(layout)
 }
 
 //=============================================================================
@@ -501,6 +615,16 @@ impl<R: GridRows> ViewSequence for GridCells<R> {
 pub struct Grid<R> {
     layout: GridLayout,
     rows: R,
+    horizontal_spacing: Computed<f32>,
+    vertical_spacing: Computed<f32>,
+    virtualize_axes: Option<ScrollAxis>,
+}
+
+fn non_zero_columns(columns: usize) -> NonZeroUsize {
+    NonZeroUsize::new(columns).unwrap_or_else(|| {
+        contract_violation!("Grid columns must be greater than 0; using 1 column");
+        NonZeroUsize::MIN
+    })
 }
 
 impl<R: GridRows> Grid<R> {
@@ -511,10 +635,8 @@ impl<R: GridRows> Grid<R> {
     ///   logs it and uses 1 column.
     /// - `rows`: A tuple, array or `Vec` of [`GridRow`]s.
     pub fn new(columns: usize, rows: R) -> Self {
-        let columns = NonZeroUsize::new(columns).unwrap_or_else(|| {
-            contract_violation!("Grid columns must be greater than 0; using 1 column");
-            NonZeroUsize::MIN
-        });
+        let columns = non_zero_columns(columns);
+        let default_spacing = Computed::constant(8.0);
         Self {
             layout: GridLayout::new(
                 columns,
@@ -522,7 +644,62 @@ impl<R: GridRows> Grid<R> {
                 Alignment::Center,   // Default alignment
             ),
             rows,
+            horizontal_spacing: default_spacing.clone(),
+            vertical_spacing: default_spacing,
+            virtualize_axes: None,
         }
+    }
+}
+
+impl<C, F, V> Grid<ForEach<C, F, V>>
+where
+    C: Collection + Clone,
+    C::Item: Clone,
+    F: 'static + Fn(C::Item) -> V,
+    V: View,
+{
+    /// Creates a reactive, virtualized grid by iterating over `data` and
+    /// generating each cell with `builder`.
+    ///
+    /// Cells take their identity from `data`: an array or static slice
+    /// identifies each cell by its index, and a reactive `List` of
+    /// `Identifiable` items by each item's id. Inside a vertical
+    /// [`ScrollView`](crate::scroll::ScrollView), cells virtualize by row
+    /// unless [`eager`](Self::eager) is called.
+    pub fn for_each(columns: usize, data: C, builder: F) -> Self {
+        let columns = non_zero_columns(columns);
+        let default_spacing = Computed::constant(8.0);
+        Self {
+            layout: GridLayout::new(
+                columns,
+                Size::new(8.0, 8.0), // Default spacing
+                Alignment::Center,   // Default alignment
+            ),
+            rows: ForEach::new(data, builder),
+            horizontal_spacing: default_spacing.clone(),
+            vertical_spacing: default_spacing,
+            virtualize_axes: Some(ScrollAxis::Vertical),
+        }
+    }
+
+    /// Opts out of viewport virtualization and materializes every cell
+    /// eagerly even when enclosed by a vertical
+    /// [`ScrollView`](crate::scroll::ScrollView).
+    #[must_use]
+    pub const fn eager(mut self) -> Self {
+        self.virtualize_axes = None;
+        self
+    }
+}
+
+impl<R> Grid<R> {
+    fn sync_spacing(&mut self) {
+        let horizontal = self.horizontal_spacing.clone();
+        let vertical = self.vertical_spacing.clone();
+        self.layout.spacing = horizontal
+            .zip(&vertical)
+            .map(|(width, height)| Size::new(width, height))
+            .computed();
     }
 
     /// Sets the horizontal and vertical spacing for the grid.
@@ -531,10 +708,34 @@ impl<R: GridRows> Grid<R> {
     /// only this grid's native layout.
     #[must_use]
     pub fn spacing(mut self, spacing: impl IntoSignalF32) -> Self {
+        let spacing = spacing.into_signal_f32().computed();
+        self.horizontal_spacing = spacing.clone();
+        self.vertical_spacing = spacing.clone();
         self.layout.spacing = spacing
-            .into_signal_f32()
             .map(|spacing| Size::new(spacing, spacing))
             .computed();
+        self
+    }
+
+    /// Sets the horizontal spacing between columns in the grid.
+    ///
+    /// Accepts any numeric literal or signal of f32, preserving the current
+    /// vertical spacing.
+    #[must_use]
+    pub fn horizontal_spacing(mut self, spacing: impl IntoSignalF32) -> Self {
+        self.horizontal_spacing = spacing.into_signal_f32().computed();
+        self.sync_spacing();
+        self
+    }
+
+    /// Sets the vertical spacing between rows in the grid.
+    ///
+    /// Accepts any numeric literal or signal of f32, preserving the current
+    /// horizontal spacing.
+    #[must_use]
+    pub fn vertical_spacing(mut self, spacing: impl IntoSignalF32) -> Self {
+        self.vertical_spacing = spacing.into_signal_f32().computed();
+        self.sync_spacing();
         self
     }
 
@@ -559,6 +760,22 @@ impl<R: GridRows> View for Grid<R> {
                 columns,
             },
         )
+    }
+}
+
+impl<C, F, V> View for Grid<ForEach<C, F, V>>
+where
+    C: Collection + Clone,
+    C::Item: Clone,
+    F: 'static + Fn(C::Item) -> V,
+    V: View,
+{
+    fn body(self, env: &Environment) -> impl View {
+        let virtualize_axes = self.virtualize_axes.and_then(|axes| {
+            env.get::<ScrollAxis>()
+                .and_then(|scroll_axis| scroll_axis.intersect(axes))
+        });
+        LazyContainer::new(self.layout, self.rows).virtualize(virtualize_axes)
     }
 }
 
@@ -838,5 +1055,134 @@ mod tests {
         assert!((placements[1].frame.x() - 55.0).abs() < f32::EPSILON);
         assert!((placements[1].frame.y() - 7.0).abs() < f32::EPSILON);
         assert!((placements[1].frame.width() - 20.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn separate_horizontal_and_vertical_spacing_builders_update_both_forms() {
+        use nami::Binding;
+        use waterui_core::{AnyView, Native};
+
+        let static_grid = grid(2, [grid_row(((), ())), grid_row(((), ()))])
+            .horizontal_spacing(4.0)
+            .vertical_spacing(12.0);
+        assert_eq!(
+            static_grid.layout.spacing().snapshot(),
+            Size::new(4.0, 12.0)
+        );
+
+        // `.horizontal_spacing` preserves an earlier `.spacing` on the vertical axis.
+        let overridden = grid(2, [grid_row(((), ()))])
+            .spacing(16.0)
+            .horizontal_spacing(4.0);
+        assert_eq!(overridden.layout.spacing().snapshot(), Size::new(4.0, 16.0));
+
+        // Reactive signals flow through both horizontal and vertical spacing builders.
+        let h = Binding::f32(6.0);
+        let v = Binding::f32(14.0);
+        let reactive = Grid::for_each(3, [0_usize, 1, 2, 3], |_| ())
+            .horizontal_spacing(h.clone())
+            .vertical_spacing(v.clone());
+        assert_eq!(reactive.layout.spacing().snapshot(), Size::new(6.0, 14.0));
+        h.set(10.0);
+        v.set(22.0);
+        assert_eq!(reactive.layout.spacing().snapshot(), Size::new(10.0, 22.0));
+
+        // Static form still produces a FixedContainer with GridLayout.
+        let body = AnyView::new(
+            static_grid
+                .body(&Environment::new())
+                .body(&Environment::new()),
+        );
+        assert!(
+            body.downcast::<Native<FixedContainer<Vec<AnyView>>>>()
+                .is_ok(),
+            "static grid lowers to FixedContainer"
+        );
+    }
+
+    #[test]
+    fn lazy_grid_config_for_gates_by_scroll_axis() {
+        let layout = GridLayout::new(
+            NonZeroUsize::new(3).unwrap(),
+            Size::new(4.0, 12.0),
+            Alignment::TopLeading,
+        );
+        let vertical = lazy_grid_config_for(&layout, Some(ScrollAxis::Vertical))
+            .expect("vertical scroll enables grid virtualization");
+        assert_eq!(vertical.columns.get(), 3);
+        assert_eq!(vertical.spacing.snapshot(), Size::new(4.0, 12.0));
+        assert_eq!(vertical.alignment, Alignment::TopLeading);
+
+        assert!(lazy_grid_config_for(&layout, Some(ScrollAxis::All)).is_some());
+        assert!(lazy_grid_config_for(&layout, Some(ScrollAxis::Horizontal)).is_none());
+        assert!(lazy_grid_config_for(&layout, None).is_none());
+    }
+
+    #[test]
+    fn grid_for_each_virtualizes_only_inside_vertical_scroll_unless_eager() {
+        use waterui_core::{AnyView, Native};
+
+        let mut vertical_env = Environment::new();
+        vertical_env.insert(ScrollAxis::Vertical);
+        let mut horizontal_env = Environment::new();
+        horizontal_env.insert(ScrollAxis::Horizontal);
+
+        let virtualized = AnyView::new(
+            Grid::for_each(3, [0_usize, 1, 2], |_| ())
+                .horizontal_spacing(4.0)
+                .vertical_spacing(12.0)
+                .body(&vertical_env)
+                .body(&vertical_env),
+        )
+        .downcast::<Native<LazyContainer<AnyView>>>()
+        .expect("Grid::for_each lowers to LazyContainer")
+        .into_inner();
+        assert_eq!(virtualized.virtualize_axes(), Some(ScrollAxis::Vertical));
+        let (layout, _) = virtualized.into_inner();
+        let grid_cfg = lazy_grid_config(&*layout).expect("LazyContainer retains GridLayout");
+        assert_eq!(grid_cfg.columns.get(), 3);
+        assert_eq!(grid_cfg.spacing.snapshot(), Size::new(4.0, 12.0));
+
+        let unscrolled = AnyView::new(
+            Grid::for_each(3, [0_usize, 1, 2], |_| ())
+                .body(&Environment::new())
+                .body(&Environment::new()),
+        )
+        .downcast::<Native<LazyContainer<AnyView>>>()
+        .expect("unscrolled Grid::for_each lowers to LazyContainer")
+        .into_inner();
+        assert_eq!(unscrolled.virtualize_axes(), None);
+
+        let horizontal = AnyView::new(
+            Grid::for_each(3, [0_usize, 1, 2], |_| ())
+                .body(&horizontal_env)
+                .body(&horizontal_env),
+        )
+        .downcast::<Native<LazyContainer<AnyView>>>()
+        .expect("horizontal Grid::for_each lowers to LazyContainer")
+        .into_inner();
+        assert_eq!(horizontal.virtualize_axes(), None);
+
+        let eager = AnyView::new(
+            Grid::for_each(3, [0_usize, 1, 2], |_| ())
+                .eager()
+                .body(&vertical_env)
+                .body(&vertical_env),
+        )
+        .downcast::<Native<LazyContainer<AnyView>>>()
+        .expect("eager Grid::for_each lowers to LazyContainer")
+        .into_inner();
+        assert_eq!(eager.virtualize_axes(), None);
+
+        // Direct LazyContainer::new(GridLayout, ...) defaults to vertical virtualization.
+        let direct = LazyContainer::new(
+            GridLayout::new(
+                NonZeroUsize::new(4).unwrap(),
+                Size::new(8.0, 8.0),
+                Alignment::Center,
+            ),
+            waterui_core::views::ForEach::new([0_usize, 1], |_| ()),
+        );
+        assert_eq!(direct.virtualize_axes(), Some(ScrollAxis::Vertical));
     }
 }
