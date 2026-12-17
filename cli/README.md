@@ -93,7 +93,9 @@ water mcp --viewport 800x600 --scale 1.0
 ```
 
 `water create` writes a `.mcp.json` that registers the server for MCP clients
-launched in the project root. The CLI fronts the generated app process, so
+launched in the project root, and installs `.claude/skills/waterui/` matching
+the project's resolved framework revision (without overwriting an existing
+directory; run `water skill` to install or refresh it after `water channel`). The CLI fronts the generated app process, so
 `initialize` and `tools/list` answer immediately even while a cold build is
 still compiling; `restart` rebuilds from the current sources. The `preview`
 tool renders a `#[preview]` function or `expr` expression and returns the PNG
@@ -254,6 +256,7 @@ This validates toolchain dependencies (Xcode, the Android SDK chain, Rust target
 - **`platform`**: `TargetPlatform`/`TargetBackend` target model
 - **`device`**: Device trait, device types, run options, and events
 - **`project`**: Project management, manifest parsing, create/open
+- **`skill`**: Project agent skill (`.claude/skills/waterui/`) installation and refresh
 - **`build`**: Rust build orchestration with cargo
 - **`debug`**: Crash handling and diagnostics
 - **`toolchain`**: Toolchain checking and installation
@@ -277,6 +280,7 @@ This validates toolchain dependencies (Xcode, the Android SDK chain, Rust target
 - **`commands/doctor.rs`**: Toolchain validation command
 - **`commands/devices.rs`**: Device listing command
 - **`commands/mcp.rs`**: MCP server command (drives the app headless for agents)
+- **`commands/skill.rs`**: Agent skill install/refresh command (`water skill`)
 
 ## Features
 

@@ -19,7 +19,7 @@ use tracing_subscriber::EnvFilter;
 use commands::test_runner;
 use commands::{
     bench, build, channel, clean, completions, create, device, devices, doctor, fetch, gc, init,
-    inspector, mcp, package, preview, run, update,
+    inspector, mcp, package, preview, run, skill, update,
 };
 
 /// `WaterUI` command line interface.
@@ -85,6 +85,9 @@ enum Commands {
     /// Serve the app to an agent over MCP.
     Mcp(mcp::Args),
 
+    /// Install or refresh the `WaterUI` agent skill for the project.
+    Skill(skill::Args),
+
     /// Update the `water` CLI itself; `--check` reports without installing.
     Update(update::Args),
 
@@ -112,6 +115,7 @@ impl Commands {
             Self::Preview(args) => Some(args.project_dir()),
             Self::Inspector(args) => Some(args.project_dir()),
             Self::Mcp(args) => Some(args.project_dir()),
+            Self::Skill(args) => Some(args.project_dir()),
             Self::Channel(args) => Some(args.project_dir()),
             Self::Create(_)
             | Self::Init(_)
@@ -243,6 +247,9 @@ fn main() -> Result<()> {
                 .await
                 .map(Some),
             Commands::Mcp(args) => until_interrupt(mcp::run(&shell, args), &interrupt_rx).await,
+            Commands::Skill(args) => {
+                Box::pin(until_interrupt(skill::run(&shell, args), &interrupt_rx)).await
+            }
             Commands::Update(args) => {
                 until_interrupt(update::run(&shell, args), &interrupt_rx).await
             }
