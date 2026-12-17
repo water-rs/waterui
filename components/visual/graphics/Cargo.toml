@@ -15,8 +15,8 @@ categories = ["gui"]
 default = ["gpu"]
 # Canvas styled text and backend `TextBackend` registration (`waterui-text`).
 text = []
-# Interactive surface keyboard, pointer, scroll and IME events (`keyboard-types`).
-input = ["dep:keyboard-types"]
+# Interactive surface keyboard, pointer, scroll and IME events (`keyboard-types`, `waterui-interaction`).
+input = ["dep:keyboard-types", "dep:waterui-interaction"]
 # Raster image decoding (`ImageSource::decode`, `PixelBuffer::decode`) and offscreen PNG encoding (`image`, `mp4parse`).
 image-decode = ["dep:image", "dep:mp4parse"]
 # Filters on views (`.filter(F)`, `.blur(..)`, …) and the portable description
@@ -67,7 +67,7 @@ cpu = [
 arc-swap.workspace = true
 waterui-animation.workspace = true
 waterui-core.workspace = true
-waterui-interaction.workspace = true
+waterui-interaction = { workspace = true, optional = true }
 waterui-signal.workspace = true
 waterui-layout.workspace = true
 waterui-frame-rate.workspace = true
