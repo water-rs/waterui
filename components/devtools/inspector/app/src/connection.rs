@@ -14,7 +14,8 @@ use smol::net::TcpStream;
 use waterui::prelude::*;
 use waterui_inspector_protocol::transport::{read_frame, write_frame};
 use waterui_inspector_protocol::{
-    ChannelSet, InspectorClientMessage, InspectorEvent, InspectorServerMessage, protocol_info,
+    ChannelSet, InspectorClientMessage, InspectorEvent, InspectorServerMessage, NodeId,
+    protocol_info,
 };
 
 use crate::model::{Connection, Model};
@@ -175,16 +176,27 @@ async fn session(
         other => return Err(format!("unexpected handshake reply: {other:?}")),
     }
 
-    // Forwarding subscription changes and reading events are independent; racing
-    // them keeps a quiet target from delaying a subscription change and a busy
-    // one from starving it.
+    // Forward highlight selection changes from the View tree pane to the
+    // running target. Dropping the guard when the session ends stops watching.
+    let (highlight_tx, highlight_rx) = async_channel::unbounded::<Option<NodeId>>();
+    let _highlight_guard = model.highlighted.watch(move |ctx| {
+        let _ = highlight_tx.try_send(ctx.into_value().map(NodeId));
+    });
+
+    // Forwarding subscription/highlight changes and reading events are
+    // independent; racing them keeps a quiet target from delaying outbound
+    // control commands and a busy one from starving them.
     loop {
         let next_event = read_frame::<_, InspectorServerMessage>(&mut reader);
         let next_request = subscriptions.recv();
+        let next_highlight = highlight_rx.recv();
 
-        match futures_lite::future::or(async { Step::Event(next_event.await) }, async {
-            Step::Subscribe(next_request.await.ok())
-        })
+        match futures_lite::future::or(
+            async { Step::Event(next_event.await) },
+            futures_lite::future::or(async { Step::Subscribe(next_request.await.ok()) }, async {
+                Step::Highlight(next_highlight.await)
+            }),
+        )
         .await
         {
             Step::Event(Ok(message)) => {
@@ -198,8 +210,13 @@ async fn session(
                     .await
                     .map_err(|error| format!("failed to update subscription: {error}"))?;
             }
+            Step::Highlight(Ok(node)) => {
+                write_frame(&mut writer, &InspectorClientMessage::Highlight { node })
+                    .await
+                    .map_err(|error| format!("failed to send highlight command: {error}"))?;
+            }
             // The UI is gone, which means the app is shutting down.
-            Step::Subscribe(None) => return Ok(()),
+            Step::Subscribe(None) | Step::Highlight(Err(_)) => return Ok(()),
         }
     }
 }
@@ -228,6 +245,7 @@ async fn within<T>(
 enum Step {
     Event(std::io::Result<InspectorServerMessage>),
     Subscribe(Option<ChannelSet>),
+    Highlight(Result<Option<NodeId>, async_channel::RecvError>),
 }
 
 /// Folds one server message into the model, returning a fatal error if any.
@@ -346,5 +364,98 @@ mod tests {
         let rendered = format!("{target:?}");
         assert!(!rendered.contains("s3cret-target-token"), "{rendered}");
         assert!(rendered.contains("23106"), "{rendered}");
+    }
+
+    #[test]
+    fn highlighted_selection_sends_highlight_and_clear_commands() {
+        use waterui_inspector_protocol::transport::write_frame;
+        use waterui_inspector_protocol::{
+            ChannelSet, InspectorServerMessage, NodeId, TargetInfo, protocol_info,
+        };
+
+        smol::block_on(async {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind test target");
+            let addr: SocketAddr = listener.local_addr().expect("listener addr");
+
+            let model = Model::new();
+            let model_for_driver = model.clone();
+            let server = async move {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut reader = futures_lite::io::BufReader::new(stream.clone());
+                let hello: InspectorClientMessage =
+                    read_frame(&mut reader).await.expect("hello arrives");
+                assert!(matches!(hello, InspectorClientMessage::Hello { .. }));
+
+                write_frame(
+                    &mut stream,
+                    &InspectorServerMessage::Welcome {
+                        protocol: protocol_info(),
+                        target: TargetInfo {
+                            pid: 1,
+                            name: String::from("Test"),
+                            backend: String::from("hydrolysis"),
+                        },
+                        available: ChannelSet::all(),
+                    },
+                )
+                .await
+                .expect("send welcome");
+
+                // Trigger highlight and clear on the client model once live.
+                smol::Timer::after(Duration::from_millis(50)).await;
+                model_for_driver.highlighted.set(Some(42));
+                model_for_driver.highlighted.set(None);
+
+                let first: InspectorClientMessage =
+                    read_frame(&mut reader).await.expect("first highlight");
+                let second: InspectorClientMessage =
+                    read_frame(&mut reader).await.expect("clear highlight");
+                (first, second)
+            };
+
+            let (sender, receiver) = subscription_channel();
+            let target = Target {
+                addr,
+                token: String::from("token"),
+            };
+            let client = async move {
+                let _keep_sender = sender;
+                let _ = session(&model, &target, &receiver, Duration::from_secs(2)).await;
+            };
+
+            let (first, second) = futures_lite::future::or(
+                async move {
+                    futures_lite::future::or(
+                        async move {
+                            client.await;
+                            panic!("client ended before server received highlight commands");
+                        },
+                        server,
+                    )
+                    .await
+                },
+                async {
+                    smol::Timer::after(Duration::from_secs(3)).await;
+                    panic!("highlight round-trip test timed out");
+                },
+            )
+            .await;
+
+            assert!(
+                matches!(
+                    first,
+                    InspectorClientMessage::Highlight {
+                        node: Some(NodeId(42))
+                    }
+                ),
+                "unexpected first command: {first:?}"
+            );
+            assert!(
+                matches!(second, InspectorClientMessage::Highlight { node: None }),
+                "unexpected second command: {second:?}"
+            );
+        });
     }
 }

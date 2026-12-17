@@ -2797,6 +2797,22 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
             .map(|(id, _)| *id)
     }
 
+    /// Returns the window-space layout bounds of `node_id` from the last
+    /// accessibility emission, when the node is present and laid out.
+    #[cfg(all(hydrolysis_inspector, feature = "accessibility"))]
+    pub(crate) fn accessibility_node_bounds(
+        &self,
+        node_id: AccessibilityNodeId,
+    ) -> Option<kurbo::Rect> {
+        let (_, node) = self
+            .accessibility
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == node_id)?;
+        node.bounds()
+            .map(|rect| kurbo::Rect::new(rect.x0, rect.y0, rect.x1, rect.y1))
+    }
+
     /// Resolves the point a pointer could actually reach inside `node_id`'s
     /// accessibility bounds.
     ///
