@@ -11,10 +11,12 @@
 use waterui::app::{App, Windows};
 use waterui::prelude::*;
 
+pub mod audit;
 pub mod connection;
 pub mod model;
 pub mod ui;
 
+pub use audit::{AuditFinding, AuditKind, AuditSeverity};
 pub use model::Model;
 
 /// The Inspector's root view, attached to the target named by the environment.
