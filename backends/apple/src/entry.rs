@@ -21,6 +21,7 @@ pub unsafe fn run<W: Windows, M: AppMenuBar>(
     env: &mut Environment,
     accessory: bool,
 ) -> ! {
+    crate::first_paint::record_phase(crate::first_paint::StartupPhase::ProcessToMain);
     #[cfg(feature = "inspector")]
     {
         let inspector = crate::startup::initialize();
@@ -139,6 +140,7 @@ mod imp {
                 open_count += 1;
             }
         }
+        crate::first_paint::record_phase(crate::first_paint::StartupPhase::RootViewMaterialized);
         if open_count == 0 {
             // A zero-open-window application acts on its policy at launch.
             session.no_window_left();
@@ -321,6 +323,7 @@ mod imp {
             ));
         }
         crate::windows::declare(&launch.scenes.state, initial, &app_env, 0, mtm);
+        crate::first_paint::record_phase(crate::first_paint::StartupPhase::RootViewMaterialized);
         core::mem::forget(launch);
     }
 

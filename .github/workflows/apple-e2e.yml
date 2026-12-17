@@ -525,8 +525,21 @@ jobs:
           name: startup-times-ios-${{ matrix.shard }}
           path: |
             e2e-logs/startup-times-*.json
+            e2e-logs/startup-phases-*.json
+            e2e-logs/layout-stats-*.json
             e2e-logs/memory-*.json
           retention-days: 90
+
+      - name: Upload iOS threshold profiles and crash reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-diagnostics-ios-${{ matrix.shard }}
+          path: |
+            e2e-logs/*.sample.txt
+            e2e-logs/crash-reports/
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Upload iOS shard logs
         if: failure()
@@ -628,8 +641,22 @@ jobs:
           name: startup-times-macos-${{ matrix.shard }}
           path: |
             e2e-logs/startup-times-*.json
+            e2e-logs/startup-phases-*.json
+            e2e-logs/layout-stats-*.json
             e2e-logs/memory-*.json
           retention-days: 90
+
+      - name: Upload macOS threshold profiles and crash reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-diagnostics-macos-${{ matrix.shard }}
+          path: |
+            e2e-logs/*.trace
+            e2e-logs/*.sample.txt
+            e2e-logs/crash-reports/
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Upload macOS shard logs
         if: failure()
@@ -869,6 +896,8 @@ jobs:
           python3 - <<'PY'
           import glob, json, os, re
           merged = {"ios": {}, "macos": {}}
+          phases = {"ios": {}, "macos": {}}
+          layout_stats = {"ios": {}, "macos": {}}
           memory = {"ios": {}, "macos": {}}
           sizes = {"ios": {}, "macos": {}}
           for path in sorted(glob.glob("startup/*/startup-times-*.json")):
@@ -878,6 +907,24 @@ jobs:
               try:
                   with open(path) as f:
                       merged[m.group(1)].update(json.load(f))
+              except Exception:
+                  pass
+          for path in sorted(glob.glob("startup/*/startup-phases-*.json")):
+              m = re.search(r"startup-phases-(ios|macos)-\d+\.json$", path)
+              if not m:
+                  continue
+              try:
+                  with open(path) as f:
+                      phases[m.group(1)].update(json.load(f))
+              except Exception:
+                  pass
+          for path in sorted(glob.glob("startup/*/layout-stats-*.json")):
+              m = re.search(r"layout-stats-(ios|macos)-\d+\.json$", path)
+              if not m:
+                  continue
+              try:
+                  with open(path) as f:
+                      layout_stats[m.group(1)].update(json.load(f))
               except Exception:
                   pass
           for path in sorted(glob.glob("startup/*/memory-*.json")):
@@ -900,6 +947,12 @@ jobs:
                   pass
           with open("startup-times.json", "w") as f:
               json.dump(merged, f, indent=2, sort_keys=True)
+              f.write("\n")
+          with open("startup-phases.json", "w") as f:
+              json.dump(phases, f, indent=2, sort_keys=True)
+              f.write("\n")
+          with open("layout-stats.json", "w") as f:
+              json.dump(layout_stats, f, indent=2, sort_keys=True)
               f.write("\n")
           with open("memory-footprints.json", "w") as f:
               json.dump(memory, f, indent=2, sort_keys=True)
@@ -936,6 +989,8 @@ jobs:
           name: startup-times
           path: |
             startup-times.json
+            startup-phases.json
+            layout-stats.json
             memory-footprints.json
             package-sizes.json
           retention-days: 90
