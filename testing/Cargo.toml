@@ -118,6 +118,10 @@ name = "clipped_taps"
 required-features = ["harness"]
 
 [[test]]
+name = "clipped_gestures"
+required-features = ["harness"]
+
+[[test]]
 name = "file_drop"
 required-features = ["harness"]
 

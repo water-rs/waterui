@@ -168,6 +168,10 @@ pub mod gated {
         app.query().increment();
         app.query().decrement();
         app.query().scroll_down();
+        app.query().scroll_up();
+        app.query().scroll_left();
+        app.query().scroll_right();
+        app.query().scroll_into_view();
         app.query().expand();
         app.query().collapse();
     }
@@ -179,15 +183,22 @@ pub mod gated {
     // headless runtime. Compiled, never called.
     // -----------------------------------------------------------------------
     pub fn testing_block_07(app: &mut SemanticApp<waterui_testing::HeadlessRuntime>) {
-        use waterui_testing::DragOptions;
+        use core::time::Duration;
+        use waterui_testing::{Axis, DragOptions};
 
         let (nx, ny) = (0.5_f32, 0.5_f32);
         let (dx, dy) = (0.0_f32, -24.0_f32);
         let (fx, fy, tx, ty) = (0.1_f32, 0.1_f32, 0.9_f32, 0.9_f32);
+        let duration = Duration::from_millis(600);
 
         app.query().tap_at(nx, ny);
         app.query().hover();
         app.query().hover_at(nx, ny);
+        app.query().long_press(duration);
+        app.query().long_press_at(nx, ny, duration);
+        app.query().secondary_click();
+        app.query().secondary_click_at(nx, ny);
+        app.query().scroll_by(Axis::Horizontal, 240.0);
 
         app.query().drag_by(dx, dy);
         app.query().drag_by_with(
