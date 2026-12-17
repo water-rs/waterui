@@ -20,10 +20,12 @@ use std::fmt;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::NSObjectProtocol;
 use objc2_ui_kit::{
-    UIAxis, UIFont, UIFontTextStyleBody, UIInteraction, UIPointerInteraction,
-    UIPointerInteractionDelegate, UIPointerRegion, UIPointerShape, UIPointerStyle, UIView,
+    UIAxis, UIBezierPath, UIFont, UIFontTextStyleBody, UIInteraction, UIPointerEffect,
+    UIPointerInteraction, UIPointerInteractionDelegate, UIPointerRegion, UIPointerShape,
+    UIPointerStyle, UIPreviewParameters, UITargetedPreview, UIView,
 };
 
 use crate::callback::guarded;
@@ -123,10 +125,9 @@ impl PointerInteraction {
 /// What the pointer looks like over a view.
 ///
 /// `iPadOS` draws a fixed pointer vocabulary: the arrow, an I-beam that
-/// morphs to the text, and no pointer at all. The hand, resize and busy
-/// pointers of a desktop do not exist there, so a caller maps the cursors it
-/// has onto these and leaves the rest at the default.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// morphs to the text, no pointer at all, and a region-targeted hover effect
+/// for links and controls.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum PointerCursor {
     /// The system pointer.
     #[default]
@@ -135,6 +136,9 @@ pub enum PointerCursor {
     Beam,
     /// No pointer.
     Hidden,
+    /// A region-targeted pointer effect over `bounds` in the view's point
+    /// coordinates.
+    Hover(crate::Rect),
 }
 
 /// The ivars of a [`CursorStyleDelegate`].
@@ -174,7 +178,7 @@ define_class!(
         #[unsafe(method_id(pointerInteraction:styleForRegion:))]
         fn pointer_interaction_style_for_region(
             &self,
-            _interaction: &UIPointerInteraction,
+            interaction: &UIPointerInteraction,
             _region: &UIPointerRegion,
         ) -> Option<Retained<UIPointerStyle>> {
             guarded("CursorStyleDelegate styleForRegion", || {
@@ -200,6 +204,33 @@ define_class!(
                         ))
                     }
                     PointerCursor::Hidden => Some(UIPointerStyle::hiddenPointerStyle(mtm)),
+                    PointerCursor::Hover(bounds) => {
+                        if bounds.size.width <= 0.0 || bounds.size.height <= 0.0 {
+                            return None;
+                        }
+                        let view = interaction.view()?;
+                        view.window()?;
+                        let rect = CGRect::new(
+                            CGPoint::new(bounds.origin.x, bounds.origin.y),
+                            CGSize::new(bounds.size.width, bounds.size.height),
+                        );
+                        let parameters = UIPreviewParameters::new(mtm);
+                        let path = UIBezierPath::bezierPathWithRoundedRect_cornerRadius(rect, 6.0);
+                        parameters.setVisiblePath(Some(&path));
+                        let preview = UITargetedPreview::initWithView_parameters(
+                            UITargetedPreview::alloc(mtm),
+                            &view,
+                            &parameters,
+                        );
+                        let effect = UIPointerEffect::effectWithPreview(&preview);
+                        let shape = UIPointerShape::shapeWithRoundedRect(rect, mtm);
+                        // SAFETY: `view` is attached to a window (`view.window()` is
+                        // `Some`) and `effect` + `shape` were constructed on the main
+                        // thread for this interaction's region.
+                        Some(unsafe {
+                            UIPointerStyle::styleWithEffect_shape(&effect, Some(&shape))
+                        })
+                    }
                 }
             })
         }

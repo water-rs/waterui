@@ -2066,6 +2066,12 @@ pub trait PlatformWindow: 'static {
     fn sync_text_input_state(&mut self, state: Option<TextInputState>);
     /// Sets the cursor image the window displays.
     fn set_cursor_style(&mut self, style: CursorStyle);
+    /// Sets the cursor image and optional hovered target bounds (in logical
+    /// window coordinates). Hosts without region-targeted pointer effects keep
+    /// the default forwarding to [`Self::set_cursor_style`].
+    fn set_cursor_target(&mut self, style: CursorStyle, _bounds: Option<kurbo::Rect>) {
+        self.set_cursor_style(style);
+    }
     /// Initiates a native interactive window move from the current primary
     /// pointer press inside a `.window_drag_region()` view.
     ///
