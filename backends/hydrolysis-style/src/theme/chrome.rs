@@ -1134,6 +1134,9 @@ struct ChromeParts {
     /// A fixed frame size and its alignment in the widget's bounds; `None`
     /// fills them.
     size: Option<(Size, Vec2)>,
+    /// Symmetric horizontal/vertical inset inside the widget's bounds when
+    /// `size` is `None`.
+    inset: Vec2,
     customs: Vec<Rc<dyn CustomPart<()>>>,
     keyboard_focusable: bool,
 }
@@ -1165,6 +1168,7 @@ impl core::fmt::Debug for Chrome {
             .field("motion", &self.0.motion)
             .field("hit", &self.0.hit)
             .field("size", &self.0.size)
+            .field("inset", &self.0.inset)
             .field("customs", &self.0.customs.len())
             .field("keyboard_focusable", &self.0.keyboard_focusable)
             .finish()
@@ -1191,6 +1195,7 @@ impl Chrome {
             motion,
             hit: HitRegion::NONE,
             size: None,
+            inset: Vec2::ZERO,
             customs: Vec::new(),
             keyboard_focusable: true,
         }))
@@ -1213,6 +1218,15 @@ impl Chrome {
     #[must_use]
     pub fn sized(mut self, size: Size, alignment: Vec2) -> Self {
         self.parts().size = Some((size, alignment));
+        self
+    }
+
+    /// Insets the chrome's drawn frame inside the widget's bounds by
+    /// `horizontal` on left/right and `vertical` on top/bottom without
+    /// shrinking its touch target.
+    #[must_use]
+    pub fn inset(mut self, horizontal: f64, vertical: f64) -> Self {
+        self.parts().inset = Vec2::new(horizontal.max(0.0), vertical.max(0.0));
         self
     }
 
@@ -1305,16 +1319,29 @@ impl Chrome {
     /// The chrome's frame inside the widget's `bounds`.
     #[must_use]
     pub fn frame(&self, bounds: Rect) -> Rect {
-        self.0.size.map_or(bounds, |(size, alignment)| {
-            let size = Size::new(
-                size.width.min(bounds.width()),
-                size.height.min(bounds.height()),
-            );
-            let x0 = (bounds.width() - size.width).mul_add(alignment.x.clamp(0.0, 1.0), bounds.x0);
-            let y0 =
-                (bounds.height() - size.height).mul_add(alignment.y.clamp(0.0, 1.0), bounds.y0);
-            Rect::from_origin_size((x0, y0), size)
-        })
+        self.0.size.map_or_else(
+            || {
+                let inset = self.0.inset;
+                if inset == Vec2::ZERO {
+                    bounds
+                } else {
+                    let dx = inset.x.min(bounds.width() * 0.5);
+                    let dy = inset.y.min(bounds.height() * 0.5);
+                    bounds.inset((-dx, -dy))
+                }
+            },
+            |(size, alignment)| {
+                let size = Size::new(
+                    size.width.min(bounds.width()),
+                    size.height.min(bounds.height()),
+                );
+                let x0 =
+                    (bounds.width() - size.width).mul_add(alignment.x.clamp(0.0, 1.0), bounds.x0);
+                let y0 =
+                    (bounds.height() - size.height).mul_add(alignment.y.clamp(0.0, 1.0), bounds.y0);
+                Rect::from_origin_size((x0, y0), size)
+            },
+        )
     }
 
     /// The touch target of a widget laid out at `bounds`.

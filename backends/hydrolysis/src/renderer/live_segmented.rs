@@ -358,6 +358,7 @@ impl LiveSegmented {
             drag: self.drag.get(),
             press_point: self.press_point.get(),
             velocity: self.velocity.borrow().current(),
+            overscroll: Vec2::ZERO,
         })
     }
 
@@ -377,6 +378,7 @@ impl LiveSegmented {
                 .get()
                 .filter(|_| state.contains(InteractionState::PRESSED)),
             velocity: None,
+            overscroll: Vec2::ZERO,
         })
     }
 
@@ -388,6 +390,7 @@ impl LiveSegmented {
             drag: self.drag.get(),
             press_point: self.press_point.get(),
             velocity: self.velocity.borrow().current(),
+            overscroll: Vec2::ZERO,
         })
     }
 

@@ -394,7 +394,11 @@ Canvas::new(move |cx| { /* vector and glyph drawing */ })
   or an injected insertion (`TextInput`, `Paste`) is not a `Key`; a handler that must block
   input (a keyboard lock, a modal prompt) gates both families.
 - `Key` carries the logical `key` (after layout and modifiers) and the physical `code`
-  (position on the keyboard, W3C vocabulary from `keyboard-types`).
+  (position on the keyboard, W3C vocabulary from `keyboard-types`). Return
+  `SurfaceInputHandling::Handled` from `.on_input(..)` to claim system/menu shortcuts
+  (such as `Cmd+W` or `Cmd+Q` on macOS) for a focused remote-desktop, terminal, or editor
+  surface instead of letting the host menu intercept them; returning `()` defaults to
+  `SurfaceInputHandling::Ignored`.
 - Under an enclosing `.context_menu` with items, a secondary press focuses the surface but is
   not delivered as a `PointerButton`: the menu claims it. Build per-click menu contents from
   state the surface already tracks, such as the last pointer position.

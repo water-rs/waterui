@@ -559,6 +559,7 @@ fn finish(
                         format: wgpu,
                         usage: wgpu::wgt::TextureUses::RESOURCE,
                         memory_flags: wgpu::hal::MemoryFlags::empty(),
+                        texture_binding_view_dimension: None,
                         view_formats: Vec::new(),
                     },
                     // The generation's `Release` destroys the image and
@@ -583,8 +584,10 @@ fn finish(
                             format: wgpu,
                             usage: wgpu::TextureUsages::TEXTURE_BINDING,
                             view_formats: &[],
+                            texture_binding_view_dimension: None,
                         },
                         wgpu::wgt::TextureUses::RESOURCE,
+                        true,
                     )
             };
             (

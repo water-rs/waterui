@@ -80,6 +80,10 @@ impl<E: crate::text::TextEngine> TabRenderState<E> {
 /// removed tabs materialize or drop theirs.
 pub struct TabsRenderState<E: crate::text::TextEngine> {
     selection: Binding<Id>,
+    /// Live foreground selection signal: mirrors `selection` at rest and tracks
+    /// the hovered tab under a dragged selection lens without committing
+    /// `selection` until release.
+    preview_selection: Binding<Id>,
     style: TabStyle,
     tabs: Vec<TabRenderState<E>>,
     /// The collection snapshot the last applied change reported — every
@@ -131,8 +135,10 @@ impl<E: crate::text::TextEngine> TabsRenderState<E> {
                 }
             })
         };
+        let preview_selection = Binding::container(selection.snapshot());
         let mut state = Self {
             selection,
+            preview_selection,
             style,
             tabs: Vec::new(),
             snapshot,
@@ -304,7 +310,7 @@ impl<E: crate::text::TextEngine> TabsRenderState<E> {
     ) {
         self.reconcile();
         for tab in &mut self.tabs {
-            let item_env = tab_reactive_env(tab.tag, &self.selection, look, env);
+            let item_env = tab_reactive_env(tab.tag, &self.preview_selection, look, env);
             let label_env = tab_label_env(&item_env, look);
             let icon_env = tab_icon_env(&item_env, &self.icon_size);
             tab.label.ensure_built(renderer, &label_env);
@@ -674,12 +680,13 @@ fn render_tabs_parts<E: crate::text::TextEngine>(
         layout,
         metrics: theme_metrics,
     } = placement;
-    let (selection, style, tab_count, relocation) = {
+    let (selection, preview_selection, style, tab_count, relocation) = {
         let mut st = state.borrow_mut();
         st.reconcile();
         st.prebuild_labels_for_look(ctx.renderer_mut(), env, Some(&look));
         (
             st.selection.clone(),
+            st.preview_selection.clone(),
             st.style,
             st.tabs.len(),
             st.pending_selection.take(),
@@ -692,6 +699,15 @@ fn render_tabs_parts<E: crate::text::TextEngine>(
     }
     let selected_id = ctx.renderer_mut().read_signal(&selection);
     let selected_index = state.borrow().selected_index(selected_id);
+    if !state
+        .borrow()
+        .parts
+        .as_ref()
+        .is_some_and(|parts| parts.tabs().is_dragging())
+        && preview_selection.snapshot() != selected_id
+    {
+        preview_selection.set(selected_id);
+    }
 
     // §7.1's chrome split — derived once by `render_tabs_node` together
     // with `layout`, `theme_metrics`, and `bar_geometry`.
@@ -776,7 +792,7 @@ fn render_tabs_parts<E: crate::text::TextEngine>(
         frames,
         &tags,
         selected_index,
-        &selection,
+        (&selection, &preview_selection),
         env,
     )
     .clone();

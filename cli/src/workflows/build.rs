@@ -97,6 +97,35 @@ pub(crate) enum CargoTarget<'a> {
     Binary(&'a str),
 }
 
+/// What a single `cargo` invocation selects: either one target of the crate
+/// at `self.path` or multiple workspace member packages built together in one
+/// `cargo build -p ...` run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CargoInvocation<'a> {
+    Target(CargoTarget<'a>),
+    Packages(&'a [&'a str]),
+}
+
+impl CargoInvocation<'_> {
+    fn cargo_args(self, crate_type_override: Option<&str>) -> Vec<String> {
+        match self {
+            Self::Target(target) => target.cargo_args(crate_type_override),
+            Self::Packages(packages) => packages
+                .iter()
+                .flat_map(|package| ["-p".to_owned(), (*package).to_owned()])
+                .collect(),
+        }
+    }
+
+    const fn accepts_crate_type_override(self) -> bool {
+        matches!(self, Self::Target(target) if target.accepts_crate_type_override())
+    }
+
+    const fn uses_cargo_rustc(self) -> bool {
+        matches!(self, Self::Target(CargoTarget::Binary(_)))
+    }
+}
+
 impl CargoTarget<'_> {
     /// The cargo-level args selecting this target, plus the `--crate-type`
     /// unit selector when a lib override is set. The flag must reach cargo
@@ -142,6 +171,23 @@ impl CargoTarget<'_> {
     }
 }
 
+/// The outcome of building the two-member (or three-member, when the app crate
+/// directly depends on `waterui-apple`) Apple preview workspace in one Cargo
+/// invocation.
+#[derive(Debug)]
+pub struct BuiltApplePreview {
+    /// The built `runner` binary target, carrying the shared runtime and
+    /// application library metadata for the invocation.
+    pub runner: BuiltTarget,
+    /// The built `payload` `cdylib` artifact containing the user crate and
+    /// preview target thunks.
+    pub payload: PathBuf,
+    /// Optional `apple-runtime` `dylib` artifact sharing `waterui-apple` across
+    /// `runner` and `payload` when the application crate depends on
+    /// `waterui-apple`.
+    pub apple_runtime: Option<PathBuf>,
+}
+
 /// The outcome of one Cargo invocation: the profile directory everything
 /// landed under and the artifact Cargo reported for the selected target.
 #[derive(Debug)]
@@ -169,6 +215,11 @@ pub struct BuiltTarget {
     /// exports `crate::artifact_symbols::ArtifactSymbols` reads. `None` when
     /// no project is attached or Cargo reported no library unit for it.
     pub app_library: Option<PathBuf>,
+    /// The library artifact Cargo produced for `waterui-catalog` when this
+    /// build linked it as a dependency (so theme packages and standalone
+    /// backends can render `waterui-catalog` directly without re-declaring
+    /// every preview symbol).
+    pub catalog_library: Option<PathBuf>,
     /// The `.rlib` artifacts Cargo reported writing for this build's own
     /// library target — the paths `compiler-artifact` named for this crate's
     /// manifest (empty for `--bin` or non-rlib builds).
@@ -251,6 +302,21 @@ impl BuiltTarget {
         let Some(library) = self.app_library.clone() else {
             return Ok(crate::artifact_symbols::ArtifactSymbols::empty());
         };
+        smol::unblock(move || crate::artifact_symbols::ArtifactSymbols::read(&library)).await
+    }
+
+    /// Symbols of this build's `waterui-catalog` dependency library artifact,
+    /// when linked and distinct from [`Self::app_library`].
+    ///
+    /// # Errors
+    /// Returns an error when the reported artifact cannot be read or parsed.
+    pub async fn catalog_symbols(&self) -> eyre::Result<crate::artifact_symbols::ArtifactSymbols> {
+        let Some(library) = self.catalog_library.clone() else {
+            return Ok(crate::artifact_symbols::ArtifactSymbols::empty());
+        };
+        if self.app_library.as_ref() == Some(&library) {
+            return Ok(crate::artifact_symbols::ArtifactSymbols::empty());
+        }
         smol::unblock(move || crate::artifact_symbols::ArtifactSymbols::read(&library)).await
     }
 }
@@ -966,6 +1032,19 @@ async fn needed_libraries_of(artifact: &Path) -> Result<Vec<String>, RustBuildEr
         })
 }
 
+async fn collect_needed_libraries(
+    runner: &Path,
+    payload: &Path,
+    apple_runtime: Option<&Path>,
+) -> Result<Vec<String>, RustBuildError> {
+    let mut needed = needed_libraries_of(runner).await?;
+    needed.extend(needed_libraries_of(payload).await?);
+    if let Some(runtime_path) = apple_runtime {
+        needed.extend(needed_libraries_of(runtime_path).await?);
+    }
+    Ok(needed)
+}
+
 /// The shared libraries an artifact's dynamic section records.
 ///
 /// `DT_NEEDED` on ELF, the import descriptors on PE, the `LC_*_DYLIB` load
@@ -980,23 +1059,31 @@ async fn needed_libraries_of(artifact: &Path) -> Result<Vec<String>, RustBuildEr
 /// Returns an error when `path` cannot be read or its dynamic records are
 /// malformed.
 pub fn needed_shared_libraries(path: &Path) -> std::io::Result<Vec<String>> {
-    let data = std::fs::read(path)?;
     let invalid =
         |error: object::read::Error| io::Error::new(io::ErrorKind::InvalidData, error.to_string());
-    match object::FileKind::parse(&*data).map_err(invalid)? {
+    let cache = object::ReadCache::new(std::fs::File::open(path)?);
+    match object::FileKind::parse(&cache).map_err(invalid)? {
+        object::FileKind::MachO32 => {
+            macho_needed_libraries::<object::macho::MachHeader32<object::Endianness>>(&cache)
+        }
+        object::FileKind::MachO64 => {
+            macho_needed_libraries::<object::macho::MachHeader64<object::Endianness>>(&cache)
+        }
         object::FileKind::Elf32 => {
+            let data = std::fs::read(path)?;
             elf_needed_libraries::<object::elf::FileHeader32<object::Endianness>>(&data)
         }
         object::FileKind::Elf64 => {
+            let data = std::fs::read(path)?;
             elf_needed_libraries::<object::elf::FileHeader64<object::Endianness>>(&data)
         }
-        object::FileKind::Pe32 => pe_needed_libraries::<object::pe::ImageNtHeaders32>(&data),
-        object::FileKind::Pe64 => pe_needed_libraries::<object::pe::ImageNtHeaders64>(&data),
-        object::FileKind::MachO32 => {
-            macho_needed_libraries::<object::macho::MachHeader32<object::Endianness>>(&data)
+        object::FileKind::Pe32 => {
+            let data = std::fs::read(path)?;
+            pe_needed_libraries::<object::pe::ImageNtHeaders32>(&data)
         }
-        object::FileKind::MachO64 => {
-            macho_needed_libraries::<object::macho::MachHeader64<object::Endianness>>(&data)
+        object::FileKind::Pe64 => {
+            let data = std::fs::read(path)?;
+            pe_needed_libraries::<object::pe::ImageNtHeaders64>(&data)
         }
         // A static archive or any other artifact records no dynamic
         // dependencies; the caller resolves libraries as before.
@@ -1054,17 +1141,21 @@ where
     Ok(names)
 }
 
-/// The names a Mach-O image's `LC_*_DYLIB` load commands record — its own
-/// `LC_ID_DYLIB` identity is a separate load command and never included.
-fn macho_needed_libraries<Mach>(data: &[u8]) -> std::io::Result<Vec<String>>
+/// The names a Mach-O image's `LC_*_DYLIB` load commands record — read from
+/// its header and load commands alone so multi-megabyte images are never loaded
+/// into memory. Its own `LC_ID_DYLIB` identity is a separate load command and
+/// never included.
+fn macho_needed_libraries<Mach>(
+    cache: &object::ReadCache<std::fs::File>,
+) -> std::io::Result<Vec<String>>
 where
     Mach: object::read::macho::MachHeader,
 {
     let invalid =
         |error: object::read::Error| io::Error::new(io::ErrorKind::InvalidData, error.to_string());
-    let file = object::read::macho::MachOFile::<Mach>::parse(data).map_err(invalid)?;
-    let endian = file.endian();
-    let mut commands = file.macho_load_commands().map_err(invalid)?;
+    let header = Mach::parse(cache, 0).map_err(invalid)?;
+    let endian = header.endian().map_err(invalid)?;
+    let mut commands = header.load_commands(endian, cache, 0).map_err(invalid)?;
     let mut names = Vec::new();
     while let Some(command) = commands.next().map_err(invalid)? {
         if let Some(dylib) = command.dylib().map_err(invalid)? {
@@ -1228,8 +1319,9 @@ impl BuildProfile {
     /// debug = false` and keep the generated root crate and project packages
     /// at `opt-level = 0` with `debug = "line-tables-only"`. `Optimized`
     /// disables `debug-assertions` and `overflow-checks` across the profile
-    /// (with [`RustBuild::debug_assertions_config_arg`] re-enabling
-    /// `debug-assertions` for the user's own package) without raising the
+    /// (with [`RustBuild::debug_assertions_config_args`] re-enabling
+    /// `debug-assertions` for the user's own package and any linked
+    /// `waterui-catalog` dependency) without raising the
     /// generated root crate's `opt-level` or `debug` level, so incremental
     /// edits do not re-optimize or emit full DWARF for the generated entry
     /// crate.
@@ -2041,6 +2133,209 @@ impl RustBuild {
         Box::pin(self.build_inner(release, CargoTarget::Binary(binary_name), None)).await
     }
 
+    /// Build the Apple preview workspace's `runner` binary and `payload`
+    /// `cdylib` (plus optional `apple-runtime` `dylib`) in one Cargo
+    /// invocation so Cargo runs a single unified feature resolution and
+    /// guarantees identical `-C metadata` and `TypeId` hashes across every
+    /// dynamically loaded image.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when Cargo fails or an expected member artifact is
+    /// missing.
+    pub async fn build_apple_preview_workspace(
+        &self,
+        runner_package: &str,
+        payload_package: &str,
+        apple_runtime_package: Option<&str>,
+        release: bool,
+    ) -> Result<BuiltApplePreview, RustBuildError> {
+        let _target_lease = self.shared_target_lease().await?;
+        let profile_dir = self.lib_output_dir(release).await?;
+        let artifact_lock = binary_artifact_lock(&profile_dir, runner_package).await?;
+        let user_rustflags = self
+            .user_rustflags(&self.project_cargo_config_files()?)
+            .await?;
+
+        let mut packages = vec![runner_package, payload_package];
+        if let Some(runtime_package) = apple_runtime_package {
+            packages.push(runtime_package);
+        }
+        let has_apple_runtime = apple_runtime_package.is_some();
+        let invocation = CargoInvocation::Packages(&packages);
+        let output = self
+            .execute_cargo_build_with_retries(release, invocation, &user_rustflags)
+            .await?;
+
+        let mut reported = compiler_artifacts(&output.stdout)?;
+        let (mut runner_artifact, mut payload_artifact, mut apple_runtime_artifact) =
+            self.extract_apple_preview_artifacts(&reported, runner_package, has_apple_runtime)?;
+
+        let needed = collect_needed_libraries(
+            &runner_artifact,
+            &payload_artifact,
+            apple_runtime_artifact.as_deref(),
+        )
+        .await?;
+        let stale = stale_shared_dylib_packages(&reported, &needed).await?;
+        if !stale.is_empty() {
+            let target_dir = self.target_directory().await?;
+            for unit in &stale {
+                warn!(
+                    package = unit.package,
+                    artifact = %unit.artifact.display(),
+                    "discarding a shared dylib unit and rebuilding it: {}",
+                    unit.reason
+                );
+                clean_cargo_package(&self.host, &self.path, &unit.package, &target_dir).await?;
+            }
+            let rebuilt = self
+                .cargo_build_output(release, invocation, &user_rustflags)
+                .await?;
+            if !rebuilt.status.success() {
+                let combined = combined_build_output(&rebuilt);
+                return Err(RustBuildError::FailToBuildRustLibrary(
+                    std::io::Error::other(format!(
+                        "Cargo build failed:\n{}",
+                        self.failure_report(&combined)
+                    )),
+                ));
+            }
+            reported = compiler_artifacts(&rebuilt.stdout)?;
+            (runner_artifact, payload_artifact, apple_runtime_artifact) =
+                self.extract_apple_preview_artifacts(&reported, runner_package, has_apple_runtime)?;
+            let rebuilt_needed = collect_needed_libraries(
+                &runner_artifact,
+                &payload_artifact,
+                apple_runtime_artifact.as_deref(),
+            )
+            .await?;
+            let unrecovered = stale_shared_dylib_packages(&reported, &rebuilt_needed).await?;
+            if !unrecovered.is_empty() {
+                return Err(unrecoverable_shared_dylib_error(&unrecovered, &target_dir));
+            }
+        }
+
+        let artifact_lock = self.artifact_lock_scope.retain(Some(artifact_lock));
+        let shared_runtime = reported_shared_runtime(&reported)?;
+        let app_library = match self.project.as_ref() {
+            Some(project) => app_library_artifact(&reported, &project.root().join("Cargo.toml"))?,
+            None => None,
+        };
+        let catalog_library = catalog_library_artifact(&reported);
+        let runner = BuiltTarget {
+            build_scripts: cargo_messages(&output.stdout, "build-script-executed")?,
+            features: self.features.clone(),
+            profile_dir,
+            artifact: runner_artifact.clone(),
+            executable: Some(SharedExecutable {
+                path: runner_artifact,
+                _lock: artifact_lock,
+            }),
+            entry_binary: None,
+            shared_runtime,
+            app_library,
+            catalog_library,
+            library_rlibs: Vec::new(),
+            cef_helper: None,
+            services: Vec::new(),
+        };
+        Ok(BuiltApplePreview {
+            runner,
+            payload: payload_artifact,
+            apple_runtime: apple_runtime_artifact,
+        })
+    }
+
+    fn extract_apple_preview_artifacts(
+        &self,
+        reported: &[cargo_metadata::Artifact],
+        runner_package: &str,
+        has_apple_runtime: bool,
+    ) -> Result<(PathBuf, PathBuf, Option<PathBuf>), RustBuildError> {
+        let dylib_ext = Some(lib_extension_for_triple(&self.triple));
+        let runner = reported_artifact(
+            reported,
+            &self.path.join("runner"),
+            CargoTarget::Binary(runner_package),
+            None,
+        )?;
+        let payload = reported_artifact(
+            reported,
+            &self.path.join("payload"),
+            CargoTarget::Lib,
+            dylib_ext,
+        )?;
+        let apple_runtime = has_apple_runtime
+            .then(|| {
+                reported_artifact(
+                    reported,
+                    &self.path.join("apple-runtime"),
+                    CargoTarget::Lib,
+                    dylib_ext,
+                )
+            })
+            .transpose()?;
+        Ok((runner, payload, apple_runtime))
+    }
+
+    async fn execute_cargo_build_with_retries(
+        &self,
+        release: bool,
+        invocation: CargoInvocation<'_>,
+        user_rustflags: &[String],
+    ) -> Result<std::process::Output, RustBuildError> {
+        let mut output = self
+            .cargo_build_output(release, invocation, user_rustflags)
+            .await?;
+
+        if !output.status.success() {
+            let mut combined = combined_build_output(&output);
+
+            // Handle stale CMake generator caches (e.g. Unix Makefiles vs Ninja)
+            // by cleaning crate-local CMake build dirs and retrying once.
+            if should_retry_after_cmake_generator_mismatch(&combined)
+                && self.clean_stale_cmake_build_dirs().await?
+            {
+                output = self
+                    .cargo_build_output(release, invocation, user_rustflags)
+                    .await?;
+                combined = combined_build_output(&output);
+            }
+
+            if !output.status.success() && should_auto_install_meson(&combined) {
+                match ensure_meson_installed_for_build(&self.host).await {
+                    Ok(()) => {
+                        output = self
+                            .cargo_build_output(release, invocation, user_rustflags)
+                            .await?;
+                    }
+                    Err(install_err) => {
+                        return Err(RustBuildError::FailToBuildRustLibrary(
+                            std::io::Error::other(format!(
+                                "Cargo build failed and meson appears missing.\n\
+Automatic meson installation failed: {install_err}\n\n{}",
+                                self.failure_report(&combined)
+                            )),
+                        ));
+                    }
+                }
+            }
+        }
+
+        if !output.status.success() {
+            let combined = combined_build_output(&output);
+            return Err(RustBuildError::FailToBuildRustLibrary(
+                std::io::Error::other(format!(
+                    "Cargo build failed:\n{}",
+                    self.failure_report(&combined)
+                )),
+            ));
+        }
+
+        Ok(output)
+    }
+
     /// Compute the expected dylib output path without building.
     ///
     /// This uses `cargo metadata` to resolve the target directory to avoid assuming
@@ -2085,53 +2380,13 @@ impl RustBuild {
         let user_rustflags = self
             .user_rustflags(&self.project_cargo_config_files()?)
             .await?;
-        let mut output = self
-            .cargo_build_output(release, cargo_target, &user_rustflags)
+        let output = self
+            .execute_cargo_build_with_retries(
+                release,
+                CargoInvocation::Target(cargo_target),
+                &user_rustflags,
+            )
             .await?;
-
-        if !output.status.success() {
-            let mut combined = combined_build_output(&output);
-
-            // Handle stale CMake generator caches (e.g. Unix Makefiles vs Ninja)
-            // by cleaning crate-local CMake build dirs and retrying once.
-            if should_retry_after_cmake_generator_mismatch(&combined)
-                && self.clean_stale_cmake_build_dirs().await?
-            {
-                output = self
-                    .cargo_build_output(release, cargo_target, &user_rustflags)
-                    .await?;
-                combined = combined_build_output(&output);
-            }
-
-            if !output.status.success() && should_auto_install_meson(&combined) {
-                match ensure_meson_installed_for_build(&self.host).await {
-                    Ok(()) => {
-                        output = self
-                            .cargo_build_output(release, cargo_target, &user_rustflags)
-                            .await?;
-                    }
-                    Err(install_err) => {
-                        return Err(RustBuildError::FailToBuildRustLibrary(
-                            std::io::Error::other(format!(
-                                "Cargo build failed and meson appears missing.\n\
-Automatic meson installation failed: {install_err}\n\n{}",
-                                self.failure_report(&combined)
-                            )),
-                        ));
-                    }
-                }
-            }
-        }
-
-        if !output.status.success() {
-            let combined = combined_build_output(&output);
-            return Err(RustBuildError::FailToBuildRustLibrary(
-                std::io::Error::other(format!(
-                    "Cargo build failed:\n{}",
-                    self.failure_report(&combined)
-                )),
-            ));
-        }
 
         let mut reported = compiler_artifacts(&output.stdout)?;
         let mut artifact =
@@ -2180,6 +2435,7 @@ Automatic meson installation failed: {install_err}\n\n{}",
             Some(project) => app_library_artifact(&reported, &project.root().join("Cargo.toml"))?,
             None => None,
         };
+        let catalog_library = catalog_library_artifact(&reported);
         Ok(BuiltTarget {
             build_scripts: cargo_messages(&output.stdout, "build-script-executed")?,
             features: self.features.clone(),
@@ -2192,6 +2448,7 @@ Automatic meson installation failed: {install_err}\n\n{}",
             entry_binary: None,
             shared_runtime,
             app_library,
+            catalog_library,
             library_rlibs,
             cef_helper: None,
             services: Vec::new(),
@@ -2234,7 +2491,11 @@ Automatic meson installation failed: {install_err}\n\n{}",
             clean_cargo_package(&self.host, &self.path, &unit.package, &target_dir).await?;
         }
         let output = self
-            .cargo_build_output(release, cargo_target, user_rustflags)
+            .cargo_build_output(
+                release,
+                CargoInvocation::Target(cargo_target),
+                user_rustflags,
+            )
             .await?;
         if !output.status.success() {
             let combined = combined_build_output(&output);
@@ -2324,7 +2585,11 @@ Automatic meson installation failed: {install_err}\n\n{}",
     /// `target.<triple>` / `CARGO_TARGET_<triple>_RUSTFLAGS` / matching
     /// `target.<cfg>` keys, or `build.rustflags`), evaluating `target.<cfg>`
     /// keys against `rustc --print cfg` for the toolchain this build runs
-    /// under. The `--config` files Cargo also sees have no resolver channel,
+    /// under. When `CARGO_BUILD_RUSTFLAGS` is set alongside config-file
+    /// `[build] rustflags` and no higher-precedence `target.*` rustflags won,
+    /// `CARGO_BUILD_RUSTFLAGS` is appended after the merged file layers (matching
+    /// Cargo, whereas `cargo-config2` replaces the file layers with the env
+    /// value). The `--config` files Cargo also sees have no resolver channel,
     /// so they are laid down as a `.cargo/config.toml` chain the discovery
     /// walk reaches at `--config` depth.
     async fn user_rustflags(
@@ -2355,17 +2620,76 @@ Automatic meson installation failed: {install_err}\n\n{}",
             crate::toolchain::cargo_project_config::config_chain_dir(&self.path, cargo_config_files)
                 .map_err(rustflags_resolution_error)?
         };
-        let options = cargo_config2::ResolveOptions::default()
-            .env(
-                host.envs()
-                    .map(|(k, v)| (k.to_os_string(), v.to_os_string())),
-            )
-            .rustc(self.toolchain_rustc().await?)
-            .cargo_home(cargo_home);
-        let config = cargo_config2::Config::load_with_options(&crate_dir, options)
-            .map_err(rustflags_resolution_error)?;
+        let rustc = self.toolchain_rustc().await?;
+        let triple = self.triple.to_string();
+        let load_config = |env_host: &crate::toolchain::Host| {
+            let options = cargo_config2::ResolveOptions::default()
+                .env(
+                    env_host
+                        .envs()
+                        .map(|(k, v)| (k.to_os_string(), v.to_os_string())),
+                )
+                .rustc(rustc.clone())
+                .cargo_home(cargo_home.clone());
+            cargo_config2::Config::load_with_options(&crate_dir, options)
+                .map_err(rustflags_resolution_error)
+        };
+
+        let has_override_env =
+            host.env("CARGO_ENCODED_RUSTFLAGS").is_some() || host.env("RUSTFLAGS").is_some();
+        let env_build_rustflags = (!has_override_env)
+            .then(|| host.env("CARGO_BUILD_RUSTFLAGS"))
+            .flatten()
+            .map(|raw| {
+                raw.to_os_string().into_string().map_err(|_| {
+                    rustflags_resolution_error("CARGO_BUILD_RUSTFLAGS is not valid UTF-8")
+                })
+            })
+            .transpose()?;
+
+        if let Some(env_build_raw) = env_build_rustflags {
+            let host_without_build = host.without_env("CARGO_BUILD_RUSTFLAGS");
+            let file_config = load_config(&host_without_build)?;
+            let file_build_flags = file_config
+                .build
+                .rustflags
+                .as_ref()
+                .map_or(&[][..], |flags| flags.flags.as_slice());
+            if !file_build_flags.is_empty() {
+                let mut resolved = file_config
+                    .rustflags(triple.as_str())
+                    .map_err(rustflags_resolution_error)?
+                    .map_or_default(|flags| flags.flags);
+                let env_build_flags =
+                    cargo_config2::Flags::from_space_separated(&env_build_raw).flags;
+                if env_build_flags.is_empty() {
+                    return Ok(resolved);
+                }
+                if resolved.as_slice() == file_build_flags {
+                    // Confirm `[build] rustflags` won rather than a `target.*`
+                    // entry that happened to carry the same flags.
+                    let mut sentinel = String::from("--waterui-build-rustflags-probe");
+                    while resolved.iter().any(|flag| flag == &sentinel) {
+                        sentinel.push('_');
+                    }
+                    let probe_host =
+                        host_without_build.with_env("CARGO_BUILD_RUSTFLAGS", &sentinel);
+                    let probe_resolved = load_config(&probe_host)?
+                        .rustflags(triple.as_str())
+                        .map_err(rustflags_resolution_error)?;
+                    if probe_resolved.as_ref().map(|flags| flags.flags.as_slice())
+                        == Some(std::slice::from_ref(&sentinel))
+                    {
+                        resolved.extend(env_build_flags);
+                    }
+                }
+                return Ok(resolved);
+            }
+        }
+
+        let config = load_config(&host)?;
         let flags = config
-            .rustflags(self.triple.to_string().as_str())
+            .rustflags(triple.as_str())
             .map_err(rustflags_resolution_error)?;
         Ok(flags.map_or_default(|flags| flags.flags))
     }
@@ -2466,11 +2790,11 @@ Automatic meson installation failed: {install_err}\n\n{}",
     async fn cargo_build_output(
         &self,
         release: bool,
-        cargo_target: CargoTarget<'_>,
+        invocation: CargoInvocation<'_>,
         user_rustflags: &[String],
     ) -> Result<std::process::Output, RustBuildError> {
         let framework = self.prepare_framework_build().await?;
-        let crate_type_override = if cargo_target.accepts_crate_type_override() {
+        let crate_type_override = if invocation.accepts_crate_type_override() {
             self.crate_type_override.as_deref()
         } else {
             None
@@ -2485,7 +2809,7 @@ Automatic meson installation failed: {install_err}\n\n{}",
         // dependency fingerprints identical across link variants.
         let cargo_subcommand = if crate_type_override.is_some()
             || !self.final_rustc_args.is_empty()
-            || matches!(cargo_target, CargoTarget::Binary(_))
+            || invocation.uses_cargo_rustc()
         {
             "rustc"
         } else {
@@ -2494,7 +2818,7 @@ Automatic meson installation failed: {install_err}\n\n{}",
         let cmd = cmd.arg(cargo_subcommand);
         let mut cmd = cmd
             .arg("--message-format=json-render-diagnostics")
-            .args(cargo_target.cargo_args(crate_type_override))
+            .args(invocation.cargo_args(crate_type_override))
             .args(["--target", self.triple.to_string().as_str()])
             .args(framework.then_some("--locked"))
             .args(cargo_timings_requested(&self.host).then_some("--timings"))
@@ -2509,7 +2833,7 @@ Automatic meson installation failed: {install_err}\n\n{}",
                 .flat_map(|path| [OsString::from("--config"), path.clone().into_os_string()]),
         );
 
-        if let Some(config) = self.debug_assertions_config_arg(release) {
+        for config in self.debug_assertions_config_args(release).await? {
             cmd = cmd.arg("--config").arg(config);
         }
 
@@ -2566,7 +2890,12 @@ Automatic meson installation failed: {install_err}\n\n{}",
             cmd = cmd.args(["--features", &self.features.join(",")]);
         }
 
-        let trailing_args = self.trailing_rustc_args(release, cargo_target, user_rustflags);
+        let trailing_args = match invocation {
+            CargoInvocation::Target(cargo_target) => {
+                self.trailing_rustc_args(release, cargo_target, user_rustflags)
+            }
+            CargoInvocation::Packages(_) => Vec::new(),
+        };
         if !trailing_args.is_empty() {
             cmd = cmd.arg("--").args(trailing_args);
         }
@@ -2587,27 +2916,45 @@ Automatic meson installation failed: {install_err}\n\n{}",
             .map_err(RustBuildError::FailToExecuteCargoBuild)
     }
 
-    /// The `--config` argument re-enabling `debug_assertions` for the
-    /// project's own package on a development-profile build whose profile
+    /// The `--config` arguments re-enabling `debug_assertions` for packages
+    /// whose `#[cfg(debug_assertions)]` `waterui_meta_*` / `waterui_preview_*`
+    /// symbols the CLI reads on a development-profile build whose profile
     /// disables them (Optimized).
     ///
     /// The framework gates its `waterui_meta_*` statics and
     /// `waterui_preview_*` exports on `debug_assertions` so release binaries
-    /// stay free of them, but those symbols are how the CLI discovers mounts
-    /// and previews — so the Optimized development profile would compile the
-    /// project's own library artifact without them. Scoping the flag back on
-    /// for the project package only leaves dependencies on the profile's
+    /// stay free of them, but those symbols are how the CLI discovers mounts,
+    /// previews, and catalog entries — so the Optimized development profile
+    /// would compile the project's own library artifact (and any linked
+    /// `waterui-catalog` dependency) without them. Scoping the flag back on
+    /// for those packages leaves all other dependencies on the profile's
     /// setting; a release build keeps the gate.
-    fn debug_assertions_config_arg(&self, release: bool) -> Option<String> {
+    async fn debug_assertions_config_args(
+        &self,
+        release: bool,
+    ) -> Result<Vec<String>, RustBuildError> {
         if release {
-            return None;
+            return Ok(Vec::new());
         }
-        self.project.as_ref().map(|project| {
-            format!(
-                "profile.dev.package.{}.debug-assertions=true",
-                project.crate_name()
-            )
-        })
+        let Some(project) = self.project.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let crate_name = project.crate_name().as_str();
+        let links_catalog = if crate_name == "waterui-catalog" {
+            false
+        } else {
+            project
+                .links_runtime_package(&self.triple, "waterui-catalog")
+                .await
+                .map_err(|error| {
+                    RustBuildError::FailToBuildRustLibrary(std::io::Error::other(error.to_string()))
+                })?
+        };
+        Ok(debug_assertions_config_args_for_packages(
+            crate_name,
+            links_catalog,
+            release,
+        ))
     }
 
     /// The arguments after `cargo rustc --`: this build's trailing rustc
@@ -3199,6 +3546,62 @@ pub(crate) fn app_library_artifact(
                 .join(", ")
         ),
     )))
+}
+
+fn catalog_library_artifact(artifacts: &[cargo_metadata::Artifact]) -> Option<PathBuf> {
+    let mut candidates: BTreeMap<u8, BTreeSet<PathBuf>> = BTreeMap::new();
+    for artifact in artifacts {
+        let is_catalog = matches!(
+            artifact.target.name.as_str(),
+            "waterui-catalog" | "waterui_catalog"
+        );
+        if !is_catalog
+            || !artifact.target.kind.iter().any(|kind| {
+                matches!(
+                    kind,
+                    cargo_metadata::TargetKind::Lib
+                        | cargo_metadata::TargetKind::RLib
+                        | cargo_metadata::TargetKind::DyLib
+                        | cargo_metadata::TargetKind::CDyLib
+                        | cargo_metadata::TargetKind::StaticLib
+                )
+            })
+        {
+            continue;
+        }
+        for filename in &artifact.filenames {
+            let path = filename.as_std_path();
+            if let Some(rank) = app_library_extension_rank(path) {
+                candidates
+                    .entry(rank)
+                    .or_default()
+                    .insert(path.to_path_buf());
+            }
+        }
+    }
+    let (_, mut best) = candidates.into_iter().next()?;
+    if best.len() == 1 {
+        best.pop_first()
+    } else {
+        None
+    }
+}
+
+fn debug_assertions_config_args_for_packages(
+    crate_name: &str,
+    links_catalog: bool,
+    release: bool,
+) -> Vec<String> {
+    if release {
+        return Vec::new();
+    }
+    let mut args = vec![format!(
+        "profile.dev.package.{crate_name}.debug-assertions=true"
+    )];
+    if links_catalog && crate_name != "waterui-catalog" {
+        args.push("profile.dev.package.waterui-catalog.debug-assertions=true".to_string());
+    }
+    args
 }
 
 fn target_rlib_artifacts(
@@ -4098,6 +4501,7 @@ mod tests {
             entry_binary: None,
             shared_runtime: None,
             app_library: None,
+            catalog_library: None,
             library_rlibs: Vec::new(),
             cef_helper: None,
             services: Vec::new(),
@@ -5818,7 +6222,11 @@ mod tests {
             .await
             .expect("rustflags resolve");
         build
-            .cargo_build_output(false, CargoTarget::Lib, &user_rustflags)
+            .cargo_build_output(
+                false,
+                super::CargoInvocation::Target(CargoTarget::Lib),
+                &user_rustflags,
+            )
             .await
             .expect("the probe crate builds")
     }
@@ -5963,6 +6371,191 @@ mod tests {
             .expect("the cli config layer resolves");
 
             assert_eq!(flags, ["--cfg=water_cli_probe"]);
+        });
+    }
+
+    fn clean_rustflags_host() -> crate::toolchain::Host {
+        crate::toolchain::Host::current()
+            .without_cargo_target_dir()
+            .without_env("CARGO_ENCODED_RUSTFLAGS")
+            .without_env("RUSTFLAGS")
+            .without_env("CARGO_BUILD_RUSTFLAGS")
+    }
+
+    /// `CARGO_BUILD_RUSTFLAGS` appends after `[build] rustflags` from config
+    /// files, matching Cargo rather than replacing the file layer.
+    #[test]
+    fn cargo_build_rustflags_appends_after_file_build_rustflags() {
+        smol::block_on(async {
+            let temporary = tempdir().expect("tempdir");
+            let fixture = temporary.path().join("fixture");
+            let crate_dir = fixture.join("crate");
+            std::fs::create_dir_all(crate_dir.join("src")).expect("src dir");
+            std::fs::write(
+                crate_dir.join("Cargo.toml"),
+                "[package]\nname = \"rfprobe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            )
+            .expect("Cargo.toml");
+            std::fs::write(
+                crate_dir.join("build.rs"),
+                "fn main() {\n    println!(\n        \"cargo:warning=RFPROBE={}\",\n        std::env::var(\"CARGO_ENCODED_RUSTFLAGS\").unwrap_or_default()\n    );\n}\n",
+            )
+            .expect("build script");
+            std::fs::write(
+                crate_dir.join("src/lib.rs"),
+                "#[cfg(not(all(water_file_build_probe, water_env_build_probe)))]\ncompile_error!(\"both build rustflags layers must reach rustc\");\n",
+            )
+            .expect("lib.rs");
+            std::fs::create_dir_all(fixture.join(".cargo")).expect("config dir");
+            std::fs::write(
+                fixture.join(".cargo").join("config.toml"),
+                "[build]\nrustflags = [\"--cfg=water_file_build_probe\"]\n",
+            )
+            .expect("config");
+
+            let build = super::RustBuild::new(&clean_rustflags_host(), &crate_dir, Triple::host())
+                .with_preferred_dynamic_linking()
+                .with_env("CARGO_HOME", temporary.path().join("cargo-home"))
+                .with_env("CARGO_BUILD_RUSTFLAGS", "--cfg=water_env_build_probe");
+
+            let resolved = build
+                .user_rustflags(&[])
+                .await
+                .expect("joined build rustflags resolve");
+            assert_eq!(
+                resolved,
+                [
+                    "--cfg=water_file_build_probe",
+                    "--cfg=water_env_build_probe"
+                ]
+            );
+
+            let output = probe_build_output(&build).await;
+            let rustflags = probed_rustflags(&output);
+            let file_pos = rustflags.find("--cfg=water_file_build_probe");
+            let env_pos = rustflags.find("--cfg=water_env_build_probe");
+            let cli_pos = rustflags.find("-Cprefer-dynamic");
+            assert!(
+                file_pos.is_some() && env_pos.is_some() && cli_pos.is_some(),
+                "all three flag layers must reach rustc: {rustflags}"
+            );
+            assert!(
+                file_pos < env_pos && env_pos < cli_pos,
+                "precedence order is file build < CARGO_BUILD_RUSTFLAGS < CLI flags: {rustflags}"
+            );
+        });
+    }
+
+    /// An empty `CARGO_BUILD_RUSTFLAGS` preserves `[build] rustflags` from
+    /// config files, matching Cargo.
+    #[test]
+    fn cargo_build_rustflags_empty_preserves_file_build_rustflags() {
+        smol::block_on(async {
+            let temporary = tempdir().expect("tempdir");
+            let crate_dir = temporary.path().join("crate");
+            std::fs::create_dir_all(crate_dir.join(".cargo")).expect("config dir");
+            std::fs::write(
+                crate_dir.join(".cargo").join("config.toml"),
+                "[build]\nrustflags = [\"--cfg=water_file_only\"]\n",
+            )
+            .expect("config");
+
+            let flags = super::RustBuild::new(&clean_rustflags_host(), &crate_dir, Triple::host())
+                .with_env("CARGO_HOME", temporary.path().join("cargo-home"))
+                .with_env("CARGO_BUILD_RUSTFLAGS", "")
+                .user_rustflags(&[])
+                .await
+                .expect("empty CARGO_BUILD_RUSTFLAGS resolves");
+
+            assert_eq!(flags, ["--cfg=water_file_only"]);
+        });
+    }
+
+    /// `CARGO_BUILD_RUSTFLAGS` does not append when `target.<triple>.rustflags`
+    /// is non-empty (even if it carries identical flags to `[build] rustflags`),
+    /// and does append when `target.<triple>.rustflags` is empty.
+    #[test]
+    fn cargo_build_rustflags_respects_target_precedence() {
+        smol::block_on(async {
+            let temporary = tempdir().expect("tempdir");
+            let host_triple = Triple::host().to_string();
+            let cargo_home = temporary.path().join("cargo-home");
+
+            // Case 1: target.<triple>.rustflags matches [build] rustflags exactly —
+            // target still wins, so CARGO_BUILD_RUSTFLAGS must not be appended.
+            let same_dir = temporary.path().join("same");
+            std::fs::create_dir_all(same_dir.join(".cargo")).expect("config dir");
+            let mut same_cfg = toml_edit::DocumentMut::new();
+            same_cfg["build"]["rustflags"] =
+                toml_edit::Item::Value(toml_edit::Array::from_iter(["--cfg=shared"]).into());
+            same_cfg["target"][&host_triple]["rustflags"] =
+                toml_edit::Item::Value(toml_edit::Array::from_iter(["--cfg=shared"]).into());
+            std::fs::write(
+                same_dir.join(".cargo").join("config.toml"),
+                same_cfg.to_string(),
+            )
+            .expect("config");
+
+            let same_flags =
+                super::RustBuild::new(&clean_rustflags_host(), &same_dir, Triple::host())
+                    .with_env("CARGO_HOME", &cargo_home)
+                    .with_env("CARGO_BUILD_RUSTFLAGS", "--cfg=env_build")
+                    .user_rustflags(&[])
+                    .await
+                    .expect("target precedence resolves");
+            assert_eq!(same_flags, ["--cfg=shared"]);
+
+            // Case 2: empty target.<triple>.rustflags falls through to [build] rustflags
+            // joined with CARGO_BUILD_RUSTFLAGS.
+            let empty_dir = temporary.path().join("empty_target");
+            std::fs::create_dir_all(empty_dir.join(".cargo")).expect("config dir");
+            let mut empty_cfg = toml_edit::DocumentMut::new();
+            empty_cfg["build"]["rustflags"] =
+                toml_edit::Item::Value(toml_edit::Array::from_iter(["--cfg=file_build"]).into());
+            empty_cfg["target"][&host_triple]["rustflags"] =
+                toml_edit::Item::Value(toml_edit::Array::new().into());
+            std::fs::write(
+                empty_dir.join(".cargo").join("config.toml"),
+                empty_cfg.to_string(),
+            )
+            .expect("config");
+
+            let empty_flags =
+                super::RustBuild::new(&clean_rustflags_host(), &empty_dir, Triple::host())
+                    .with_env("CARGO_HOME", &cargo_home)
+                    .with_env("CARGO_BUILD_RUSTFLAGS", "--cfg=env_build")
+                    .user_rustflags(&[])
+                    .await
+                    .expect("empty target falls through to joined build flags");
+            assert_eq!(empty_flags, ["--cfg=file_build", "--cfg=env_build"]);
+        });
+    }
+
+    /// `--config` files carrying `[build] rustflags` join with
+    /// `CARGO_BUILD_RUSTFLAGS` in ascending precedence order.
+    #[test]
+    fn cargo_build_rustflags_joins_cli_config_files() {
+        smol::block_on(async {
+            let temporary = tempdir().expect("tempdir");
+            let project = temporary.path().join("project");
+            std::fs::create_dir_all(project.join(".cargo")).expect("config dir");
+            let config = project.join(".cargo").join("config.toml");
+            std::fs::write(
+                &config,
+                "[build]\nrustflags = [\"--cfg=water_cli_build\"]\n",
+            )
+            .expect("config");
+            let crate_dir = temporary.path().join("crate");
+            std::fs::create_dir_all(&crate_dir).expect("crate dir");
+
+            let flags = super::RustBuild::new(&clean_rustflags_host(), &crate_dir, Triple::host())
+                .with_env("CARGO_HOME", temporary.path().join("cargo-home"))
+                .with_env("CARGO_BUILD_RUSTFLAGS", "--cfg=water_env_build")
+                .user_rustflags(&[config])
+                .await
+                .expect("cli config + CARGO_BUILD_RUSTFLAGS resolve");
+
+            assert_eq!(flags, ["--cfg=water_cli_build", "--cfg=water_env_build"]);
         });
     }
 
@@ -6164,5 +6757,78 @@ mod tests {
         )
         .unwrap();
         assert_eq!(resolved_hashed, hashed_deps);
+    }
+
+    #[test]
+    fn needed_shared_libraries_reads_macho_load_commands_only() {
+        let dir = tempdir().expect("tempdir");
+        let image = dir.path().join("runner");
+        let dylib_cmd = |cmd: u32, name: &str| {
+            let mut bytes = Vec::new();
+            let name_bytes = name.as_bytes();
+            let cmdsize = (24 + name_bytes.len() + 1 + 7) & !7;
+            bytes.extend_from_slice(&cmd.to_le_bytes());
+            bytes.extend_from_slice(&(u32::try_from(cmdsize).unwrap()).to_le_bytes());
+            bytes.extend_from_slice(&24u32.to_le_bytes());
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+            bytes.extend_from_slice(name_bytes);
+            bytes.resize(cmdsize, 0);
+            bytes
+        };
+        let commands = [
+            dylib_cmd(object::macho::LC_ID_DYLIB.0, "@rpath/librunner.dylib"),
+            dylib_cmd(
+                object::macho::LC_LOAD_DYLIB.0,
+                "@rpath/libwaterui_dylib-abc123.dylib",
+            ),
+            dylib_cmd(object::macho::LC_LOAD_DYLIB.0, "/usr/lib/libSystem.B.dylib"),
+        ];
+        let sizeofcmds: usize = commands.iter().map(Vec::len).sum();
+        let mut bytes = Vec::with_capacity(32 + sizeofcmds);
+        bytes.extend_from_slice(&object::macho::MH_MAGIC_64.to_le_bytes());
+        bytes.extend_from_slice(&object::macho::CPU_TYPE_ARM64.0.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&object::macho::MH_DYLIB.0.to_le_bytes());
+        bytes.extend_from_slice(&(u32::try_from(commands.len()).unwrap()).to_le_bytes());
+        bytes.extend_from_slice(&(u32::try_from(sizeofcmds).unwrap()).to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        for command in &commands {
+            bytes.extend_from_slice(command);
+        }
+        std::fs::write(&image, bytes).unwrap();
+
+        assert_eq!(
+            super::needed_shared_libraries(&image).unwrap(),
+            vec![
+                "@rpath/libwaterui_dylib-abc123.dylib".to_string(),
+                "/usr/lib/libSystem.B.dylib".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn debug_assertions_config_args_enables_linked_waterui_catalog_in_dev() {
+        assert_eq!(
+            super::debug_assertions_config_args_for_packages("hydrolysis-gallery", true, false),
+            vec![
+                "profile.dev.package.hydrolysis-gallery.debug-assertions=true".to_string(),
+                "profile.dev.package.waterui-catalog.debug-assertions=true".to_string(),
+            ]
+        );
+        assert_eq!(
+            super::debug_assertions_config_args_for_packages("my-app", false, false),
+            vec!["profile.dev.package.my-app.debug-assertions=true".to_string()]
+        );
+        assert_eq!(
+            super::debug_assertions_config_args_for_packages("waterui-catalog", true, false),
+            vec!["profile.dev.package.waterui-catalog.debug-assertions=true".to_string()]
+        );
+        assert_eq!(
+            super::debug_assertions_config_args_for_packages("hydrolysis-gallery", true, true),
+            [] as [std::string::String; 0]
+        );
     }
 }

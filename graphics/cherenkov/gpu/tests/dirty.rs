@@ -7,8 +7,9 @@ use cherenkov_oracle::metrics::assert_images_match;
 
 split_test! {
 fn randomized_incremental_matches_full_lowering() {
-    let (mut renderer, _) = wait!(cherenkov_gpu::Gpu::init(cherenkov_gpu::GpuConfig::default()))
+    let (prepared, _) = wait!(cherenkov_gpu::Gpu::init(cherenkov_gpu::GpuConfig::default()))
         .expect("GPU adapter required");
+    let mut renderer = cherenkov_gpu::Gpu::adopt(prepared);
     let font = cherenkov::FontData {
         data: std::fs::read("../scenes/fonts/NotoSans.ttf")
             .expect("scenes/fonts/NotoSans.ttf")

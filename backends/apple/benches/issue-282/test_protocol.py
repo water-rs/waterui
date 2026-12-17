@@ -305,15 +305,47 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(Path(install[4]), source)
         self.assertEqual(state["tools"]["new"]["source_sha"], sha)
 
+    def test_old_cli_preview_patch_keeps_checkout_clean(self):
+        sha = self.m["sides"]["old"]["cli"]["sha"]
+        source = d.cli_source_dir(self.m, "old")
+        launcher = source / "src/preview/launcher.rs"
+        launcher.parent.mkdir(parents=True)
+        original = "fn f() {\n        framework: Some(requirements.framework.clone()),\n}\n"
+        launcher.write_text(original)
+        ctx = {"home": self.root}
+        observed_patched = []
+
+        def preparation(argv, *_a, **_kw):
+            if argv[0] == "cargo":
+                staged = Path(argv[4]) / "src/preview/launcher.rs"
+                observed_patched.append(staged.read_text())
+                d.water_bin("old").parent.mkdir(parents=True, exist_ok=True)
+                d.water_bin("old").write_bytes(b"old-water")
+                return {"exit_code": 0}
+            return {"stdout": "water 0.4.3\n"}
+
+        with patch.object(d, "checked_output", side_effect=[sha, ""]), \
+                patch.object(d, "file_sha256", return_value="d" * 64), \
+                patch.object(d, "preparation_command", side_effect=preparation):
+            state = {}
+            d.prepare_cli(self.m, ctx, state, "old", sha, {})
+        self.assertEqual(launcher.read_text(), original)
+        self.assertIn("        framework: waterui_path.is_none().then(|| requirements.framework.clone()),", observed_patched[0])
+        self.assertIn("preview_patch_sha256", state["tools"]["old"])
+
     def test_form_manifest_schemas_and_source_parity(self):
-        origin = self.root / "checkouts/old/waterui/examples/form/src"
-        origin.mkdir(parents=True)
         source = 'fn app() { text("WaterUI Form Examples"); }\n'
-        (origin / "lib.rs").write_text(source)
         for side in ("old", "new"):
+            origin = self.root / f"checkouts/{side}/waterui/examples/form/src"
+            origin.mkdir(parents=True, exist_ok=True)
+            (origin / "lib.rs").write_text(source)
             if side == "new":
                 self.new_waterui_fixture()
                 self.tracked_member()
+                d.write_toml(origin.parent / "Cargo.toml", {
+                    "package": {"name": "form-example", "version": "0.1.0", "edition": "2024"},
+                    "dependencies": {"waterui": {"workspace": True, "features": ["gpu", "slider"]}},
+                })
             dest = d.stage_form(self.m, side)
             data = tomllib.loads((dest / "Water.toml").read_text())
             self.assertEqual("type" in data["package"], side == "old")
@@ -324,6 +356,8 @@ class ProtocolTests(unittest.TestCase):
                                   "scheme": "form_example"})
             else:
                 self.assertNotIn("backends", data)
+                cargo = tomllib.loads((dest / "Cargo.toml").read_text())
+                self.assertEqual(cargo["dependencies"]["waterui"]["features"], ["gpu", "slider"])
             self.assertEqual((dest / "src/lib.rs").read_text(), source)
             d.set_source_variant(self.m, side, "form", True)
             self.assertIn('text("WaterUI Form Examples!")', (dest / "src/lib.rs").read_text())
@@ -331,6 +365,36 @@ class ProtocolTests(unittest.TestCase):
                 d.set_source_variant(self.m, side, "form", True)
             d.set_source_variant(self.m, side, "form", False)
             self.assertEqual((dest / "src/lib.rs").read_text(), source)
+
+    def test_stage_form_inherits_fresh_patch_tables(self):
+        origin = self.root / "checkouts/old/waterui/examples/form/src"
+        origin.mkdir(parents=True)
+        (origin / "lib.rs").write_text('fn app() { text("WaterUI Form Examples"); }\n')
+        fresh_dir = d.project_dir(self.m, "old", "fresh")
+        fresh_dir.mkdir(parents=True)
+        d.write_toml(fresh_dir / "Cargo.toml", {
+            "package": {"name": "bench282", "version": "0.1.0", "edition": "2024"},
+            "patch": {
+                "crates-io": {
+                    "waterui-core": {"path": str(d.waterui_dir("old") / "core")},
+                    "nami": {"git": "https://github.com/water-rs/nami", "rev": "f1db5017"},
+                },
+                "https://github.com/water-rs/waterui": {
+                    "waterui-core": {"path": str(d.waterui_dir("old") / "core")},
+                },
+            },
+        })
+        dest = d.stage_form(self.m, "old")
+        cargo = tomllib.loads((dest / "Cargo.toml").read_text())
+        self.assertEqual(cargo["workspace"], {})
+        self.assertEqual(
+            cargo["patch"]["crates-io"]["waterui-core"]["path"],
+            str(d.waterui_dir("old") / "core"),
+        )
+        self.assertEqual(
+            cargo["patch"]["https://github.com/water-rs/waterui"]["waterui-core"]["path"],
+            str(d.waterui_dir("old") / "core"),
+        )
 
     def event(self, pid, value=17, subsystem="dev.waterui"):
         return json.dumps({"processID": pid, "subsystem": subsystem,

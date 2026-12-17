@@ -264,6 +264,11 @@ impl Application {
         self.app.setWindowsMenu(Some(menu.native()));
     }
 
+    /// Makes `menu` the Help menu, to which the system adds the search bar.
+    pub fn set_help_menu(&self, menu: &Menu) {
+        self.app.setHelpMenu(Some(menu.native()));
+    }
+
     /// Asks for the user's attention at `kind`'s urgency — the Dock-icon
     /// bounce `NSApplication.requestUserAttention` produces — and answers
     /// the request's token, which [`Self::cancel_user_attention_request`]

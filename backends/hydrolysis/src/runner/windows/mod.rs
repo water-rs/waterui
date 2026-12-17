@@ -397,7 +397,7 @@ impl DesktopHost for Win32Host<'_> {
     fn on_window_removing(
         &mut self,
         id: Self::WindowId,
-        _runtime: Option<&RuntimeWindow<Self::PlatformWindow, ParleyEngine>>,
+        _runtime: Option<RuntimeWindow<Self::PlatformWindow, ParleyEngine>>,
     ) {
         #[cfg(feature = "menu")]
         if let Some(hwnd) = self.state.hwnds.get(&id) {

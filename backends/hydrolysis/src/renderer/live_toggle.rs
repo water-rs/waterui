@@ -67,6 +67,7 @@ impl Retarget<bool> for EffectOperand {
                 drag: inputs.drag,
                 press_point: inputs.press_point,
                 velocity: inputs.velocity,
+                overscroll: inputs.overscroll,
             },
             change,
         );
@@ -99,6 +100,7 @@ pub struct LiveToggle {
     state: Cell<InteractionState>,
     press_point: Cell<Option<Point>>,
     drag: Cell<Option<Vec2>>,
+    overscroll: Cell<Vec2>,
     velocity: RefCell<DragVelocity>,
     /// The parts below the backdrop, bottom first.
     below: Vec<RealizedCustom<bool>>,
@@ -164,6 +166,7 @@ impl LiveToggle {
             state: Cell::new(state),
             press_point: Cell::new(None),
             drag: Cell::new(None),
+            overscroll: Cell::new(Vec2::ZERO),
             velocity: RefCell::new(DragVelocity::new()),
             below,
             backdrop,
@@ -257,6 +260,7 @@ impl LiveToggle {
             drag: self.drag.get(),
             press_point: self.press_point.get(),
             velocity: self.velocity.borrow().current(),
+            overscroll: self.overscroll.get(),
         })
     }
 
@@ -328,11 +332,13 @@ impl LiveToggle {
         self.set_flag(InteractionState::DRAGGED, true);
     }
 
-    /// Moves the drag to `offset` from where the press landed. The operands
-    /// track it with no animation, so they follow the finger.
+    /// Moves the drag to `offset` from where the press landed, with signed
+    /// `overscroll` (pt) past the track ends. The operands track it with no
+    /// animation, so they follow the finger.
     #[cfg(feature = "toggle")]
-    pub(crate) fn drag_to(&self, offset: Vec2, at: Instant) {
+    pub(crate) fn drag_to(&self, offset: Vec2, overscroll: Vec2, at: Instant) {
         self.drag.set(Some(offset));
+        self.overscroll.set(overscroll);
         self.velocity.borrow_mut().sample(offset, at);
         self.retarget(Change::Animated(None));
     }
@@ -344,6 +350,7 @@ impl LiveToggle {
     #[cfg(feature = "toggle")]
     pub(crate) fn end_drag(&self, settled: bool, binding: &Binding<bool>) {
         self.drag.set(None);
+        self.overscroll.set(Vec2::ZERO);
         self.velocity.borrow_mut().reset();
         if binding.snapshot() == settled {
             self.retarget(Change::Value {

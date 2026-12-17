@@ -417,6 +417,7 @@ impl<B: SceneCaps + Uploads<Rgba8> + Uploads<Rgba16F>> OffscreenRenderer<B> {
         surface.update(|tx| {
             tx[surface.root()].content(recorded);
         });
+        self.engine.wait_pending_shaders();
         self.engine.render(FrameTime::now())?;
         let image = OffscreenImage::from_readback(&surface.readback()?);
         drop(held);

@@ -271,6 +271,7 @@ pub struct SurfaceCore<B: cherenkov::Backend> {
     engine: Rc<cherenkov::Engine<B>>,
     surface: Rc<cherenkov::Surface<B>>,
     size: (u32, u32),
+    clear_color: Option<cherenkov_record::WorkingColor>,
     /// The space the surface stores, which a host sampling its texture
     /// presents from.
     storage_space: cherenkov_record::BlendSpace,
@@ -286,6 +287,7 @@ impl<B: cherenkov::Backend> SurfaceCore<B> {
             engine,
             surface: Rc::new(surface),
             size,
+            clear_color: None,
             storage_space: cherenkov_record::BlendSpace::Linear,
         }
     }
@@ -302,9 +304,25 @@ impl<B: cherenkov::Backend> SurfaceCore<B> {
         Rc::downgrade(&self.surface)
     }
 
-    /// Filter passes still compiling asynchronously in the last rendered frame.
+    /// Filter passes and custom shaders still compiling asynchronously in the
+    /// last rendered frame.
     pub fn filters_pending(&self) -> u32 {
-        self.engine.stats().filters_pending
+        let stats = self.engine.stats();
+        stats.filters_pending + stats.shaders_pending
+    }
+
+    /// Custom shaders still compiling asynchronously in the last rendered frame.
+    #[cfg(hydrolysis_gpu_painter)]
+    pub fn shaders_pending(&self) -> u32 {
+        self.engine.stats().shaders_pending
+    }
+
+    /// Blocks until every currently in-flight background custom-shader
+    /// compilation completes. Only synchronous offscreen/snapshot hosts call
+    /// this; windowed UI hosts wake asynchronously via `SurfaceWaker`.
+    #[cfg(all(hydrolysis_gpu_painter, not(target_arch = "wasm32")))]
+    pub fn wait_pending_shaders(&self) {
+        self.engine.wait_pending_shaders();
     }
 
     /// Opens the renderer's frame: while the scope is held, the edits it
@@ -370,14 +388,22 @@ impl<B: cherenkov::Backend> SurfaceCore<B> {
         }
     }
 
-    /// The colour the surface clears to before content.
-    pub fn clear_color(&self, color: cherenkov_record::WorkingColor) {
+    /// The colour the surface clears to before content, updated only when it
+    /// changes so unchanged frames do not mark the surface dirty.
+    pub fn clear_color(&mut self, color: cherenkov_record::WorkingColor) {
+        if self.clear_color == Some(color) {
+            return;
+        }
+        self.clear_color = Some(color);
         self.surface.clear_color(color);
     }
 
     /// The space the surface stores and composites in:
     /// [`cherenkov::Surface::storage_space`].
     pub fn storage_space(&mut self, space: cherenkov_record::BlendSpace) {
+        if self.storage_space == space {
+            return;
+        }
         self.storage_space = space;
         self.surface.storage_space(space);
     }
@@ -453,11 +479,7 @@ impl AndroidCherenkovSurface {
     /// the calling thread has no Looper (a host contract violation), and
     /// [`FrameError::Surface`](crate::renderer::FrameError::Surface) when
     /// the engine cannot create the surface.
-    #[expect(
-        clippy::future_not_send,
-        reason = "surface creation stays on the UI executor that owns the engine Rc"
-    )]
-    pub(crate) async fn new(
+    pub(crate) fn new(
         engine: Rc<GpuEngine>,
         window: &ndk::native_window::NativeWindow,
         size: (u32, u32),
@@ -476,13 +498,12 @@ impl AndroidCherenkovSurface {
             return Err(crate::renderer::FrameError::NoLooper);
         };
         let surface = engine
-            .surface_async(
+            .surface(
                 SurfaceControlTarget::new(parent, size, looper)
                     .transparent(transparent)
                     .band_commits(band_commits),
                 wake,
             )
-            .await
             .map_err(crate::renderer::FrameError::Surface)?;
         Ok(Self {
             core: SurfaceCore::new(engine, surface, size),
@@ -500,7 +521,7 @@ impl AndroidCherenkovSurface {
     /// band `View` the host stacks above it (water-rs/waterui#2225).
     ///
     /// # Errors
-    /// [`SurfaceError::Lost`] when the render thread is gone.
+    /// [`SurfaceError::Lost`] when the engine was shut down.
     pub(crate) fn set_band(
         &self,
         view: u64,
@@ -509,18 +530,12 @@ impl AndroidCherenkovSurface {
         self.core.engine.set_band(&self.core.surface, view, target)
     }
 
-    pub(crate) fn submit(
+    /// Renders and presents one frame directly on the UI/main thread.
+    pub(crate) fn render(
         &self,
         time: cherenkov::FrameTime,
-    ) -> Result<cherenkov::PendingFrame<cherenkov_gpu::Gpu>, cherenkov::RenderError> {
-        self.core.engine.submit(time)
-    }
-
-    pub(crate) fn completed(
-        &self,
-        result: Result<cherenkov::Next, cherenkov::RenderError>,
     ) -> Result<cherenkov::Next, cherenkov::RenderError> {
-        self.core.own(result)
+        self.core.own(self.core.engine.render(time))
     }
 }
 
@@ -674,7 +689,7 @@ impl TextureCherenkovSurface {
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
             self.texture = Some((texture, view));
         }
-        if self.texture.is_none() {
+        if self.texture.is_none() && self.core.shaders_pending() == 0 {
             contract_violation!(
                 "the engine rendered a frame without producing a surface texture; the frame is not presented"
             );
@@ -686,13 +701,16 @@ impl TextureCherenkovSurface {
     }
 
     /// The colour range of the content the engine last rendered. A render
-    /// that reported none is an engine contract violation; the frame is
+    /// that reported none — outside a frame deferred while custom shaders
+    /// compile asynchronously — is an engine contract violation; the frame is
     /// presented as [`ColorRange::Standard`](cherenkov_gpu::interop::ColorRange::Standard).
     pub(crate) fn content_range(&self) -> cherenkov_gpu::interop::ColorRange {
         self.content_range.unwrap_or_else(|| {
-            contract_violation!(
-                "the engine rendered a surface without reporting its content range; the frame is presented as standard range"
-            );
+            if self.core.shaders_pending() == 0 {
+                contract_violation!(
+                    "the engine rendered a surface without reporting its content range; the frame is presented as standard range"
+                );
+            }
             cherenkov_gpu::interop::ColorRange::Standard
         })
     }
@@ -711,9 +729,11 @@ impl TextureCherenkovSurface {
         headroom: f32,
     ) {
         let Some((_, view)) = self.texture.as_ref() else {
-            contract_violation!(
-                "a frame is presented before the engine produced a texture; nothing is presented"
-            );
+            if self.core.shaders_pending() == 0 {
+                contract_violation!(
+                    "a frame is presented before the engine produced a texture; nothing is presented"
+                );
+            }
             return;
         };
         self.presenter.texture_in(

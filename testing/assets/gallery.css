@@ -95,6 +95,11 @@ body {
   color: var(--fail);
 }
 
+.pill.warn {
+  border-color: var(--warn);
+  color: var(--warn);
+}
+
 .controls {
   display: flex;
   flex-wrap: wrap;
@@ -205,6 +210,57 @@ body {
 .badge.fail {
   background: color-mix(in srgb, var(--fail) 18%, transparent);
   color: var(--fail);
+}
+
+.badge.warn {
+  background: color-mix(in srgb, var(--warn) 18%, transparent);
+  color: var(--warn);
+}
+
+.badge.muted {
+  background: var(--surface-alt);
+  color: var(--muted);
+}
+
+.coverage-section {
+  margin-bottom: 28px;
+}
+
+.coverage-table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+}
+
+.coverage-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.82rem;
+}
+
+.coverage-table th,
+.coverage-table td {
+  text-align: left;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+}
+
+.coverage-table thead th {
+  background: var(--surface-alt);
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.coverage-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.image-missing {
+  padding: 24px 12px;
+  color: var(--muted);
+  font-size: 0.8rem;
 }
 
 .images {

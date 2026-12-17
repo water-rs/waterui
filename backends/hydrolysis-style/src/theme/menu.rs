@@ -18,8 +18,8 @@ use waterui_animation::animation::Animation;
 use waterui_core::layout::LayoutDirection;
 use waterui_interaction::interaction::InteractionState;
 
-use super::Surface;
 use super::look::{Custom, CustomPart, DrivenSet, Inputs, record_at_rest};
+use super::{CornerShape, Surface};
 
 /// Cubic Hermite smoothstep on `[edge0, edge1]`.
 fn smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
@@ -532,6 +532,8 @@ pub struct MenuLook {
     selected_row: Option<Rc<dyn CustomPart<()>>>,
     presentation_motion: Option<MenuPresentationMotion>,
     presentation_panel: Option<PresentationPanelDrawer>,
+    row_highlight_shape: Option<CornerShape>,
+    row_highlight_inset: Vec2,
 }
 
 impl fmt::Debug for MenuLook {
@@ -542,6 +544,8 @@ impl fmt::Debug for MenuLook {
             .field("selected_row", &self.selected_row.is_some())
             .field("presentation_motion", &self.presentation_motion)
             .field("presentation_panel", &self.presentation_panel.is_some())
+            .field("row_highlight_shape", &self.row_highlight_shape.is_some())
+            .field("row_highlight_inset", &self.row_highlight_inset)
             .finish_non_exhaustive()
     }
 }
@@ -563,6 +567,8 @@ impl MenuLook {
             selected_row: None,
             presentation_motion: None,
             presentation_panel: None,
+            row_highlight_shape: None,
+            row_highlight_inset: Vec2::ZERO,
         }
     }
 
@@ -601,6 +607,29 @@ impl MenuLook {
     ) -> Self {
         self.presentation_panel = Some(Rc::new(drawer));
         self
+    }
+
+    /// Configures the shape and symmetric inset `(inset_x, inset_y)` of each
+    /// menu row's hover/focus/press state layer inside its full-width row slot.
+    /// Defaults to a full-bleed square (`CornerShape::radius(0.0)`, `Vec2::ZERO`).
+    #[must_use]
+    pub fn row_highlight(mut self, shape: CornerShape, inset_x: f32, inset_y: f32) -> Self {
+        self.row_highlight_shape = Some(shape);
+        self.row_highlight_inset =
+            Vec2::new(f64::from(inset_x).max(0.0), f64::from(inset_y).max(0.0));
+        self
+    }
+
+    /// The menu row highlight shape, when configured.
+    #[must_use]
+    pub const fn get_row_highlight_shape(&self) -> Option<&CornerShape> {
+        self.row_highlight_shape.as_ref()
+    }
+
+    /// The menu row highlight symmetric `(horizontal, vertical)` inset, pt.
+    #[must_use]
+    pub const fn get_row_highlight_inset(&self) -> Vec2 {
+        self.row_highlight_inset
     }
 
     /// The menu's measures.
@@ -822,5 +851,53 @@ mod tests {
         let end = motion.sample(origin, panel, 1.0);
         assert!((end.surface_corner_radius - 26.0).abs() < 1e-6);
         assert!((end.content_blur - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn menu_look_row_highlight_and_chrome_inset_preserve_target() {
+        let look = test_look().row_highlight(CornerShape::full(), 8.0, 2.0);
+        assert!(look.get_row_highlight_shape().is_some());
+        assert_eq!(look.get_row_highlight_inset(), Vec2::new(8.0, 2.0));
+
+        let chrome = super::super::Chrome::new(
+            Surface::clear(CornerShape::full()),
+            super::super::StateLayer::new(waterui_graphics::color::Color::transparent()),
+            super::super::PressFeedback::new(),
+            super::super::FocusIndicator::Tint,
+            super::super::Motion::uniform(Animation::linear(Duration::from_millis(100))),
+        )
+        .inset(8.0, 2.0);
+        let bounds = Rect::new(0.0, 0.0, 250.0, 44.0);
+        assert_eq!(chrome.frame(bounds), Rect::new(8.0, 2.0, 242.0, 42.0));
+        assert_eq!(chrome.target(bounds), bounds);
+    }
+
+    #[test]
+    fn drag_overscroll_reports_signed_excess_past_travel_ends() {
+        use waterui_core::layout::LayoutDirection;
+
+        let ltr = super::super::SwitchDrag::new(22.0, LayoutDirection::LeftToRight);
+        assert_eq!(
+            ltr.overscroll(false, Some(Vec2::new(10.0, 0.0))),
+            Vec2::ZERO
+        );
+        assert_eq!(
+            ltr.overscroll(false, Some(Vec2::new(-12.0, 0.0))),
+            Vec2::new(-12.0, 0.0)
+        );
+        assert_eq!(
+            ltr.overscroll(true, Some(Vec2::new(15.0, 0.0))),
+            Vec2::new(15.0, 0.0)
+        );
+
+        let rtl = super::super::SwitchDrag::new(22.0, LayoutDirection::RightToLeft);
+        assert_eq!(
+            rtl.overscroll(false, Some(Vec2::new(10.0, 0.0))),
+            Vec2::new(10.0, 0.0)
+        );
+        assert_eq!(
+            rtl.overscroll(true, Some(Vec2::new(-10.0, 0.0))),
+            Vec2::new(-10.0, 0.0)
+        );
     }
 }

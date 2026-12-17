@@ -190,7 +190,8 @@ fn bounds(
     fonts: &FxHashMap<u64, glyph::FontData>,
 ) -> Result<Option<Rect>, RenderError> {
     let mut result = None;
-    let mut margins = Vec::new();
+    let mut scopes: Vec<(kurbo::Vec2, Option<Affine>)> = Vec::new();
+    let mut pic_transform = Affine::IDENTITY;
     for op in ops {
         let (local, rect) = match op {
             Op::Shaped {
@@ -297,39 +298,51 @@ fn bounds(
             }
             Op::BeginShadow { parameters, .. } => {
                 let margin = 6.0_f64.mul_add(parameters.sigma, parameters.spread.max(0.0));
-                let [a, b, c, d, _, _] = parameters.transform.as_coeffs();
-                margins.push(kurbo::Vec2::new(a.hypot(c) * margin, b.hypot(d) * margin));
+                let [a, b, c, d, _, _] = (pic_transform * parameters.transform).as_coeffs();
+                scopes.push((
+                    kurbo::Vec2::new(a.hypot(c) * margin, b.hypot(d) * margin),
+                    None,
+                ));
                 continue;
             }
-            Op::BeginPicture { .. } | Op::BeginClip { .. } => {
-                margins.push(kurbo::Vec2::ZERO);
+            Op::BeginPicture { local, .. } => {
+                scopes.push((kurbo::Vec2::ZERO, Some(pic_transform)));
+                pic_transform *= *local;
+                continue;
+            }
+            Op::BeginClip { .. } => {
+                scopes.push((kurbo::Vec2::ZERO, None));
                 continue;
             }
             Op::BeginIsolate { filter, .. } => {
                 if filter.is_some() {
                     return Ok(None);
                 }
-                margins.push(kurbo::Vec2::ZERO);
+                scopes.push((kurbo::Vec2::ZERO, None));
                 continue;
             }
             Op::End => {
-                margins.pop().expect("prepared scopes pair");
+                if let (_, Some(saved)) = scopes.pop().expect("prepared scopes pair") {
+                    pic_transform = saved;
+                }
                 continue;
             }
         };
         if rect.is_zero_area() {
             continue;
         }
-        let margin: kurbo::Vec2 = margins.iter().copied().sum();
+        let margin: kurbo::Vec2 = scopes.iter().map(|(m, _)| *m).sum();
         // Compose transforms before taking an axis-aligned bound: bounding
         // a rotation and then its inverse inflates even an unchanged shape.
         let [a, b, c, d, _, _] = space.as_coeffs();
         union(
             &mut result,
-            (space * local).transform_rect_bbox(rect).inflate(
-                c.abs().mul_add(margin.y, a.abs() * margin.x),
-                d.abs().mul_add(margin.y, b.abs() * margin.x),
-            ),
+            (space * pic_transform * local)
+                .transform_rect_bbox(rect)
+                .inflate(
+                    c.abs().mul_add(margin.y, a.abs() * margin.x),
+                    d.abs().mul_add(margin.y, b.abs() * margin.x),
+                ),
         );
     }
     Ok(result)

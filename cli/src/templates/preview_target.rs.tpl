@@ -4,16 +4,48 @@
 pub(crate) fn load_preview_view() -> waterui::AnyView {
     use {{ crate_name_ident }}::*;
     use waterui::prelude::*;
-    use waterui::prelude::picker::picker;
     use waterui as waterui;
     use waterui::binding;
 
     let view = { {{ preview_expression }} };
     waterui::AnyView::new(view)
 }
+{% elif batch_mode %}
+fn ensure_preview_crate_is_linked() {
+    {% if has_app %}
+    let _: fn(waterui::env::Environment) -> _ = {{ crate_name_ident }}::app;
+    {% else %}
+    use {{ crate_name_ident }} as _;
+    {% endif %}
+}
+
+{% for item in batch_entries %}
+unsafe extern "C" {
+    #[link_name = "{{ item.symbol }}"]
+    fn {{ item.extern_fn_name }}() -> *mut ();
+}
+{% endfor %}
+
+pub(crate) fn load_preview_view() -> waterui::AnyView {
+    ensure_preview_crate_is_linked();
+    let symbol = std::env::var("WATERUI_PREVIEW_SYMBOL")
+        .expect("WATERUI_PREVIEW_SYMBOL must be set for batch preview runs");
+    let ptr = match symbol.as_str() {
+        {% for item in batch_entries %}
+        "{{ item.symbol }}" => unsafe { {{ item.extern_fn_name }}() },
+        {% endfor %}
+        other => panic!("unknown preview symbol `{other}`"),
+    };
+    let boxed: Box<waterui::AnyView> = unsafe { Box::from_raw(ptr.cast()) };
+    *boxed
+}
 {% else %}
 fn ensure_preview_crate_is_linked() {
+    {% if has_app %}
     let _: fn(waterui::env::Environment) -> _ = {{ crate_name_ident }}::app;
+    {% else %}
+    use {{ crate_name_ident }} as _;
+    {% endif %}
 }
 
 unsafe extern "C" {
@@ -39,12 +71,10 @@ pub(crate) fn preview_style(
 
 /// The environment previews resolve under.
 ///
-/// This goes through the application's own composition root — `app(env)` is
-/// what installs the realizations and options the application configures
-/// (`waterui_map_gpu::MapGpu`, provider options, fonts) — so a preview sees
-/// the same environment a run would, with baseline theme tokens,
-/// `SystemColorScheme`, `ReduceMotion`, and the preview style already
-/// installed before `app(env)` runs.
+/// For applications this goes through the application's own composition root
+/// (`app(env)`) so previews see the same realizations and options a run would.
+/// For component libraries without `app(env)`, the assembled baseline
+/// environment is returned directly.
 pub(crate) fn app_environment(
     color_scheme: Option<waterui::theme::ColorScheme>,
 ) -> waterui::env::Environment {
@@ -62,106 +92,20 @@ pub(crate) fn app_environment(
     if let Some(scheme) = color_scheme {
         waterui::theme::install_color_scheme(&mut env, waterui::Computed::constant(scheme));
     }
+    {% if has_app %}
     {{ crate_name_ident }}::app(env).into_parts().into_env()
+    {% else %}
+    env
+    {% endif %}
 }
 {% endif -%}
 {% if let Some(body) = semantic_automation_body %}
-{% if offscreen_semantic_test %}
-pub(crate) fn run_preview_test(
-    env: waterui::env::Environment,
-    width: u32,
-    height: u32,
-    scale: f64,
-    color_scheme: Option<waterui::theme::ColorScheme>,
-    video: Option<&waterui_preview_protocol::run::VideoCaptureConfig>,
-    hdr: bool,
+pub(crate) fn run_semantic_automation<S: waterui_testing::OffscreenSession>(
+    app: &mut waterui_testing::SemanticApp<S>,
 ) {
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
-    use waterui_preview_protocol::run::{Alpha, RawFrameStreamWriter};
-    use waterui_testing::ui;
-
-    let video = video.expect("offscreen preview test requires video capture configuration");
-    let mut app = ui()
-        .environment(env)
-        .theme(preview_style(color_scheme))
-        .viewport(width, height)
-        .scale_factor(scale)
-        .hdr(hdr)
-        .mount_offscreen(load_preview_view);
-    let writer = Rc::new(RefCell::new(Some(
-        if hdr {
-            RawFrameStreamWriter::create_hdr(video.output(), video.fps())
-        } else {
-            RawFrameStreamWriter::create(video.output(), video.fps())
-        }
-        .unwrap_or_else(|error| panic!("hydrolysis preview test: {error}")),
-    )));
-    let sink_writer = Rc::clone(&writer);
-    if hdr {
-        app.start_hdr_frame_recording(video.fps(), move |snapshot, timestamp| {
-            let (frame_w, frame_h, rgba_f32) = snapshot.into_parts();
-            if let Some(writer) = sink_writer.borrow_mut().as_mut() {
-                writer
-                    .write_hdr_frame_f32(frame_w, frame_h, &rgba_f32, Alpha::Straight, timestamp)
-                    .unwrap_or_else(|error| panic!("hydrolysis preview test: {error}"));
-            }
-        });
-    } else {
-        app.start_frame_recording(video.fps(), move |snapshot, timestamp| {
-            let (frame_w, frame_h, rgba8) = snapshot.into_parts();
-            if let Some(writer) = sink_writer.borrow_mut().as_mut() {
-                writer
-                    .write_frame(frame_w, frame_h, rgba8, Alpha::Straight, timestamp)
-                    .unwrap_or_else(|error| panic!("hydrolysis preview test: {error}"));
-            }
-        });
-    }
-    run_semantic_automation(&mut app);
-    app.finish_frame_recording();
-    if let Some(writer) = writer.borrow_mut().take() {
-        let _ = writer
-            .finish()
-            .unwrap_or_else(|error| panic!("hydrolysis preview test: {error}"));
-    }
-}
-
-pub(crate) fn run_semantic_automation(app: &mut waterui_testing::OffscreenApp) {
     use waterui::prelude::*;
     use waterui_testing::*;
 
     {{ body }}
 }
-{% else %}
-pub(crate) fn run_preview_test(
-    env: waterui::env::Environment,
-    width: u32,
-    height: u32,
-    _scale: f64,
-    color_scheme: Option<waterui::theme::ColorScheme>,
-    video: Option<&waterui_preview_protocol::run::VideoCaptureConfig>,
-    _hdr: bool,
-) {
-    use waterui_testing::ui;
-
-    assert!(
-        video.is_none(),
-        "hydrolysis preview test: video capture requires offscreen semantic test bindings"
-    );
-    let mut app = ui()
-        .environment(env)
-        .theme(preview_style(color_scheme))
-        .viewport(width, height)
-        .mount(load_preview_view);
-    run_semantic_automation(&mut app);
-}
-
-pub(crate) fn run_semantic_automation(app: &mut waterui_testing::SemanticApp) {
-    use waterui::prelude::*;
-    use waterui_testing::*;
-
-    {{ body }}
-}
-{% endif %}
 {% endif %}

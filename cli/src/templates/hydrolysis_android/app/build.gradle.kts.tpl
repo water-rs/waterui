@@ -130,24 +130,39 @@ android {
     }
 
 {% if let Some(signing) = ctx.android_signing() %}
-    // Release signing from `[signing.android]` in Water.toml. The passwords are
+    // Signing from `[signing.android]` in Water.toml. The passwords are
     // read from the environment at build time and never written to the project.
     signingConfigs {
-        create("release") {
-            storeFile = projectRoot.resolve("{{ signing.keystore }}")
-            keyAlias = "{{ signing.key_alias }}"
-            storePassword = System.getenv("{{ signing.store_password_env }}")
-            keyPassword = System.getenv("{{ signing.key_password_env }}")
+{% if let Some(debug) = signing.debug %}
+        getByName("debug") {
+            storeFile = projectRoot.resolve("{{ debug.keystore }}")
+            keyAlias = "{{ debug.key_alias }}"
+            storePassword = System.getenv("{{ debug.store_password_env }}")
+            keyPassword = System.getenv("{{ debug.key_password_env }}")
         }
+{% endif %}
+{% if let Some(release) = signing.release %}
+        create("release") {
+            storeFile = projectRoot.resolve("{{ release.keystore }}")
+            keyAlias = "{{ release.key_alias }}"
+            storePassword = System.getenv("{{ release.store_password_env }}")
+            keyPassword = System.getenv("{{ release.key_password_env }}")
+        }
+{% endif %}
     }
 {% endif %}
     buildTypes {
+{% if let Some(signing) = ctx.android_signing() %}{% if signing.debug.is_some() %}
+        debug {
+            signingConfig = signingConfigs.getByName("debug")
+        }
+{% endif %}{% endif %}
         release {
-            {% if let Some(signing) = ctx.android_signing() %}
+{% if let Some(signing) = ctx.android_signing() %}{% if signing.release.is_some() %}
             if (System.getenv("{{ signing.unsigned_env }}") != "1") {
                 signingConfig = signingConfigs.getByName("release")
             }
-            {% endif %}
+{% endif %}{% endif %}
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")

@@ -1137,6 +1137,63 @@ fn a_behind_window_material_asks_the_platform_to_blur_behind() {
     }
 }
 
+/// Every frame dispatches the resolved transparency and sRGB clear colour to
+/// `PaintedWindow::set_background_color`, following reactive switches between
+/// `Opaque`, opaque `Color`, and translucent `Color`.
+#[test]
+fn window_background_dispatches_resolved_color_to_platform_window() {
+    use waterui::window::WindowBackground;
+
+    let env = test_environment();
+    let background = binding(WindowBackground::Color(waterui::Color::srgb(
+        0x1d, 0x1f, 0x21,
+    )));
+    let window = Window::new("", || ()).background(background.clone());
+    let mut runtime = runtime_window_for(window, &env);
+
+    render_window(&mut runtime, &env, &mut || false);
+    let (transparent, color) = runtime
+        .platform
+        .background_color()
+        .expect("render_window must dispatch set_background_color");
+    assert!(!transparent);
+    assert!((color.components[0] - f32::from(0x1d_u8) / 255.0).abs() <= 1e-4);
+    assert!((color.components[1] - f32::from(0x1f_u8) / 255.0).abs() <= 1e-4);
+    assert!((color.components[2] - f32::from(0x21_u8) / 255.0).abs() <= 1e-4);
+    assert!((color.components[3] - 1.0).abs() <= 1e-4);
+
+    background.set(WindowBackground::Color(
+        waterui::Color::srgb(0x1d, 0x1f, 0x21).with_opacity(0.5),
+    ));
+    runtime.request_refresh();
+    render_window(&mut runtime, &env, &mut || false);
+    let (transparent, color) = runtime
+        .platform
+        .background_color()
+        .expect("render_window must dispatch translucent background");
+    assert!(transparent);
+    assert!((color.components[3] - 0.5).abs() <= 1e-4);
+
+    background.set(WindowBackground::Opaque);
+    runtime.request_refresh();
+    render_window(&mut runtime, &env, &mut || false);
+    let (transparent, opaque_color) = runtime
+        .platform
+        .background_color()
+        .expect("render_window must dispatch opaque theme background");
+    assert!(!transparent);
+    assert!((opaque_color.components[3] - 1.0).abs() <= 1e-4);
+    assert_ne!(
+        opaque_color.components,
+        [
+            f32::from(0x1d_u8) / 255.0,
+            f32::from(0x1f_u8) / 255.0,
+            f32::from(0x21_u8) / 255.0,
+            1.0
+        ]
+    );
+}
+
 fn runtime_window_for(
     window: Window<impl ViewBuilder>,
     env: &Environment,
@@ -2074,4 +2131,138 @@ fn app_phase_updates_environment_signal_and_runs_background_hook_in_headless_run
     let _ = runtime.pump(false);
     assert_eq!(phase_signal.snapshot(), AppPhase::Background);
     assert_eq!(saves.get(), 1);
+}
+
+#[test]
+#[cfg(hydrolysis_canvas)]
+fn canvas_every_sleeps_until_deadline_then_wakes_and_steps() {
+    use std::cell::Cell;
+
+    use nami::SignalExt as _;
+    use waterui_core::layout::{Rect as LayoutRect, Size as LayoutSize};
+    use waterui_graphics::canvas::Canvas;
+    use waterui_graphics::color::WorkingColor;
+    use waterui_layout::Affine2;
+
+    let env = test_environment();
+    let interval = Duration::from_millis(500);
+    let observed_step = Rc::new(Cell::new(Duration::ZERO));
+    let step_capture = Rc::clone(&observed_step);
+    let window = Window::new("canvas-every", move || {
+        let step_capture = Rc::clone(&step_capture);
+        Canvas::new(move |cx| {
+            let tick = cx.every(interval);
+            let step_watch = Rc::clone(&step_capture);
+            cx.keep(tick.watch(move |change| step_watch.set(*change.value())));
+            cx.transform(
+                tick.map(|t| Affine2::translate(t.as_secs_f32() * 100.0, 0.0)),
+                |cx| {
+                    cx.fill(
+                        LayoutRect::from_size(LayoutSize::new(10.0, 10.0)),
+                        WorkingColor::WHITE,
+                    );
+                },
+            );
+        })
+    });
+    let mut runtime = runtime_window_with_platform(
+        window,
+        HeadlessPlatformWindow::on_painter(&OffscreenPainter::for_tests(), 64, 64),
+        &env,
+    );
+    let t0 = Instant::now();
+    runtime.renderer.set_frame_instant(t0);
+    assert!(render_window(&mut runtime, &env, &mut || false).presented());
+
+    let expected_first = t0 + interval;
+    assert_eq!(runtime.renderer.next_wake_deadline(), Some(expected_first));
+    assert!(
+        !runtime.mode.is_pending(),
+        "a canvas waiting on NextFrame::At must go idle between steps"
+    );
+    let _ = runtime.platform.take_redraw_request();
+
+    // Before the deadline: no redraw requested, same deadline stays armed.
+    let early = t0 + Duration::from_millis(200);
+    assert_eq!(
+        advance_runtime(&mut runtime, &env, early),
+        Some(expected_first)
+    );
+    assert!(!runtime.mode.is_pending());
+    assert!(!runtime.platform.take_redraw_request());
+    assert_eq!(observed_step.get(), Duration::ZERO);
+
+    // At the deadline: advance_runtime wakes the window and marks the canvas dirty.
+    assert_eq!(advance_runtime(&mut runtime, &env, expected_first), None);
+    assert!(runtime.mode.is_pending());
+    assert!(runtime.platform.take_redraw_request());
+    assert!(render_window(&mut runtime, &env, &mut || false).presented());
+    assert_eq!(observed_step.get(), interval);
+    assert_eq!(
+        runtime.renderer.next_wake_deadline(),
+        Some(t0 + interval * 2)
+    );
+    assert!(!runtime.mode.is_pending());
+}
+
+#[test]
+fn web_wake_plan_arms_timeout_for_idle_text_caret_blink_and_rearms_after_tick() {
+    use super::web_deadline::{WebWakePlan, plan_web_wake};
+
+    let env = test_environment();
+    let mut runtime = test_runtime_window(&env);
+    let t0 = Instant::now();
+    let blink_interval = Duration::from_millis(530);
+    let motion = TextCaretMotion::new(blink_interval * 2, blink_interval, 0.2);
+    runtime.renderer.set_frame_instant(t0);
+    runtime.renderer.set_text_caret_motion(motion);
+
+    let focused_field = Rc::new(());
+    let key = InteractionKey::for_rc(&focused_field, 0);
+    runtime.renderer.bind_root_owned_key(&key);
+    assert!(runtime.renderer.set_focused_text_input_key(Some(key)));
+    assert!(runtime.renderer.take_patch_request());
+    runtime.clear_frame_mode();
+    let _ = runtime.platform.take_redraw_request();
+
+    // The focus frame has settled and no continuous rAF work remains, so the
+    // web runner must arm a timeout for the next caret blink instead of idling.
+    let expected_first = t0 + blink_interval;
+    let first_deadline = runtime.renderer.next_wake_deadline();
+    assert_eq!(first_deadline, Some(expected_first));
+    assert!(!runtime.mode.is_pending());
+    assert_eq!(
+        plan_web_wake(runtime.is_hidden(), false, first_deadline, t0),
+        WebWakePlan::TimeoutMs(530)
+    );
+
+    // An early wake before the blink deadline leaves the same deadline armed
+    // and schedules only the remaining delay.
+    let early = t0 + Duration::from_millis(200);
+    let remaining_deadline = advance_runtime(&mut runtime, &env, early);
+    assert_eq!(remaining_deadline, Some(expected_first));
+    assert!(!runtime.renderer.take_redraw_request());
+    assert!(!runtime.platform.take_redraw_request());
+    assert_eq!(
+        plan_web_wake(runtime.is_hidden(), false, remaining_deadline, early),
+        WebWakePlan::TimeoutMs(330)
+    );
+
+    // Once the timeout fires at `expected_first`, `advance_runtime` requests a
+    // redraw and advances the caret deadline by one blink interval.
+    let next_deadline = advance_runtime(&mut runtime, &env, expected_first);
+    assert!(runtime.renderer.take_redraw_request());
+    assert!(runtime.platform.take_redraw_request());
+    assert_eq!(next_deadline, Some(expected_first + blink_interval));
+    assert_eq!(
+        plan_web_wake(runtime.is_hidden(), false, next_deadline, expected_first),
+        WebWakePlan::TimeoutMs(530)
+    );
+
+    // Hiding the page suppresses the timeout even while a caret deadline exists.
+    runtime.set_hidden(true);
+    assert_eq!(
+        plan_web_wake(runtime.is_hidden(), false, next_deadline, expected_first),
+        WebWakePlan::Idle
+    );
 }

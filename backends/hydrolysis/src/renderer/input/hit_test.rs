@@ -145,8 +145,8 @@ pub struct PointerTarget<E: crate::text::TextEngine> {
     pub(crate) key_handlers: Option<Rc<KeyHandlerNode>>,
 }
 
-/// Answers whether a press at a window point belongs to a target.
-pub type PressFilter = Rc<dyn Fn(kurbo::Point) -> bool>;
+/// Answers whether a press at a window point from a pointer kind belongs to a target.
+pub type PressFilter = Rc<dyn Fn(kurbo::Point, PointerKind) -> bool>;
 
 impl<E: crate::text::TextEngine> PointerTarget<E> {
     fn release(&self, renderer: &mut SemanticCore<E>, point: kurbo::Point, env: &Environment) {
@@ -174,13 +174,13 @@ impl<E: crate::text::TextEngine> PointerTarget<E> {
         }
     }
 
-    /// Whether a press at `point` lands on this target.
-    fn takes_press_at(&self, point: kurbo::Point) -> bool {
+    /// Whether a press at `point` from `pointer_kind` lands on this target.
+    fn takes_press_at(&self, point: kurbo::Point, pointer_kind: PointerKind) -> bool {
         self.bounds.contains(point)
             && self
                 .press_filter
                 .as_ref()
-                .is_none_or(|filter| filter(point))
+                .is_none_or(|filter| filter(point, pointer_kind))
     }
 }
 
@@ -410,6 +410,14 @@ const NO_TOUCH_SCROLL_CONFIG: &str =
 // The flags track independent input facts (composition in flight, window
 // blur, an armed press); they are orthogonal bits, not states to sequence,
 // so a state-machine refactor would invent transitions that do not exist.
+/// A retained window-drag region registered by `.window_drag_region()`.
+#[derive(Debug, Clone, Copy)]
+pub struct WindowDragRegionTarget {
+    pub bounds: kurbo::Rect,
+    pub order: usize,
+    pub modal: bool,
+}
+
 #[allow(clippy::struct_excessive_bools)]
 pub struct HitTestState<E: crate::text::TextEngine> {
     /// How many primary presses have landed on an editable target. A
@@ -489,6 +497,10 @@ pub struct HitTestState<E: crate::text::TextEngine> {
     pub(crate) active_pointer_drag_owner: std::rc::Weak<crate::renderer::NodeCell<E>>,
     pub(crate) active_pointer_drag_dirty: Option<Dirty>,
     pub(crate) active_pointer_drag_signature: Option<(usize, usize)>,
+    /// The interaction key of the target that captured the active pointer drag,
+    /// kept so ending or dropping the drag always clears its `DRAGGED` state
+    /// even after `pointer_targets` has been rebuilt.
+    pub(crate) active_pointer_drag_key: Option<InteractionKey>,
     /// System-back targets registered this frame, in paint order. The last
     /// entry is the frontmost stack. Cleared with the other per-frame target
     /// lists.
@@ -501,6 +513,8 @@ pub struct HitTestState<E: crate::text::TextEngine> {
     /// The in-flight scrollbar-thumb drag, if any.
     pub(crate) active_scrollbar_drag: Option<ScrollbarDrag<E>>,
     pub(crate) cursor_targets: Vec<CursorTarget<E>>,
+    pub(crate) window_drag_regions: Vec<WindowDragRegionTarget>,
+    pub(crate) window_drag_requested: bool,
     pub(crate) hover_targets: Vec<HoverTarget<E>>,
     /// The press observers, outside dispatch ([`PointerObserver`]).
     pub(crate) pointer_observers: Vec<PointerObserver<E>>,
@@ -797,6 +811,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         let mut staged_gestures: Vec<Staged<mount::RegisteredGesture<E>>> = Vec::new();
         let mut staged_occluders: Vec<(mount::PaintOrder, kurbo::Rect)> = Vec::new();
         let mut staged_cursor: Vec<Staged<CursorTarget<E>>> = Vec::new();
+        let mut staged_window_drag_regions: Vec<Staged<WindowDragRegionTarget>> = Vec::new();
         let mut staged_hover: Vec<Staged<HoverTarget<E>>> = Vec::new();
         let mut staged_observers: Vec<PointerObserver<E>> = Vec::new();
         let mut staged_drop: Vec<Staged<DropTarget<E>>> = Vec::new();
@@ -873,6 +888,19 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
                     payload.bounds = resolved.rect;
                     orders.push(entry.order.clone());
                     staged_cursor.push(Staged {
+                        entry_order: entry.order.clone(),
+                        payload,
+                        window: resolved.rect,
+                    });
+                }
+            }
+
+            for entry in &regs.window_drag_regions {
+                if let Some(resolved) = entry.region.placement.resolve_hit(entry.region.local) {
+                    let mut payload = entry.payload;
+                    payload.bounds = resolved.rect;
+                    orders.push(entry.order.clone());
+                    staged_window_drag_regions.push(Staged {
                         entry_order: entry.order.clone(),
                         payload,
                         window: resolved.rect,
@@ -1168,6 +1196,14 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         cursor_targets.clear();
         cursor_targets.extend(staged_cursor.into_iter().map(|staged| staged.payload));
 
+        let window_drag_regions = &mut self.hit_test.window_drag_regions;
+        window_drag_regions.clear();
+        for staged in staged_window_drag_regions {
+            let mut target = staged.payload;
+            target.order = rank(&staged.entry_order);
+            window_drag_regions.push(target);
+        }
+
         let hover_targets = &mut self.hit_test.hover_targets;
         hover_targets.clear();
         hover_targets.extend(staged_hover.into_iter().map(|staged| staged.payload));
@@ -1321,6 +1357,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
             })
         {
             self.hit_test.pending_pointer_press = None;
+            self.cancel_tracked_press();
             self.hit_test.active_pointer_target = None;
             self.hit_test.active_press_bounds = None;
             self.hit_test.active_press_origin = None;
@@ -1981,13 +2018,13 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
             self.hit_test.active_pointer_drag_target = Some(Rc::clone(&target.action));
             self.hit_test.active_pointer_drag_owner = target.owner.clone();
             self.hit_test.active_pointer_drag_dirty = Some(target.action_dirty);
+            self.hit_test.active_pointer_drag_key =
+                target.press_slot.as_ref().map(|slot| slot.key.clone());
             return;
         }
         let Some(point) = pointer else {
-            self.hit_test.active_pointer_drag_target = None;
-            self.hit_test.active_pointer_drag_signature = None;
-            self.hit_test.active_pointer_drag_owner = Weak::new();
-            self.hit_test.active_pointer_drag_dirty = None;
+            let ended_drag = self.take_active_pointer_drag();
+            self.clear_drag_flag_for_key(ended_drag.as_ref());
             self.clear_scrollbar_drag();
             return;
         };
@@ -2008,15 +2045,19 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         });
         if let Some(index) = indices.first().copied() {
             let target = &self.hit_test.pointer_targets[index];
+            let next_key = target.press_slot.as_ref().map(|slot| slot.key.clone());
+            let prev_key =
+                core::mem::replace(&mut self.hit_test.active_pointer_drag_key, next_key.clone());
             self.hit_test.active_pointer_drag_target = Some(Rc::clone(&target.action));
             self.hit_test.active_pointer_drag_signature = Some((target.depth, target.order));
             self.hit_test.active_pointer_drag_owner = target.owner.clone();
             self.hit_test.active_pointer_drag_dirty = Some(target.action_dirty);
+            if prev_key != next_key {
+                self.clear_drag_flag_for_key(prev_key.as_ref());
+            }
         } else {
-            self.hit_test.active_pointer_drag_target = None;
-            self.hit_test.active_pointer_drag_signature = None;
-            self.hit_test.active_pointer_drag_owner = Weak::new();
-            self.hit_test.active_pointer_drag_dirty = None;
+            let ended_drag = self.take_active_pointer_drag();
+            self.clear_drag_flag_for_key(ended_drag.as_ref());
             self.clear_scrollbar_drag();
         }
     }
@@ -2081,6 +2122,7 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         }
         self.hit_test.active_pointer = Some((pointer_id, pointer_kind));
         self.hit_test.active_pointer_button = Some(button);
+        self.hit_test.window_drag_requested = false;
         let point = kurbo::Point::new(f64::from(x), f64::from(y));
         self.hit_test.pointer_position = Some(point);
         self.hit_test.pointer_press_origin = Some(point);
@@ -2090,11 +2132,9 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         }
         let mut refresh_requested = false;
         let mut visual_changed = false;
-        self.hit_test.active_pointer_drag_target = None;
-        self.hit_test.active_pointer_drag_owner = Weak::new();
-        self.hit_test.active_pointer_drag_dirty = None;
-        self.hit_test.active_pointer_drag_signature = None;
-        self.clear_scrollbar_drag();
+        let ended_drag = self.take_active_pointer_drag();
+        visual_changed |= self.clear_scrollbar_drag();
+        self.cancel_tracked_press();
         self.hit_test.active_pointer_target = None;
         self.hit_test.pending_pointer_press = None;
         #[cfg(feature = "menu")]
@@ -2106,6 +2146,7 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         self.hit_test.pointer_press_origin = None;
         refresh_requested |= self.cancel_active_drag(env);
         let press_clear = self.hit_test.interaction.clear_all_presses(at);
+        self.clear_drag_flag_for_key(ended_drag.as_ref());
         visual_changed |= press_clear.visual_changed;
         refresh_requested |= press_clear.chrome_changed;
         self.hit_test.interaction.mark_press_clear(&press_clear);
@@ -2168,7 +2209,7 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
             .pointer_targets
             .iter()
             .enumerate()
-            .filter(|(_, target)| target.takes_press_at(point))
+            .filter(|(_, target)| target.takes_press_at(point, pointer_kind))
             .map(|(index, _)| index)
             .collect();
         pointer_indices.sort_unstable_by(|left, right| {
@@ -2578,6 +2619,8 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
                 self.hit_test.active_pointer_drag_signature = Some((target.depth, target.order));
                 self.hit_test.active_pointer_drag_owner = target.owner;
                 self.hit_test.active_pointer_drag_dirty = Some(target.action_dirty);
+                self.hit_test.active_pointer_drag_key =
+                    target.press_slot.as_ref().map(|slot| slot.key.clone());
                 return refresh_requested || visual_changed || changed;
             }
             if target.press_slot.is_some() {
@@ -2622,7 +2665,49 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
             refresh_requested = true;
         }
         self.set_keyboard_focus(None, false);
+        if button == PointerButton::Primary
+            && !self.has_unoccluded_gesture_region_at(point)
+            && self.has_window_drag_region_at(point)
+        {
+            self.hit_test.window_drag_requested = true;
+        }
         refresh_requested || visual_changed
+    }
+
+    fn has_unoccluded_gesture_region_at(&self, point: kurbo::Point) -> bool {
+        let cutoff = self
+            .hit_test
+            .gesture_occluders
+            .iter()
+            .filter(|(bounds, _)| bounds.contains(point))
+            .map(|(_, order)| *order)
+            .max();
+        self.hit_test
+            .gesture_regions
+            .iter()
+            .any(|region| region.bounds.contains(point) && cutoff.is_none_or(|c| region.order > c))
+    }
+
+    fn has_window_drag_region_at(&self, point: kurbo::Point) -> bool {
+        let modal_shield = self.modal_shield_active();
+        let cutoff = self
+            .hit_test
+            .gesture_occluders
+            .iter()
+            .filter(|(bounds, _)| bounds.contains(point))
+            .map(|(_, order)| *order)
+            .max();
+        self.hit_test.window_drag_regions.iter().any(|region| {
+            region.bounds.contains(point)
+                && (!modal_shield || region.modal)
+                && cutoff.is_none_or(|c| region.order > c)
+        })
+    }
+
+    /// Consumes whether the latest unclaimed primary pointer press landed
+    /// inside an active `.window_drag_region()`.
+    pub fn take_window_drag_requested(&mut self) -> bool {
+        core::mem::take(&mut self.hit_test.window_drag_requested)
     }
 
     /// Tells every observer whose bounds contain `point` that a press
@@ -2760,11 +2845,8 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
                 self.finish_interactive_navigation_pop(NavigationInteractivePopOutcome::ByProgress);
         }
         self.text_editing.active_text_selection_drag = None;
-        self.hit_test.active_pointer_drag_target = None;
-        self.hit_test.active_pointer_drag_owner = Weak::new();
-        self.hit_test.active_pointer_drag_dirty = None;
-        self.hit_test.active_pointer_drag_signature = None;
-        self.clear_scrollbar_drag();
+        let ended_drag = self.take_active_pointer_drag();
+        changed |= self.clear_scrollbar_drag();
         self.hit_test.active_pointer_target = None;
         #[cfg(feature = "menu")]
         {
@@ -2776,6 +2858,7 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         self.hit_test.active_pointer = None;
         self.hit_test.active_pointer_button = None;
         let press_clear = self.hit_test.interaction.clear_all_presses(at);
+        self.clear_drag_flag_for_key(ended_drag.as_ref());
         self.hit_test.interaction.mark_press_clear(&press_clear);
         changed |= press_clear.visual_changed || press_clear.chrome_changed;
         // A fired gesture action marks what it changed itself; it adds
@@ -2838,6 +2921,7 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
                 })
         {
             self.hit_test.pending_pointer_press = None;
+            self.cancel_tracked_press();
             self.hit_test.active_pointer_target = None;
             self.hit_test.active_press_bounds = None;
             self.hit_test.active_press_origin = None;
@@ -3061,6 +3145,11 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
                 .text_input_targets
                 .iter()
                 .any(|target| target.modal)
+            || self
+                .hit_test
+                .embedded_input_targets
+                .iter()
+                .any(|target| target.modal)
     }
 
     /// Whether `key` is backed by input machinery emitted this frame — a
@@ -3081,11 +3170,9 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
             .text_input_targets
             .iter()
             .any(|target| (!modal_active || target.modal) && &target.interaction_key == key)
-            || self
-                .hit_test
-                .embedded_input_targets
-                .iter()
-                .any(|target| &target.interaction_key == key)
+            || self.hit_test.embedded_input_targets.iter().any(|target| {
+                self.embedded_target_is_modal_live(target) && &target.interaction_key == key
+            })
     }
 
     /// Moves keyboard focus to `node` — the semantic-tree identity every
@@ -3500,6 +3587,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
                 }) {
                     return None;
                 }
+                let embedded = self.embedded_index_for_node(node_id);
                 if modal_active && !self.semantic_walk {
                     let modal = key.as_ref().is_some_and(|key| {
                         self.hit_test.pointer_targets.iter().any(|target| {
@@ -3512,12 +3600,16 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
                     });
                     let modal = modal
                         || text_input
-                            .is_some_and(|index| self.text_editing.text_input_targets[index].modal);
+                            .is_some_and(|index| self.text_editing.text_input_targets[index].modal)
+                        || embedded.is_some_and(|index| {
+                            self.embedded_target_is_modal_live(
+                                &self.hit_test.embedded_input_targets[index],
+                            )
+                        });
                     if !modal {
                         return None;
                     }
                 }
-                let embedded = self.embedded_index_for_node(node_id);
                 Some(KeyboardFocusCandidate {
                     key,
                     node: node_id,
@@ -3568,7 +3660,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
             });
         }
         for (index, target) in self.hit_test.embedded_input_targets.iter().enumerate() {
-            if modal_active
+            if !self.embedded_target_is_modal_live(target)
                 || candidates
                     .iter()
                     .any(|candidate| candidate.key.as_ref() == Some(&target.interaction_key))
@@ -4124,19 +4216,6 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         }
     }
 
-    /// Tells the active press's control, when it tracks its press, that the
-    /// press was taken away.
-    fn cancel_tracked_press(&self) {
-        if let Some(track) = self
-            .hit_test
-            .active_pointer_target
-            .as_ref()
-            .and_then(|target| target.track.clone())
-        {
-            (track.borrow_mut())(Track::Cancel);
-        }
-    }
-
     /// Consumes the press the active pointer sequence carries: the
     /// content's press is cancelled — never completed — pending recognizers
     /// are failed, and the press's visual state releases. The shared
@@ -4146,15 +4225,13 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         self.hit_test.pending_pointer_press = None;
         self.cancel_tracked_press();
         self.hit_test.active_pointer_target = None;
-        self.hit_test.active_pointer_drag_target = None;
-        self.hit_test.active_pointer_drag_owner = Weak::new();
-        self.hit_test.active_pointer_drag_dirty = None;
-        self.hit_test.active_pointer_drag_signature = None;
-        self.clear_scrollbar_drag();
+        let ended_drag = self.take_active_pointer_drag();
+        let _ = self.clear_scrollbar_drag();
         self.text_editing.active_text_selection_drag = None;
         self.hit_test.active_press_bounds = None;
         self.hit_test.active_press_origin = None;
         let press_clear = self.hit_test.interaction.clear_all_presses(at);
+        self.clear_drag_flag_for_key(ended_drag.as_ref());
         self.hit_test.interaction.mark_press_clear(&press_clear);
         let _ = self.gesture_engine.handle_pointer_cancel(at, env);
     }
@@ -4272,11 +4349,8 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         #[cfg(not(feature = "navigation"))]
         let mut refresh_requested = false;
         self.text_editing.active_text_selection_drag = None;
-        self.hit_test.active_pointer_drag_target = None;
-        self.hit_test.active_pointer_drag_owner = Weak::new();
-        self.hit_test.active_pointer_drag_dirty = None;
-        self.hit_test.active_pointer_drag_signature = None;
-        self.clear_scrollbar_drag();
+        let ended_drag = self.take_active_pointer_drag();
+        refresh_requested |= self.clear_scrollbar_drag();
         self.cancel_tracked_press();
         self.hit_test.active_pointer_target = None;
         self.hit_test.active_embedded_target = None;
@@ -4293,6 +4367,7 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         refresh_requested |= self.abandon_touch_scroll(at);
         refresh_requested |= self.cancel_active_drag(env);
         let press_clear = self.hit_test.interaction.clear_all_presses(at);
+        self.clear_drag_flag_for_key(ended_drag.as_ref());
         self.hit_test.interaction.mark_press_clear(&press_clear);
         refresh_requested |= press_clear.chrome_changed;
         let frame_instant = self.core.frame_instant;
@@ -5129,6 +5204,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
     /// the registry rather than asking the reader.
     pub(crate) fn begin_scrollbar_drag(&mut self, key: usize, grab: f64) {
         let owner = self.scroll_target_owner(key);
+        Self::mark_owner(&owner, Dirty::PAINT);
         self.hit_test.active_scrollbar_drag = Some(ScrollbarDrag { key, grab, owner });
     }
 
@@ -5485,15 +5561,57 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
 
 impl<E: crate::text::TextEngine> SemanticCore<E> {
     /// The `InteractionKey` of the pointer target currently owning the active
-    /// drag, resolved through the persisted drag signature so the answer
-    /// survives the target list being rebuilt between frames.
+    /// drag, resolved through the persisted drag signature or cached key so
+    /// the answer survives the target list being rebuilt between frames.
     fn active_pointer_drag_key(&self) -> Option<InteractionKey> {
+        if let Some(key) = &self.hit_test.active_pointer_drag_key {
+            return Some(key.clone());
+        }
         let (depth, order) = self.hit_test.active_pointer_drag_signature?;
         self.hit_test
             .pointer_targets
             .iter()
             .find(|target| target.captures_drag && target.depth == depth && target.order == order)
             .and_then(|target| target.press_slot.as_ref().map(|slot| slot.key.clone()))
+    }
+
+    /// The pointer kind driving the active press/drag sequence, if any.
+    #[cfg(feature = "slider")]
+    pub(crate) fn active_pointer_kind(&self) -> Option<PointerKind> {
+        self.hit_test.active_pointer.map(|(_, kind)| kind)
+    }
+
+    /// Ends the active pointer drag capture and returns its `InteractionKey`,
+    /// if any, so callers can clear any lingering `DRAGGED` flag on its chrome.
+    fn take_active_pointer_drag(&mut self) -> Option<InteractionKey> {
+        let key = self.active_pointer_drag_key();
+        self.hit_test.active_pointer_drag_target = None;
+        self.hit_test.active_pointer_drag_owner = Weak::new();
+        self.hit_test.active_pointer_drag_dirty = None;
+        self.hit_test.active_pointer_drag_signature = None;
+        self.hit_test.active_pointer_drag_key = None;
+        key
+    }
+
+    /// Tells the active press's control, when it tracks its press, that the
+    /// press was taken away.
+    fn cancel_tracked_press(&self) {
+        if let Some(track) = self
+            .hit_test
+            .active_pointer_target
+            .as_ref()
+            .and_then(|target| target.track.clone())
+        {
+            (track.borrow_mut())(Track::Cancel);
+        }
+    }
+
+    /// Clears a lingering `DRAGGED` flag on `key`'s live chrome when a pointer
+    /// drag ends after its press wave was already cleared.
+    fn clear_drag_flag_for_key(&self, key: Option<&InteractionKey>) {
+        if let Some(handles) = key.and_then(|key| self.hit_test.interaction.handles_for_key(key)) {
+            handles.end_drag();
+        }
     }
 
     /// Resolves the full [`InteractionState`] `key` reports: the sampled
@@ -5718,25 +5836,42 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
             self.hit_test.active_pointer_drag_target = Some(Rc::clone(&target.action));
             self.hit_test.active_pointer_drag_owner = target.owner.clone();
             self.hit_test.active_pointer_drag_dirty = Some(target.action_dirty);
+            self.hit_test.active_pointer_drag_key =
+                target.press_slot.as_ref().map(|slot| slot.key.clone());
             return;
         }
-        self.hit_test.active_pointer_drag_target = None;
-        self.hit_test.active_pointer_drag_signature = None;
-        self.hit_test.active_pointer_drag_owner = Weak::new();
-        self.hit_test.active_pointer_drag_dirty = None;
+        let ended_drag = self.take_active_pointer_drag();
+        self.clear_drag_flag_for_key(ended_drag.as_ref());
         self.clear_scrollbar_drag();
     }
 
     /// Ends any in-flight scrollbar-thumb drag; the thumb draws widened while
-    /// dragged, so ending one schedules a re-encode to restore it.
-    fn clear_scrollbar_drag(&mut self) {
+    /// dragged, so ending one schedules a re-encode to restore it and returns
+    /// whether a drag was active.
+    fn clear_scrollbar_drag(&mut self) -> bool {
         if let Some(drag) = self.hit_test.active_scrollbar_drag.take() {
             Self::mark_owner(&drag.owner, Dirty::PAINT);
+            true
+        } else {
+            false
         }
     }
 
     pub(crate) fn register_cursor_target(&mut self, bounds: kurbo::Rect, style: CursorStyle) {
         self.register_cursor_target_style(bounds, style);
+    }
+
+    pub(crate) fn register_window_drag_region(&mut self, bounds: kurbo::Rect, env: &Environment) {
+        let modal = env.get::<crate::theme::ModalInteraction>().is_some();
+        self.register_retained(
+            WindowDragRegionTarget {
+                bounds,
+                order: 0,
+                modal,
+            },
+            bounds,
+            |regs| &mut regs.window_drag_regions,
+        );
     }
 
     pub(crate) fn register_cursor_target_style(&mut self, bounds: kurbo::Rect, style: CursorStyle) {
@@ -6051,12 +6186,15 @@ impl<E: crate::text::TextEngine> Default for HitTestState<E> {
             active_pointer_drag_owner: Weak::default(),
             active_pointer_drag_dirty: Option::default(),
             active_pointer_drag_signature: Option::default(),
+            active_pointer_drag_key: Option::default(),
             #[cfg(feature = "navigation")]
             back_targets: Vec::default(),
             #[cfg(feature = "navigation")]
             system_back: SystemBackGesture::default(),
             active_scrollbar_drag: Option::default(),
             cursor_targets: Vec::default(),
+            window_drag_regions: Vec::default(),
+            window_drag_requested: false,
             hover_targets: Vec::default(),
             pointer_observers: Vec::default(),
             drop_targets: Vec::default(),

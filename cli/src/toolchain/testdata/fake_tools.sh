@@ -375,6 +375,16 @@ security)
             ;;
     esac
     ;;
+system_profiler)
+    case "$*" in
+        SPHardwareDataType)
+            respond SYSTEM_PROFILER_HARDWARE
+            ;;
+        *)
+            exit 2
+            ;;
+    esac
+    ;;
 xcrun)
     case "$*" in
         *--show-sdk-path)
@@ -722,9 +732,17 @@ git)
         *"rev-parse --is-shallow-repository"*) respond GIT_SHALLOW ;;
         *"rev-parse --verify refs/remotes/origin/main"*) respond GIT_HEAD ;;
         *"rev-parse --verify"*) respond GIT_REVISION ;;
-        *"--unshallow"*) : > .fake-git-unshallowed ;;
+        *"ls-remote"*)
+            if [ -f "$WATERUI_FAKE_RESPONSES/GIT_LS_REMOTE" ]; then
+                respond GIT_LS_REMOTE
+            elif [ -f "$WATERUI_FAKE_RESPONSES/GIT_HEAD" ]; then
+                IFS= read -r _git_head < "$WATERUI_FAKE_RESPONSES/GIT_HEAD" || true
+                printf '%s\trefs/heads/main\n' "$_git_head"
+            fi
+            ;;
+        *"--filter=tree:0"*) : > .fake-git-ancestry-graph ;;
         *"merge-base --is-ancestor"*)
-            if [ -f .fake-git-unshallowed ]; then
+            if [ -f .fake-git-ancestry-graph ]; then
                 exit "${WATERUI_FAKE_GIT_ANCESTOR_COMPLETE:-0}"
             fi
             exit "${WATERUI_FAKE_GIT_ANCESTOR:-0}"
@@ -855,6 +873,19 @@ vswhere)
     # `-products * -requires ... -property installationPath -latest` answers
     # with the install path, or nothing when no VC.Tools install exists.
     respond_or_empty VSWHERE
+    ;;
+link)
+    # Models `link.exe` on Windows: emits staged stdout/stderr and exits with
+    # `WATERUI_FAKE_LINK_EXIT` (default 0) so tests can model both Microsoft's
+    # MSVC incremental linker and non-MSVC tools such as GNU coreutils' `link`.
+    (respond_or_empty LINK_OUTPUT)
+    if [ -n "${WATERUI_FAKE_LINK_STDERR-}" ]; then
+        printf '%s\n' "$WATERUI_FAKE_LINK_STDERR" >&2
+    fi
+    if [ -f "${WATERUI_FAKE_RESPONSES:-/nonexistent}/LINK_STDERR" ]; then
+        print_file "${WATERUI_FAKE_RESPONSES}/LINK_STDERR" >&2
+    fi
+    exit "${WATERUI_FAKE_LINK_EXIT:-0}"
     ;;
 winget)
     case "$1 $2" in

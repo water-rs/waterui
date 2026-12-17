@@ -235,9 +235,10 @@ fn every_fixed_pipeline_matches_the_embedded_hlsl() {
     let harness = Harness::new();
     let device = &harness.device;
     let wgsl = ShaderDelivery::Wgsl;
-    for variant in 0..ENGINE.len() {
+    for (variant, engine) in ENGINE.iter().enumerate() {
         let programs = wgsl.engine_programs(device, variant, wgpu::TextureFormat::Rgba16Float);
-        for (program, spec) in programs.iter().zip(programs::ENGINE) {
+        assert_eq!(programs.len(), engine.programs.len());
+        for (program, spec) in programs.iter().zip(engine.programs) {
             let name = format!("engine{variant}");
             harness.render(&name, bindings::ENGINE_GROUPS, program, *spec);
         }
@@ -254,12 +255,6 @@ fn every_fixed_pipeline_matches_the_embedded_hlsl() {
             bindings::EXTERNAL_GROUPS,
             wgsl.external_program(device),
             programs::EXTERNAL[0],
-        ),
-        (
-            "projective",
-            bindings::PROJECTIVE_GROUPS,
-            wgsl.projective_program(device),
-            programs::PROJECTIVE[0],
         ),
         (
             "mip",
@@ -288,6 +283,10 @@ fn every_fixed_pipeline_matches_the_embedded_hlsl() {
     ];
     for (name, groups, program, spec) in &single {
         harness.render(name, groups, program, *spec);
+    }
+    let projective = wgsl.projective_programs(device);
+    for (program, spec) in projective.iter().zip(programs::PROJECTIVE) {
+        harness.render("projective", bindings::PROJECTIVE_GROUPS, program, *spec);
     }
     let conversions = wgsl.space_convert_programs(device);
     for (program, spec) in conversions.iter().zip(programs::SPACE_CONVERT) {

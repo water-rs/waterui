@@ -1,3 +1,4 @@
+#import <CoreFoundation/CoreFoundation.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #import <QuartzCore/QuartzCore.h>
@@ -8,6 +9,7 @@
 #include <notify.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -35,6 +37,8 @@ typedef bool (*waterui_simfb_copy_latest_fn)(
     uint64_t *out_seq
 );
 typedef size_t (*waterui_simfb_copy_colorspace_name_fn)(char *out_buf, size_t out_capacity);
+typedef void (*waterui_simfb_frame_cb_t)(uint64_t seq, void *user_data);
+typedef void (*waterui_simfb_set_frame_cb_fn)(waterui_simfb_frame_cb_t cb, void *user_data);
 
 // ---- Private simulator symbols resolved dynamically via dlsym(RTLD_DEFAULT, ...) ----
 
@@ -165,6 +169,43 @@ static NSMutableArray *gSinkPeers;
 static waterui_simfb_frame_count_fn gSimfbFrameCount;
 static waterui_simfb_copy_latest_fn gSimfbCopyLatest;
 static waterui_simfb_copy_colorspace_name_fn gSimfbCopyColorSpace;
+static waterui_simfb_set_frame_cb_fn gSimfbSetFrameCallback;
+
+static CFRunLoopRef gMainRunLoop;
+static _Atomic(CFRunLoopSourceRef) gWakeSource;
+
+static void wake_source_perform(void *info) {
+    (void)info;
+}
+
+static void signal_wake_source(void) {
+    CFRunLoopSourceRef source = atomic_load_explicit(&gWakeSource, memory_order_acquire);
+    if (source) {
+        CFRunLoopSourceSignal(source);
+        CFRunLoopWakeUp(gMainRunLoop);
+    }
+}
+
+static void on_simfb_frame(uint64_t seq, void *user_data) {
+    (void)seq;
+    (void)user_data;
+    signal_wake_source();
+}
+
+static void install_wake_source(void) {
+    if (atomic_load_explicit(&gWakeSource, memory_order_acquire)) {
+        return;
+    }
+    CFRunLoopSourceContext ctx = { 0 };
+    ctx.version = 0;
+    ctx.perform = wake_source_perform;
+    CFRunLoopSourceRef source = CFRunLoopSourceCreate(kCFAllocatorDefault, 0, &ctx);
+    if (source) {
+        gMainRunLoop = CFRunLoopGetMain();
+        CFRunLoopAddSource(gMainRunLoop, source, kCFRunLoopDefaultMode);
+        atomic_store_explicit(&gWakeSource, source, memory_order_release);
+    }
+}
 
 static void set_ivar_if_present(id obj, const char *name, id value) {
     Ivar iv = class_getInstanceVariable(object_getClass(obj), name);
@@ -246,6 +287,9 @@ static void update_hosted_layers(NSArray<NSNumber *> *ids) {
     }
     [CATransaction commit];
     [CATransaction flush];
+    if (gHostedContextIDs.count > 0) {
+        signal_wake_source();
+    }
 }
 
 static void report_scene_layers(void) {
@@ -928,6 +972,18 @@ static void resolve_simfb_symbols(void) {
             RTLD_DEFAULT,
             "waterui_simfb_copy_colorspace_name"
         );
+        gSimfbSetFrameCallback = (waterui_simfb_set_frame_cb_fn)dlsym(
+            RTLD_DEFAULT,
+            "waterui_simfb_set_frame_callback"
+        );
+        if (gSimfbSetFrameCallback) {
+            gSimfbSetFrameCallback(on_simfb_frame, NULL);
+        } else if (gSimfbFrameCount) {
+            fprintf(
+                stderr,
+                "waterui-ios-sim: SimFramebuffer missing waterui_simfb_set_frame_callback\n"
+            );
+        }
     });
 }
 
@@ -1041,6 +1097,10 @@ int32_t waterui_ios_sim_preview_bootstrap(
             gOrigConformsToType =
                 method_setImplementation(mConforms, (IMP)swizzled_conforms_to_type);
         }
+
+        // Arm the main-run-loop wake source before CAWindowServer or
+        // FBSWorkspace can dispatch layer or frame readiness callbacks.
+        install_wake_source();
 
         // Start in-process Core Animation window server (loads SimFramebuffer)
         // before startup queries UIScreen / CADisplay.

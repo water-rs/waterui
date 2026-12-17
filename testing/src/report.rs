@@ -27,6 +27,10 @@ pub struct GalleryReport {
     pub title: String,
     /// Aggregate summary computed across all suites, cases, and stages.
     pub summary: GallerySummary,
+    /// Optional component-catalog coverage report (emitted when the crate
+    /// carries a `waterui_meta_catalog` record).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<CatalogCoverageReport>,
     /// Individual suite reports.
     pub suites: Vec<SuiteReport>,
 }
@@ -40,14 +44,27 @@ impl GalleryReport {
             schema_version: REPORT_SCHEMA_VERSION,
             title: title.into(),
             summary,
+            coverage: None,
             suites,
         }
     }
 
-    /// Returns `true` when every stage across all suites passed.
+    /// Attaches component-catalog coverage to this report.
     #[must_use]
-    pub const fn passed(&self) -> bool {
+    pub fn with_coverage(mut self, coverage: CatalogCoverageReport) -> Self {
+        self.coverage = Some(coverage);
+        self
+    }
+
+    /// Returns `true` when every stage across all suites passed and no catalog
+    /// component failed to render.
+    #[must_use]
+    pub fn passed(&self) -> bool {
         self.summary.failed_stages == 0
+            && self
+                .coverage
+                .as_ref()
+                .is_none_or(|coverage| coverage.summary.failed == 0)
     }
 
     /// Serializes this report as pretty-printed JSON.
@@ -247,6 +264,133 @@ pub struct StageComparison {
     pub heatmap_path: Option<String>,
     /// Computed NVIDIA FLIP and local error metrics.
     pub metrics: FlipMetrics,
+}
+
+/// Coverage status of one rendering entry in `waterui::catalog`.
+///
+/// Coverage is determined from preview discovery and render outcome (render
+/// error, panic, or timeout) — never from pixel content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum CatalogCoverageStatus {
+    /// Every discovered preview case for this component rendered cleanly in
+    /// every requested appearance.
+    Rendered,
+    /// At least one discovered preview case for this component failed to render
+    /// (render error, panic, or timeout).
+    Failed,
+    /// The component's Cargo feature is enabled, but no discovered `#[preview]`
+    /// case covers it.
+    NoCase,
+    /// The crate did not enable the Cargo feature behind this component.
+    FeatureDisabled,
+}
+
+impl CatalogCoverageStatus {
+    /// Machine-readable status string matching JSON serialization.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Rendered => "rendered",
+            Self::Failed => "failed",
+            Self::NoCase => "no_case",
+            Self::FeatureDisabled => "feature_disabled",
+        }
+    }
+
+    /// Human-readable label displayed in the HTML gallery and summaries.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Rendered => "Rendered",
+            Self::Failed => "Failed",
+            Self::NoCase => "No Case",
+            Self::FeatureDisabled => "Feature Disabled",
+        }
+    }
+
+    /// CSS badge class used by the static HTML gallery template.
+    #[must_use]
+    pub const fn css_class(self) -> &'static str {
+        match self {
+            Self::Rendered => "pass",
+            Self::Failed => "fail",
+            Self::NoCase => "warn",
+            Self::FeatureDisabled => "muted",
+        }
+    }
+}
+
+/// Coverage record for one rendering catalog component.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogCoverageEntry {
+    /// Catalog component name (e.g. `"button"`).
+    pub component: String,
+    /// Realization list section (`"native"`, `"parent"`, `"metadata"`, `"parent_metadata"`).
+    pub kind: String,
+    /// Coverage outcome for this component.
+    pub status: CatalogCoverageStatus,
+    /// Discovered preview case identifiers covering this component.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cases: Vec<String>,
+    /// Human-readable render error, panic, or timeout reasons when `status == Failed`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failures: Vec<String>,
+}
+
+/// Aggregate catalog coverage counts computed from [`CatalogCoverageReport::entries`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CatalogCoverageSummary {
+    /// Total rendering catalog entries tracked.
+    pub total: usize,
+    /// Entries with [`CatalogCoverageStatus::Rendered`].
+    pub rendered: usize,
+    /// Entries with [`CatalogCoverageStatus::Failed`].
+    pub failed: usize,
+    /// Entries with [`CatalogCoverageStatus::NoCase`].
+    pub no_case: usize,
+    /// Entries with [`CatalogCoverageStatus::FeatureDisabled`].
+    pub feature_disabled: usize,
+}
+
+impl CatalogCoverageSummary {
+    /// Computes aggregate counts from `entries`.
+    #[must_use]
+    pub fn from_entries(entries: &[CatalogCoverageEntry]) -> Self {
+        let mut summary = Self {
+            total: entries.len(),
+            ..Self::default()
+        };
+        for entry in entries {
+            match entry.status {
+                CatalogCoverageStatus::Rendered => summary.rendered += 1,
+                CatalogCoverageStatus::Failed => summary.failed += 1,
+                CatalogCoverageStatus::NoCase => summary.no_case += 1,
+                CatalogCoverageStatus::FeatureDisabled => summary.feature_disabled += 1,
+            }
+        }
+        summary
+    }
+}
+
+/// Component-catalog coverage report attached to a [`GalleryReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogCoverageReport {
+    /// Aggregate coverage counts across all rendering catalog entries.
+    pub summary: CatalogCoverageSummary,
+    /// Per-component coverage rows in catalog order.
+    pub entries: Vec<CatalogCoverageEntry>,
+}
+
+impl CatalogCoverageReport {
+    /// Builds a [`CatalogCoverageReport`] from `entries` and computes its
+    /// [`CatalogCoverageSummary`].
+    #[must_use]
+    pub fn new(entries: Vec<CatalogCoverageEntry>) -> Self {
+        let summary = CatalogCoverageSummary::from_entries(&entries);
+        Self { summary, entries }
+    }
 }
 
 /// Paths emitted by [`write_gallery_artifacts`].

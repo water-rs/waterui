@@ -14,7 +14,8 @@ use objc2::runtime::AnyClass;
 use objc2::runtime::NSObjectProtocol;
 #[cfg(target_os = "macos")]
 use objc2::{
-    AllocAnyThread, MainThreadMarker, MainThreadOnly, Message as _, define_class, msg_send,
+    AllocAnyThread, DefinedClass as _, MainThreadMarker, MainThreadOnly, Message as _,
+    define_class, msg_send,
 };
 #[cfg(target_os = "ios")]
 use objc2::{AllocAnyThread, MainThreadOnly};
@@ -448,12 +449,15 @@ pub fn template_image(image: &CGImage, size: Size) -> Retained<objc2_app_kit::NS
 /// It has no on-screen position to hide, while attaching a view to it drives
 /// `AppKit`'s window-dependent rendering paths with key-window appearance so
 /// controls draw their active accent colors rather than inactive gray.
+///
+/// `scale` is the backing scale the window reports, and so the scale every
+/// view and layer inside it rasterizes at; `None` keeps the screen's.
 #[cfg(target_os = "macos")]
 #[must_use]
 /// # Panics
 ///
 /// On a failure to allocate the window.
-pub fn capture_window(mtm: MainThreadMarker, size: Size) -> Retained<NSWindow> {
+pub fn capture_window(mtm: MainThreadMarker, size: Size, scale: Option<f64>) -> Retained<NSWindow> {
     use crate::dynamic_range::{DynamicRange, apply_to_view};
     // SAFETY: `initWithContentRect:styleMask:backing:defer:` is `NSWindow`'s
     // designated initializer; `setReleasedWhenClosed:false` keeps the object
@@ -461,7 +465,7 @@ pub fn capture_window(mtm: MainThreadMarker, size: Size) -> Retained<NSWindow> {
     unsafe {
         let rect: CGRect = Rect::new(0.0, 0.0, size.width, size.height).into();
         let window: Retained<CaptureWindow> = msg_send![
-            CaptureWindow::alloc(mtm),
+            super(CaptureWindow::alloc(mtm).set_ivars(scale)),
             initWithContentRect: rect,
             styleMask: NSWindowStyleMask::Borderless,
             backing: NSBackingStoreType::Buffered,
@@ -485,10 +489,11 @@ pub fn capture_window(mtm: MainThreadMarker, size: Size) -> Retained<NSWindow> {
 define_class!(
     // SAFETY: `NSWindow`'s designated initializer is
     // `initWithContentRect:styleMask:backing:defer:`, which `capture_window`
-    // calls, and the class holds no ivars and implements no `Drop`.
+    // calls after setting the ivars, and the class implements no `Drop`.
     #[unsafe(super(NSWindow))]
     #[name = "CocoaUiCaptureWindow"]
     #[thread_kind = MainThreadOnly]
+    #[ivars = Option<f64>]
     /// The never-ordered `NSWindow` a view is rehosted in for offscreen capture.
     ///
     /// Because a capture window is never ordered on screen or activated, a plain
@@ -522,6 +527,16 @@ define_class!(
         #[unsafe(method(hasMainAppearance))]
         fn has_main_appearance(&self) -> bool {
             true
+        }
+
+        /// The requested capture scale, which every view and layer in the
+        /// window rasterizes at; the screen's without one.
+        #[unsafe(method(backingScaleFactor))]
+        fn backing_scale_factor(&self) -> f64 {
+            // SAFETY: `backingScaleFactor` is `NSWindow`'s, takes no
+            // arguments and returns a `CGFloat`.
+            self.ivars()
+                .unwrap_or_else(|| unsafe { msg_send![super(self), backingScaleFactor] })
         }
     }
 );

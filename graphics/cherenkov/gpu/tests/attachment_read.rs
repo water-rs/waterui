@@ -115,6 +115,7 @@ fn attachment_read(producer: &str, consumer: &str, expected: [f32; 4]) {
             format: wgpu::TextureFormat::Rgba16Float,
             usage,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         })
     };
     let target = texture(
@@ -200,7 +201,7 @@ fn attachment_read(producer: &str, consumer: &str, expected: [f32; 4]) {
     let submission = queue.submit([encoder.finish()]);
     device
         .poll(wgpu::PollType::Wait {
-            submission_index: Some(submission),
+            submission_index: submission,
             timeout: Some(std::time::Duration::from_secs(30)),
         })
         .unwrap();

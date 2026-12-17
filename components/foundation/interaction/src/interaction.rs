@@ -207,6 +207,22 @@ impl Hittable {
 
 impl MetadataKey for Hittable {}
 
+/// Marks a view's bounds as an interactive window-drag region.
+///
+/// Dragging with the primary pointer button on an unclaimed point inside this
+/// region moves the host window through the platform's native window-drag
+/// mechanism (for example `NSWindow.performWindowDrag(with:)` on macOS,
+/// `WM_NCLBUTTONDOWN` + `HTCAPTION` on Windows, `xdg_toplevel.move` on
+/// Wayland, and `_NET_WM_MOVERESIZE` on X11).
+///
+/// Interactive descendants (buttons, tabs, inputs, gesture observers) sit
+/// ahead of the drag region in hit-test order and continue receiving input
+/// normally.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct WindowDragRegion;
+
+impl MetadataKey for WindowDragRegion {}
+
 #[cfg(test)]
 mod tests {
     use super::{Disabled, InteractionState, StateValue};

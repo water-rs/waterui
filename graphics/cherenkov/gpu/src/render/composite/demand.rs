@@ -460,24 +460,47 @@ fn picture_changes(
 ) {
     use cherenkov::kurbo::{Affine, Rect, Vec2};
     for instance in &frame.instances[range.instances.start as usize..range.instances.end as usize] {
-        let first = instance.meta[2] as usize;
-        let stops = &frame.stops[first..first + 3];
-        let w = f64::from(stops[2].color[2]);
-        let inverse = Affine::new([
-            f64::from(stops[0].color[0]) / w,
-            f64::from(stops[1].color[0]) / w,
-            f64::from(stops[0].color[1]) / w,
-            f64::from(stops[1].color[1]) / w,
-            f64::from(stops[0].color[2]) / w,
-            f64::from(stops[1].color[2]) / w,
-        ]);
-        let core = Rect::new(
-            f64::from(stops[0].offset),
-            f64::from(stops[0].pad[0]),
-            f64::from(stops[0].pad[1]),
-            f64::from(stops[0].pad[2]),
-        );
-        let origin = Vec2::new(f64::from(stops[1].offset), f64::from(stops[1].pad[0]));
+        let (inverse, core, origin) = if instance.meta[2] == u32::MAX {
+            let a = instance.affine;
+            (
+                Affine::new([
+                    f64::from(a[0]),
+                    f64::from(a[3]),
+                    f64::from(a[1]),
+                    f64::from(a[4]),
+                    f64::from(a[2]),
+                    f64::from(a[5]),
+                ]),
+                Rect::new(
+                    f64::from(instance.color[0]),
+                    f64::from(instance.color[1]),
+                    f64::from(instance.color[2]),
+                    f64::from(instance.color[3]),
+                ),
+                Vec2::new(f64::from(instance.uv[0]), f64::from(instance.uv[1])),
+            )
+        } else {
+            let first = instance.meta[2] as usize;
+            let stops = &frame.stops[first..first + 3];
+            let w = f64::from(stops[2].color[2]);
+            (
+                Affine::new([
+                    f64::from(stops[0].color[0]) / w,
+                    f64::from(stops[1].color[0]) / w,
+                    f64::from(stops[0].color[1]) / w,
+                    f64::from(stops[1].color[1]) / w,
+                    f64::from(stops[0].color[2]) / w,
+                    f64::from(stops[1].color[2]) / w,
+                ]),
+                Rect::new(
+                    f64::from(stops[0].offset),
+                    f64::from(stops[0].pad[0]),
+                    f64::from(stops[0].pad[1]),
+                    f64::from(stops[0].pad[2]),
+                ),
+                Vec2::new(f64::from(stops[1].offset), f64::from(stops[1].pad[0])),
+            )
+        };
         let margin = core.origin().to_vec2() - origin;
         let forward = inverse.inverse();
         let [x0, y0, x1, y1] = instance.bounds.map(f64::from);

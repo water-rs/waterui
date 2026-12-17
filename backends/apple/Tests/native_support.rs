@@ -2118,7 +2118,7 @@ pub fn with_capture_rehost<R>(
     device_band: cocoa_ui::objc2_ui_kit::UIEdgeInsets,
     inspect: impl FnOnce(cocoa_ui::Rect) -> R,
 ) -> R {
-    let _host = crate::capture_image::WindowHost::attach_if_windowless(view, mtm)
+    let _host = crate::capture_image::WindowHost::attach_if_windowless(view, None, mtm)
         .expect("the harness application owns a window scene")
         .expect("a detached view has no window to begin with");
     cocoa_ui::view::window(view)
@@ -2260,9 +2260,9 @@ pub fn sectioned_row_list() -> (crate::contract::NativeLeaf, cocoa_ui::Retained<
     (leaf, table)
 }
 
-/// Reads the standard menu bar as `menus::install` builds it — for the
-/// native suite to assert the standard items' rows without an `AppKit`
-/// handle of its own.
+/// Reads the standard menu bar as `menus::install_default_with_close_window`
+/// builds it — for the native suite to assert the standard items' rows without
+/// an `AppKit` handle of its own.
 #[cfg(target_os = "macos")]
 pub mod menus {
     use cocoa_ui::MainThreadMarker;
@@ -2330,7 +2330,7 @@ pub mod menus {
         }
     }
 
-    /// The Window menu's rows in the standard bar `menus::install` builds.
+    /// The Window menu's rows in the standard bar `menus::install_default_with_close_window` builds.
     ///
     /// Installs that bar — the default menus plus nothing declared, with
     /// `close_chord` the chord its Close item carries — then runs an
@@ -2343,7 +2343,12 @@ pub mod menus {
         close_chord: Option<&Shortcut>,
     ) -> Vec<MenuRow> {
         let application = Application::shared(mtm);
-        crate::menus::install(mtm, &application, &[], close_window, close_chord);
+        crate::menus::install_default_with_close_window(
+            mtm,
+            &application,
+            close_window,
+            close_chord,
+        );
         let main = NSApplication::sharedApplication(mtm)
             .mainMenu()
             .expect("install sets the main menu");

@@ -238,7 +238,7 @@ impl DesktopHost for FakeDesktopHost {
     fn on_window_removing(
         &mut self,
         id: Self::WindowId,
-        _runtime: Option<&RuntimeWindow<Self::PlatformWindow, ParleyEngine>>,
+        _runtime: Option<RuntimeWindow<Self::PlatformWindow, ParleyEngine>>,
     ) {
         self.removed.push(id);
     }

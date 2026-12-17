@@ -122,8 +122,12 @@ impl CanvasView {
 
     /// Delivers one input event to the canvas's input handler.
     #[cfg(feature = "input")]
-    pub fn input(&self, event: &crate::input::SurfaceInputEvent) {
-        self.scene.input(event);
+    #[must_use]
+    pub fn input(
+        &self,
+        event: &crate::input::SurfaceInputEvent,
+    ) -> crate::input::SurfaceInputHandling {
+        self.scene.input(event)
     }
 
     /// Answers where the canvas's text caret is, in logical canvas-local

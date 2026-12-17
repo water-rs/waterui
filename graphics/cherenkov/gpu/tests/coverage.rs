@@ -380,3 +380,75 @@ fn a_draw_edge_coincident_with_the_clip_edge_covers_once() -> Result<(), Box<dyn
     Ok(())
 }
 }
+
+split_test! {
+/// Multi-frame coverage-order passes with both cached rounded-rect shadow masks
+/// and hoisted analytic shadow waves must render identically across steady
+/// frames (frame 0 sets up the transient depth attachment; frames 1+ take the
+/// direct Vulkan coverage-order fast path on Vulkan devices).
+fn coverage_order_steady_frames_match_first_frame() -> Result<(), Box<dyn std::error::Error>> {
+    use cherenkov::Shadow;
+    use cherenkov::kurbo::RoundedRect;
+    let Some(engine) = wait!(engine()) else {
+        return Ok(());
+    };
+    let surface = wait!(engine.surface(Offscreen::new((160, 160), OffscreenFormat::LinearF16), || {}))?;
+    let record_frame = |surface: &cherenkov::Surface<Gpu>| {
+        surface.update(|tx| {
+            tx[surface.root()].content(surface.record(|c| {
+                // Asymmetric top banner so any Y-flip is caught immediately.
+                c.fill(Rect::new(0.0, 0.0, 160.0, 40.0), WorkingColor::new([0.9, 0.1, 0.1, 1.0]));
+                let analytic_shadow = Shadow {
+                    color: WorkingColor::new([0.0, 0.0, 0.0, 0.45]),
+                    sigma: 4.0,
+                    spread: 0.0,
+                    offset: (0.0, 4.0).into(),
+                };
+                // Card 1: sharp-corner analytic shadow + opaque fill.
+                let r1 = Rect::new(16.0, 24.0, 96.0, 76.0);
+                c.shadow(r1, analytic_shadow);
+                c.fill(r1, WorkingColor::new([0.95, 0.95, 0.95, 1.0]));
+                // Card 2 overlapping Card 1: forces a second hoisted shadow wave.
+                let r2 = Rect::new(56.0, 48.0, 144.0, 100.0);
+                c.shadow(r2, analytic_shadow);
+                c.fill(r2, WorkingColor::new([0.15, 0.35, 0.85, 1.0]));
+                // Card 3 in bottom half: uniform rounded-rect cached shadow mask (r/sigma = 3.0).
+                let r3 = RoundedRect::new(20.0, 106.0, 140.0, 148.0, 12.0);
+                c.shadow(r3, analytic_shadow);
+                c.fill(r3, WorkingColor::new([0.15, 0.75, 0.3, 1.0]));
+            }));
+        });
+    };
+    record_frame(&surface);
+    wait!(engine.render(cherenkov::FrameTime::now()))?;
+    let first = wait!(surface.readback())?.pixels;
+    // Sanity check top vs bottom orientation.
+    let top_px = first[8 * 160 + 8];
+    let bot_px = first[152 * 160 + 8];
+    assert!(top_px[0] > 0.8 && top_px[1] < 0.2, "expected red top banner, got {top_px:?}");
+    assert!(bot_px[0] < 0.1, "expected clear bottom margin, got {bot_px:?}");
+    for _ in 0..3 {
+        record_frame(&surface);
+        wait!(engine.render(cherenkov::FrameTime::now()))?;
+    }
+    let steady = wait!(surface.readback())?.pixels;
+    let mut worst = 0.0_f32;
+    let mut at = (0usize, 0usize);
+    for (i, (a, b)) in first.iter().zip(&steady).enumerate() {
+        for ch in 0..4 {
+            let d = (a[ch] - b[ch]).abs();
+            if d > worst {
+                worst = d;
+                at = (i % 160, i / 160);
+            }
+        }
+    }
+    assert!(
+        worst < 1e-3,
+        "steady frame != first frame by {worst} at {at:?} (first={:?}, steady={:?})",
+        first[at.1 * 160 + at.0],
+        steady[at.1 * 160 + at.0]
+    );
+    Ok(())
+}
+}

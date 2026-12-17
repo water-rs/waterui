@@ -685,10 +685,13 @@ jobs:
       - name: Doc tests
         run: cargo test --timings -p waterui-apple -p cocoa-ui --locked --doc
       # The benches are an informational trend series, not a gate: this step
-      # only guarantees they stay compilable. Numbers come from the bench
-      # lane and the Mac mini, never a shared macOS runner.
+      # only guarantees they stay compilable and linkable. Numbers come from
+      # the bench lane and the Mac mini, never a shared macOS runner.
+      # `cargo build --benches` compiles and links the `[[bench]]` targets in
+      # the `dev` profile (reusing the artifacts just built for `Doc tests`)
+      # instead of rebuilding the whole graph under fat-LTO `[profile.release]`.
       - name: Benchmarks (compile)
-        run: cargo bench --timings -p waterui-apple --locked --no-run
+        run: cargo build --timings -p waterui-apple --locked --benches
       - uses: ./.github/actions/upload-cargo-timings
         if: always()
         with:

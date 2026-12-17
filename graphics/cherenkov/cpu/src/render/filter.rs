@@ -1,4 +1,6 @@
 use rustc_hash::{FxHashMap, FxHashSet};
+#[cfg(feature = "shaders")]
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use std::{
     collections::VecDeque,
@@ -33,6 +35,147 @@ pub(super) trait Erased: Send + Sync {
         space: &WorkingSpace,
         image: &mut CpuImage<'_>,
     ) -> Result<(), CpuFilterError>;
+
+    /// First-frame input capture state for effects configured with
+    /// [`CpuEffect::freeze_first_input`].
+    #[cfg(feature = "shaders")]
+    fn frozen_capture(&self) -> Option<&FrozenCapture> {
+        None
+    }
+}
+
+/// Linear-space premultiplied RGBA pixels captured from an effect's first
+/// rendered input frame and reused on every later frame.
+#[cfg(feature = "shaders")]
+pub(super) struct FrozenPixels {
+    width: usize,
+    height: usize,
+    pixels: Box<[[f32; 4]]>,
+}
+
+#[cfg(feature = "shaders")]
+impl FrozenPixels {
+    /// Copies rows `top..bottom` into `dst` (which has `width * (bottom - top)`
+    /// pixels), zero-filling any region outside the captured snapshot if the
+    /// surface was resized after capture.
+    pub(super) fn copy_window(
+        &self,
+        top: usize,
+        bottom: usize,
+        width: usize,
+        dst: &mut [[f32; 4]],
+    ) {
+        if self.width == width && bottom <= self.height {
+            dst.copy_from_slice(&self.pixels[top * width..bottom * width]);
+            return;
+        }
+        dst.fill([0.0; 4]);
+        let copy_w = width.min(self.width);
+        let row_end = bottom.min(self.height);
+        for y in top..row_end {
+            let r = y - top;
+            dst[r * width..r * width + copy_w]
+                .copy_from_slice(&self.pixels[y * self.width..y * self.width + copy_w]);
+        }
+    }
+}
+
+#[cfg(feature = "shaders")]
+struct CaptureStaging {
+    width: usize,
+    height: usize,
+    pixels: Vec<[f32; 4]>,
+    captured_rows: Vec<bool>,
+    any_written: bool,
+}
+
+/// Thread-safe first-frame input snapshot shared across band workers during
+/// capture and read lock-free once latched.
+#[cfg(feature = "shaders")]
+pub(super) struct FrozenCapture {
+    frozen: OnceLock<FrozenPixels>,
+    staging: Mutex<Option<CaptureStaging>>,
+    has_captured: Arc<AtomicBool>,
+}
+
+#[cfg(feature = "shaders")]
+impl FrozenCapture {
+    const fn new(has_captured: Arc<AtomicBool>) -> Self {
+        Self {
+            frozen: OnceLock::new(),
+            staging: Mutex::new(None),
+            has_captured,
+        }
+    }
+
+    pub(super) fn get(&self) -> Option<&FrozenPixels> {
+        self.frozen.get()
+    }
+
+    fn begin_capture(&self, size: (usize, usize)) {
+        if self.frozen.get().is_some() {
+            return;
+        }
+        let mut guard = self.staging.lock().expect("frozen capture staging lock");
+        *guard = Some(CaptureStaging {
+            width: size.0,
+            height: size.1,
+            pixels: vec![[0.0; 4]; size.0.saturating_mul(size.1)],
+            captured_rows: vec![false; size.1],
+            any_written: false,
+        });
+    }
+
+    pub(super) fn record_rows(&self, top: usize, rows: usize, width: usize, pixels: &[[f32; 4]]) {
+        if self.frozen.get().is_some() {
+            return;
+        }
+        let mut guard = self.staging.lock().expect("frozen capture staging lock");
+        if let Some(staging) = guard.as_mut()
+            && staging.width == width
+        {
+            let limit = top.saturating_add(rows).min(staging.height);
+            for y in top..limit {
+                if !staging.captured_rows[y] {
+                    let r = y - top;
+                    let src = &pixels[r * width..(r + 1) * width];
+                    let dst = &mut staging.pixels[y * width..(y + 1) * width];
+                    dst.copy_from_slice(src);
+                    staging.captured_rows[y] = true;
+                    staging.any_written = true;
+                }
+            }
+        }
+        drop(guard);
+    }
+
+    fn finish_capture(&self) {
+        if self.frozen.get().is_some() {
+            return;
+        }
+        let staging = {
+            let mut guard = self.staging.lock().expect("frozen capture staging lock");
+            let ready = guard
+                .as_ref()
+                .is_some_and(|s| s.any_written || s.width == 0 || s.height == 0);
+            if !ready {
+                return;
+            }
+            guard.take().expect("checked ready above")
+        };
+        let _ = self.frozen.set(FrozenPixels {
+            width: staging.width,
+            height: staging.height,
+            pixels: staging.pixels.into_boxed_slice(),
+        });
+        self.has_captured.store(true, Ordering::Release);
+    }
+
+    fn bytes(&self) -> u64 {
+        self.frozen.get().map_or(0, |frozen| {
+            (frozen.pixels.len() * size_of::<[f32; 4]>()) as u64
+        })
+    }
 }
 
 pub(super) type Prepared = (Arc<dyn Erased + Send + Sync>, Arc<[f32]>, f32);
@@ -89,6 +232,7 @@ where
 struct Described {
     program: filtrate::LaneProgram,
     reach: fn(&[f32]) -> Footprint,
+    frozen: Option<FrozenCapture>,
 }
 
 #[cfg(feature = "shaders")]
@@ -113,6 +257,10 @@ impl Erased for Described {
     ) -> Result<(), CpuFilterError> {
         self.program.apply(params, space, image);
         Ok(())
+    }
+
+    fn frozen_capture(&self) -> Option<&FrozenCapture> {
+        self.frozen.as_ref()
     }
 }
 
@@ -155,7 +303,19 @@ impl CpuEffect {
         F: filtrate::Reach + cherenkov::RenderTransfer,
     {
         let program = filtrate::LaneProgram::new(&filter)?;
-        Ok(Self(Box::new(DescribedSource { filter, program })))
+        Ok(Self(Box::new(DescribedSource {
+            filter,
+            program,
+            frozen: None,
+        })))
+    }
+
+    /// Freezes the first rendered input frame of this effect and reuses that
+    /// snapshot on every later frame, storing `true` into `captured` once the
+    /// snapshot is latched.
+    #[must_use]
+    pub fn freeze_first_input(self, captured: Arc<AtomicBool>) -> Self {
+        Self(self.0.into_frozen(captured))
     }
 }
 
@@ -163,29 +323,41 @@ impl CpuEffect {
 #[cfg(feature = "shaders")]
 trait EffectSource: cherenkov::RenderTransfer {
     fn entry(self: Box<Self>) -> Entry;
+    fn into_frozen(self: Box<Self>, captured: Arc<AtomicBool>) -> Box<dyn EffectSource>;
 }
 
 #[cfg(feature = "shaders")]
 struct DescribedSource<F> {
     filter: F,
     program: filtrate::LaneProgram,
+    frozen: Option<Arc<AtomicBool>>,
 }
 
 #[cfg(feature = "shaders")]
 impl<F: filtrate::Reach + cherenkov::RenderTransfer> EffectSource for DescribedSource<F> {
     fn entry(self: Box<Self>) -> Entry {
-        let Self { filter, program } = *self;
+        let Self {
+            filter,
+            program,
+            frozen,
+        } = *self;
         let mut entry = Registry::entry(
             &filter,
             Arc::new(Described {
                 program,
                 reach: reach::<F>,
+                frozen: frozen.map(FrozenCapture::new),
             }),
         );
         // The parameters' subscriptions report through the filter's own
         // signals: it lives as long as the entry.
         entry.source = Some(Box::new(filter));
         entry
+    }
+
+    fn into_frozen(mut self: Box<Self>, captured: Arc<AtomicBool>) -> Box<dyn EffectSource> {
+        self.frozen = Some(captured);
+        self
     }
 }
 
@@ -554,6 +726,10 @@ impl Registry {
             .get_mut(&id.raw())
             .ok_or_else(|| RenderError::Render(format!("unregistered filter {}", id.raw())))?;
         entry.prepare(sequence, self.delta);
+        #[cfg(feature = "shaders")]
+        if let Some(frozen) = entry.filter.frozen_capture() {
+            frozen.begin_capture(size);
+        }
         let footprint = entry
             .filter
             .footprint(&entry.bounds(self.length_scale, transform), size);
@@ -647,8 +823,22 @@ impl Registry {
         }
     }
 
+    /// Bytes held by frozen first-frame input snapshots on registered effects.
+    #[cfg(feature = "shaders")]
+    pub(super) fn frozen_bytes(&self) -> u64 {
+        self.entries
+            .values()
+            .filter_map(|entry| entry.filter.frozen_capture())
+            .map(FrozenCapture::bytes)
+            .sum()
+    }
+
     /// The per-frame housekeeping for every entry sampled this frame.
     fn finish_entry(entry: &mut Entry) {
+        #[cfg(feature = "shaders")]
+        if let Some(frozen) = entry.filter.frozen_capture() {
+            frozen.finish_capture();
+        }
         if !entry.pending_events.is_empty() {
             entry.dirty.store(true, Ordering::Release);
             return;

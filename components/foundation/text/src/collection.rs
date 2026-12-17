@@ -13,11 +13,15 @@
 //! responsibility — it does not quietly build a second collection, because
 //! that is the defect this module exists to remove.
 //!
-//! What a component reads is semantic: either the faces registered under a
-//! family name ([`FontCollection::faces`], each a [`FontFace`] carrying shared
-//! [`FontBytes`] and its collection index), or shaped glyph runs for a text
-//! string against a [`ResolvedFont`] ([`FontCollection::shape`]). Hosts that
-//! own a font stack implement [`FontProvider`] and install a collection through
+//! What a component reads is semantic: family discovery
+//! ([`FontCollection::has_family`], [`FontCollection::families`]), the faces
+//! registered under a family name ([`FontCollection::faces`], each a
+//! [`FontFace`] carrying shared [`FontBytes`] and its collection index), high-level
+//! shaping against a [`ResolvedFont`] ([`FontCollection::shape`]), or
+//! low-level shaping with explicit fallback stacks, OpenType features,
+//! variations, per-range overrides, clusters, synthesis flags, and line metrics
+//! ([`FontCollection::shape_request`]). Hosts that own a font stack implement
+//! [`FontProvider`] and install a collection through
 //! [`FontCollection::from_provider`]; no font-engine type appears in this API.
 //!
 //! # Ownership
@@ -28,26 +32,27 @@
 //! face's bytes to a worker thread that rasterizes or subsets it.
 
 #[cfg(feature = "system-fonts")]
-use alloc::borrow::Cow;
+use alloc::borrow::{Cow, ToOwned};
 #[cfg(feature = "system-fonts")]
 use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
+use alloc::string::String;
 use alloc::sync::Arc;
+use alloc::vec;
 use alloc::vec::Vec;
 use core::any::Any;
 #[cfg(feature = "system-fonts")]
 use core::cell::RefCell;
-use core::fmt::{self, Debug, Formatter};
+use core::fmt::{self, Debug, Display, Formatter};
+use core::ops::Range;
 
 #[cfg(feature = "system-fonts")]
 use parley::fontique::{Blob, Collection, FamilyId, Script, ScriptExt};
 #[cfg(feature = "system-fonts")]
-use parley::{FontContext, LayoutContext, PositionedLayoutItem, StyleProperty};
-use waterui_core::{Environment, contract_violation};
+use parley::{Alignment, AlignmentOptions, FontContext, LayoutContext, StyleProperty};
+use waterui_core::{Environment, Str, contract_violation};
 
-use crate::font::ResolvedFont;
-#[cfg(feature = "system-fonts")]
-use crate::font::{FontDesign, FontWeight};
+use crate::font::{FontDesign, FontWeight, ResolvedFont};
 
 /// The message a component reports when the host installed no collection.
 ///
@@ -56,6 +61,630 @@ use crate::font::{FontDesign, FontWeight};
 const NOT_INSTALLED: &str = "no font collection is installed in the environment: \
      the host must install exactly one at startup with `FontCollection::install`, \
      before it hands the environment to the application";
+
+/// Semantic generic font family, following CSS Fonts Level 4.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum GenericFontFamily {
+    /// Sans-serif typeface.
+    SansSerif,
+    /// Serif typeface.
+    Serif,
+    /// Fixed-pitch monospace typeface.
+    Monospace,
+    /// Cursive or handwritten typeface.
+    Cursive,
+    /// Decorative or fantasy typeface.
+    Fantasy,
+    /// Platform default user-interface typeface.
+    SystemUi,
+    /// Emoji typeface.
+    Emoji,
+    /// Mathematical typeface.
+    Math,
+    /// Platform user-interface sans-serif typeface.
+    UiSansSerif,
+    /// Platform user-interface serif typeface.
+    UiSerif,
+    /// Platform user-interface monospace typeface.
+    UiMonospace,
+    /// Platform user-interface rounded typeface.
+    UiRounded,
+    /// Chinese `FangSong` typeface.
+    FangSong,
+}
+
+impl GenericFontFamily {
+    /// Parses a CSS generic font family keyword (case-insensitive, ignoring
+    /// surrounding ASCII whitespace).
+    ///
+    /// ```
+    /// use waterui_text::GenericFontFamily;
+    ///
+    /// assert_eq!(
+    ///     GenericFontFamily::parse("monospace"),
+    ///     Some(GenericFontFamily::Monospace)
+    /// );
+    /// assert_eq!(
+    ///     GenericFontFamily::parse("  UI-Sans-Serif "),
+    ///     Some(GenericFontFamily::UiSansSerif)
+    /// );
+    /// assert_eq!(GenericFontFamily::parse("JetBrains Mono"), None);
+    /// ```
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        const MAX_LEN: usize = "ui-sans-serif".len();
+        let bytes = name.trim().as_bytes();
+        if bytes.len() > MAX_LEN {
+            return None;
+        }
+        let mut lower = [0_u8; MAX_LEN];
+        let lower = &mut lower[..bytes.len()];
+        lower.copy_from_slice(bytes);
+        lower.make_ascii_lowercase();
+        match &*lower {
+            b"sans-serif" => Some(Self::SansSerif),
+            b"serif" => Some(Self::Serif),
+            b"monospace" => Some(Self::Monospace),
+            b"cursive" => Some(Self::Cursive),
+            b"fantasy" => Some(Self::Fantasy),
+            b"system-ui" => Some(Self::SystemUi),
+            b"emoji" => Some(Self::Emoji),
+            b"math" => Some(Self::Math),
+            b"ui-sans-serif" => Some(Self::UiSansSerif),
+            b"ui-serif" => Some(Self::UiSerif),
+            b"ui-monospace" => Some(Self::UiMonospace),
+            b"ui-rounded" => Some(Self::UiRounded),
+            b"fangsong" => Some(Self::FangSong),
+            _ => None,
+        }
+    }
+}
+
+/// One entry in a font-family fallback stack for [`ShapeRequest`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum FontFamilyName {
+    /// A specific family name (for example `"JetBrains Mono"` or `"Roboto"`).
+    Named(Str),
+    /// A semantic generic family resolved by the host collection.
+    Generic(GenericFontFamily),
+}
+
+impl FontFamilyName {
+    /// Creates a named font-family entry.
+    #[must_use]
+    pub fn named(name: impl Into<Str>) -> Self {
+        Self::Named(name.into())
+    }
+
+    /// Creates a generic font-family entry.
+    #[must_use]
+    pub const fn generic(generic: GenericFontFamily) -> Self {
+        Self::Generic(generic)
+    }
+}
+
+impl From<GenericFontFamily> for FontFamilyName {
+    fn from(generic: GenericFontFamily) -> Self {
+        Self::Generic(generic)
+    }
+}
+
+impl From<Str> for FontFamilyName {
+    fn from(name: Str) -> Self {
+        Self::Named(name)
+    }
+}
+
+impl From<&'static str> for FontFamilyName {
+    fn from(name: &'static str) -> Self {
+        Self::Named(Str::from_static(name))
+    }
+}
+
+impl From<String> for FontFamilyName {
+    fn from(name: String) -> Self {
+        Self::Named(Str::from(name))
+    }
+}
+
+/// A 4-byte OpenType tag (such as `wght`, `liga`, or `calt`).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(transparent)]
+pub struct FontTag([u8; 4]);
+
+impl FontTag {
+    /// Creates a tag from 4 raw bytes.
+    #[must_use]
+    pub const fn new(bytes: [u8; 4]) -> Self {
+        Self(bytes)
+    }
+
+    /// Parses a 4-character ASCII OpenType tag.
+    ///
+    /// Returns `None` if `tag` is not exactly 4 bytes or contains bytes outside
+    /// printable ASCII and space (`0x20`).
+    ///
+    /// ```
+    /// use waterui_text::FontTag;
+    ///
+    /// let tag = FontTag::parse("liga").expect("valid OpenType tag");
+    /// assert_eq!(tag.bytes(), *b"liga");
+    /// assert_eq!(FontTag::parse("too-long"), None);
+    /// ```
+    #[must_use]
+    pub fn parse(tag: &str) -> Option<Self> {
+        let bytes = tag.as_bytes();
+        if bytes.len() != 4 {
+            return None;
+        }
+        if !bytes
+            .iter()
+            .all(|byte| byte.is_ascii_graphic() || *byte == b' ')
+        {
+            return None;
+        }
+        Some(Self([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+
+    /// Returns the 4 bytes of this tag.
+    #[must_use]
+    pub const fn bytes(self) -> [u8; 4] {
+        self.0
+    }
+}
+
+impl From<[u8; 4]> for FontTag {
+    fn from(bytes: [u8; 4]) -> Self {
+        Self(bytes)
+    }
+}
+
+impl Display for FontTag {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        match core::str::from_utf8(&self.0) {
+            Ok(text) => formatter.write_str(text),
+            Err(_) => write!(formatter, "{:?}", self.0),
+        }
+    }
+}
+
+impl Debug for FontTag {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        match core::str::from_utf8(&self.0) {
+            Ok(text) => write!(formatter, "FontTag({text:?})"),
+            Err(_) => write!(formatter, "FontTag({:?})", self.0),
+        }
+    }
+}
+
+/// An OpenType font feature setting (`tag` + integer value).
+///
+/// A value of `0` disables the feature, `1` enables it, and higher values
+/// select alternates for stylistic or character-variant features.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FontFeature {
+    /// The 4-byte OpenType feature tag (for example `liga` or `calt`).
+    pub tag: FontTag,
+    /// Feature value (`0` disables, `1` enables, or an alternate index).
+    pub value: u16,
+}
+
+impl FontFeature {
+    /// Creates an OpenType font feature setting.
+    #[must_use]
+    pub const fn new(tag: FontTag, value: u16) -> Self {
+        Self { tag, value }
+    }
+}
+
+/// An OpenType variable-font axis setting (`tag` + coordinate value).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FontVariation {
+    /// The 4-byte OpenType variation axis tag (for example `wght`, `wdth`, `opsz`).
+    pub tag: FontTag,
+    /// Axis coordinate in the font's design-space units.
+    pub value: f32,
+}
+
+impl FontVariation {
+    /// Creates an OpenType variable-font axis setting.
+    #[must_use]
+    pub const fn new(tag: FontTag, value: f32) -> Self {
+        Self { tag, value }
+    }
+}
+
+/// Font slant style for [`ShapeRequest`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub enum FontSlant {
+    /// Upright ("roman") style.
+    #[default]
+    Normal,
+    /// Designed italic style.
+    Italic,
+    /// Slanted oblique style with an optional slant angle in degrees.
+    ///
+    /// `None` uses the shaping engine's default oblique angle.
+    Oblique(Option<f32>),
+}
+
+/// Faux styling flags reported when a matched face lacks a designed bold or
+/// italic variant.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FontSynthesis {
+    /// Whether the renderer should synthetically embolden glyphs (faux bold).
+    pub embolden: bool,
+    /// Faux oblique shear angle in degrees, when the matched face is upright
+    /// for a slanted request.
+    pub skew: Option<f32>,
+}
+
+impl FontSynthesis {
+    /// No synthetic styling requested.
+    pub const NONE: Self = Self {
+        embolden: false,
+        skew: None,
+    };
+
+    /// Returns whether any synthetic styling flag is active.
+    #[must_use]
+    pub const fn is_any(&self) -> bool {
+        self.embolden || self.skew.is_some()
+    }
+}
+
+/// Converts a semantic [`FontWeight`] into its numeric CSS weight value.
+#[must_use]
+const fn weight_value(weight: FontWeight) -> f32 {
+    match weight {
+        FontWeight::Thin => 100.0,
+        FontWeight::UltraLight => 200.0,
+        FontWeight::Light => 300.0,
+        FontWeight::Normal => 400.0,
+        FontWeight::Medium => 500.0,
+        FontWeight::SemiBold => 600.0,
+        FontWeight::Bold => 700.0,
+        FontWeight::UltraBold => 800.0,
+        FontWeight::Black => 900.0,
+    }
+}
+
+/// Resolves the effective numeric weight of a [`ResolvedFont`], including its
+/// `bold` trait.
+#[must_use]
+fn resolved_weight(font: &ResolvedFont) -> f32 {
+    let base = weight_value(font.weight());
+    if font.bold() {
+        font.bold_weight()
+            .map_or_else(|| (base + 300.0).min(1000.0), weight_value)
+    } else {
+        base
+    }
+}
+
+/// A backend-agnostic low-level text shaping request.
+///
+/// Built ergonomically for terminals, code editors, math/diagram renderers,
+/// and custom typesetters that need explicit fallback stacks, OpenType
+/// features and variations, per-range family overrides, line metrics,
+/// cluster boundaries, and synthesis flags without depending on a specific
+/// font or shaping engine crate.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShapeRequest<'a> {
+    text: &'a str,
+    size: f32,
+    families: Vec<FontFamilyName>,
+    weight: f32,
+    slant: FontSlant,
+    line_height: Option<f32>,
+    letter_spacing: f32,
+    max_width: Option<f32>,
+    quantize: bool,
+    features: Vec<FontFeature>,
+    variations: Vec<FontVariation>,
+    family_ranges: Vec<(Range<usize>, Vec<FontFamilyName>)>,
+}
+
+impl<'a> ShapeRequest<'a> {
+    /// Creates a shaping request for `text` at `size` layout units per em.
+    ///
+    /// Defaults to weight `400.0`, [`FontSlant::Normal`], system sans-serif
+    /// when no families are added, natural line height, zero letter spacing,
+    /// no wrapping width, and quantized layout coordinates.
+    #[must_use]
+    pub const fn new(text: &'a str, size: f32) -> Self {
+        Self {
+            text,
+            size,
+            families: Vec::new(),
+            weight: 400.0,
+            slant: FontSlant::Normal,
+            line_height: None,
+            letter_spacing: 0.0,
+            max_width: None,
+            quantize: true,
+            features: Vec::new(),
+            variations: Vec::new(),
+            family_ranges: Vec::new(),
+        }
+    }
+
+    /// Creates a shaping request from a high-level [`ResolvedFont`] and
+    /// optional line-wrapping width.
+    #[must_use]
+    pub fn from_resolved(text: &'a str, font: &ResolvedFont, max_width: Option<f32>) -> Self {
+        let primary = font.family().map_or_else(
+            || match font.design() {
+                FontDesign::Monospaced => FontFamilyName::Generic(GenericFontFamily::Monospace),
+                FontDesign::Default => FontFamilyName::Generic(GenericFontFamily::SansSerif),
+            },
+            |family| FontFamilyName::Named(family.clone()),
+        );
+        Self {
+            text,
+            size: font.size(),
+            families: vec![primary],
+            weight: resolved_weight(font),
+            slant: FontSlant::Normal,
+            line_height: font.line_height(),
+            letter_spacing: font.letter_spacing(),
+            max_width,
+            quantize: true,
+            features: Vec::new(),
+            variations: Vec::new(),
+            family_ranges: Vec::new(),
+        }
+    }
+
+    /// Appends one family to the ordered fallback stack.
+    #[must_use]
+    pub fn family(mut self, family: impl Into<FontFamilyName>) -> Self {
+        self.families.push(family.into());
+        self
+    }
+
+    /// Sets the ordered font-family fallback stack.
+    ///
+    /// An empty stack defaults to [`GenericFontFamily::SansSerif`].
+    #[must_use]
+    pub fn families(mut self, families: impl IntoIterator<Item = FontFamilyName>) -> Self {
+        self.families = families.into_iter().collect();
+        self
+    }
+
+    /// Sets the numeric CSS font weight (default `400.0`).
+    #[must_use]
+    pub const fn weight(mut self, weight: f32) -> Self {
+        self.weight = weight;
+        self
+    }
+
+    /// Sets the weight from a semantic [`FontWeight`].
+    #[must_use]
+    pub const fn font_weight(mut self, weight: FontWeight) -> Self {
+        self.weight = weight_value(weight);
+        self
+    }
+
+    /// Sets the font slant style (default [`FontSlant::Normal`]).
+    #[must_use]
+    pub const fn slant(mut self, slant: FontSlant) -> Self {
+        self.slant = slant;
+        self
+    }
+
+    /// Sets an optional absolute line height in layout units.
+    #[must_use]
+    pub const fn line_height(mut self, line_height: Option<f32>) -> Self {
+        self.line_height = line_height;
+        self
+    }
+
+    /// Sets extra spacing between adjacent glyphs in layout units.
+    #[must_use]
+    pub const fn letter_spacing(mut self, letter_spacing: f32) -> Self {
+        self.letter_spacing = letter_spacing;
+        self
+    }
+
+    /// Sets an optional line-wrapping width in layout units.
+    #[must_use]
+    pub const fn max_width(mut self, max_width: Option<f32>) -> Self {
+        self.max_width = max_width;
+        self
+    }
+
+    /// Sets whether layout positions and metrics are quantized to whole pixels
+    /// (default `true`).
+    ///
+    /// Pass `false` when unquantized subpixel advances or cell-metric probes
+    /// are required.
+    #[must_use]
+    pub const fn quantize(mut self, quantize: bool) -> Self {
+        self.quantize = quantize;
+        self
+    }
+
+    /// Appends one OpenType feature setting.
+    #[must_use]
+    pub fn feature(mut self, feature: FontFeature) -> Self {
+        self.features.push(feature);
+        self
+    }
+
+    /// Sets the OpenType feature settings applied to the shaped text.
+    #[must_use]
+    pub fn features(mut self, features: impl IntoIterator<Item = FontFeature>) -> Self {
+        self.features = features.into_iter().collect();
+        self
+    }
+
+    /// Appends one OpenType variation axis setting.
+    #[must_use]
+    pub fn variation(mut self, variation: FontVariation) -> Self {
+        self.variations.push(variation);
+        self
+    }
+
+    /// Sets the OpenType variation axis settings applied to the shaped text.
+    #[must_use]
+    pub fn variations(mut self, variations: impl IntoIterator<Item = FontVariation>) -> Self {
+        self.variations = variations.into_iter().collect();
+        self
+    }
+
+    /// Adds a per-byte-range font-family fallback override (for example a
+    /// codepoint map assigning a specific family to a range of symbols).
+    ///
+    /// `range` must lie within `0..=self.text().len()` on UTF-8 character
+    /// boundaries with `range.start <= range.end`; an invalid range reports a
+    /// contract violation and is ignored. Empty ranges and empty family lists
+    /// are no-ops.
+    #[must_use]
+    pub fn family_range(
+        mut self,
+        range: Range<usize>,
+        families: impl IntoIterator<Item = FontFamilyName>,
+    ) -> Self {
+        if range.start > range.end
+            || range.end > self.text.len()
+            || !self.text.is_char_boundary(range.start)
+            || !self.text.is_char_boundary(range.end)
+        {
+            contract_violation!(
+                "ShapeRequest::family_range received invalid UTF-8 byte range {range:?} for text of length {}",
+                self.text.len()
+            );
+            return self;
+        }
+        if range.is_empty() {
+            return self;
+        }
+        let families: Vec<FontFamilyName> = families.into_iter().collect();
+        if !families.is_empty() {
+            self.family_ranges.push((range, families));
+        }
+        self
+    }
+
+    /// Replaces all per-byte-range font-family overrides, validating every
+    /// range through [`Self::family_range`].
+    #[must_use]
+    pub fn family_ranges(
+        mut self,
+        ranges: impl IntoIterator<Item = (Range<usize>, Vec<FontFamilyName>)>,
+    ) -> Self {
+        self.family_ranges.clear();
+        for (range, families) in ranges {
+            self = self.family_range(range, families);
+        }
+        self
+    }
+
+    /// The input text to shape.
+    #[must_use]
+    pub const fn text(&self) -> &'a str {
+        self.text
+    }
+
+    /// Requested font size in layout units per em.
+    #[must_use]
+    pub const fn size(&self) -> f32 {
+        self.size
+    }
+
+    /// Ordered font-family fallback stack.
+    #[must_use]
+    pub fn get_families(&self) -> &[FontFamilyName] {
+        &self.families
+    }
+
+    /// Requested numeric CSS font weight.
+    #[must_use]
+    pub const fn get_weight(&self) -> f32 {
+        self.weight
+    }
+
+    /// Requested font slant style.
+    #[must_use]
+    pub const fn get_slant(&self) -> FontSlant {
+        self.slant
+    }
+
+    /// Optional absolute line height in layout units.
+    #[must_use]
+    pub const fn get_line_height(&self) -> Option<f32> {
+        self.line_height
+    }
+
+    /// Extra spacing between adjacent glyphs in layout units.
+    #[must_use]
+    pub const fn get_letter_spacing(&self) -> f32 {
+        self.letter_spacing
+    }
+
+    /// Optional line-wrapping width in layout units.
+    #[must_use]
+    pub const fn get_max_width(&self) -> Option<f32> {
+        self.max_width
+    }
+
+    /// Whether layout positions and metrics are quantized to whole pixels.
+    #[must_use]
+    pub const fn get_quantize(&self) -> bool {
+        self.quantize
+    }
+
+    /// OpenType feature settings.
+    #[must_use]
+    pub fn get_features(&self) -> &[FontFeature] {
+        &self.features
+    }
+
+    /// OpenType variation axis settings.
+    #[must_use]
+    pub fn get_variations(&self) -> &[FontVariation] {
+        &self.variations
+    }
+
+    /// Validated per-byte-range font-family fallback overrides.
+    #[must_use]
+    pub fn get_family_ranges(&self) -> &[(Range<usize>, Vec<FontFamilyName>)] {
+        &self.family_ranges
+    }
+}
+
+/// Typographic and layout metrics for one shaped line.
+///
+/// `ascent`, `descent`, and `leading` are scaled layout distances; `baseline`
+/// is the vertical coordinate of the line's baseline from the top of the
+/// shaped text block. `underline_offset` and `strikethrough_offset` follow
+/// OpenType / font y-up conventions relative to the baseline (typically
+/// negative below the baseline and positive above it).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ShapedLineMetrics {
+    /// Distance from the baseline up to the top of the line's content box.
+    pub ascent: f32,
+    /// Distance from the baseline down to the bottom of the line's content box.
+    pub descent: f32,
+    /// Additional inter-line spacing (`line_height - (ascent + descent)`).
+    pub leading: f32,
+    /// Vertical coordinate of the baseline from the top of the shaped block.
+    pub baseline: f32,
+    /// Inline advance of the line's content.
+    pub advance: f32,
+    /// Offset of the underline decoration from the baseline in font y-up units.
+    pub underline_offset: f32,
+    /// Thickness of the underline decoration in layout units.
+    pub underline_size: f32,
+    /// Offset of the strikethrough decoration from the baseline in font y-up units.
+    pub strikethrough_offset: f32,
+    /// Thickness of the strikethrough decoration in layout units.
+    pub strikethrough_size: f32,
+}
 
 /// One positioned glyph in layout coordinates.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -68,17 +697,47 @@ pub struct ShapedGlyph {
     pub y: f32,
 }
 
-/// One shaped glyph run sharing a font face, size, and variation coordinates.
+/// One glyph within a [`ShapedCluster`], carrying cluster-local offsets and
+/// advance for cell-anchored or custom-typeset placement.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ShapedClusterGlyph {
+    /// Glyph index in the run's font face.
+    pub id: u32,
+    /// Horizontal offset relative to the glyph's pen position.
+    pub x: f32,
+    /// Vertical offset relative to the line baseline.
+    pub y: f32,
+    /// Horizontal advance added to the pen after this glyph.
+    pub advance: f32,
+}
+
+/// One visual grapheme cluster within a [`ShapedRun`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShapedCluster {
+    /// UTF-8 byte range in the input text that produced this cluster.
+    pub text_range: Range<usize>,
+    /// Total inline advance of this cluster.
+    pub advance: f32,
+    /// Index range into [`ShapedRun::cluster_glyphs`] holding this cluster's
+    /// glyphs.
+    pub glyph_range: Range<usize>,
+}
+
+/// One shaped glyph run sharing a font face, size, variation coordinates, and
+/// synthesis flags.
 #[derive(Clone, Debug)]
 pub struct ShapedRun {
     font: FontFace,
     font_size: f32,
     coords: Arc<[i16]>,
     glyphs: Arc<[ShapedGlyph]>,
+    synthesis: FontSynthesis,
+    clusters: Vec<ShapedCluster>,
+    cluster_glyphs: Vec<ShapedClusterGlyph>,
 }
 
 impl ShapedRun {
-    /// Creates a shaped glyph run.
+    /// Creates a shaped glyph run with layout-positioned glyphs.
     #[must_use]
     pub const fn new(
         font: FontFace,
@@ -91,6 +750,32 @@ impl ShapedRun {
             font_size,
             coords,
             glyphs,
+            synthesis: FontSynthesis::NONE,
+            clusters: Vec::new(),
+            cluster_glyphs: Vec::new(),
+        }
+    }
+
+    /// Creates a shaped glyph run with synthesis flags and per-cluster glyph
+    /// data in addition to layout-positioned glyphs.
+    #[must_use]
+    pub const fn with_details(
+        font: FontFace,
+        font_size: f32,
+        coords: Arc<[i16]>,
+        glyphs: Arc<[ShapedGlyph]>,
+        synthesis: FontSynthesis,
+        clusters: Vec<ShapedCluster>,
+        cluster_glyphs: Vec<ShapedClusterGlyph>,
+    ) -> Self {
+        Self {
+            font,
+            font_size,
+            coords,
+            glyphs,
+            synthesis,
+            clusters,
+            cluster_glyphs,
         }
     }
 
@@ -117,34 +802,79 @@ impl ShapedRun {
     pub fn glyphs(&self) -> &[ShapedGlyph] {
         &self.glyphs
     }
+
+    /// Faux-bold / faux-oblique synthesis flags for this run.
+    #[must_use]
+    pub const fn synthesis(&self) -> FontSynthesis {
+        self.synthesis
+    }
+
+    /// Visual grapheme clusters belonging to this run.
+    #[must_use]
+    pub fn clusters(&self) -> &[ShapedCluster] {
+        &self.clusters
+    }
+
+    /// Cluster-local glyphs indexed by each cluster's
+    /// [`ShapedCluster::glyph_range`].
+    #[must_use]
+    pub fn cluster_glyphs(&self) -> &[ShapedClusterGlyph] {
+        &self.cluster_glyphs
+    }
+
+    /// Returns the cluster-local glyphs belonging to `cluster`.
+    #[must_use]
+    pub fn glyphs_for_cluster(&self, cluster: &ShapedCluster) -> &[ShapedClusterGlyph] {
+        &self.cluster_glyphs[cluster.glyph_range.clone()]
+    }
 }
 
-/// A shaped text block produced by [`FontCollection::shape`].
+/// A shaped text block produced by [`FontCollection::shape`] or
+/// [`FontCollection::shape_request`].
 #[derive(Clone, Debug, Default)]
 pub struct ShapedText {
     width: f32,
     height: f32,
     runs: Vec<ShapedRun>,
+    lines: Vec<ShapedLineMetrics>,
 }
 
 impl ShapedText {
-    /// Creates a shaped text block.
+    /// Creates a shaped text block with no per-line metrics.
     #[must_use]
     pub const fn new(width: f32, height: f32, runs: Vec<ShapedRun>) -> Self {
         Self {
             width,
             height,
             runs,
+            lines: Vec::new(),
         }
     }
 
-    /// An empty shaped text block with zero extent and no runs.
+    /// Creates a shaped text block carrying per-line typographic metrics.
+    #[must_use]
+    pub const fn with_lines(
+        width: f32,
+        height: f32,
+        runs: Vec<ShapedRun>,
+        lines: Vec<ShapedLineMetrics>,
+    ) -> Self {
+        Self {
+            width,
+            height,
+            runs,
+            lines,
+        }
+    }
+
+    /// An empty shaped text block with zero extent, no runs, and no lines.
     #[must_use]
     pub const fn empty() -> Self {
         Self {
             width: 0.0,
             height: 0.0,
             runs: Vec::new(),
+            lines: Vec::new(),
         }
     }
 
@@ -171,20 +901,35 @@ impl ShapedText {
     pub fn into_runs(self) -> Vec<ShapedRun> {
         self.runs
     }
+
+    /// Typographic metrics for each laid-out line, in line order.
+    #[must_use]
+    pub fn line_metrics(&self) -> &[ShapedLineMetrics] {
+        &self.lines
+    }
 }
 
 /// A backend-supplied font database backing a [`FontCollection`].
 ///
 /// Hosts that own a font stack implement this trait and install the resulting
 /// collection via [`FontCollection::from_provider`]. Self-drawing components
-/// query faces and shape text semantically through [`FontCollection`] without
-/// coupling to the host's shaping or font-discovery engine.
+/// discover families, query faces, and shape text semantically through
+/// [`FontCollection`] without coupling to the host's shaping or font-discovery
+/// engine.
 pub trait FontProvider: 'static {
+    /// Returns whether `family` is registered in this provider's collection
+    /// without eagerly loading any face bytes.
+    fn has_family(&self, family: &str) -> bool;
+
+    /// Returns the family names registered in this provider's collection.
+    fn families(&self) -> Vec<Str>;
+
     /// The faces registered under `family`, in the provider's order.
     fn faces(&self, family: &str) -> Vec<FontFace>;
 
-    /// Shapes `text` against `font`, wrapping lines at `max_width` when set.
-    fn shape(&self, text: &str, font: &ResolvedFont, max_width: Option<f32>) -> ShapedText;
+    /// Shapes `request` into positioned glyph runs, visual clusters, synthesis
+    /// flags, and per-line typographic metrics.
+    fn shape_request(&self, request: &ShapeRequest<'_>) -> ShapedText;
 
     /// A stable identity for the collection behind this provider.
     ///
@@ -220,11 +965,19 @@ impl EmptyFontProvider {
 }
 
 impl FontProvider for EmptyFontProvider {
+    fn has_family(&self, _family: &str) -> bool {
+        false
+    }
+
+    fn families(&self) -> Vec<Str> {
+        Vec::new()
+    }
+
     fn faces(&self, _family: &str) -> Vec<FontFace> {
         Vec::new()
     }
 
-    fn shape(&self, _text: &str, _font: &ResolvedFont, _max_width: Option<f32>) -> ShapedText {
+    fn shape_request(&self, _request: &ShapeRequest<'_>) -> ShapedText {
         ShapedText::empty()
     }
 
@@ -409,30 +1162,39 @@ fn configure_fallbacks(collection: &mut Collection) {
 }
 
 #[cfg(feature = "system-fonts")]
-const fn weight_value(weight: FontWeight) -> f32 {
-    match weight {
-        FontWeight::Thin => 100.0,
-        FontWeight::UltraLight => 200.0,
-        FontWeight::Light => 300.0,
-        FontWeight::Normal => 400.0,
-        FontWeight::Medium => 500.0,
-        FontWeight::SemiBold => 600.0,
-        FontWeight::Bold => 700.0,
-        FontWeight::UltraBold => 800.0,
-        FontWeight::Black => 900.0,
+const fn parley_generic_family(generic: GenericFontFamily) -> parley::style::GenericFamily {
+    match generic {
+        GenericFontFamily::SansSerif => parley::style::GenericFamily::SansSerif,
+        GenericFontFamily::Serif => parley::style::GenericFamily::Serif,
+        GenericFontFamily::Monospace => parley::style::GenericFamily::Monospace,
+        GenericFontFamily::Cursive => parley::style::GenericFamily::Cursive,
+        GenericFontFamily::Fantasy => parley::style::GenericFamily::Fantasy,
+        GenericFontFamily::SystemUi => parley::style::GenericFamily::SystemUi,
+        GenericFontFamily::Emoji => parley::style::GenericFamily::Emoji,
+        GenericFontFamily::Math => parley::style::GenericFamily::Math,
+        GenericFontFamily::UiSansSerif => parley::style::GenericFamily::UiSansSerif,
+        GenericFontFamily::UiSerif => parley::style::GenericFamily::UiSerif,
+        GenericFontFamily::UiMonospace => parley::style::GenericFamily::UiMonospace,
+        GenericFontFamily::UiRounded => parley::style::GenericFamily::UiRounded,
+        GenericFontFamily::FangSong => parley::style::GenericFamily::FangSong,
     }
 }
 
 #[cfg(feature = "system-fonts")]
-fn parley_weight(font: &ResolvedFont) -> parley::FontWeight {
-    let base = weight_value(font.weight());
-    let resolved = if font.bold() {
-        font.bold_weight()
-            .map_or_else(|| (base + 300.0).min(1000.0), weight_value)
-    } else {
-        base
-    };
-    parley::FontWeight::new(resolved)
+fn parley_family_list(families: &[FontFamilyName]) -> parley::FontFamily<'_> {
+    if families.is_empty() {
+        return parley::FontFamily::from(parley::style::GenericFamily::SansSerif);
+    }
+    let list: Vec<parley::FontFamilyName<'_>> = families
+        .iter()
+        .map(|entry| match entry {
+            FontFamilyName::Named(name) => parley::FontFamilyName::Named(Cow::Borrowed(name)),
+            FontFamilyName::Generic(generic) => {
+                parley::FontFamilyName::Generic(parley_generic_family(*generic))
+            }
+        })
+        .collect();
+    parley::FontFamily::List(Cow::Owned(list))
 }
 
 #[cfg(feature = "system-fonts")]
@@ -470,7 +1232,185 @@ impl ParleySystemProvider {
 }
 
 #[cfg(feature = "system-fonts")]
+fn build_parley_layout(
+    fonts: &mut FontContext,
+    layouts: &mut LayoutContext<()>,
+    request: &ShapeRequest<'_>,
+) -> parley::Layout<()> {
+    let text = request.text();
+    let mut builder = layouts.ranged_builder(fonts, text, 1.0, request.get_quantize());
+    builder.push_default(StyleProperty::FontSize(request.size()));
+    builder.push_default(StyleProperty::FontWeight(parley::FontWeight::new(
+        request.get_weight(),
+    )));
+    builder.push_default(StyleProperty::FontStyle(match request.get_slant() {
+        FontSlant::Normal => parley::FontStyle::Normal,
+        FontSlant::Italic => parley::FontStyle::Italic,
+        FontSlant::Oblique(angle) => parley::FontStyle::Oblique(angle),
+    }));
+    builder.push_default(StyleProperty::FontFamily(parley_family_list(
+        request.get_families(),
+    )));
+    builder.push_default(StyleProperty::LetterSpacing(request.get_letter_spacing()));
+    if let Some(line_height) = request.get_line_height() {
+        builder.push_default(StyleProperty::LineHeight(parley::LineHeight::Absolute(
+            line_height,
+        )));
+    }
+    if !request.get_features().is_empty() {
+        let features: Vec<parley::style::FontFeature> = request
+            .get_features()
+            .iter()
+            .map(|feature| {
+                parley::style::FontFeature::new(
+                    parley::setting::Tag::from_bytes(feature.tag.bytes()),
+                    feature.value,
+                )
+            })
+            .collect();
+        builder.push_default(StyleProperty::FontFeatures(
+            parley::style::FontFeatures::List(Cow::Owned(features)),
+        ));
+    }
+    if !request.get_variations().is_empty() {
+        let variations: Vec<parley::style::FontVariation> = request
+            .get_variations()
+            .iter()
+            .map(|variation| {
+                parley::style::FontVariation::new(
+                    parley::setting::Tag::from_bytes(variation.tag.bytes()),
+                    variation.value,
+                )
+            })
+            .collect();
+        builder.push_default(StyleProperty::FontVariations(
+            parley::style::FontVariations::List(Cow::Owned(variations)),
+        ));
+    }
+    for (range, families) in request.get_family_ranges() {
+        builder.push(
+            StyleProperty::FontFamily(parley_family_list(families)),
+            range.clone(),
+        );
+    }
+
+    let mut layout = builder.build(text);
+    layout.break_all_lines(request.get_max_width());
+    layout.align(Alignment::Start, AlignmentOptions::default());
+    layout
+}
+
+#[cfg(feature = "system-fonts")]
+fn extract_line_metrics(line: &parley::Line<'_, ()>) -> ShapedLineMetrics {
+    let line_metrics = line.metrics();
+    let ascent = line_metrics.baseline - line_metrics.content_block_min_coord;
+    let descent = line_metrics.content_block_max_coord - line_metrics.baseline;
+    let leading = line_metrics.line_height - (ascent + descent);
+    let (underline_offset, underline_size, strikethrough_offset, strikethrough_size) =
+        line.runs().next().map_or((0.0, 0.0, 0.0, 0.0), |run| {
+            let fm = run.font_metrics();
+            (
+                fm.underline_offset,
+                fm.underline_size,
+                fm.strikethrough_offset,
+                fm.strikethrough_size,
+            )
+        });
+    ShapedLineMetrics {
+        ascent,
+        descent,
+        leading,
+        baseline: line_metrics.baseline,
+        advance: line_metrics.advance,
+        underline_offset,
+        underline_size,
+        strikethrough_offset,
+        strikethrough_size,
+    }
+}
+
+#[cfg(feature = "system-fonts")]
+fn extract_shaped_run(
+    run: &parley::Run<'_, ()>,
+    baseline: f32,
+    pen_x: &mut f32,
+    blobs: &mut BTreeMap<u64, FontBytes>,
+) -> Option<ShapedRun> {
+    let mut clusters = Vec::new();
+    let mut cluster_glyphs = Vec::new();
+    let mut positioned_glyphs = Vec::new();
+    let mut run_x = *pen_x;
+    for cluster in run.visual_clusters() {
+        let glyph_start = cluster_glyphs.len();
+        for glyph in cluster.glyphs() {
+            cluster_glyphs.push(ShapedClusterGlyph {
+                id: glyph.id,
+                x: glyph.x,
+                y: glyph.y,
+                advance: glyph.advance,
+            });
+            positioned_glyphs.push(ShapedGlyph {
+                id: glyph.id,
+                x: run_x + glyph.x,
+                y: baseline + glyph.y,
+            });
+            run_x += glyph.advance;
+        }
+        let glyph_end = cluster_glyphs.len();
+        clusters.push(ShapedCluster {
+            text_range: cluster.text_range(),
+            advance: cluster.advance(),
+            glyph_range: glyph_start..glyph_end,
+        });
+    }
+    *pen_x = run_x;
+    if positioned_glyphs.is_empty() {
+        return None;
+    }
+    let font_data = run.font();
+    let face = FontFace::new(cache_blob(blobs, &font_data.data), font_data.index);
+    let coords = run
+        .normalized_coords()
+        .iter()
+        .map(|coord| coord.to_bits())
+        .collect();
+    let raw_synthesis = run.synthesis();
+    let synthesis = FontSynthesis {
+        embolden: raw_synthesis.embolden(),
+        skew: raw_synthesis.skew(),
+    };
+    Some(ShapedRun::with_details(
+        face,
+        run.font_size(),
+        coords,
+        positioned_glyphs.into(),
+        synthesis,
+        clusters,
+        cluster_glyphs,
+    ))
+}
+
+#[cfg(feature = "system-fonts")]
 impl FontProvider for ParleySystemProvider {
+    fn has_family(&self, family: &str) -> bool {
+        self.0
+            .borrow_mut()
+            .fonts
+            .collection
+            .family_id(family)
+            .is_some()
+    }
+
+    fn families(&self) -> Vec<Str> {
+        self.0
+            .borrow_mut()
+            .fonts
+            .collection
+            .family_names()
+            .map(|name| Str::from(name.to_owned()))
+            .collect()
+    }
+
     fn faces(&self, family: &str) -> Vec<FontFace> {
         let mut state = self.0.borrow_mut();
         let ParleySystemState { fonts, blobs, .. } = &mut *state;
@@ -494,58 +1434,29 @@ impl FontProvider for ParleySystemProvider {
             .collect()
     }
 
-    fn shape(&self, text: &str, font: &ResolvedFont, max_width: Option<f32>) -> ShapedText {
+    fn shape_request(&self, request: &ShapeRequest<'_>) -> ShapedText {
         let mut state = self.0.borrow_mut();
         let ParleySystemState {
             fonts,
             layouts,
             blobs,
         } = &mut *state;
-        let mut builder = layouts.ranged_builder(fonts, text, 1.0, true);
-        builder.push_default(StyleProperty::FontSize(font.size()));
-        builder.push_default(StyleProperty::FontWeight(parley_weight(font)));
-        let family = font.family().map_or_else(
-            || match font.design() {
-                FontDesign::Monospaced => parley::style::GenericFamily::Monospace.into(),
-                FontDesign::Default => parley::style::GenericFamily::SansSerif.into(),
-            },
-            |family| parley::FontFamily::Source(Cow::Borrowed(family.as_str())),
-        );
-        builder.push_default(StyleProperty::FontFamily(family));
-        builder.push_default(StyleProperty::LetterSpacing(font.letter_spacing()));
-        if let Some(line_height) = font.line_height() {
-            builder.push_default(StyleProperty::LineHeight(parley::LineHeight::Absolute(
-                line_height,
-            )));
-        }
-        let mut layout = builder.build(text);
-        layout.break_all_lines(max_width);
+        let layout = build_parley_layout(fonts, layouts, request);
         let mut runs = Vec::new();
+        let mut lines = Vec::new();
         for line in layout.lines() {
-            for item in line.items() {
-                let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
-                    continue;
-                };
-                let run = glyph_run.run();
-                let font_data = run.font();
-                let face = FontFace::new(cache_blob(blobs, &font_data.data), font_data.index);
-                let coords = run
-                    .normalized_coords()
-                    .iter()
-                    .map(|coord| coord.to_bits())
-                    .collect();
-                let glyphs = glyph_run
-                    .positioned_glyphs()
-                    .map(|glyph| ShapedGlyph {
-                        id: glyph.id,
-                        x: glyph.x,
-                        y: glyph.y,
-                    })
-                    .collect();
-                runs.push(ShapedRun::new(face, run.font_size(), coords, glyphs));
+            lines.push(extract_line_metrics(&line));
+            let line_metrics = line.metrics();
+            let mut pen_x = line_metrics.inline_min_coord + line_metrics.offset;
+            for run in line.runs() {
+                if let Some(shaped) =
+                    extract_shaped_run(&run, line_metrics.baseline, &mut pen_x, blobs)
+                {
+                    runs.push(shaped);
+                }
             }
         }
-        ShapedText::new(layout.width(), layout.height(), runs)
+        ShapedText::with_lines(layout.width(), layout.height(), runs, lines)
     }
 
     fn identity(&self) -> usize {
@@ -615,6 +1526,20 @@ impl FontCollection {
         })
     }
 
+    /// Returns whether `family` is registered in this collection, including
+    /// bundled or declared application faces, without eagerly loading face
+    /// bytes.
+    #[must_use]
+    pub fn has_family(&self, family: &str) -> bool {
+        self.0.has_family(family)
+    }
+
+    /// Returns the family names registered in this collection.
+    #[must_use]
+    pub fn families(&self) -> Vec<Str> {
+        self.0.families()
+    }
+
     /// The faces registered under `family`, in the collection's order.
     ///
     /// Each [`FontFace`] shares its bytes with the collection and carries the
@@ -634,7 +1559,14 @@ impl FontCollection {
     /// any shaper crate.
     #[must_use]
     pub fn shape(&self, text: &str, font: &ResolvedFont, max_width: Option<f32>) -> ShapedText {
-        self.0.shape(text, font, max_width)
+        self.shape_request(&ShapeRequest::from_resolved(text, font, max_width))
+    }
+
+    /// Shapes `request` against this collection, returning positioned glyph
+    /// runs, per-cluster glyph geometry, synthesis flags, and per-line metrics.
+    #[must_use]
+    pub fn shape_request(&self, request: &ShapeRequest<'_>) -> ShapedText {
+        self.0.shape_request(request)
     }
 
     /// A stable identity for the collection behind this handle.
@@ -649,14 +1581,18 @@ impl FontCollection {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(feature = "system-fonts")]
-    use alloc::borrow::ToOwned;
+    use alloc::format;
+    use alloc::string::String;
     use alloc::vec;
     use alloc::vec::Vec;
 
-    use waterui_core::Environment;
+    use waterui_core::{Environment, Str};
 
-    use super::{FontBytes, FontCollection, FontFace, FontProvider, NOT_INSTALLED, ShapedText};
+    use super::{
+        FontBytes, FontCollection, FontFace, FontFamilyName, FontFeature, FontProvider, FontSlant,
+        FontSynthesis, FontTag, FontVariation, GenericFontFamily, NOT_INSTALLED, ShapeRequest,
+        ShapedText,
+    };
     use crate::font::{FontWeight, ResolvedFont};
 
     struct StaticProvider {
@@ -666,6 +1602,14 @@ mod tests {
     }
 
     impl FontProvider for StaticProvider {
+        fn has_family(&self, family: &str) -> bool {
+            family == self.family
+        }
+
+        fn families(&self) -> Vec<Str> {
+            vec![Str::from_static(self.family)]
+        }
+
         fn faces(&self, family: &str) -> Vec<FontFace> {
             if family == self.family {
                 vec![FontFace::new(FontBytes::from(self.bytes), self.index)]
@@ -674,7 +1618,7 @@ mod tests {
             }
         }
 
-        fn shape(&self, _text: &str, _font: &ResolvedFont, _max_width: Option<f32>) -> ShapedText {
+        fn shape_request(&self, _request: &ShapeRequest<'_>) -> ShapedText {
             ShapedText::empty()
         }
 
@@ -747,8 +1691,8 @@ mod tests {
         let _ = FontCollection::from_env(&Environment::new());
     }
 
-    /// A host-supplied provider serves semantic faces and can be recovered by
-    /// its concrete type without exposing backend types in `waterui-text`.
+    /// A host-supplied provider serves family discovery, semantic faces, and
+    /// downcasts cleanly without exposing backend types in `waterui-text`.
     #[test]
     fn a_custom_provider_serves_faces_and_downcasts() {
         let collection = FontCollection::from_provider(StaticProvider {
@@ -756,6 +1700,10 @@ mod tests {
             bytes: b"fake-sfnt-bytes",
             index: 2,
         });
+        assert!(collection.has_family("Test Sans"));
+        assert!(!collection.has_family("Other"));
+        assert_eq!(collection.families(), vec![Str::from_static("Test Sans")]);
+
         let faces = collection.faces("Test Sans");
         assert_eq!(faces.len(), 1);
         assert_eq!(faces[0].bytes().as_ref(), b"fake-sfnt-bytes");
@@ -779,39 +1727,140 @@ mod tests {
         assert_ne!(first.id(), distinct.id());
     }
 
-    /// An empty collection shapes nothing.
+    /// An empty collection reports no families and shapes nothing.
     #[test]
-    fn empty_collection_shapes_no_runs() {
-        let shaped = empty().shape("Hello", &ResolvedFont::new(14.0, FontWeight::Normal), None);
+    fn empty_collection_discovers_and_shapes_nothing() {
+        let collection = empty();
+        assert!(!collection.has_family("Helvetica"));
+        assert_eq!(collection.families(), [] as [suiteki::Str; 0]);
+
+        let shaped = collection.shape("Hello", &ResolvedFont::new(14.0, FontWeight::Normal), None);
         assert!(shaped.runs().is_empty());
+        assert_eq!(shaped.line_metrics(), []);
         assert_eq!(shaped.width(), 0.0);
         assert_eq!(shaped.height(), 0.0);
+
+        let shaped_req = collection.shape_request(
+            &ShapeRequest::new("Hello", 14.0)
+                .family(GenericFontFamily::Monospace)
+                .weight(700.0)
+                .slant(FontSlant::Italic),
+        );
+        assert!(shaped_req.runs().is_empty());
+        assert_eq!(shaped_req.line_metrics(), []);
+    }
+
+    /// `FontTag` parses valid 4-byte ASCII tags and rejects malformed ones.
+    #[test]
+    fn font_tag_parsing_and_formatting() {
+        let tag = FontTag::parse("calt").expect("valid tag");
+        assert_eq!(tag.bytes(), *b"calt");
+        assert_eq!(format!("{tag}"), "calt");
+        assert_eq!(FontTag::new(*b"wght"), FontTag::parse("wght").unwrap());
+        assert_eq!(FontTag::parse("ss 1").unwrap().bytes(), *b"ss 1");
+        assert_eq!(FontTag::parse("abc"), None);
+        assert_eq!(FontTag::parse("abcde"), None);
+        assert_eq!(FontTag::parse("ab\nc"), None);
+        assert_eq!(FontTag::parse("ab\u{00E9}"), None);
+    }
+
+    /// `GenericFontFamily::parse` covers every CSS generic family keyword.
+    #[test]
+    fn generic_font_family_parses_css_keywords() {
+        let cases = [
+            ("sans-serif", GenericFontFamily::SansSerif),
+            ("SERIF", GenericFontFamily::Serif),
+            ("  monospace ", GenericFontFamily::Monospace),
+            ("cursive", GenericFontFamily::Cursive),
+            ("fantasy", GenericFontFamily::Fantasy),
+            ("system-ui", GenericFontFamily::SystemUi),
+            ("emoji", GenericFontFamily::Emoji),
+            ("math", GenericFontFamily::Math),
+            ("ui-sans-serif", GenericFontFamily::UiSansSerif),
+            ("ui-serif", GenericFontFamily::UiSerif),
+            ("ui-monospace", GenericFontFamily::UiMonospace),
+            ("ui-rounded", GenericFontFamily::UiRounded),
+            ("fangsong", GenericFontFamily::FangSong),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(GenericFontFamily::parse(input), Some(expected), "{input}");
+        }
+        assert_eq!(GenericFontFamily::parse("Roboto"), None);
+        assert_eq!(GenericFontFamily::parse("very-long-unknown-family"), None);
+    }
+
+    /// `ShapeRequest` builder records every field cleanly and validates ranges.
+    #[test]
+    fn shape_request_builder_records_configuration() {
+        let liga = FontFeature::new(FontTag::new(*b"liga"), 0);
+        let wght = FontVariation::new(FontTag::new(*b"wght"), 650.0);
+        let req = ShapeRequest::new("hello world", 15.0)
+            .family("JetBrains Mono")
+            .family(FontFamilyName::from(String::from("Fira Code")))
+            .family(GenericFontFamily::Monospace)
+            .font_weight(FontWeight::Bold)
+            .slant(FontSlant::Oblique(Some(12.0)))
+            .line_height(Some(20.0))
+            .letter_spacing(0.5)
+            .max_width(Some(120.0))
+            .quantize(false)
+            .feature(liga)
+            .variation(wght)
+            .family_range(0..5, [FontFamilyName::generic(GenericFontFamily::Serif)])
+            .family_range(5..5, [FontFamilyName::generic(GenericFontFamily::Emoji)]);
+
+        assert_eq!(req.text(), "hello world");
+        assert!((req.size() - 15.0).abs() < f32::EPSILON);
+        assert_eq!(req.get_families().len(), 3);
+        assert!((req.get_weight() - 700.0).abs() < f32::EPSILON);
+        assert_eq!(req.get_slant(), FontSlant::Oblique(Some(12.0)));
+        assert_eq!(req.get_line_height(), Some(20.0));
+        assert!((req.get_letter_spacing() - 0.5).abs() < f32::EPSILON);
+        assert_eq!(req.get_max_width(), Some(120.0));
+        assert!(!req.get_quantize());
+        assert_eq!(req.get_features(), &[liga]);
+        assert_eq!(req.get_variations(), &[wght]);
+        assert_eq!(req.get_family_ranges().len(), 1);
+        assert_eq!(req.get_family_ranges()[0].0, 0..5);
+        assert!(!FontSynthesis::NONE.is_any());
+        assert!(
+            FontSynthesis {
+                embolden: true,
+                skew: None,
+            }
+            .is_any()
+        );
+    }
+
+    /// Non-char-boundary `family_range` is a contract violation.
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "ShapeRequest::family_range received invalid UTF-8 byte range")
+    )]
+    fn shape_request_rejects_non_char_boundary_range() {
+        let req = ShapeRequest::new("你好世界", 14.0)
+            .family_range(1..3, [FontFamilyName::generic(GenericFontFamily::Serif)]);
+        assert_eq!(req.get_family_ranges(), []);
     }
 
     /// The faces a family answers carry its bytes and its index — the whole
-    /// of the semantic read a self-drawing component takes. The family is
-    /// the first the system enumerates: the test cannot name one a runner
-    /// may not have installed.
+    /// of the semantic read a self-drawing component takes.
     #[cfg(feature = "system-fonts")]
     #[test]
     fn a_family_answers_its_registered_faces() {
         let collection = FontCollection::system();
-        let family = {
-            let provider = collection
-                .provider::<super::ParleySystemProvider>()
-                .expect("system collection is backed by ParleySystemProvider");
-            let mut state = provider.0.borrow_mut();
-            state
-                .fonts
-                .collection
-                .family_names()
-                .next()
-                .expect("the system collection enumerates no families")
-                .to_owned()
-        };
+        let families = collection.families();
+        assert!(
+            !families.is_empty(),
+            "the system collection enumerates its installed families"
+        );
+        let family = &families[0];
+        assert!(collection.has_family(family));
+        assert!(!collection.has_family("WaterUI test: no such family"));
 
-        let faces = collection.faces(&family);
-        let repeated = collection.faces(&family);
+        let faces = collection.faces(family);
+        let repeated = collection.faces(family);
 
         assert!(
             !faces.is_empty(),
@@ -831,7 +1880,7 @@ mod tests {
     }
 
     /// System collection shapes plain text into positioned glyph runs with
-    /// stable font byte identities across repeated calls.
+    /// stable font byte identities and non-zero line metrics across calls.
     #[cfg(feature = "system-fonts")]
     #[test]
     fn system_collection_shapes_text_with_stable_font_ids() {
@@ -843,12 +1892,87 @@ mod tests {
         assert!(!first.runs().is_empty());
         assert!(first.width() > 0.0);
         assert!(first.height() > 0.0);
+        assert_eq!(first.line_metrics().len(), 1);
+        let metrics = first.line_metrics()[0];
+        assert!(metrics.ascent > 0.0);
+        assert!(metrics.baseline > 0.0);
+        assert!(metrics.advance > 0.0);
+        assert!(metrics.underline_size > 0.0);
+        assert!(metrics.strikethrough_size > 0.0);
         assert_ne!(first.runs()[0].glyphs(), []);
         assert_eq!(
             first.runs()[0].font().bytes().id(),
             second.runs()[0].font().bytes().id(),
             "repeated shaping reuses the same cached FontBytes handle"
         );
+    }
+
+    /// Low-level `shape_request` exposes cluster-to-text mapping, cluster-local
+    /// glyph geometry, wrapping line metrics, OpenType settings, slant, weight,
+    /// and per-range family overrides across ASCII, CJK (Chinese, Japanese,
+    /// Korean), and emoji.
+    #[cfg(feature = "system-fonts")]
+    #[test]
+    fn shape_request_covers_clusters_metrics_styles_and_multibyte_text() {
+        let collection = FontCollection::system();
+        let sample = "Hello 中文 日本語 한국어 😀";
+        let cjk_start = sample.find("中文").expect("Chinese substring");
+        let cjk_end = cjk_start + "中文".len();
+
+        let request = ShapeRequest::new(sample, 16.0)
+            .family(GenericFontFamily::Monospace)
+            .family(GenericFontFamily::SansSerif)
+            .family(GenericFontFamily::Emoji)
+            .weight(700.0)
+            .slant(FontSlant::Italic)
+            .quantize(false)
+            .feature(FontFeature::new(FontTag::new(*b"liga"), 1))
+            .variation(FontVariation::new(FontTag::new(*b"wght"), 700.0))
+            .family_range(
+                cjk_start..cjk_end,
+                [FontFamilyName::generic(GenericFontFamily::Serif)],
+            );
+
+        let shaped = collection.shape_request(&request);
+        assert!(!shaped.runs().is_empty());
+        assert_eq!(shaped.line_metrics().len(), 1);
+        let line = shaped.line_metrics()[0];
+        assert!(line.ascent > 0.0);
+        assert!(line.baseline > 0.0);
+        assert!(line.advance > 0.0);
+
+        let mut covered_bytes = 0usize;
+        for run in shaped.runs() {
+            assert_ne!(run.clusters(), []);
+            assert_eq!(run.glyphs().len(), run.cluster_glyphs().len());
+            for cluster in run.clusters() {
+                assert!(cluster.text_range.start <= cluster.text_range.end);
+                assert!(cluster.text_range.end <= sample.len());
+                assert!(sample.is_char_boundary(cluster.text_range.start));
+                assert!(sample.is_char_boundary(cluster.text_range.end));
+                assert!(cluster.glyph_range.end <= run.cluster_glyphs().len());
+                let glyphs = run.glyphs_for_cluster(cluster);
+                assert_eq!(glyphs.len(), cluster.glyph_range.len());
+                covered_bytes += cluster.text_range.len();
+            }
+        }
+        assert_eq!(
+            covered_bytes,
+            sample.len(),
+            "clusters across all runs cover every byte of the input text"
+        );
+
+        // Wrapping at a narrow width produces multiple line-metrics entries
+        // with strictly increasing baselines.
+        let wrapped = collection.shape_request(
+            &ShapeRequest::new("one two three four five six seven eight", 16.0)
+                .family(GenericFontFamily::SansSerif)
+                .max_width(Some(60.0)),
+        );
+        assert!(wrapped.line_metrics().len() > 1);
+        for pair in wrapped.line_metrics().windows(2) {
+            assert!(pair[1].baseline > pair[0].baseline);
+        }
     }
 
     /// A family the collection does not know is not an error: it answers an

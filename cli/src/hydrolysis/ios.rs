@@ -58,8 +58,9 @@ pub(super) async fn package_hydrolysis_ios(
     let backend_path = project.backend_path::<HydrolysisBackend>();
     let build_manifest = backend_path.join("Cargo.toml");
 
-    // Crate-declared entitlements and `Info.plist` keys, collected from the
-    // launcher's graph — a conflict fails before any bundle work.
+    // Crate-declared entitlements and `Info.plist` keys (collected from the
+    // launcher's graph) merged with `Water.toml [apple.entitlements]` — a
+    // conflict fails before any bundle work.
     let mut declarations =
         assets::scan_apple_declarations(project, &build_manifest, &built.features).await?;
     declarations.supply_app_values(project.manifest().app_values())?;

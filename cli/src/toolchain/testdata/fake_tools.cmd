@@ -118,6 +118,7 @@ if /i "%tool%"=="sh" goto :simple_version
 if /i "%tool%"=="bash" goto :simple_version
 if /i "%tool%"=="brew" goto :exit_ok
 if /i "%tool%"=="vswhere" goto :vswhere
+if /i "%tool%"=="link" goto :link
 if /i "%tool%"=="winget" goto :winget
 if /i "%tool%"=="reg" goto :reg
 if /i "%tool%"=="powershell" goto :powershell
@@ -149,14 +150,26 @@ goto :exit_ok
 :exit_ok
 exit /b 0
 
+:git_ls_remote
+if exist "%WATERUI_FAKE_RESPONSES%\GIT_LS_REMOTE" (
+    call :respond GIT_LS_REMOTE
+    exit /b !errorlevel!
+)
+if exist "%WATERUI_FAKE_RESPONSES%\GIT_HEAD" (
+    for /f "usebackq delims=" %%h in ("%WATERUI_FAKE_RESPONSES%\GIT_HEAD") do (
+        echo %%h	refs/heads/main
+    )
+)
+exit /b 0
+
 rem `merge-base --is-ancestor` exits with the configured code. The exit sits
 rem outside any parenthesised block: under `cmd /c`, `exit /b !var!` inside a
 rem block exits 0 whatever the variable holds.
 :git_merge_base
 set "code=0"
 if defined WATERUI_FAKE_GIT_ANCESTOR set "code=!WATERUI_FAKE_GIT_ANCESTOR!"
-if exist .fake-git-unshallowed set "code=0"
-if exist .fake-git-unshallowed if defined WATERUI_FAKE_GIT_ANCESTOR_COMPLETE set "code=!WATERUI_FAKE_GIT_ANCESTOR_COMPLETE!"
+if exist .fake-git-ancestry-graph set "code=0"
+if exist .fake-git-ancestry-graph if defined WATERUI_FAKE_GIT_ANCESTOR_COMPLETE set "code=!WATERUI_FAKE_GIT_ANCESTOR_COMPLETE!"
 exit /b !code!
 
 rem The managed-checkout sequence `git -C <dir> init | remote add | fetch |
@@ -193,8 +206,10 @@ call :contains git_args "rev-parse --verify refs/remotes/origin/main"
 if %errorlevel%==0 (call :respond GIT_HEAD & exit /b !errorlevel!)
 call :contains git_args "rev-parse --verify"
 if %errorlevel%==0 (call :respond GIT_REVISION & exit /b !errorlevel!)
-call :contains git_args --unshallow
-if %errorlevel%==0 (type nul > .fake-git-unshallowed & exit /b 0)
+call :contains git_args ls-remote
+if %errorlevel%==0 goto :git_ls_remote
+call :contains git_args --filter=tree:0
+if %errorlevel%==0 (type nul > .fake-git-ancestry-graph & exit /b 0)
 call :contains git_args "merge-base --is-ancestor"
 if %errorlevel%==0 goto :git_merge_base
 call :contains git_args ls-tree
@@ -504,6 +519,13 @@ exit /b 0
 
 :vswhere
 call :respond_or_empty VSWHERE
+exit /b 0
+
+:link
+call :respond_or_empty LINK_OUTPUT
+if defined WATERUI_FAKE_LINK_STDERR echo !WATERUI_FAKE_LINK_STDERR! 1>&2
+if exist "%WATERUI_FAKE_RESPONSES%\LINK_STDERR" type "%WATERUI_FAKE_RESPONSES%\LINK_STDERR" 1>&2
+if defined WATERUI_FAKE_LINK_EXIT exit /b %WATERUI_FAKE_LINK_EXIT%
 exit /b 0
 
 :winget

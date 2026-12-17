@@ -212,6 +212,12 @@ pub(super) struct HeadlessPlatformWindow {
     /// headless stand-in for the compositor protocol a real host dispatches
     /// to, read by the runner's background tests.
     blur_behind: Cell<Option<bool>>,
+    /// Number of interactive native window drag requests delivered through
+    /// [`PlatformWindow::start_window_drag`], for tests.
+    window_drag_requests: Cell<u32>,
+    /// The last `(transparent, clear_color)` pair `set_background_color`
+    /// delivered, read by the runner's background tests.
+    background_color: Cell<Option<(bool, peniko::Color)>>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -250,6 +256,8 @@ impl HeadlessPlatformWindow {
             touch_scroll_config: Cell::new(None),
             input_conventions: Cell::new(None),
             blur_behind: Cell::new(None),
+            window_drag_requests: Cell::new(0),
+            background_color: Cell::new(None),
         }
     }
 
@@ -389,6 +397,11 @@ impl PlatformWindow for HeadlessPlatformWindow {
     fn set_cursor_style(&mut self, style: waterui_interaction::cursor::CursorStyle) {
         self.inner.set_cursor_style(style);
     }
+
+    fn start_window_drag(&mut self) {
+        self.window_drag_requests
+            .set(self.window_drag_requests.get().saturating_add(1));
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -410,6 +423,10 @@ impl crate::platform::PaintedWindow for HeadlessPlatformWindow {
     fn set_blur_behind(&mut self, level: Option<crate::renderer::material::BehindWindowLevel>) {
         self.blur_behind.set(Some(level.is_some()));
     }
+
+    fn set_background_color(&mut self, transparent: bool, clear_color: peniko::Color) {
+        self.background_color.set(Some((transparent, clear_color)));
+    }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -426,6 +443,12 @@ impl HeadlessPlatformWindow {
         self.blur_behind.get()
     }
 
+    /// The last `(transparent, clear_color)` pair the runner pushed through
+    /// `set_background_color` — `None` until the first frame applies one.
+    pub(super) const fn background_color(&self) -> Option<(bool, peniko::Color)> {
+        self.background_color.get()
+    }
+
     /// The last (min, max) content-size limits the runner applied, for tests.
     pub(super) const fn applied_size_limits(
         &self,
@@ -434,6 +457,11 @@ impl HeadlessPlatformWindow {
         Option<waterui_core::layout::Size>,
     )> {
         self.inner.applied_size_limits()
+    }
+
+    /// The number of interactive window drag requests triggered by `.window_drag_region()`.
+    pub(super) const fn window_drag_requests(&self) -> u32 {
+        self.window_drag_requests.get()
     }
 }
 
@@ -1983,13 +2011,19 @@ impl HeadlessRuntime {
                 let mut accumulated_work = result.profile.counters().frame_work();
                 let deadline = Instant::now() + Duration::from_secs(30);
                 while inner.runtime.renderer.pending_filter_count() > 0 {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    assert!(
-                        !remaining.is_zero(),
-                        "headless snapshot timed out waiting for {} pending filter(s)",
-                        inner.runtime.renderer.pending_filter_count(),
-                    );
-                    let _ = inner.runtime.platform.wait_for_redraw(remaining);
+                    #[cfg(hydrolysis_gpu_painter)]
+                    let waited_shaders = inner.runtime.renderer.wait_pending_shaders();
+                    #[cfg(not(hydrolysis_gpu_painter))]
+                    let waited_shaders = false;
+                    if !waited_shaders {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        assert!(
+                            !remaining.is_zero(),
+                            "headless snapshot timed out waiting for {} pending filter(s)",
+                            inner.runtime.renderer.pending_filter_count(),
+                        );
+                        let _ = inner.runtime.platform.wait_for_redraw(remaining);
+                    }
                     result = render_window_with_capture(
                         &mut inner.runtime,
                         &inner.env,
@@ -2051,13 +2085,19 @@ impl HeadlessRuntime {
                 let mut any_rebuilt = popup_result.rebuilt;
                 let deadline = Instant::now() + Duration::from_secs(30);
                 while popup.renderer.pending_filter_count() > 0 {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    assert!(
-                        !remaining.is_zero(),
-                        "headless popup snapshot timed out waiting for {} pending filter(s)",
-                        popup.renderer.pending_filter_count(),
-                    );
-                    let _ = popup.platform.wait_for_redraw(remaining);
+                    #[cfg(hydrolysis_gpu_painter)]
+                    let waited_shaders = popup.renderer.wait_pending_shaders();
+                    #[cfg(not(hydrolysis_gpu_painter))]
+                    let waited_shaders = false;
+                    if !waited_shaders {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        assert!(
+                            !remaining.is_zero(),
+                            "headless popup snapshot timed out waiting for {} pending filter(s)",
+                            popup.renderer.pending_filter_count(),
+                        );
+                        let _ = popup.platform.wait_for_redraw(remaining);
+                    }
                     popup_result = render_window_with_capture(
                         popup,
                         &inner.env,
@@ -2909,5 +2949,91 @@ mod engine_next_tests {
             matches!(runtime.inner.popup_windows[0].engine_next, Next::Idle),
             "a popup window must render once at reaches its Next::At deadline"
         );
+    }
+
+    #[test]
+    fn window_drag_region_triggers_only_on_unclaimed_hittable_primary_press() {
+        use crate::platform::{PointerButton, PointerKind};
+        use crate::renderer::tests::{MinimalTestTheme, test_environment};
+        use waterui::layout::stack::{hstack, vstack};
+        use waterui::{Color, ViewExt as _};
+        use waterui_core::AnyView;
+        use waterui_core::handler::AnyViewBuilder;
+
+        let taps = Rc::new(Cell::new(0_u32));
+        let taps_for_view = Rc::clone(&taps);
+        let content = AnyViewBuilder::<AnyView>::new(move || {
+            let taps_for_tap = Rc::clone(&taps_for_view);
+            AnyView::new(
+                vstack((
+                    hstack((
+                        Color::srgb(80, 120, 220)
+                            .size(80.0, 48.0)
+                            .on_tap(move || taps_for_tap.set(taps_for_tap.get() + 1)),
+                        Color::srgb(30, 30, 30).size(160.0, 48.0),
+                    ))
+                    .spacing(0.0)
+                    .size(240.0, 48.0)
+                    .window_drag_region(),
+                    Color::srgb(50, 50, 50)
+                        .size(240.0, 36.0)
+                        .window_drag_region()
+                        .hittable(false),
+                    Color::srgb(20, 20, 20).size(240.0, 36.0),
+                ))
+                .spacing(0.0),
+            )
+        });
+
+        let mut runtime = HeadlessRuntime::new_for_tests(
+            test_environment(),
+            content,
+            240,
+            120,
+            MinimalTestTheme::default(),
+        );
+        let _ = runtime.pump_offscreen();
+        assert_eq!(runtime.inner.runtime.platform.window_drag_requests(), 0);
+
+        let press_and_release =
+            |runtime: &mut HeadlessRuntime, x: f32, y: f32, button: PointerButton| {
+                runtime.push_input_event(InputEvent::PointerDown {
+                    id: 1,
+                    x,
+                    y,
+                    button,
+                    kind: PointerKind::Mouse,
+                });
+                let _ = runtime.pump_offscreen();
+                runtime.push_input_event(InputEvent::PointerUp {
+                    id: 1,
+                    x,
+                    y,
+                    button,
+                    kind: PointerKind::Mouse,
+                });
+                let _ = runtime.pump_offscreen();
+            };
+
+        // 1. Primary press in unclaimed drag region starts native window drag.
+        press_and_release(&mut runtime, 160.0, 24.0, PointerButton::Primary);
+        assert_eq!(runtime.inner.runtime.platform.window_drag_requests(), 1);
+
+        // 2. Secondary button press inside drag region must not start a window drag.
+        press_and_release(&mut runtime, 160.0, 24.0, PointerButton::Secondary);
+        assert_eq!(runtime.inner.runtime.platform.window_drag_requests(), 1);
+
+        // 3. Nested interactive child claims the press instead of dragging the window.
+        press_and_release(&mut runtime, 40.0, 24.0, PointerButton::Primary);
+        assert_eq!(taps.get(), 1);
+        assert_eq!(runtime.inner.runtime.platform.window_drag_requests(), 1);
+
+        // 4. Non-hittable drag region does not start a drag.
+        press_and_release(&mut runtime, 120.0, 66.0, PointerButton::Primary);
+        assert_eq!(runtime.inner.runtime.platform.window_drag_requests(), 1);
+
+        // 5. Press outside any drag region does not start a drag.
+        press_and_release(&mut runtime, 120.0, 102.0, PointerButton::Primary);
+        assert_eq!(runtime.inner.runtime.platform.window_drag_requests(), 1);
     }
 }

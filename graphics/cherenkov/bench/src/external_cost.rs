@@ -613,6 +613,7 @@ impl CopyPath {
                 format,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         };
         let y = plane_texture(
@@ -676,6 +677,10 @@ impl CopyPath {
     /// The buffer is `MAP_WRITE`: the bytes the GPU copies are the ones
     /// written here, not a `write_buffer` that would itself be an
     /// unmeasured upload. Padding past each tight row is zero.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "view is written by fill and copy_planes and drops at closure exit before unmap"
+    )]
     fn stage(
         &self,
         producer: &platform::Producer,
@@ -795,6 +800,7 @@ impl TimedCopyPath {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let marker = marker_tex.create_view(&wgpu::TextureViewDescriptor::default());
         let chunks = query_chunks(device, query_count);
@@ -875,7 +881,7 @@ impl TimedCopyPath {
             shared
                 .device
                 .poll(wgpu::PollType::Wait {
-                    submission_index: Some(submission),
+                    submission_index: submission,
                     timeout: Some(COMPLETION_TIMEOUT),
                 })
                 .map_err(|e| BenchError::Gpu(format!("external-cost stamp wait: {e}")))?;

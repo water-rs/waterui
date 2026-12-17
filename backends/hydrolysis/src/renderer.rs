@@ -1289,14 +1289,13 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         match dialog_focus {
             DialogFocus::Keep => {}
             DialogFocus::Enter => {
+                self.registries();
                 self.move_keyboard_focus(false);
                 self.emit_pass_active.set(false);
                 return;
             }
             DialogFocus::Return(focus) => {
-                if focus.is_some() {
-                    self.set_keyboard_focus(focus, true);
-                }
+                self.restore_modal_return_focus(focus);
                 self.emit_pass_active.set(false);
                 return;
             }
@@ -1306,16 +1305,38 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
             match sheet_focus {
                 SheetFocus::Keep => {}
                 SheetFocus::Enter => {
+                    self.registries();
                     self.move_keyboard_focus(false);
                 }
                 SheetFocus::Return(focus) => {
-                    if focus.is_some() {
-                        self.set_keyboard_focus(focus, true);
-                    }
+                    self.restore_modal_return_focus(focus);
                 }
             }
         }
         self.emit_pass_active.set(false);
+    }
+
+    fn restore_modal_return_focus(&mut self, focus: Option<InteractionKey>) {
+        let Some(key) = focus else {
+            return;
+        };
+        self.registries();
+        let is_live = self.interaction_key_is_live(&key) || {
+            #[cfg(feature = "accessibility")]
+            {
+                self.semantic_walk
+                    && self
+                        .focus_node_for_key(&key)
+                        .is_some_and(|node| self.emitted_node_is_live(node))
+            }
+            #[cfg(not(feature = "accessibility"))]
+            {
+                false
+            }
+        };
+        if is_live {
+            self.set_keyboard_focus(Some(key), true);
+        }
     }
 
     /// Reports whether a patch request is pending, without consuming it —

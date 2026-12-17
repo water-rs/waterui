@@ -170,6 +170,7 @@ impl Effect for EngineEffect {
                         format: src.format(),
                         usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
                         view_formats: &[],
+                        texture_binding_view_dimension: None,
                     });
                     encoder.copy_texture_to_texture(
                         src.as_image_copy(),

@@ -7,6 +7,7 @@ use crate::toolchain::{Host, git};
 #[derive(Debug)]
 pub(super) struct FrameworkTree {
     directory: tempfile::TempDir,
+    repository: String,
     pub(super) revision: String,
 }
 
@@ -33,6 +34,7 @@ impl FrameworkTree {
                 [
                     "fetch",
                     "-q",
+                    "--no-tags",
                     "origin",
                     "refs/heads/main:refs/remotes/origin/main",
                 ],
@@ -52,6 +54,7 @@ impl FrameworkTree {
         super::validate_revision(&revision)?;
         Ok(Self {
             directory,
+            repository: repository.to_owned(),
             revision,
         })
     }
@@ -64,38 +67,120 @@ impl FrameworkTree {
             "false" => false,
             value => bail!("git returned an invalid shallow-repository state: {value}"),
         };
-        let mut args = vec!["fetch", "-q"];
-        if shallow {
-            args.push("--depth=1");
+        if !shallow {
+            git::run(
+                &repo,
+                [
+                    "fetch",
+                    "-q",
+                    "--no-tags",
+                    "origin",
+                    "refs/heads/main:refs/remotes/origin/main",
+                ],
+            )
+            .await?;
+            let head = git::run(
+                &repo,
+                ["rev-parse", "--verify", "refs/remotes/origin/main^{commit}"],
+            )
+            .await?;
+            let head = head.trim();
+            super::validate_revision(head)?;
+            if self.is_ancestor(&repo, head).await? {
+                return Ok(());
+            }
+            bail!(
+                "--rev {} is not an ancestor of the framework's main head {head}",
+                self.revision
+            )
         }
-        args.extend(["origin", "refs/heads/main:refs/remotes/origin/main"]);
-        git::run(&repo, args).await?;
+
+        // Fast path: when `--rev` is already the current `refs/heads/main` tip,
+        // `ls-remote` settles ancestry without fetching history or mutating
+        // `.git/shallow`.
+        if let Some(tip) = self.remote_main_head(&repo).await?
+            && tip == self.revision
+        {
+            return Ok(());
+        }
+
+        // A second `--depth=1` fetch followed by `git fetch --unshallow` on a
+        // repository with multiple shallow boundaries fails in Git with
+        // `fatal: shallow file has changed since we read it`. Fetch only the
+        // non-shallow commit graph of `refs/heads/main` into a fresh scratch
+        // repository so ancestry is decided against complete history without
+        // touching `.git/shallow`.
+        let ancestry_dir = tempfile::Builder::new()
+            .prefix("waterui-ancestry-")
+            .tempdir_in(host.temp_dir())?;
+        let ancestry_repo = host.clone().with_cwd(ancestry_dir.path());
+        git::run(&ancestry_repo, ["init", "-q"]).await?;
+        git::run(
+            &ancestry_repo,
+            ["remote", "add", "origin", &self.repository],
+        )
+        .await?;
+        git::run(
+            &ancestry_repo,
+            [
+                "fetch",
+                "-q",
+                "--no-tags",
+                "--filter=tree:0",
+                "origin",
+                "refs/heads/main:refs/remotes/origin/main",
+            ],
+        )
+        .await?;
         let head = git::run(
-            &repo,
+            &ancestry_repo,
             ["rev-parse", "--verify", "refs/remotes/origin/main^{commit}"],
         )
         .await?;
         let head = head.trim();
         super::validate_revision(head)?;
-        if self.is_ancestor(&repo, head).await? {
+        if self.has_commit(&ancestry_repo).await? && self.is_ancestor(&ancestry_repo, head).await? {
             return Ok(());
-        }
-        if shallow {
-            // A shallow boundary can hide a real ancestor. Only a complete
-            // history can prove rejection; do not treat exit 1 as final yet.
-            git::run(
-                &repo,
-                ["fetch", "-q", "--unshallow", "origin", "refs/heads/main"],
-            )
-            .await?;
-            if self.is_ancestor(&repo, head).await? {
-                return Ok(());
-            }
         }
         bail!(
             "--rev {} is not an ancestor of the framework's main head {head}",
             self.revision
         )
+    }
+
+    async fn remote_main_head(&self, host: &Host) -> Result<Option<String>> {
+        let output = git::run(host, ["ls-remote", "origin", "refs/heads/main"]).await?;
+        let Some((head, _)) = output
+            .lines()
+            .find_map(|line| line.split_once('\t'))
+            .filter(|(_, reference)| *reference == "refs/heads/main")
+        else {
+            return Ok(None);
+        };
+        let head = head.trim();
+        super::validate_revision(head)?;
+        Ok(Some(head.to_owned()))
+    }
+
+    async fn has_commit(&self, host: &Host) -> Result<bool> {
+        let output = git::output(
+            host,
+            [
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{}^{{commit}}", self.revision),
+            ],
+        )
+        .await?;
+        match output.status.code() {
+            Some(0) => Ok(true),
+            Some(1) if output.stderr.is_empty() => Ok(false),
+            _ => bail!(
+                "git ancestry check failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            ),
+        }
     }
 
     async fn is_ancestor(&self, host: &Host, head: &str) -> Result<bool> {
@@ -169,5 +254,94 @@ impl FrameworkTree {
             .entry(host, path)
             .await?
             .and_then(|(kind, object)| (kind == "commit").then_some(object)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn init_origin_repo(host: &Host) -> (tempfile::TempDir, String, String, String) {
+        let dir = tempfile::Builder::new()
+            .prefix("waterui-git-origin-")
+            .tempdir_in(host.temp_dir())
+            .expect("create temporary origin repo");
+        let repo = host
+            .clone()
+            .with_cwd(dir.path())
+            .with_env("GIT_AUTHOR_NAME", "Test")
+            .with_env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .with_env("GIT_COMMITTER_NAME", "Test")
+            .with_env("GIT_COMMITTER_EMAIL", "test@example.com");
+        smol::block_on(async {
+            git::run(&repo, ["init", "-q"]).await?;
+            git::run(&repo, ["config", "uploadpack.allowAnySHA1InWant", "true"]).await?;
+            git::run(&repo, ["config", "uploadpack.allowFilter", "true"]).await?;
+
+            let mut parent: Option<String> = None;
+            let mut commits = Vec::new();
+            for index in 1..=4 {
+                smol::fs::write(dir.path().join("marker.txt"), format!("{index}\n")).await?;
+                git::run(&repo, ["add", "marker.txt"]).await?;
+                let tree = git::run(&repo, ["write-tree"]).await?.trim().to_owned();
+                let mut args = vec!["commit-tree", tree.as_str(), "-m", "fixture commit"];
+                if let Some(ref parent_sha) = parent {
+                    args.extend(["-p", parent_sha.as_str()]);
+                }
+                let sha = git::run(&repo, args).await?.trim().to_owned();
+                parent = Some(sha.clone());
+                commits.push(sha);
+            }
+            let tip = commits.last().expect("four commits created").clone();
+            let historical = commits[0].clone();
+            git::run(&repo, ["update-ref", "refs/heads/main", &tip]).await?;
+
+            smol::fs::write(dir.path().join("marker.txt"), "side\n").await?;
+            git::run(&repo, ["add", "marker.txt"]).await?;
+            let side_tree = git::run(&repo, ["write-tree"]).await?.trim().to_owned();
+            let unrelated = git::run(&repo, ["commit-tree", &side_tree, "-m", "side commit"])
+                .await?
+                .trim()
+                .to_owned();
+            git::run(&repo, ["update-ref", "refs/heads/side", &unrelated]).await?;
+
+            Ok::<_, eyre::Report>((dir, historical, tip, unrelated))
+        })
+        .expect("initialize local git origin")
+    }
+
+    #[test]
+    fn real_git_verifies_historical_tip_and_unrelated_revisions() {
+        let host = Host::current();
+        let (origin, historical, tip, unrelated) = init_origin_repo(&host);
+        let url = url::Url::from_directory_path(origin.path())
+            .expect("origin path converts to file URL")
+            .to_string();
+
+        smol::block_on(async {
+            let historical_tree = FrameworkTree::fetch(&host, &url, &historical).await?;
+            historical_tree.ensure_dev_ancestor(&host).await?;
+            assert_eq!(historical_tree.file(&host, "marker.txt").await?, b"1\n");
+
+            let tip_tree = FrameworkTree::fetch(&host, &url, &tip).await?;
+            tip_tree.ensure_dev_ancestor(&host).await?;
+            assert_eq!(tip_tree.file(&host, "marker.txt").await?, b"4\n");
+
+            let short_tree = FrameworkTree::fetch(&host, &url, &historical[..10]).await?;
+            short_tree.ensure_dev_ancestor(&host).await?;
+            assert_eq!(short_tree.revision, historical);
+
+            let unrelated_tree = FrameworkTree::fetch(&host, &url, &unrelated).await?;
+            let error = unrelated_tree
+                .ensure_dev_ancestor(&host)
+                .await
+                .expect_err("unrelated commit must be rejected as non-ancestor");
+            assert!(
+                error.to_string().contains("is not an ancestor"),
+                "unexpected error: {error:#}"
+            );
+            Ok::<_, eyre::Report>(())
+        })
+        .expect("real git ancestry verification should succeed");
     }
 }

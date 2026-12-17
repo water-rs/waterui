@@ -14,7 +14,7 @@
 //!   [`SlotUpdate`]s that regenerate only the commands referencing it.
 //! - [`Engine::render`] drains every surface's queued change set into one
 //!   commit per frame, samples the animations at the frame time and renders
-//!   on the render thread.
+//!   directly on the UI/main thread.
 #![expect(
     clippy::exhaustive_enums,
     reason = "publish = false: no semver surface until #2687 makes the crate publishable"
@@ -40,8 +40,6 @@ mod message;
 mod resource;
 mod surface;
 mod text;
-#[cfg(not(target_arch = "wasm32"))]
-mod transport;
 #[cfg(feature = "colr")]
 pub use cherenkov_record::colr;
 pub use cherenkov_record::wgsl;
@@ -62,6 +60,8 @@ pub use crate::animation::{
     spring_step,
 };
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use crate::backend::BlockingWait;
 pub use crate::backend::{
     Backend, Display, Frame, FrameRedraw, Renderer, SurfaceFrame, SurfaceInfo, Visibility,
 };
@@ -80,8 +80,6 @@ pub use crate::display_list::{
     Picture, ScopeError, Slot, SlotUpdate, Splice,
 };
 pub use crate::engine::Engine;
-#[cfg(not(target_arch = "wasm32"))]
-pub use crate::engine::PendingFrame;
 pub use crate::engine::{CompletionWaker, FrameScope, SurfaceWakes};
 pub use crate::error::{EngineError, RenderError, ResourceError, SurfaceError, SurfaceRejection};
 pub use crate::frame::{

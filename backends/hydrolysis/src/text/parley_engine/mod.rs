@@ -676,26 +676,15 @@ fn build_parley_layout(
         push_text_style(&mut builder, style, range.clone());
     }
 
-    if !input.plain.is_ascii() {
-        // A cluster whose presentation is emoji consults the `emoji` generic
-        // family ahead of the family its own style resolved: a text face can
-        // carry a monochrome glyph for an emoji codepoint, and it must not
-        // win over a colour emoji face. The cluster's own family stays in
-        // the list, after `emoji`, to answer a codepoint no emoji face
-        // carries.
-        for range in emoji_cluster_ranges(&input.plain) {
-            let family = input
-                .spans
-                .iter()
-                .find(|(span, _)| span.contains(&range.start))
-                .and_then(|(_, style)| style.font.family.as_deref())
-                .or(input.default_font.family.as_deref());
-            builder.push(
-                parley::StyleProperty::FontFamily(emoji_font_family(family)),
-                range,
-            );
-        }
-    }
+    push_emoji_cluster_families(&mut builder, &input.plain, |start| {
+        let family = input
+            .spans
+            .iter()
+            .find(|(span, _)| span.contains(&start))
+            .and_then(|(_, style)| style.font.family.as_deref())
+            .or(input.default_font.family.as_deref());
+        emoji_font_family(family)
+    });
 
     let mut layout = builder.build(&input.plain);
     layout.break_all_lines(max_width);
@@ -818,6 +807,42 @@ fn font_family(family: Option<&str>) -> parley::FontFamily<'static> {
     )
 }
 
+/// Prioritizes the `emoji` generic family ahead of each emoji-presentation
+/// grapheme cluster's own family list.
+///
+/// A text face can carry a monochrome glyph for an emoji codepoint — or answer
+/// `U+200D` ZWJ separately from the colour emoji face, splitting a ZWJ sequence
+/// across runs — and must not win over a colour emoji face. Keeping the
+/// cluster's own family list behind `emoji` lets it still answer any codepoint
+/// no emoji face carries.
+fn push_emoji_cluster_families<'a, B: parley::Brush>(
+    builder: &mut parley::RangedBuilder<'_, B>,
+    text: &str,
+    mut emoji_family_at: impl FnMut(usize) -> parley::FontFamily<'a>,
+) {
+    if text.is_ascii() {
+        return;
+    }
+    for range in emoji_cluster_ranges(text) {
+        let family = emoji_family_at(range.start);
+        builder.push(parley::StyleProperty::FontFamily(family), range);
+    }
+}
+
+/// Prepends `GenericFamily::Emoji` ahead of `families`, omitting any redundant
+/// trailing `GenericFamily::Emoji` entries.
+fn prepend_emoji_family<'a>(
+    families: impl IntoIterator<Item = parley::FontFamilyName<'a>>,
+) -> parley::FontFamily<'a> {
+    let emoji = parley::FontFamilyName::Generic(parley::GenericFamily::Emoji);
+    let iter = families.into_iter();
+    let (lower, _) = iter.size_hint();
+    let mut names = Vec::with_capacity(lower + 1);
+    names.push(emoji.clone());
+    names.extend(iter.filter(|name| *name != emoji));
+    parley::FontFamily::List(std::borrow::Cow::Owned(names))
+}
+
 /// The `font-family` value an emoji-presentation range shapes with: the
 /// `emoji` generic family first, then the family list the range's own style
 /// resolved — `system-ui` when nothing more specific applied.
@@ -838,12 +863,7 @@ fn emoji_font_family(family: Option<&str>) -> parley::FontFamily<'static> {
                 system_ui()
             })
     });
-    let mut names = Vec::with_capacity(own.len() + 1);
-    names.push(parley::FontFamilyName::Generic(
-        parley::GenericFamily::Emoji,
-    ));
-    names.extend(own);
-    parley::FontFamily::List(std::borrow::Cow::Owned(names))
+    prepend_emoji_family(own)
 }
 
 /// The byte ranges of `text` that present as emoji, one per grapheme

@@ -246,6 +246,10 @@ pub struct FrameStats {
     /// encoded: the frame presented without their output, and their setup
     /// completion wakes the surface for a redraw.
     pub filters_pending: u32,
+    /// Surfaces deferred on this frame because a custom shader they draw is
+    /// still compiling on the background pool: their previous pixels stay
+    /// intact and compilation completion wakes them for a redraw.
+    pub shaders_pending: u32,
 }
 
 /// Decoded pixels of a surface readback: premultiplied linear Display P3,

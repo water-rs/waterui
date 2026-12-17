@@ -5,11 +5,10 @@
 //! only be produced on the main thread — and by running its inner drop
 //! through `DispatchQueue::main().exec_sync`. That drop
 //! contract deadlocks the moment the value's last reference releases on
-//! a thread the main queue cannot serve — the cherenkov render thread
-//! during `Engine::drop`'s join, a media command pump, an
-//! effect-owned callback thread — because `exec_sync` parks the
-//! background thread until the main queue runs its block while main is
-//! itself waiting on that thread (#1776).
+//! a thread the main queue cannot serve — a blocking-pool teardown thread,
+//! a media command pump, an effect-owned callback thread — because
+//! `exec_sync` parks the background thread until the main queue runs its
+//! block while main may be waiting on that thread (#1776).
 //!
 //! [`MainQueueOwned`] keeps the same `new`/`get` contract but owns the
 //! payload through the existing asynchronous main-queue drain: on main,

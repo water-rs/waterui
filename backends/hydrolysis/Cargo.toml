@@ -1,6 +1,6 @@
 [package]
 name = "hydrolysis"
-version = "0.3.1"
+version = "0.7.0"
 edition.workspace = true
 authors.workspace = true
 rust-version.workspace = true
@@ -27,6 +27,8 @@ waterui-layout.workspace = true
 waterui-controls.workspace = true
 waterui-icon = { workspace = true, optional = true }
 waterui-capture = { workspace = true, optional = true }
+waterui-preview-host = { workspace = true, optional = true }
+waterui-preview-protocol = { workspace = true, optional = true }
 waterui-form = { workspace = true, optional = true }
 waterkit-clipboard = { workspace = true, optional = true }
 waterkit-deeplink = { workspace = true, optional = true }
@@ -408,6 +410,7 @@ web-sys = { version = "0.3", optional = true, features = [
     "IntersectionObserverEntry",
     "KeyboardEvent",
     "MediaQueryList",
+    "MouseEvent",
     "Navigator",
     "Node",
     "PointerEvent",
@@ -424,7 +427,7 @@ cherenkov = { workspace = true, features = ["testing"] }
 # feature APIs — the headless runtimes' `new_for_tests` constructors, the
 # merged-tree queries and `testing::TestStyle` — and a dev-dependency on the
 # package itself is what turns them on for test builds (water-rs/waterui#1673).
-hydrolysis = { workspace = true, features = ["accessibility", "inspector", "testing", "all-controls"] }
+hydrolysis = { path = ".", features = ["accessibility", "inspector", "testing", "all-controls"] }
 # `runner::tests` exercises `SignalExt::debounce`, which lives behind `nami/timer`.
 nami = { workspace = true, features = ["timer"] }
 # The HWUI target's unit tests read font metrics on the host as well.
@@ -436,7 +439,7 @@ askama = { version = "0.16", default-features = false, features = ["derive", "st
 # crate does not re-export.
 cherenkov-record.workspace = true
 waterui-navigation.workspace = true
-waterui-icons-lucide.workspace = true
+waterui-icons-lucide = { path = "../../components/icon/lucide" }
 # The #210 regression test drives a real `ReactiveImage`: its handle's `set`
 # is the same call the decode pipeline makes when an image lands.
 waterui-image.workspace = true
@@ -448,7 +451,7 @@ getrandom.workspace = true
 toml.workspace = true
 jiff.workspace = true
 image = { version = "0.25", default-features = false, features = ["png"] }
-waterui = { workspace = true, default-features = true, features = ["canvas", "capture", "dialog", "effects", "flow-markdown", "gpu", "map", "snackbar", "video-gpu", "webview"] }
+waterui = { path = "../..", default-features = true, features = ["canvas", "capture", "dialog", "effects", "flow-markdown", "gpu", "map", "snackbar", "video-gpu", "webview"] }
 base64 = "0.23"
 # The font-collection tests stage a resource root of their own — a real
 # directory, since the loader reads one from the filesystem.
@@ -544,6 +547,9 @@ testing = []
 # `waterui-backend-core`'s `OffscreenSession` for the headless and semantic
 # runtimes, which `waterui-testing` and the preview host drive.
 offscreen-session = ["accessibility", "dep:waterui-capture", "waterui-backend-core/offscreen-session"]
+# `preview::run`, the entry a generated preview binary calls: the view
+# mounts in an offscreen session that `waterui-preview-host` drives.
+preview = ["offscreen-session", "dep:waterui-preview-host", "dep:waterui-preview-protocol"]
 # Per-frame CPU/GPU stage timing: wgpu timestamp queries around the
 # layer-content and compositor submits plus the CPU stage split the window
 # pump measures.

@@ -40,7 +40,7 @@ use waterui_graphics::backend::GpuContentLeaf;
 use waterui_graphics::gpu::interop::GpuContentBox;
 use waterui_graphics::gpu::{
     Display, ExternalFrameRenderer, ExternalFrameView, FrameTime, GpuContentRenderer, GpuRuntime,
-    GpuRuntimeError, HostedFrame, HostedLayerError, RedrawHandle, RenderedFrame, SharedGpuContext,
+    GpuRuntimeError, HostedLayerError, RedrawHandle, RenderedFrame, SharedGpuContext,
     preferred_surface_format, wgpu,
 };
 
@@ -305,12 +305,12 @@ impl SurfaceSlot {
 pub trait LayerRenderer {
     fn generation(&self) -> u64;
 
-    fn submit(
+    fn render_frame(
         &mut self,
         size: OffscreenSize,
         display: Display,
         target_time: FrameTime,
-    ) -> Result<HostedFrame, HostedLayerError>;
+    ) -> Result<RenderedFrame, HostedLayerError>;
 
     fn composite(&mut self, frame: &RenderedFrame, target: &wgpu::Texture, display: Display);
 }
@@ -322,13 +322,13 @@ macro_rules! layer_renderer {
                 Self::generation(self)
             }
 
-            fn submit(
+            fn render_frame(
                 &mut self,
                 size: OffscreenSize,
                 display: Display,
                 target_time: FrameTime,
-            ) -> Result<HostedFrame, HostedLayerError> {
-                Self::submit(self, size, display, target_time)
+            ) -> Result<RenderedFrame, HostedLayerError> {
+                Self::render_frame(self, size, display, target_time)
             }
 
             fn composite(
@@ -409,8 +409,8 @@ impl HostedSource for ExternalFrameView {
     }
 }
 
-/// Wakes the owning node when the render thread resolves a frame or a
-/// renderer; the next commit polls again.
+/// Wakes the owning node when asynchronous renderer creation finishes; the
+/// next commit polls again.
 struct FrameWaker(ProducerWake);
 
 impl Wake for FrameWaker {
@@ -426,20 +426,17 @@ enum Renderer {
 }
 
 /// One GPU view's presentation: its placement, surface slot and the engine
-/// renderer and frame it has in flight.
+/// renderer it renders through.
 pub struct HostedLayer {
     id: u64,
     table: Rc<RefCell<PlatformViewTable>>,
     gpu: Rc<HostedGpu>,
     slot: Rc<RefCell<SurfaceSlot>>,
     renderer: Renderer,
-    frame: Option<Pin<Box<HostedFrame>>>,
-    /// The pixel size the frame in flight was submitted at.
-    submitted: (u32, u32),
     /// Set by the content's own redraw requests, and by a frame that must
     /// render again: a frame is owed.
     owed: Arc<AtomicBool>,
-    /// The engine asked for another frame when it resolved the last one.
+    /// The engine asked for another frame when it rendered the last one.
     engine_wants_frame: bool,
 }
 
@@ -475,8 +472,6 @@ impl HostedLayer {
             gpu: Rc::clone(gpu),
             slot,
             renderer: Renderer::None,
-            frame: None,
-            submitted: (0, 0),
             owed: Arc::new(AtomicBool::new(true)),
             engine_wants_frame: false,
         }
@@ -498,9 +493,8 @@ impl HostedLayer {
     }
 
     /// One commit's step: build the renderer once its device and surface
-    /// exist, resolve the frame in flight into the surface, and submit the
-    /// next when one is owed.
-    ///
+    /// exist, and when a frame is owed render and composite it into the
+    /// surface's next texture.
     pub(crate) fn pump(&mut self, source: &mut impl HostedSource, wake: &ProducerWake) {
         source.before_frame();
         let slot = Rc::clone(&self.slot);
@@ -512,20 +506,18 @@ impl HostedLayer {
             return;
         };
         let context = runtime.context();
-        // A rebuilt device invalidates the renderer and its frame; the
-        // surface follows through its own generation check.
+        // A rebuilt device invalidates the renderer; the surface follows
+        // through its own generation check.
         if matches!(&self.renderer, Renderer::Ready(renderer) if renderer.generation() != context.generation())
         {
             self.renderer = Renderer::None;
-            self.frame = None;
         }
         let Some(size) = slot
             .window
             .as_ref()
             .and_then(|attached| OffscreenSize::try_from_pixels(attached.width, attached.height))
         else {
-            // No `Surface`: nothing to draw into, nothing in flight.
-            self.frame = None;
+            // No `Surface`: nothing to draw into.
             return;
         };
         let display = Display {
@@ -555,22 +547,16 @@ impl HostedLayer {
                 }
             }
         }
-        let pixels = (size.width(), size.height());
-        if self.frame.is_some() && !self.resolve(&mut cx, &mut slot, &context, display) {
-            return;
-        }
         let owed =
             self.owed.swap(false, Ordering::AcqRel) || std::mem::take(&mut self.engine_wants_frame);
         if owed {
             let Renderer::Ready(renderer) = &mut self.renderer else {
                 unreachable!("the renderer was made ready above");
             };
-            match renderer.submit(size, display, FrameTime::now()) {
-                Ok(frame) => {
-                    self.submitted = pixels;
-                    self.frame = Some(Box::pin(frame));
-                    // Polling registers the waker the render thread fires.
-                    self.resolve(&mut cx, &mut slot, &context, display);
+            match renderer.render_frame(size, display, FrameTime::now()) {
+                Ok(rendered) => {
+                    self.engine_wants_frame = !matches!(rendered.next(), cherenkov::Next::Idle);
+                    self.present(&rendered, &mut slot, &context, display);
                 }
                 Err(error) => fail(&error),
             }
@@ -582,51 +568,24 @@ impl HostedLayer {
         }
     }
 
-    /// Polls the frame in flight; when it resolved, composites it into the
-    /// surface's next texture and presents. Returns whether the frame
-    /// resolved (successfully or not), leaving none in flight.
-    fn resolve(
+    /// Composites `rendered` into the surface's next texture and presents it.
+    fn present(
         &mut self,
-        cx: &mut Context<'_>,
+        rendered: &RenderedFrame,
         slot: &mut SurfaceSlot,
         context: &SharedGpuContext,
         display: Display,
-    ) -> bool {
-        let frame = self
-            .frame
-            .as_mut()
-            .expect("a frame is in flight when it is resolved");
-        let rendered = match frame.as_mut().poll(cx) {
-            Poll::Pending => return false,
-            Poll::Ready(Ok(rendered)) => rendered,
-            Poll::Ready(Err(error)) => {
-                self.frame = None;
-                fail(&error);
-                return true;
-            }
-        };
-        self.frame = None;
-        self.engine_wants_frame = !matches!(rendered.next(), cherenkov::Next::Idle);
+    ) {
         let Renderer::Ready(engine) = &mut self.renderer else {
-            return true;
+            return;
         };
-        let attached = slot
-            .window
-            .as_ref()
-            .map(|window| (window.width, window.height));
-        // A frame for another size than the surface now has is stale: the
-        // next one renders at the new size.
-        if attached != Some(self.submitted) {
-            self.owed.store(true, Ordering::Release);
-            return true;
-        }
         let Some(target) = slot.target(context) else {
-            return true;
+            return;
         };
         match target.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(output)
             | wgpu::CurrentSurfaceTexture::Suboptimal(output) => {
-                engine.composite(&rendered, &output.texture, display);
+                engine.composite(rendered, &output.texture, display);
                 context.queue().present(output);
             }
             // The swapchain changed under the frame: it is rebuilt and the
@@ -643,7 +602,6 @@ impl HostedLayer {
                 panic!("hydrolysis HWUI: the GPU content surface failed validation on acquire")
             }
         }
-        true
     }
 }
 

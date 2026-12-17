@@ -3,8 +3,8 @@ name: Apple Benches
 permissions:
   contents: read
 
-# Informational only: this lane never gates a pull request — the `rust`
-# workflow's `cargo bench --no-run` step is the compile gate. It runs the
+# Informational only: this lane never gates a pull request — the `apple-e2e`
+# workflow's `host-native` `cargo build --benches` step is the compile gate. It runs the
 # native hot-path benches on cloud macOS, manually or weekly; it is never
 # meant to run on a developer's machine. A weekly cadence keeps the bench
 # code exercised so it does not silently rot.

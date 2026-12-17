@@ -127,7 +127,7 @@ struct CargoLayout {
     root_package_distribution: DistributionMetadata,
 }
 
-/// The `[package]` fields a distribution package (deb, rpm) carries.
+/// The `[package]` fields a distribution package (deb, rpm, MSIX) carries.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DistributionMetadata {
     /// `[package] authors`.
@@ -228,6 +228,11 @@ pub struct Project {
     /// checkout supplies, resolved before any template or backend
     /// generation ran — a malformed slot already failed the open.
     local_sources: crate::templates::LocalBackendSources,
+    /// Whether this project was opened from an on-disk `Water.toml` manifest
+    /// (`false` for library crates opened directly for preview builds).
+    has_water_manifest: bool,
+    /// Whether the crate exposes a top-level `app(env)` composition root.
+    has_app_entry: bool,
 }
 
 impl Project {
@@ -643,10 +648,32 @@ impl Project {
             .unwrap_or_else(|| generated_crate_name(&self.crate_name, "apple", &self.root))
     }
 
-    /// Get the generated Apple in-process preview binary's crate name.
+    /// Get the generated Apple in-process preview runner binary's crate name.
     #[must_use]
     pub fn apple_preview_crate_name(&self) -> CrateName {
         generated_crate_name(&self.crate_name, "apple-preview", &self.root)
+    }
+
+    /// Get the generated Apple in-process preview payload `cdylib` crate name.
+    #[must_use]
+    pub fn apple_preview_payload_crate_name(&self) -> CrateName {
+        generated_crate_name(&self.crate_name, "apple-preview-payload", &self.root)
+    }
+
+    /// Get the generated Apple preview shared `waterui-apple` runtime `dylib`
+    /// crate name (emitted when the application crate depends directly on
+    /// `waterui-apple` or when semantic preview tests link `PreviewSession`
+    /// across the `runner`/`payload` boundary).
+    #[must_use]
+    pub fn apple_preview_runtime_crate_name(&self) -> CrateName {
+        generated_crate_name(&self.crate_name, "apple-preview-runtime", &self.root)
+    }
+
+    /// Get the generated preview binary crate name for a metadata-declared backend.
+    #[must_use]
+    pub fn generic_preview_crate_name(&self, backend: &str) -> CrateName {
+        let suffix = format!("{backend}-preview");
+        generated_crate_name(&self.crate_name, &suffix, &self.root)
     }
 
     /// Get configured or default GTK backend crate name.
@@ -771,6 +798,12 @@ impl Project {
     #[must_use]
     pub fn apple_preview_crate_path(&self) -> PathBuf {
         self.managed_backends_root.join("apple-preview")
+    }
+
+    /// Get the full path to a metadata-declared preview backend's generated package.
+    #[must_use]
+    pub fn generic_preview_crate_path(&self, backend: &str) -> PathBuf {
+        self.managed_backends_root.join("preview").join(backend)
     }
 
     /// The canonical local backend sources the `waterui_path` checkout
@@ -913,10 +946,15 @@ impl Project {
         .await
     }
 
-    /// The feature names the application's `cargo tree --edges features
-    /// --target <triple>` evaluation reports.
+    /// The feature names enabled across the application's normal-edge
+    /// dependency graph for `target`.
+    ///
+    /// Resolved from `cargo tree --edges normal --format "{p}\t{f}"` rather
+    /// than `--edges features`: Cargo's forward `--edges features` traversal
+    /// starts at the root package node and omits features activated only
+    /// through the root package's own `[features] default = [...]`.
     async fn enabled_features(&self, target: &Triple) -> eyre::Result<BTreeSet<String>> {
-        self.cached_tree_answer("features", slice::from_ref(target), |tree| {
+        self.cached_tree_answer("normal", slice::from_ref(target), |tree| {
             Ok(enabled_features_from_tree(tree))
         })
         .await
@@ -1189,7 +1227,7 @@ impl Project {
     /// Returns an error when Cargo cannot resolve the application graph or
     /// omits a package referenced by that graph.
     pub async fn uses_map(&self, target: &Triple) -> eyre::Result<bool> {
-        self.cached_tree_answer("features", slice::from_ref(target), |tree| {
+        self.cached_tree_answer("normal", slice::from_ref(target), |tree| {
             Ok(package_enables_feature_in_tree(tree, "waterui", "map"))
         })
         .await
@@ -1564,6 +1602,8 @@ impl Project {
         let mut names: Vec<String> = [
             self.apple_crate_name(),
             self.apple_preview_crate_name(),
+            self.apple_preview_payload_crate_name(),
+            self.apple_preview_runtime_crate_name(),
             self.gtk_backend_crate_name(),
             self.hydrolysis_backend_crate_name(),
             self.winui_backend_crate_name(),
@@ -2257,32 +2297,37 @@ impl Project {
         Ok(())
     }
 
-    /// Scaffold the managed Apple in-process preview package `water preview
-    /// --platform macos` and `--platform ios` build and exec.
+    /// Scaffold the managed Apple in-process preview workspace `water preview
+    /// --platform macos` and `--platform ios` build and exec, returning whether
+    /// the workspace includes the shared `apple-runtime` dynamic library (used
+    /// when the application crate depends directly on `waterui-apple`).
     ///
-    /// The package sits next to the Apple companion in the managed build
-    /// cache and shares its dependency tables through
-    /// `templates::apple_preview`, so its binary resolves the same
-    /// `waterui` and `libwaterui_dylib` `water run` produces. One manifest
-    /// serves both preview targets, so its `[profile]` overrides answer for
-    /// both and switching platforms rewrites nothing. Its lock is seeded
-    /// like the other managed crates.
+    /// The workspace sits next to the Apple companion in the managed build
+    /// cache and splits into `runner` (`[[bin]]`) and `payload` (`cdylib`)
+    /// built in one Cargo invocation so user edits keep `runner` fresh and
+    /// preserve its validated Mach-O executable inode. Its lock is seeded like
+    /// the other managed crates.
     ///
     /// # Errors
     ///
-    /// Returns an error when the generated crate cannot be written.
+    /// Returns an error when the generated workspace cannot be written.
     pub(crate) async fn scaffold_apple_preview_companion(
         &self,
-    ) -> Result<(), crate::backend::FailToInitBackend> {
-        let (ctx, framework) = self
-            .apple_managed_crate_context(
-                self.apple_preview_crate_path(),
-                &[
-                    TargetPlatform::MacOS.triple(),
-                    TargetPlatform::IOSSimulator.triple(),
-                ],
-            )
-            .await?;
+        coordinates: &crate::framework::PreviewBackendCoordinates,
+        semantic_test: bool,
+    ) -> Result<bool, crate::backend::FailToInitBackend> {
+        let targets = [
+            TargetPlatform::MacOS.triple(),
+            TargetPlatform::IOSSimulator.triple(),
+        ];
+        let ((ctx, framework), macos_uses_apple, ios_uses_apple) = futures_util::try_join!(
+            self.apple_managed_crate_context(self.apple_preview_crate_path(), &targets),
+            self.links_runtime_package(&targets[0], "waterui-apple")
+                .map_err(crate::backend::FailToInitBackend::Config),
+            self.links_runtime_package(&targets[1], "waterui-apple")
+                .map_err(crate::backend::FailToInitBackend::Config),
+        )?;
+        let use_apple_runtime = semantic_test || macos_uses_apple || ios_uses_apple;
 
         let crate_path = self.apple_preview_crate_path();
         smol::fs::create_dir_all(&crate_path)
@@ -2290,11 +2335,77 @@ impl Project {
             .map_err(crate::backend::FailToInitBackend::Io)?;
         self.seed_managed_crate_lock(&crate_path, framework).await?;
 
+        let runtime_name = use_apple_runtime.then(|| self.apple_preview_runtime_crate_name());
         templates::apple_preview::scaffold(
             self.facts(),
             &crate_path,
             &ctx,
             &self.apple_preview_crate_name(),
+            &self.apple_preview_payload_crate_name(),
+            runtime_name.as_deref(),
+            coordinates,
+            self.has_app_entry(),
+            semantic_test,
+        )
+        .await
+        .map_err(crate::backend::FailToInitBackend::Io)?;
+
+        Ok(use_apple_runtime)
+    }
+
+    /// Scaffold the standalone preview binary crate for a metadata-declared
+    /// preview backend.
+    ///
+    /// # Errors
+    /// Returns an error when the framework cannot be resolved or the generated
+    /// crate cannot be written.
+    pub(crate) async fn scaffold_generic_preview_companion(
+        &self,
+        coordinates: &crate::framework::PreviewBackendCoordinates,
+        semantic_test: bool,
+    ) -> Result<(), crate::backend::FailToInitBackend> {
+        let crate_path = self.generic_preview_crate_path(&coordinates.name);
+        let framework = self
+            .resolved_framework()
+            .await
+            .map_err(|error| crate::backend::FailToInitBackend::Io(std::io::Error::other(error)))?;
+        let app_name = self
+            .manifest()
+            .package()
+            .name()
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect::<String>();
+        let ctx = templates::TemplateContext::for_project_manifest(
+            self.host(),
+            self.manifest(),
+            self.crate_name().clone(),
+            app_name,
+            framework,
+            self.local_sources(),
+        )
+        .with_backend_project_path(crate_path.clone())
+        .with_project_root_path(self.root().to_path_buf())
+        .with_project_packages(
+            self.project_packages(framework, &[target_lexicon::Triple::host()])
+                .await
+                .map_err(|error| {
+                    crate::backend::FailToInitBackend::Io(std::io::Error::other(error))
+                })?,
+        );
+
+        smol::fs::create_dir_all(&crate_path)
+            .await
+            .map_err(crate::backend::FailToInitBackend::Io)?;
+        self.seed_managed_crate_lock(&crate_path, framework).await?;
+
+        templates::generic_preview::scaffold(
+            &crate_path,
+            &ctx,
+            &self.generic_preview_crate_name(&coordinates.name),
+            coordinates,
+            self.has_app_entry(),
+            semantic_test,
         )
         .await
         .map_err(crate::backend::FailToInitBackend::Io)?;
@@ -2514,6 +2625,8 @@ impl Project {
             managed_backends_root,
             backends: Backends::default(),
             local_sources,
+            has_water_manifest: true,
+            has_app_entry: true,
         })
     }
 
@@ -2572,6 +2685,7 @@ impl Project {
                 .map(|scaffold| web::WebConfig::new(scaffold.package_manager)),
             apple,
             network: crate::network::NetworkConfig::default(),
+            links: crate::links::LinksConfig::default(),
             signing: SigningConfig::default(),
             assets: None,
             app_values: crate::assets::AppValuesConfig::default(),
@@ -2660,6 +2774,32 @@ impl Project {
         path: impl AsRef<Path>,
     ) -> Result<Self, FailToOpenProject> {
         Self::open_with_mode(host, path, OpenMode::PreviewBuild, ManagedBackends::NONE).await
+    }
+
+    /// Open a project or library crate for preview builds with explicit managed
+    /// backends enabled (such as Hydrolysis).
+    ///
+    /// # Errors
+    /// Returns [`FailToOpenProject`] if `Cargo.toml` cannot be read or the
+    /// framework checkout cannot be resolved.
+    pub async fn open_for_preview_build_with_backends(
+        host: &Host,
+        path: impl AsRef<Path>,
+        backends: ManagedBackends,
+    ) -> Result<Self, FailToOpenProject> {
+        Self::open_with_mode(host, path, OpenMode::PreviewBuild, backends).await
+    }
+
+    /// Whether this project has an on-disk `Water.toml` manifest.
+    #[must_use]
+    pub const fn has_water_manifest(&self) -> bool {
+        self.has_water_manifest
+    }
+
+    /// Whether the target crate exposes a top-level `app(env)` composition root.
+    #[must_use]
+    pub const fn has_app_entry(&self) -> bool {
+        self.has_app_entry
     }
 
     /// Keep the checkout's entries in a local-checkout project's `[patch]`
@@ -2773,9 +2913,47 @@ impl Project {
         let path = path.as_ref().to_path_buf();
 
         let manifest_start = std::time::Instant::now();
-        let manifest = Manifest::open(path.join("Water.toml"))
-            .await
-            .map_err(FailToOpenProject::Manifest)?;
+        let water_toml_path = path.join("Water.toml");
+        let (manifest, has_water_manifest, auto_detected_waterui_path, preloaded_crate_name) =
+            if open_mode == OpenMode::PreviewBuild && !water_toml_path.exists() {
+                let cargo_path = path.join("Cargo.toml");
+                let cargo_manifest = unblock(move || CargoManifest::from_path(cargo_path))
+                    .await
+                    .map_err(FailToOpenProject::CargoManifest)?;
+                let crate_name = cargo_manifest
+                    .package
+                    .map(|p| p.name)
+                    .ok_or(FailToOpenProject::MissingCrateName)
+                    .and_then(|value| {
+                        CrateName::try_from(value).map_err(FailToOpenProject::InvalidCrateName)
+                    })?;
+                let waterui_path = detect_library_waterui_path(host, &path)
+                    .await
+                    .map_err(FailToOpenProject::Framework)?;
+                (
+                    synthetic_preview_manifest(&crate_name, waterui_path),
+                    false,
+                    true,
+                    Some(crate_name),
+                )
+            } else {
+                let mut manifest = Manifest::open(water_toml_path)
+                    .await
+                    .map_err(FailToOpenProject::Manifest)?;
+                let auto_detected = if open_mode == OpenMode::PreviewBuild
+                    && manifest.waterui_path.is_none()
+                    && manifest.framework.is_none()
+                {
+                    let waterui_path = detect_library_waterui_path(host, &path)
+                        .await
+                        .map_err(FailToOpenProject::Framework)?;
+                    manifest.waterui_path = Some(waterui_path);
+                    true
+                } else {
+                    false
+                };
+                (manifest, true, auto_detected, None)
+            };
         if open_mode == OpenMode::Build {
             crate::assets::validate_manifest_fonts(host, &manifest, &path)
                 .await
@@ -2789,8 +2967,9 @@ impl Project {
         info!(
             path = %path.display(),
             open_mode = ?open_mode,
+            has_water_manifest,
             elapsed_ms = manifest_start.elapsed().as_millis(),
-            "Project::open loaded Water.toml"
+            "Project::open loaded manifest"
         );
 
         let build_cache_start = std::time::Instant::now();
@@ -2819,7 +2998,10 @@ impl Project {
         )
         .await
         .map_err(FailToOpenProject::LocalSources)?;
-        if let Some(local) = &manifest.waterui_path {
+        if has_water_manifest
+            && !auto_detected_waterui_path
+            && let Some(local) = &manifest.waterui_path
+        {
             Self::refresh_local_patches(
                 &path,
                 Path::new(local),
@@ -2830,25 +3012,35 @@ impl Project {
             .map_err(FailToOpenProject::LocalPatches)?;
         }
 
-        let cargo_path = path.join("Cargo.toml");
+        let crate_name = if let Some(crate_name) = preloaded_crate_name {
+            crate_name
+        } else {
+            let cargo_path = path.join("Cargo.toml");
+            let cargo_manifest_start = std::time::Instant::now();
+            let cargo_manifest = unblock(move || CargoManifest::from_path(cargo_path))
+                .await
+                .map_err(FailToOpenProject::CargoManifest)?;
+            info!(
+                path = %path.display(),
+                open_mode = ?open_mode,
+                elapsed_ms = cargo_manifest_start.elapsed().as_millis(),
+                "Project::open loaded Cargo.toml"
+            );
+            cargo_manifest
+                .package
+                .map(|p| p.name)
+                .ok_or(FailToOpenProject::MissingCrateName)
+                .and_then(|value| {
+                    CrateName::try_from(value).map_err(FailToOpenProject::InvalidCrateName)
+                })?
+        };
 
-        let cargo_manifest_start = std::time::Instant::now();
-        let cargo_manifest = unblock(move || CargoManifest::from_path(cargo_path))
-            .await
-            .map_err(FailToOpenProject::CargoManifest)?;
-        info!(
-            path = %path.display(),
-            open_mode = ?open_mode,
-            elapsed_ms = cargo_manifest_start.elapsed().as_millis(),
-            "Project::open loaded Cargo.toml"
-        );
-        let crate_name = cargo_manifest
-            .package
-            .map(|p| p.name)
-            .ok_or(FailToOpenProject::MissingCrateName)
-            .and_then(|value| {
-                CrateName::try_from(value).map_err(FailToOpenProject::InvalidCrateName)
-            })?;
+        let has_app_entry = if open_mode == OpenMode::PreviewBuild {
+            let root = path.clone();
+            unblock(move || detect_crate_has_app_entry(&root)).await
+        } else {
+            true
+        };
 
         let cargo_layout = spawn_cargo_layout_resolution(
             &facts,
@@ -2875,6 +3067,8 @@ impl Project {
             managed_backends_root,
             backends: Backends::default(),
             local_sources,
+            has_water_manifest,
+            has_app_entry,
         };
 
         // Initialize the managed backends the caller selected.
@@ -2921,6 +3115,113 @@ impl Project {
 
         Ok(project)
     }
+}
+
+fn synthetic_preview_manifest(crate_name: &CrateName, waterui_path: String) -> Manifest {
+    let sanitized: String = crate_name
+        .as_str()
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' {
+                ch.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let bundle_identifier = BundleIdentifier::try_from(format!("dev.waterui.preview.{sanitized}"))
+        .unwrap_or_else(|_| {
+            BundleIdentifier::try_from("dev.waterui.preview.crate".to_string())
+                .expect("fallback bundle identifier is valid")
+        });
+    Manifest {
+        package: Package {
+            name: crate_name.as_str().to_string(),
+            bundle_identifier,
+            assets_path: "assets".to_string(),
+            accessory: false,
+            embedded: false,
+        },
+        platforms: BTreeMap::new(),
+        hydrolysis: None,
+        waterui_path: Some(waterui_path),
+        waterui_patches: cargo_toml::PatchSet::new(),
+        framework: None,
+        permissions: BTreeMap::default(),
+        app: None,
+        theme: None,
+        launch: None,
+        web: None,
+        apple: AppleConfig::default(),
+        network: crate::network::NetworkConfig::default(),
+        signing: SigningConfig::default(),
+        assets: None,
+        app_values: crate::assets::AppValuesConfig::default(),
+        links: crate::links::LinksConfig::default(),
+    }
+}
+
+fn is_waterui_workspace_root(dir: &Path) -> bool {
+    let cargo_toml = dir.join("Cargo.toml");
+    let Ok(manifest) = CargoManifest::from_path(&cargo_toml) else {
+        return false;
+    };
+    manifest.workspace.is_some()
+        && manifest
+            .package
+            .as_ref()
+            .is_some_and(|pkg| pkg.name == "waterui")
+}
+
+async fn detect_library_waterui_path(host: &Host, crate_dir: &Path) -> eyre::Result<String> {
+    let canonical = canonicalize_dir(crate_dir).await?;
+    for ancestor in canonical.ancestors() {
+        if is_waterui_workspace_root(ancestor) {
+            if let Some(rel) = pathdiff::diff_paths(ancestor, &canonical) {
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                return Ok(if rel_str.is_empty() {
+                    ".".to_string()
+                } else {
+                    rel_str
+                });
+            }
+            return Ok(ancestor.display().to_string());
+        }
+    }
+
+    let mut command = cargo_metadata::MetadataCommand::new();
+    command.current_dir(&canonical);
+    let metadata = host.cargo_metadata(&command).await?;
+    for package in &metadata.packages {
+        if package.name.as_str() == "waterui"
+            && let Some(dir) = package.manifest_path.as_std_path().parent()
+            && is_waterui_workspace_root(dir)
+        {
+            return Ok(dir.display().to_string());
+        }
+    }
+
+    eyre::bail!(
+        "{} has no `Water.toml` and no local or git `waterui` workspace checkout in its Cargo graph",
+        canonical.display()
+    )
+}
+
+fn detect_crate_has_app_entry(crate_dir: &Path) -> bool {
+    let lib_path = crate_dir.join("src/lib.rs");
+    let Ok(source) = std::fs::read_to_string(&lib_path) else {
+        return false;
+    };
+    source.lines().any(|line| {
+        let trimmed = line.trim_start();
+        trimmed.starts_with("pub fn app(")
+            || trimmed.starts_with("pub fn app<")
+            || trimmed.starts_with("pub fn app ")
+            || (trimmed.starts_with("pub use ")
+                && (trimmed.contains("::app;")
+                    || trimmed.contains("::app,")
+                    || trimmed.contains(" as app;")))
+    })
 }
 
 struct ChannelWorkspace {
@@ -3159,13 +3460,29 @@ async fn resolve_cargo_layout(
     mode: CargoResolution,
 ) -> eyre::Result<CargoLayout> {
     let application_manifest = application_manifest(current_dir).await?;
-    let metadata = host
+    let mut metadata = host
         .cargo_metadata(&cargo_layout_command(
             current_dir,
             &application_manifest,
             mode,
         ))
         .await?;
+    if mode == CargoResolution::Update {
+        let lockfile = metadata.workspace_root.as_std_path().join("Cargo.lock");
+        if lockfile_has_multiple_unused_patches(&lockfile).await? {
+            // Cargo < 1.102 resolves unused registry patches through
+            // `FuturesUnordered` and writes `[[patch.unused]]` in async
+            // completion order when the sparse index cache is cold
+            // (rust-lang/cargo#17375), which then causes the very next
+            // `--locked` invocation to fail once the cache is warm. Running
+            // one offline pass against the cache just populated by the pass
+            // above rewrites `Cargo.lock` into the deterministic order the
+            // installed Cargo expects under `--locked`.
+            let mut stabilize = cargo_layout_command(current_dir, &application_manifest, mode);
+            stabilize.other_options(vec!["--offline".to_string()]);
+            metadata = host.cargo_metadata(&stabilize).await?;
+        }
+    }
     let water_lock = match &framework {
         Some(framework) if framework.channel() != Some(FrameworkChannel::Stable) => {
             Some(smol::fs::read(current_dir.join("Water.lock")).await?)
@@ -3179,6 +3496,16 @@ async fn resolve_cargo_layout(
         &metadata,
         water_lock.as_deref(),
     )
+}
+
+async fn lockfile_has_multiple_unused_patches(lockfile: &Path) -> eyre::Result<bool> {
+    let contents = match smol::fs::read_to_string(lockfile).await {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    let lock: cargo_lock::Lockfile = contents.parse()?;
+    Ok(lock.patch.unused.len() > 1)
 }
 
 /// The project's [`CargoLayout`] as a [`Fact`]: the small answer a
@@ -3348,7 +3675,7 @@ async fn cargo_tree(
         .arg("--prefix")
         .arg("none")
         .arg("--format")
-        .arg("{p}")
+        .arg("{p}\t{f}")
         .current_dir(project_root);
     for target in targets {
         tree.arg("--target").arg(target.to_string());
@@ -3384,10 +3711,10 @@ struct CargoTree {
 }
 
 impl Fact for CargoTree {
-    const KIND: &'static str = "cargo-tree";
+    const KIND: &'static str = "cargo-tree-v2";
     /// The project root, package spec, edge kinds and target set.
     type Question = (PathBuf, String, String, Vec<String>);
-    /// The `{p}` lines Cargo printed.
+    /// The `{p}\t{f}` lines Cargo printed.
     type Value = String;
 
     fn question(&self) -> Self::Question {
@@ -3654,14 +3981,19 @@ fn resolved_manifest_features(
         .resolve
         .as_ref()
         .ok_or_else(|| eyre::eyre!("cargo metadata returned no resolve graph"))?;
-    let root = metadata
+    let roots: Vec<_> = metadata
         .root_package()
-        .ok_or_else(|| eyre::eyre!("the generated build manifest has no root package"))?;
-    let packages: BTreeMap<_, _> = normal_dependency_packages(metadata, root.id.repr.as_str())?
-        .into_iter()
-        .chain(std::iter::once(root))
-        .map(|package| (&package.id, package.name.as_str()))
-        .collect();
+        .map_or_else(|| metadata.workspace_packages(), |root| vec![root]);
+    if roots.is_empty() {
+        eyre::bail!("the generated build manifest has no packages");
+    }
+    let mut packages: BTreeMap<_, _> = BTreeMap::new();
+    for root in roots {
+        packages.insert(&root.id, root.name.as_str());
+        for package in normal_dependency_packages(metadata, root.id.repr.as_str())? {
+            packages.insert(&package.id, package.name.as_str());
+        }
+    }
     let mut features: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for node in &resolve.nodes {
         if let Some(name) = packages.get(&node.id) {
@@ -3803,7 +4135,9 @@ async fn resolve_linked_runtime_packages(
 /// blocks; the union across blocks is the union across targets.
 fn linked_packages_from_tree(tree: &str) -> LinkedPackages {
     let mut linked: LinkedPackages = BTreeMap::new();
-    for package in tree.lines() {
+    for line in tree.lines() {
+        let stripped = line.strip_suffix(" (*)").unwrap_or(line);
+        let package = stripped.split('\t').next().unwrap_or(stripped);
         let Some(name) = package.split_ascii_whitespace().next() else {
             continue;
         };
@@ -3820,10 +4154,8 @@ fn linked_packages_from_tree(tree: &str) -> LinkedPackages {
     linked
 }
 
-/// Feature names turned on inside the application's subtree. With `--edges
-/// features`, `cargo tree` reports each enabled feature as a
-/// `<package> feature "<name>"` node; only the names are kept, since the
-/// question asked of this set is always "is a feature named X enabled".
+/// Feature names turned on inside the application's normal-edge subtree,
+/// resolved from `cargo tree --edges normal --format "{p}\t{f}"`.
 #[cfg(test)]
 async fn resolve_enabled_features(
     host: &Host,
@@ -3836,7 +4168,7 @@ async fn resolve_enabled_features(
         host,
         &project_root,
         &package_spec,
-        "features",
+        "normal",
         std::slice::from_ref(target),
         locked,
     )
@@ -3844,11 +4176,17 @@ async fn resolve_enabled_features(
     Ok(enabled_features_from_tree(&tree))
 }
 
-/// The feature names a `cargo tree --edges features` evaluation reported.
+/// The feature names reported by `cargo tree --edges normal --format "{p}\t{f}"`
+/// (and legacy `--edges features` fixtures of the form `<pkg> feature "<name>"`).
 fn enabled_features_from_tree(tree: &str) -> BTreeSet<String> {
     let mut features = BTreeSet::new();
-    for node in tree.lines() {
-        if let Some(feature) = node
+    for raw in tree.lines() {
+        let node = raw.strip_suffix(" (*)").unwrap_or(raw);
+        if let Some((_, feature_list)) = node.split_once('\t') {
+            for feature in feature_list.split(',').filter(|entry| !entry.is_empty()) {
+                features.insert(feature.to_string());
+            }
+        } else if let Some(feature) = node
             .split_once(" feature \"")
             .and_then(|(_, rest)| rest.strip_suffix('"'))
         {
@@ -3860,11 +4198,18 @@ fn enabled_features_from_tree(tree: &str) -> BTreeSet<String> {
 
 fn package_enables_feature_in_tree(tree: &str, package: &str, feature: &str) -> bool {
     let expected = format!("{package} feature \"{feature}\"");
-    tree.lines()
-        .any(|line| line == expected || line.strip_suffix(" (*)") == Some(expected.as_str()))
+    tree.lines().any(|raw| {
+        let line = raw.strip_suffix(" (*)").unwrap_or(raw);
+        if let Some((pkg_part, feature_list)) = line.split_once('\t') {
+            pkg_part.split_ascii_whitespace().next() == Some(package)
+                && feature_list.split(',').any(|entry| entry == feature)
+        } else {
+            line == expected
+        }
+    })
 }
 
-/// The package directory a `cargo tree --format {p}` line's annotation
+/// The package directory a `cargo tree --format {p}` (or `{p}\t{f}`) line's annotation
 /// carries, when it names a path package. The `{p}` grammar on Cargo 1.99 is
 /// `name vX [annotations] [*]`: a path package annotates its directory as a
 /// bare absolute path — `mymacro v0.1.0 (proc-macro) (/checkouts/mymacro)` —
@@ -3872,6 +4217,8 @@ fn package_enables_feature_in_tree(tree: &str, package: &str, feature: &str) -> 
 /// repeated package ends in ` (*)`, and a directory is printed unescaped,
 /// parentheses included.
 fn tree_package_directory(entry: &str) -> Option<PathBuf> {
+    let entry = entry.strip_suffix(" (*)").unwrap_or(entry);
+    let entry = entry.split('\t').next().unwrap_or(entry);
     let mut line = entry.strip_suffix(" (*)").unwrap_or(entry);
     // `(proc-macro)` sits ahead of the path annotation on Cargo 1.99, but a
     // version that prints it last is handled the same way: strip it as a
@@ -4322,7 +4669,7 @@ pub struct Manifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     web: Option<web::WebConfig>,
     /// Apple platform declarations (`[apple]`): the deployment targets the
-    /// project runs on.
+    /// project runs on and any app-level entitlements it claims.
     #[serde(default, skip_serializing_if = "AppleConfig::is_empty")]
     apple: AppleConfig,
     /// Cross-platform transport-security and cleartext HTTP declarations (`[network]`).
@@ -4331,6 +4678,10 @@ pub struct Manifest {
         skip_serializing_if = "crate::network::NetworkConfig::is_empty"
     )]
     network: crate::network::NetworkConfig,
+    /// Cross-platform custom URL schemes, Universal Links / App Links, and
+    /// Passkey / Web Credentials declarations (`[links]`).
+    #[serde(default, skip_serializing_if = "crate::links::LinksConfig::is_empty")]
+    links: crate::links::LinksConfig,
     /// Assets the project bundles beyond what dependency crates declare for
     /// themselves (`[assets]`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4419,6 +4770,19 @@ impl Manifest {
         self.network = network;
     }
 
+    /// Deep link, Universal Link, App Link, and Passkey associated-domain
+    /// configuration (`[links]`).
+    #[must_use]
+    pub const fn links(&self) -> &crate::links::LinksConfig {
+        &self.links
+    }
+
+    /// Replace the deep link, Universal Link, App Link, and Passkey
+    /// associated-domain configuration.
+    pub fn set_links(&mut self, links: crate::links::LinksConfig) {
+        self.links = links;
+    }
+
     /// App-only configuration.
     #[must_use]
     pub const fn app(&self) -> Option<&AppConfig> {
@@ -4475,31 +4839,54 @@ impl Manifest {
     }
 }
 
-/// Distribution signing configuration (`[signing]`).
+/// Signing configuration (`[signing]`).
 ///
-/// Each platform's distribution packaging reads its own subsection; a
-/// project that never packages for distribution leaves the table out.
-/// Development builds keep each platform's own signing (the Android debug
-/// keystore); these entries apply to release packaging only, and carry no
-/// secrets — passwords are read from the environment at package time.
+/// Shared Apple team selection lives under `[signing.apple]`; platform signing
+/// reads `[signing.macos]` and `[signing.android]` (`debug` / `release`).
+/// A project that relies on host defaults leaves the table out; entries carry
+/// no secrets — passwords and credentials live in the keychain or environment.
 #[derive(Debug, Default, Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct SigningConfig {
+    /// Shared Apple development & provisioning team (`[signing.apple]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    apple: Option<AppleSigningConfig>,
     /// macOS Developer ID distribution signing (`[signing.macos]`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     macos: Option<MacosSigningConfig>,
-    /// Android release signing (`[signing.android]`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Android signing (`[signing.android.debug]` and `[signing.android.release]`).
+    #[serde(default, skip_serializing_if = "option_android_signing_is_empty")]
     android: Option<AndroidSigningConfig>,
 }
+
+// `serde(skip_serializing_if = ...)` passes `&Option<T>` directly.
+#[allow(clippy::ref_option)]
+const fn option_android_signing_is_empty(android: &Option<AndroidSigningConfig>) -> bool {
+    match android {
+        Some(config) => config.is_empty(),
+        None => true,
+    }
+}
+
 impl SigningConfig {
     /// A `SigningConfig` carrying each of its fields.
     #[must_use]
     pub const fn new(
+        apple: Option<AppleSigningConfig>,
         macos: Option<MacosSigningConfig>,
         android: Option<AndroidSigningConfig>,
     ) -> Self {
-        Self { macos, android }
+        Self {
+            apple,
+            macos,
+            android,
+        }
+    }
+
+    /// Shared Apple development & provisioning signing (`[signing.apple]`).
+    #[must_use]
+    pub const fn apple(&self) -> Option<&AppleSigningConfig> {
+        self.apple.as_ref()
     }
 
     /// macOS Developer ID distribution signing (`[signing.macos]`).
@@ -4508,7 +4895,7 @@ impl SigningConfig {
         self.macos.as_ref()
     }
 
-    /// Android release signing (`[signing.android]`).
+    /// Android signing (`[signing.android.debug]` and `[signing.android.release]`).
     #[must_use]
     pub const fn android(&self) -> Option<&AndroidSigningConfig> {
         self.android.as_ref()
@@ -4519,36 +4906,131 @@ impl SigningConfig {
     /// Whether no platform carries signing configuration.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.macos.is_none() && self.android.is_none()
+        self.apple.is_none()
+            && self.macos.is_none()
+            && option_android_signing_is_empty(&self.android)
+    }
+
+    /// The Apple Developer team configured under `[signing.apple]`, when set.
+    #[must_use]
+    pub fn apple_team_id(&self) -> Option<&str> {
+        self.apple.as_ref().map(AppleSigningConfig::team_id)
+    }
+
+    /// The Apple Developer team for macOS distribution signing:
+    /// `[signing.macos].team_id` when set, otherwise inherited from
+    /// `[signing.apple].team_id`.
+    #[must_use]
+    pub fn macos_distribution_team_id(&self) -> Option<&str> {
+        self.macos
+            .as_ref()
+            .and_then(MacosSigningConfig::team_id)
+            .or_else(|| self.apple_team_id())
+    }
+}
+
+/// Validate an Apple Developer Team ID (`[signing.apple].team_id` or
+/// `[signing.macos].team_id`): non-empty uppercase ASCII letters and digits.
+fn validate_apple_team_id(section: &str, value: &str) -> eyre::Result<()> {
+    if value.is_empty() {
+        eyre::bail!("{section}.team_id cannot be empty");
+    }
+    if !value
+        .bytes()
+        .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+    {
+        eyre::bail!(
+            "{section}.team_id `{value}` must contain only uppercase ASCII letters and digits"
+        );
+    }
+    Ok(())
+}
+
+fn deserialize_apple_team_id<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = String::deserialize(deserializer)?;
+    validate_apple_team_id("[signing.apple]", &value).map_err(serde::de::Error::custom)?;
+    Ok(value)
+}
+
+fn deserialize_optional_macos_team_id<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<String>::deserialize(deserializer)?;
+    if let Some(team_id) = &value {
+        validate_apple_team_id("[signing.macos]", team_id).map_err(serde::de::Error::custom)?;
+    }
+    Ok(value)
+}
+
+/// Shared Apple signing configuration (`[signing.apple]`).
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AppleSigningConfig {
+    /// The Apple Developer team ID used for Apple development signing and
+    /// provisioning, and inherited by `[signing.macos]` when omitted there.
+    #[serde(deserialize_with = "deserialize_apple_team_id")]
+    team_id: String,
+}
+
+impl AppleSigningConfig {
+    /// Build an `AppleSigningConfig`, validating `team_id`.
+    ///
+    /// # Errors
+    /// Returns an error when `team_id` is empty or contains invalid characters.
+    pub fn new(team_id: impl Into<String>) -> eyre::Result<Self> {
+        let team_id = team_id.into();
+        validate_apple_team_id("[signing.apple]", &team_id)?;
+        Ok(Self { team_id })
+    }
+
+    /// The Apple Developer team ID.
+    #[must_use]
+    pub fn team_id(&self) -> &str {
+        &self.team_id
     }
 }
 
 /// macOS Developer ID distribution signing (`[signing.macos]`).
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct MacosSigningConfig {
     /// The Apple Developer team the package signs for — matched against the
     /// Developer ID Application certificate's subject organizational unit.
-    team_id: String,
+    /// When omitted, inherits `[signing.apple].team_id`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_macos_team_id"
+    )]
+    team_id: Option<String>,
     /// The `notarytool` keychain profile the submission authenticates with,
     /// created with `xcrun notarytool store-credentials`.
     notary_profile: String,
 }
 impl MacosSigningConfig {
     /// A `MacosSigningConfig` carrying each of its fields.
-    #[must_use]
-    pub const fn new(team_id: String, notary_profile: String) -> Self {
-        Self {
+    ///
+    /// # Errors
+    /// Returns an error when `team_id` is `Some` and invalid.
+    pub fn new(team_id: Option<String>, notary_profile: String) -> eyre::Result<Self> {
+        if let Some(team_id) = &team_id {
+            validate_apple_team_id("[signing.macos]", team_id)?;
+        }
+        Ok(Self {
             team_id,
             notary_profile,
-        }
+        })
     }
 
-    /// The Apple Developer team the package signs for — matched against the
-    /// Developer ID Application certificate's subject organizational unit.
+    /// The Apple Developer team explicitly configured on `[signing.macos]`,
+    /// when overriding `[signing.apple].team_id`.
     #[must_use]
-    pub fn team_id(&self) -> &str {
-        &self.team_id
+    pub fn team_id(&self) -> Option<&str> {
+        self.team_id.as_deref()
     }
 
     /// The `notarytool` keychain profile the submission authenticates with,
@@ -4681,6 +5163,7 @@ impl Manifest {
             web: None,
             apple: AppleConfig::default(),
             network: crate::network::NetworkConfig::default(),
+            links: crate::links::LinksConfig::default(),
             assets: None,
             signing: SigningConfig::default(),
             app_values: crate::assets::AppValuesConfig::default(),
@@ -5685,6 +6168,26 @@ mod webview_backend_tests {
             "waterui",
             "map"
         ));
+
+        let tree_tabular = "waterui-catalog v0.5.1 (/repo/catalog)\tdefault,full,media\nwaterui v0.5.2 (/repo)\tassets,map,map-gpu,video-gpu (*)\n";
+        assert!(package_enables_feature_in_tree(
+            tree_tabular,
+            "waterui",
+            "map"
+        ));
+        assert!(package_enables_feature_in_tree(
+            tree_tabular,
+            "waterui",
+            "map-gpu"
+        ));
+        assert!(!package_enables_feature_in_tree(
+            tree_tabular,
+            "waterui-catalog",
+            "map"
+        ));
+        let features = super::enabled_features_from_tree(tree_tabular);
+        assert!(features.contains("map-gpu"));
+        assert!(features.contains("video-gpu"));
     }
 
     #[test]
@@ -6683,6 +7186,165 @@ mod target_graph_tests {
             expected += 1;
             resolve_graph_answer(&rustflags_host, &app_root, &linux).await;
             assert_eq!(tree_calls(&log), expected, "RUSTFLAGS in the host env");
+        });
+    }
+
+    /// Updating a lockfile that carries multiple `[[patch.unused]]` entries
+    /// runs an offline stabilization pass so Cargo < 1.102 rewrites them in
+    /// warm-cache order rather than cold-cache `FuturesUnordered` completion
+    /// order (rust-lang/cargo#17375). Lockfiles with zero or one unused patch
+    /// skip the extra pass.
+    #[test]
+    fn resolve_cargo_layout_update_stabilizes_only_multiple_unused_patches() {
+        smol::block_on(async {
+            let machine = TestMachine::new();
+            let root = fixture(&machine);
+            let log = machine.file("invocations.log", "");
+            let host = machine.host([("WATERUI_FAKE_LOG", log.as_os_str())]);
+
+            let metadata_calls = |log: &Path| -> Vec<String> {
+                std::fs::read_to_string(log)
+                    .expect("read invocation log")
+                    .lines()
+                    .filter(|line| line.starts_with("cargo metadata"))
+                    .map(str::to_owned)
+                    .collect()
+            };
+
+            // Zero unused patches -> single pass.
+            std::fs::write(
+                root.join("Cargo.lock"),
+                "version = 4\n\n[[package]]\nname = \"demo_app\"\nversion = \"0.1.0\"\n",
+            )
+            .expect("write baseline lockfile");
+            super::resolve_cargo_layout(&host, &root, None, super::CargoResolution::Update)
+                .await
+                .expect("resolve with zero unused patches");
+            let calls = metadata_calls(&log);
+            assert_eq!(calls.len(), 1, "unexpected calls: {calls:?}");
+            assert!(!calls[0].contains("--offline"), "{calls:?}");
+
+            // One unused patch -> single pass.
+            std::fs::write(&log, "").expect("clear log");
+            std::fs::write(
+                root.join("Cargo.lock"),
+                "version = 4\n\n[[package]]\nname = \"demo_app\"\nversion = \"0.1.0\"\n\n[[patch.unused]]\nname = \"alpha\"\nversion = \"0.1.0\"\n",
+            )
+            .expect("write single-unused lockfile");
+            super::resolve_cargo_layout(&host, &root, None, super::CargoResolution::Update)
+                .await
+                .expect("resolve with one unused patch");
+            let calls = metadata_calls(&log);
+            assert_eq!(calls.len(), 1, "unexpected calls: {calls:?}");
+
+            // Multiple unused patches -> initial pass + offline stabilization pass.
+            std::fs::write(&log, "").expect("clear log");
+            std::fs::write(
+                root.join("Cargo.lock"),
+                "version = 4\n\n[[package]]\nname = \"demo_app\"\nversion = \"0.1.0\"\n\n[[patch.unused]]\nname = \"zeta\"\nversion = \"0.1.0\"\n\n[[patch.unused]]\nname = \"alpha\"\nversion = \"0.1.0\"\n",
+            )
+            .expect("write multi-unused lockfile");
+            super::resolve_cargo_layout(&host, &root, None, super::CargoResolution::Update)
+                .await
+                .expect("resolve with multiple unused patches");
+            let calls = metadata_calls(&log);
+            assert_eq!(calls.len(), 2, "expected stabilization pass: {calls:?}");
+            assert!(!calls[0].contains("--offline"), "{calls:?}");
+            assert!(calls[1].contains("--offline"), "{calls:?}");
+        });
+    }
+
+    /// Real offline Cargo check: a lockfile with out-of-order `[[patch.unused]]`
+    /// entries is rejected by `cargo metadata --locked`, and
+    /// `resolve_cargo_layout(..., CargoResolution::Update)` repairs it so
+    /// `--locked` succeeds immediately afterwards.
+    #[test]
+    fn resolve_cargo_layout_update_repairs_unsorted_unused_patches_for_locked_metadata() {
+        smol::block_on(async {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let root = temp.path();
+            std::fs::create_dir_all(root.join("src")).expect("src dir");
+            std::fs::write(root.join("src/lib.rs"), "").expect("lib.rs");
+            for (dir, name) in [("a", "zeta"), ("b", "alpha")] {
+                let crate_dir = root.join(dir);
+                std::fs::create_dir_all(crate_dir.join("src")).expect("patch crate src dir");
+                std::fs::write(crate_dir.join("src/lib.rs"), "").expect("patch lib.rs");
+                std::fs::write(
+                    crate_dir.join("Cargo.toml"),
+                    format!(
+                        "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"
+                    ),
+                )
+                .expect("patch Cargo.toml");
+            }
+            std::fs::write(
+                root.join("Cargo.toml"),
+                r#"[package]
+name = "demo_unused_patches"
+version = "0.1.0"
+edition = "2021"
+
+[patch.crates-io]
+zeta = { path = "a" }
+alpha = { path = "b" }
+"#,
+            )
+            .expect("root Cargo.toml");
+            // Seed the lockfile with unsorted `[[patch.unused]]` entries — the
+            // exact failure mode Cargo < 1.102 leaves behind on a cold cache.
+            std::fs::write(
+                root.join("Cargo.lock"),
+                r#"# This file is automatically @generated by Cargo.
+# It is not intended for manual editing.
+version = 4
+
+[[package]]
+name = "demo_unused_patches"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "zeta"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "alpha"
+version = "0.1.0"
+"#,
+            )
+            .expect("unsorted Cargo.lock");
+
+            let host = crate::toolchain::Host::current();
+            // Confirm Cargo actually rejects the unsorted lockfile under --locked.
+            let error =
+                super::resolve_cargo_layout(&host, root, None, super::CargoResolution::Locked)
+                    .await
+                    .expect_err("unsorted [[patch.unused]] must fail --locked");
+            assert!(
+                error.to_string().contains("cannot update the lock file"),
+                "unexpected --locked error: {error}"
+            );
+
+            // `CargoResolution::Update` resolves and stabilizes `[[patch.unused]]`.
+            super::resolve_cargo_layout(&host, root, None, super::CargoResolution::Update)
+                .await
+                .expect("update resolution must succeed");
+
+            // Now `--locked` succeeds against the stabilized lockfile.
+            super::resolve_cargo_layout(&host, root, None, super::CargoResolution::Locked)
+                .await
+                .expect("stabilized lockfile must pass --locked");
+
+            let lock: cargo_lock::Lockfile = std::fs::read_to_string(root.join("Cargo.lock"))
+                .expect("read Cargo.lock")
+                .parse()
+                .expect("parse Cargo.lock");
+            let names: Vec<&str> = lock
+                .patch
+                .unused
+                .iter()
+                .map(|dep| dep.name.as_str())
+                .collect();
+            assert_eq!(names, vec!["alpha", "zeta"]);
         });
     }
 }
@@ -8548,5 +9210,148 @@ waterui = { workspace = true }
                 vec![canonicalize(&client_app), canonicalize(&host_app)]
             );
         });
+    }
+
+    #[test]
+    fn signing_apple_parses_valid_team_and_marks_non_empty() {
+        use super::{AppleSigningConfig, Manifest};
+
+        let manifest = Manifest::parse(
+            r#"
+[package]
+name = "Demo"
+bundle_identifier = "dev.waterui.demo"
+
+[signing.apple]
+team_id = "4AZ53N9R83"
+"#,
+        )
+        .expect("manifest with [signing.apple] parses");
+        assert!(!manifest.signing().is_empty());
+        assert_eq!(manifest.signing().apple_team_id(), Some("4AZ53N9R83"));
+        assert_eq!(
+            manifest.signing().apple().map(AppleSigningConfig::team_id),
+            Some("4AZ53N9R83")
+        );
+        assert!(manifest.signing().macos().is_none());
+    }
+
+    #[test]
+    fn signing_macos_inherits_apple_team_and_allows_override() {
+        use super::{MacosSigningConfig, Manifest};
+
+        let inherited = Manifest::parse(
+            r#"
+[package]
+name = "Demo"
+bundle_identifier = "dev.waterui.demo"
+
+[signing.apple]
+team_id = "4AZ53N9R83"
+
+[signing.macos]
+notary_profile = "waterui-notary"
+"#,
+        )
+        .expect("manifest inheriting [signing.apple].team_id parses");
+        assert_eq!(
+            inherited
+                .signing()
+                .macos()
+                .and_then(MacosSigningConfig::team_id),
+            None
+        );
+        assert_eq!(
+            inherited.signing().macos_distribution_team_id(),
+            Some("4AZ53N9R83")
+        );
+
+        let overridden = Manifest::parse(
+            r#"
+[package]
+name = "Demo"
+bundle_identifier = "dev.waterui.demo"
+
+[signing.apple]
+team_id = "4AZ53N9R83"
+
+[signing.macos]
+team_id = "DISTTEAM99"
+notary_profile = "waterui-notary"
+"#,
+        )
+        .expect("manifest overriding [signing.macos].team_id parses");
+        assert_eq!(
+            overridden.signing().macos_distribution_team_id(),
+            Some("DISTTEAM99")
+        );
+        assert_eq!(overridden.signing().apple_team_id(), Some("4AZ53N9R83"));
+
+        let missing_team = Manifest::parse(
+            r#"
+[package]
+name = "Demo"
+bundle_identifier = "dev.waterui.demo"
+
+[signing.macos]
+notary_profile = "waterui-notary"
+"#,
+        )
+        .expect("[signing.macos] without team_id parses; resolved lazily");
+        assert_eq!(missing_team.signing().macos_distribution_team_id(), None);
+    }
+
+    #[test]
+    fn signing_apple_and_macos_reject_invalid_team_and_unknown_fields() {
+        use super::Manifest;
+
+        for invalid in ["", "4az53n9r83", "TEAM ID123", "TEAM-12345", "TEAM\n1234"] {
+            let toml = format!(
+                "[package]\nname = \"Demo\"\nbundle_identifier = \"dev.waterui.demo\"\n\n[signing.apple]\nteam_id = {invalid:?}\n"
+            );
+            assert!(
+                Manifest::parse(&toml).is_err(),
+                "invalid [signing.apple].team_id `{invalid:?}` must fail"
+            );
+            let macos_toml = format!(
+                "[package]\nname = \"Demo\"\nbundle_identifier = \"dev.waterui.demo\"\n\n[signing.macos]\nteam_id = {invalid:?}\nnotary_profile = \"p\"\n"
+            );
+            assert!(
+                Manifest::parse(&macos_toml).is_err(),
+                "invalid [signing.macos].team_id `{invalid:?}` must fail"
+            );
+        }
+
+        let unknown_apple = r#"
+[package]
+name = "Demo"
+bundle_identifier = "dev.waterui.demo"
+
+[signing.apple]
+team_id = "4AZ53N9R83"
+extra = "nope"
+"#;
+        assert!(Manifest::parse(unknown_apple).is_err());
+
+        let unknown_macos = r#"
+[package]
+name = "Demo"
+bundle_identifier = "dev.waterui.demo"
+
+[signing.macos]
+notary_profile = "p"
+extra = "nope"
+"#;
+        assert!(Manifest::parse(unknown_macos).is_err());
+
+        let unknown_signing = r#"
+[package]
+name = "Demo"
+bundle_identifier = "dev.waterui.demo"
+
+[signing.ios]
+team_id = "4AZ53N9R83"
+"#;
+        assert!(Manifest::parse(unknown_signing).is_err());
     }
 }

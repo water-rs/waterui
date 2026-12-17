@@ -61,15 +61,49 @@ fn level_sample(at: vec2<f32>, base: vec2<f32>, level: u32) -> vec4<f32> {
     return textureSampleLevel(image, image_sampler, at / base, f32(level)) * w;
 }
 
+fn image_top_level() -> f32 {
+    let top = f32(textureNumLevels(image) - 1u);
+    return top;
+}
+
 // The anisotropic reconstruction at device pixel centre `pixel`,
 // premultiplied; transparent without a front-facing preimage.
 fn projected(i: u32, pixel: vec2<f32>) -> vec4<f32> {
     let first = instances[i].meta_.z;
-    let r0 = stops[first].color.xyz;
-    let r1 = stops[first + 1u].color.xyz;
-    let r2 = stops[first + 2u].color.xyz;
+    let s0 = stops[first];
+    let s1 = stops[first + 1u];
+    let s2 = stops[first + 2u];
+    let r0 = s0.color.xyz;
+    let r1 = s1.color.xyz;
+    let r2 = s2.color.xyz;
     let tiled = (instances[i].meta_.w & (FLAG_PICTURE_TILE << 24u)) != 0u;
     let d = vec3<f32>(select(pixel - inst_grad(i).xy, pixel, tiled), 1.0);
+    // Isotropic 2D affine fast path: CPU verified `r2 == (0, 0, z > 0)` and
+    // `taps == 1`, storing `inv_z` in `s2.pad1` and `log2(b_eff)` in `s2.offset`.
+    if s2.pad0 != 0.0 {
+        var center = vec2<f32>(dot(r0, d), dot(r1, d)) * s2.pad1;
+        if tiled {
+            let cell = vec4<f32>(s0.offset, s0.pad0, s0.pad1, s0.pad2);
+            if any(center < cell.xy) || any(center >= cell.zw) {
+                return vec4<f32>(0.0);
+            }
+            center -= vec2<f32>(s1.offset, s1.pad0);
+        }
+        let base = vec2<f32>(textureDimensions(image, 0u));
+        if s2.offset <= 0.0 {
+            let w = in_domain(center.x, base.x) * in_domain(center.y, base.y);
+            return textureSampleLevel(image, image_sampler, center / base, 0.0) * w;
+        }
+        let top = image_top_level();
+        let lod = min(s2.offset, top);
+        let fine = floor(lod);
+        let blend = lod - fine;
+        let near = level_sample(center, base, u32(fine));
+        if blend > 0.0 && fine < top {
+            return mix(near, level_sample(center, base, u32(fine + 1.0)), blend);
+        }
+        return near;
+    }
     let q = vec3<f32>(dot(r0, d), dot(r1, d), dot(r2, d));
     // The front half-space is exactly w > 0; nothing is clamped.
     if !(q.z > 0.0) {
@@ -79,11 +113,11 @@ fn projected(i: u32, pixel: vec2<f32>) -> vec4<f32> {
     if tiled {
         // The common inverse gives every neighboring draw the same point.
         // Aprons may overlap, but cell interiors own each sample once.
-        let cell = vec4<f32>(stops[first].offset, stops[first].pad0, stops[first].pad1, stops[first].pad2);
+        let cell = vec4<f32>(s0.offset, s0.pad0, s0.pad1, s0.pad2);
         if any(center < cell.xy) || any(center >= cell.zw) {
             return vec4<f32>(0.0);
         }
-        center -= vec2<f32>(stops[first + 1u].offset, stops[first + 1u].pad0);
+        center -= vec2<f32>(s1.offset, s1.pad0);
     }
     // Jacobian of the division with respect to the device point.
     let w2 = q.z * q.z;
@@ -109,7 +143,7 @@ fn projected(i: u32, pixel: vec2<f32>) -> vec4<f32> {
     let b_eff = max(max(1.0, b), a / MAX_TAPS);
     let taps = clamp(ceil(a / b_eff - TAP_SLACK), 1.0, MAX_TAPS);
     let step = e * (a / taps);
-    let top = f32(textureNumLevels(image) - 1u);
+    let top = image_top_level();
     let lod = clamp(log2(b_eff), 0.0, top);
     let fine = floor(lod);
     let blend = lod - fine;
@@ -153,4 +187,81 @@ fn fs_projective(fragment: VsOut) -> @location(0) vec4<f32> {
         return mix(cb, composite_space(mode, sspace, cb, sample * in.params.y), inside);
     }
     return composite_space(mode, sspace, cb, sample * (inside * in.params.y));
+}
+
+// Compact flat varyings for unclipped, normal-blend, isotropic 2D-affine
+// projective/picture quads. Computing scaled affine rows once per vertex keeps
+// the fragment stage free of `instances`/`stops` storage reads while preserving
+// identical per-pixel evaluation across shared tile edges.
+struct ProjectiveAffineOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) @interpolate(flat) r0: vec3<f32>,
+    @location(1) @interpolate(flat) r1: vec3<f32>,
+    @location(2) @interpolate(flat) cell: vec4<f32>,
+    @location(3) @interpolate(flat) origin_lod_op: vec4<f32>,
+    @location(4) @interpolate(flat) flags: u32,
+}
+
+@vertex
+fn vs_projective_affine(
+    @builtin(vertex_index) vi: u32,
+    @builtin(instance_index) ii: u32,
+) -> ProjectiveAffineOut {
+    let corner = array<u32, 6>(0u, 1u, 2u, 2u, 1u, 3u)[vi];
+    let sx = f32(corner & 1u);
+    let sy = f32(corner >> 1u);
+    let bounds = instances[ii].bounds;
+    let p = vec2<f32>(mix(bounds.x, bounds.z, sx), mix(bounds.y, bounds.w, sy));
+    let ndc = (p - globals.origin) / globals.size * 2.0 - 1.0;
+    let flags = (instances[ii].meta_.w >> 24u) & 0xffu;
+    let a0 = instances[ii].affine[0];
+    let a1 = instances[ii].affine[1];
+    let r0 = a0.xyz;
+    let r1 = vec3<f32>(a0.w, a1.x, a1.y);
+    let cell = instances[ii].color;
+    let origin = instances[ii].uv.xy;
+    return ProjectiveAffineOut(
+        vec4<f32>(ndc.x, -ndc.y, 0.0, 1.0),
+        r0,
+        r1,
+        cell,
+        vec4<f32>(origin, a1.z, instances[ii].params.y),
+        flags,
+    );
+}
+
+// Register-light fragment specialization for unclipped, normal-blend, isotropic
+// 2D-affine projective/picture quads (`s2.pad0 != 0.0`, `mode == 0`, no clip or
+// mask). Excludes `clip_mask_coverage` (`shape_coverage`/`corner_coverage`),
+// `blend_color`, storage loads, and the anisotropic EWA loop so mobile tile
+// GPUs compile without register spills.
+@fragment
+fn fs_projective_affine(in: ProjectiveAffineOut) -> @location(0) vec4<f32> {
+    let pixel = in.position.xy + globals.attachment_origin;
+    var center = vec2<f32>(dot(in.r0.xy, pixel) + in.r0.z, dot(in.r1.xy, pixel) + in.r1.z);
+    if (in.flags & FLAG_PICTURE_TILE) != 0u {
+        if any(center < in.cell.xy) || any(center >= in.cell.zw) {
+            return vec4<f32>(0.0);
+        }
+        center -= in.origin_lod_op.xy;
+    }
+    let base = vec2<f32>(textureDimensions(image, 0u));
+    var sample: vec4<f32>;
+    if in.origin_lod_op.z <= 0.0 {
+        let w = in_domain(center.x, base.x) * in_domain(center.y, base.y);
+        sample = textureSampleLevel(image, image_sampler, center / base, 0.0) * w;
+    } else {
+        let top = image_top_level();
+        let lod = min(in.origin_lod_op.z, top);
+        let fine = floor(lod);
+        let blend = lod - fine;
+        let near = level_sample(center, base, u32(fine));
+        if blend > 0.0 && fine < top {
+            sample = mix(near, level_sample(center, base, u32(fine + 1.0)), blend);
+        } else {
+            sample = near;
+        }
+    }
+    let sspace = select(SPACE_LINEAR, SPACE_SRGB, (in.flags & FLAG_TEX_SRGB) != 0u);
+    return move_space(sample * in.origin_lod_op.w, sspace, globals.space);
 }

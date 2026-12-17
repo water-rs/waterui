@@ -722,11 +722,7 @@ impl Compositor for DomPlanes {
 }
 
 impl SystemPlanes for DomPlanes {
-    // The DOM changes on the page's own thread inside `compose`; nothing
-    // travels to another thread.
-    type Commit = ();
-
-    fn compose(&mut self, composition: Composition<'_>) -> Result<(Presentation, ()), RenderError> {
+    fn compose(&mut self, composition: Composition<'_>) -> Result<Presentation, RenderError> {
         self.ensure_parts(composition.parts.len())
             .map_err(|error| RenderError::Render(error.to_string()))?;
         self.host(
@@ -760,14 +756,11 @@ impl SystemPlanes for DomPlanes {
                 composition.display.headroom,
             )?;
         }
-        Ok((
-            if presented {
-                Presentation::Presented
-            } else {
-                Presentation::Retry
-            },
-            (),
-        ))
+        Ok(if presented {
+            Presentation::Presented
+        } else {
+            Presentation::Retry
+        })
     }
 
     // The stack is the one `compose` last realized, so each plane keeps its

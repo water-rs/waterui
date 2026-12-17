@@ -158,14 +158,13 @@ pub fn map_expression(
             arg2: arg2.map(&mut map),
             arg3: arg3.map(&mut map),
         },
-        Expression::As {
-            expr,
-            kind,
-            convert,
-        } => Expression::As {
+        Expression::As { expr, target } => Expression::As {
             expr: map(expr),
-            kind,
-            convert,
+            target,
+        },
+        Expression::Bitcast { expr, ty } => Expression::Bitcast {
+            expr: map(expr),
+            ty,
         },
         Expression::ArrayLength(array) => Expression::ArrayLength(map(array)),
         Expression::RayQueryVertexPositions { query, committed } => {
@@ -180,6 +179,10 @@ pub fn map_expression(
                 committed,
             }
         }
+        Expression::HitObjectQuery { hit_object, query } => Expression::HitObjectQuery {
+            hit_object: map(hit_object),
+            query,
+        },
         Expression::CooperativeLoad {
             columns,
             rows,
@@ -636,6 +639,15 @@ impl FoldRebuild<'_> {
                 result: self.defined(result),
                 predicate: predicate.map(op),
             },
+            Statement::SubgroupBallotFindBit {
+                order,
+                argument,
+                result,
+            } => Statement::SubgroupBallotFindBit {
+                order,
+                argument: op(argument),
+                result: self.defined(result),
+            },
             Statement::SubgroupGather {
                 mode,
                 argument,
@@ -665,7 +677,9 @@ impl FoldRebuild<'_> {
             | Statement::WorkGroupUniformLoad { .. }
             | Statement::RayQuery { .. }
             | Statement::RayPipelineFunction(_)
-            | Statement::CooperativeStore { .. } => {
+            | Statement::HitObject { .. }
+            | Statement::CooperativeStore { .. }
+            | Statement::DebugPrintf { .. } => {
                 unreachable!("snippet parsing rejects {statement:?}")
             }
         }
@@ -1164,6 +1178,15 @@ impl Substitute<'_> {
                 result: self.defined(result),
                 predicate: predicate.map(op),
             },
+            Statement::SubgroupBallotFindBit {
+                order,
+                argument,
+                result,
+            } => Statement::SubgroupBallotFindBit {
+                order,
+                argument: op(argument),
+                result: self.defined(result),
+            },
             Statement::SubgroupGather {
                 mode,
                 argument,
@@ -1193,7 +1216,9 @@ impl Substitute<'_> {
             | Statement::WorkGroupUniformLoad { .. }
             | Statement::RayQuery { .. }
             | Statement::RayPipelineFunction(_)
-            | Statement::CooperativeStore { .. } => {
+            | Statement::HitObject { .. }
+            | Statement::CooperativeStore { .. }
+            | Statement::DebugPrintf { .. } => {
                 unreachable!("snippet parsing rejects {statement:?}")
             }
         }

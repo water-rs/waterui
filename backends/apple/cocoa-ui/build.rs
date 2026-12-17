@@ -11,14 +11,13 @@
 //! the Cherenkov engine passes the composite feeds.
 //!
 //! The Apple SDK/`-target` selection and the `metal -c`/`metallib` driver
-//! come from the module `cherenkov-gpu`'s `build.rs` declares, included
-//! here by path so the two never drift.
-
-#[path = "../../../graphics/cherenkov/gpu/build_metal.rs"]
-mod metal;
+//! come from `apple_availability::metal_build`, shared with `cherenkov-gpu`
+//! so the two never drift.
 
 use std::env;
 use std::path::PathBuf;
+
+use apple_availability::metal_build as metal;
 
 /// The shaders the crate precompiles, each into `<name>.metallib` under
 /// `OUT_DIR`: the capture compositor and the canvas's mesh gradient pass.

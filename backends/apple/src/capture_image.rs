@@ -231,6 +231,10 @@ impl WindowHost {
     /// Re-hosts `view` iff it has no window — native controls need one to
     /// render their chrome. `Ok(None)` while the view already has one.
     ///
+    /// The `AppKit` window rasterizes at `scale` (the screen's when `None`);
+    /// a `UIWindow` rasterizes at its screen's scale, so `UIKit` does not
+    /// apply it.
+    ///
     /// # Errors
     ///
     /// [`CaptureFailure::NoWindowScene`] on iOS when no connected
@@ -242,8 +246,16 @@ impl WindowHost {
             reason = "non-Catalyst UIKit can fail with NoWindowScene; AppKit and render-server Catalyst always attach"
         )
     )]
+    #[cfg_attr(
+        target_os = "ios",
+        expect(
+            unused_variables,
+            reason = "a UIWindow rasterizes at its screen's scale"
+        )
+    )]
     pub fn attach_if_windowless(
         view: &Retained<cocoa_ui::PlatformView>,
+        scale: Option<f64>,
         mtm: cocoa_ui::MainThreadMarker,
     ) -> Result<Option<Self>, CaptureFailure> {
         if cocoa_ui::view::window(view).is_some() {
@@ -275,7 +287,7 @@ impl WindowHost {
             // The windowless capture contract: the host is never ordered
             // in — a view attached to it still drives AppKit's
             // window-dependent rendering paths for `renderInContext`.
-            let window = cocoa_ui::bitmap::capture_window(mtm, size);
+            let window = cocoa_ui::bitmap::capture_window(mtm, size, scale);
             let content = window.contentView().expect("offscreen window content");
             cocoa_ui::view::add_subview(&content, view);
             // Text fields stay out of a capture unless marked dirty — the
@@ -451,7 +463,7 @@ pub async fn capture_rgba(
     mtm: cocoa_ui::MainThreadMarker,
 ) -> Result<CapturedRgba, CaptureFailure> {
     let view = cocoa_ui::view::retain_base(view);
-    let host = WindowHost::attach_if_windowless(&view, mtm)?;
+    let host = WindowHost::attach_if_windowless(&view, None, mtm)?;
     if host.is_some() {
         // A re-hosted view lays out against the offscreen window before the
         // capture reads its actual bounds.
@@ -619,15 +631,18 @@ pub struct CaptureDrive {
     capture: Rc<cocoa_ui::capture::ViewCapture>,
     /// The mounted root every pass lays out and captures.
     root: Retained<cocoa_ui::PlatformView>,
-    /// The environment's GPU runtime — the context resolves per pass.
-    /// `None` when the process has none: no pass can run and every
-    /// capture fails with [`CaptureFailure::GpuRuntimeUnavailable`].
-    runtime: Option<waterui_graphics::gpu::GpuRuntime>,
+    /// The render environment from which the GPU runtime is resolved lazily on
+    /// the first actual GPU pump or readback, so pure-native trees never force
+    /// `GpuRuntime` initialization.
+    env: Environment,
     /// The capture window's backing scale — the scratch and readback
     /// targets' point-to-pixel factor.
     scale: f64,
     /// The main-thread proof the queued pump reuses.
     mtm: cocoa_ui::MainThreadMarker,
+    /// Whether the drive has queued or run a pump for the current capturable
+    /// subtree; stays `false` while no `CapturableSurface` is mounted.
+    started: Cell<bool>,
     /// Whether a pump pass is queued or in flight — redraw requests
     /// coalesce onto it.
     queued: Cell<bool>,
@@ -643,9 +658,10 @@ pub struct CaptureDrive {
 ))]
 impl CaptureDrive {
     /// Opens the capture over `root` — already inside its windowless
-    /// capture host — and starts the pump: the first pass runs on the
-    /// next main-queue turn, joining every surface that cannot present,
-    /// and each redraw they issue afterwards runs another.
+    /// capture host — and starts the pump when `root` contains a
+    /// `CapturableSurface`: the first pass runs on the next main-queue turn,
+    /// joining every surface that cannot present, and each redraw they issue
+    /// afterwards runs another. Pure-native trees queue no scratch GPU pass.
     #[must_use]
     pub fn begin(
         root: &cocoa_ui::PlatformView,
@@ -660,9 +676,10 @@ impl CaptureDrive {
         let drive = Rc::new(Self {
             capture,
             root,
-            runtime: crate::gpu_runtime::runtime(env),
+            env: env.clone(),
             scale,
             mtm,
+            started: Cell::new(false),
             queued: Cell::new(false),
             readback: RefCell::new(None),
         });
@@ -678,8 +695,27 @@ impl CaptureDrive {
                 }
             }
         });
-        drive.request_pump();
+        drive.ensure_pumping();
         drive
+    }
+
+    /// Whether the mounted subtree currently contains at least one
+    /// `CapturableSurface` that requires GPU compositing.
+    #[must_use]
+    pub(crate) fn has_capturable(&self) -> bool {
+        let mut has_capturable = false;
+        cocoa_ui::capture::collect_capturables(&self.root, &mut |_| has_capturable = true);
+        has_capturable
+    }
+
+    /// Starts the scratch pump if a `CapturableSurface` is mounted under
+    /// `root` and the drive has not yet kicked off pumping (for example, a
+    /// surface mounted late by `Appear` or `Suspense`).
+    pub(crate) fn ensure_pumping(self: &Rc<Self>) {
+        if !self.started.get() && self.has_capturable() {
+            self.started.set(true);
+            self.request_pump();
+        }
     }
 
     /// The capture's one redraw hook: a pump pass between readbacks, the
@@ -714,8 +750,12 @@ impl CaptureDrive {
     /// owed content changed are the bounds the collection sees.
     fn pump(self: &Rc<Self>) {
         self.queued.set(false);
+        if !self.has_capturable() {
+            self.started.set(false);
+            return;
+        }
         // Without a runtime no GPU surface exists to join: nothing to pump.
-        let Some(runtime) = &self.runtime else {
+        let Some(runtime) = crate::gpu_runtime::runtime(&self.env) else {
             return;
         };
         let context = runtime.context();
@@ -724,7 +764,6 @@ impl CaptureDrive {
             // the rebuilt context's publication — the same wake the
             // parked surfaces take.
             let generation = context.generation();
-            let runtime = runtime.clone();
             let drive = Rc::downgrade(self);
             executor_core::spawn_local(async move {
                 match runtime.context_after(generation).await {
@@ -813,13 +852,13 @@ impl CaptureDrive {
                 height: 0,
             });
         }
-        let Some(runtime) = &self.runtime else {
+        let Some(runtime) = crate::gpu_runtime::runtime(&self.env) else {
             return Err(CaptureFailure::GpuRuntimeUnavailable);
         };
         let (width, height) = pixel_extent(bounds.size, self.scale);
         let readback = self.begin_readback();
         let target = capture_attempts(
-            runtime,
+            &runtime,
             &self.capture,
             &readback.redraw,
             width,
@@ -852,7 +891,7 @@ impl CaptureDrive {
                 height: 0,
             });
         }
-        let Some(runtime) = &self.runtime else {
+        let Some(runtime) = crate::gpu_runtime::runtime(&self.env) else {
             return Err(CaptureFailure::GpuRuntimeUnavailable);
         };
         // A readback leaves no implicit animation on the layers it retags.
@@ -860,7 +899,7 @@ impl CaptureDrive {
         let (width, height) = pixel_extent(bounds.size, self.scale);
         let readback = self.begin_readback();
         let target = capture_attempts(
-            runtime,
+            &runtime,
             &self.capture,
             &readback.redraw,
             width,
@@ -876,12 +915,12 @@ impl CaptureDrive {
     /// RGBA8 raster (`DynamicRange::Standard`), compositing through
     /// `MTLPixelFormat::RGBA16Float` (`ExtendedLinearDisplayP3`) so wide-gamut
     /// Display P3 colors survive without sRGB clipping before encoding to 8-bit
-    /// Display P3 for preview output.
+    /// Display P3.
     ///
     /// # Errors
     ///
     /// Same failure modes as [`Self::capture_rgba`].
-    #[cfg(all(preview_entry, target_os = "macos"))]
+    #[cfg(macos_drive_capture)]
     #[expect(
         clippy::future_not_send,
         reason = "a readback awaits main-thread signals shared through `Rc`"

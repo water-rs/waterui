@@ -405,6 +405,37 @@ impl SwitchDrag {
         (rest + toward_on / f64::from(self.travel)).clamp(0.0, 1.0)
     }
 
+    /// Signed horizontal pointer travel (pt) past the switch's off/on travel
+    /// ends in screen coordinates (`Vec2::ZERO` while within bounds or at rest).
+    #[must_use]
+    pub fn overscroll(&self, value: bool, drag: Option<Vec2>) -> Vec2 {
+        let Some(drag) = drag else {
+            return Vec2::ZERO;
+        };
+        let travel = f64::from(self.travel);
+        if travel <= 0.0 {
+            return Vec2::ZERO;
+        }
+        let rest = if value { travel } else { 0.0 };
+        let toward_on = match self.direction {
+            LayoutDirection::LeftToRight => drag.x,
+            LayoutDirection::RightToLeft => -drag.x,
+        };
+        let raw = rest + toward_on;
+        let excess_toward_on = if raw < 0.0 {
+            raw
+        } else if raw > travel {
+            raw - travel
+        } else {
+            0.0
+        };
+        let x = match self.direction {
+            LayoutDirection::LeftToRight => excess_toward_on,
+            LayoutDirection::RightToLeft => -excess_toward_on,
+        };
+        Vec2::new(x, 0.0)
+    }
+
     /// The value a release settles on after `drag` of a switch showing
     /// `value`: on when the knob is at or beyond the half way point.
     #[must_use]

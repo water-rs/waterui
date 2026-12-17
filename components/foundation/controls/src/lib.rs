@@ -59,7 +59,9 @@ pub mod menu;
 #[cfg(feature = "snackbar")]
 pub mod snackbar;
 #[cfg(feature = "menu")]
-pub use menu::{Command, CommandExt, Menu, MenuBarView, MenuItem, MenuView, NamedKey};
+pub use menu::{
+    Command, CommandExt, Menu, MenuBarView, MenuItem, MenuView, NamedKey, StandardMenu,
+};
 pub mod size;
 pub use size::ControlSize;
 #[cfg(feature = "slider")]

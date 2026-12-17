@@ -361,4 +361,28 @@ impl SurfaceWakes {
             self.0.store(Arc::new(Vec::new()));
         }
     }
+
+    /// Replaces the tracked surface wakers without checking a dirty flag.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn replace(&self, surfaces: &[CompletionWaker]) {
+        if self.0.load().as_slice() == surfaces {
+            return;
+        }
+        self.0.store(Arc::new(surfaces.to_vec()));
+    }
+
+    /// Adds `waker` if not already present, waking it immediately if `ready`
+    /// is already set (with `AcqRel` ordering so no completion wake is lost).
+    pub fn watch(&self, waker: &CompletionWaker, ready: &AtomicBool) {
+        let current = self.0.load();
+        if !current.contains(waker) {
+            let mut next = Vec::with_capacity(current.len() + 1);
+            next.extend(current.iter().cloned());
+            next.push(waker.clone());
+            self.0.store(Arc::new(next));
+        }
+        if ready.fetch_or(false, Ordering::AcqRel) {
+            waker.wake();
+        }
+    }
 }

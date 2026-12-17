@@ -7,6 +7,1264 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0](https://github.com/water-rs/waterui/compare/hydrolysis-v0.3.1...hydrolysis-v0.6.0) - 2026-12-12
+
+### Added
+
+- *(window)* [**breaking**] add titlebar visibility, separator style, and window_drag_region
+- *(menu)* add StandardMenu slots and shared macOS HIG menu bar assembly
+- *(hydrolysis-style)* [**breaking**] expose drag overscroll, value pulse, menu row highlight, and tab drag preview
+- *(graphics)* [**breaking**] upgrade wgpu and naga to 31.0.1
+- *(testing,preview)* make semantic preview driver generic over MountedSession
+- *(text)* semantic font discovery and low-level shaping on FontCollection
+- *(graphics)* add deadline-based frame wakes to NextFrame and Canvas ([#5751](https://github.com/water-rs/waterui/pull/5751))
+- *(hydrolysis)* run the generated preview binary on the preview host
+- *(preview)* one preview host over every backend's mounted session
+- *(hydrolysis)* mount offscreen sessions through OffscreenMount
+- *(backend-core)* [**breaking**] offscreen session generalizing waterui-testing's RuntimeDriver
+- *(hydrolysis)* add Android CPU painter and run Android E2E on it
+- *(hydrolysis)* record video first frame in the capture content ledger
+- *(hydrolysis,cli)* allow apps to supply their Hydrolysis RuntimeStyle via Environment
+- *(hydrolysis)* record web view page load in the capture content ledger
+- *(runtime)* add opt-in Tokio runtime support
+- *(filtrate-core,cherenkov-record)* [**breaking**] mark extensible filter enums #[non_exhaustive]
+- *(cherenkov)* add opt-in layer-local coordinate frame for layer filters
+- *(media)* add CameraPreview view and CameraSession controller
+- *(interaction)* add ViewExt::on_hover(bool) and OnEvent::hover
+- *(core)* add keyed restartable ViewExt::task_for
+- *(layout)* add ResizableSplit container with draggable dividers
+- *(layout)* add Pager with page snapping and page indicator
+- *(facade)* add standalone math and map-gpu features
+- *(graphics)* support child accessibility elements on Canvas
+- *(hydrolysis)* [**breaking**] host Windows on Win32 and remove winit
+- *(cocoa-ui)* share document-backed TextInputClient across AppKit and UIKit
+- *(window)* add creation-time present_mode and color_space policies
+- *(interaction)* add CursorStyle::Hidden ([#5293](https://github.com/water-rs/waterui/pull/5293))
+- *(controls)* add cross-platform .tooltip(...) view modifier
+- *(canvas)* add surface input and IME caret callbacks ([#5292](https://github.com/water-rs/waterui/pull/5292))
+- *(a11y)* add live regions, AccessibilityAnnouncer, Status/Alert roles, and accessible snackbar
+- *(list)* support collapsible sections bound to expanded state
+- *(form)* add PickerStyle::Wheel, ambient picker_style, and cross-platform Radio groups
+- *(toggle)* add mixed state for checkboxes
+- *(form)* expose validation errors through AccessibilityState
+- *(navigation)* [**breaking**] replace SheetDismiss with unified Dismiss extractor
+- *(controls)* make ControlSize ambient and available on every control
+- *(text)* add selectable text via Text::selectable and ViewExt::text_selectable
+- *(a11y)* add AccessibilityChildren::Combine across Apple, Hydrolysis, and TS
+- *(a11y)* add hint, custom-action, and adjustable modifiers
+- *(controls)* add Button::keyboard_shortcut and Shortcut::matches
+- *(layout)* add ViewExt::report_size for committed placement read-back
+- *(form)* [**breaking**] add prompt, content type, submit label and on_submit to SecureField
+- *(navigation)* support reactive disabled and visible states on toolbar items
+- *(controls)* make Button::action_async single-flight and add Button::pending
+- *(controls)* [**breaking**] add capitalization, autocorrect, submit label and decimal keyboard
+- *(hydrolysis)* expose TabsMetrics::icon_size and wire reactive IconSize
+- *(backends)* lift Apple SfSymbol into waterui-backend-core and realize in hydrolysis
+- *(text)* [**breaking**] delegate Code to NativeBackend and WidgetTheme with Body font scaling
+- *(drag-drop)* [**breaking**] derive Transferable and accept IntoDragPayload
+- *(markdown)* publish heading roles with levels and image alt accessibility
+- *(cli)* [**breaking**] fail Hydrolysis host builds when map or webview lacks an engine
+- *(scroll)* [**breaking**] scroll ScrollView and List to items by identity
+- *(layout)* [**breaking**] align stack and ScrollView constructors with builders
+- *(graphics)* [**breaking**] add signal-driven parameters to GpuContent and GpuView
+- *(drag-drop)* [**breaking**] deliver local DropInfo and accept extractors in on_enter and on_exit
+- *(style)* [**breaking**] inherit caster clip silhouette on Shadow and animate Shadow and Border metrics
+- *(controls)* [**breaking**] make value-control ranges and steps reactive and generic
+- *(widget)* [**breaking**] replace Accordion with backend-realized Disclosure
+- *(core)* [**breaking**] add delay, speed and repeat modifiers to Animation
+- *(core)* [**breaking**] add Angle type across rotation, gradient, shape, filter, transition, and gesture APIs
+- *(transition)* [**breaking**] make ReduceMotion reactive and install it from platform hosts
+- *(map)* [**breaking**] bind two-way camera, annotation identity, and selection
+- *(navigation)* [**breaking**] add active state, submit and suggestions to searchable
+- *(list)* [**breaking**] carry item identity in on_delete and on_move
+- *(runtime)* [**breaking**] add in-window modal sheet presentation
+- *(interaction)* [**breaking**] use Duration for LongPressGesture and report held time
+- *(navigation)* [**breaking**] accept any ViewBuilder in Tab::new and remove Tab::container
+- *(table)* [**breaking**] redesign Table as row-major with identity, selection, sorting and view cells
+- *(color)* [**breaking**] accept color signals and tokens across color modifiers
+- *(window)* [**breaking**] drive app-declared secondary windows from their state binding
+- *(controls)* [**breaking**] share ButtonRole across buttons, commands, and dialog actions
+- *(badge)* [**breaking**] unify Badge and Tab::badge on BadgeValue
+- *(shape)* [**breaking**] make RoundedRectangle take points and unify rounded corner shapes
+- *(list)* [**breaking**] make list rows plain views with list_row_deletable and list_row_insets
+- *(app)* [**breaking**] declare and title windows on App::new without a state binding
+- *(core)* [**breaking**] run ViewExt::task on appear and cancel on disappear
+- *(layout)* [**breaking**] unify Lazy stacks into ScrollView-aware VStack/HStack::for_each
+- *(graphics)* [**breaking**] unify self-drawn leaves on reactive offered_label and offered_value
+- *(view)* [**breaking**] make scale take one factor and add scale_xy
+- *(controls)* [**breaking**] require an action before Button implements View
+- *(form)* [**breaking**] make Calendar and MultiDatePicker visible month opt-in
+- *(webview)* [**breaking**] expose reactive page state on WebViewProxy and replace with_proxy with proxy_scope
+- *(hydrolysis)* wire Menu trigger presentation morphing and rounded/blur reveal
+- *(hydrolysis)* forward MaterialEffect emission to BackdropSample
+- *(hydrolysis-style)* add nav title font and compact/floating tab bar contracts
+- *(hydrolysis)* add theme-agnostic interactive dynamics primitives
+- *(hydrolysis)* support theme-driven animated menu and anchored-overlay presentation
+- *(graphics)* route ShaderPaintView through NativeBackend and Paint::Shader
+- *(hydrolysis)* present cherenkov-cpu frames on winit desktop windows
+- *(cherenkov,hydrolysis)* add programmable content-effect shaders for widget surfaces
+- *(graphics)* classify refresh rate across backends with app vote
+- *(hydrolysis)* add AndroidContent and AndroidView for Android View embedding
+- *(controls)* add custom button and toggle styles
+- *(apple)* add AppleContent and AppleView for native view embedding
+- *(layout)* [**breaking**] lazy containers keep their item view type
+- *(core)* [**breaking**] Dynamic carries its content type
+- *(core)* [**breaking**] branches dispatch statically through OneOfN
+- *(hydrolysis)* prune menu runtime by widget capability
+- *(hydrolysis)* prune text editing when input capabilities are disabled
+- *(hydrolysis)* prune ordinary text fields independently
+- *(hydrolysis)* prune unused navigation state and rendering
+- *(hydrolysis)* prune lists and shared control machinery
+- *(hydrolysis)* prune unused table realization
+- *(hydrolysis)* prune unused picker realization
+- *(controls)* [**breaking**] separate input metadata and prune secure fields
+- *(hydrolysis)* prune toggle stepper and picker capabilities
+- *(hydrolysis)* gate widget theme capabilities and slider dispatch
+- *(hydrolysis)* let a theme choose the window's blend space
+- *(cherenkov)* store a surface in sRGB-encoded space
+- *(hydrolysis)* style the text field value through its look
+- *(hydrolysis)* [**breaking**] list, table, badge and scroll indicator return looks
+- *(hydrolysis)* [**breaking**] navigation bar and tabs looks
+- *(hydrolysis)* fade a control's group in the look's blend space
+- *(hydrolysis)* let a look part fade with Custom::opacity
+- *(hydrolysis)* [**breaking**] draw menus, menu pickers and radio groups from looks
+- *(hydrolysis)* [**breaking**] declare the text field look
+- *(hydrolysis)* [**breaking**] give a segment chrome the segment's live selected flag
+- *(hydrolysis)* give each segment of a SegmentedLook a chrome
+- *(hydrolysis)* [**breaking**] draw the segmented picker from a SegmentedLook
+- *(cherenkov-record)* [**breaking**] animate a layer's clip and backdrop sample
+- *(hydrolysis)* realize .background(Glass) through the widget theme
+- *(hydrolysis)* draw filtered views on the CPU painter
+- *(cherenkov-cpu)* draw shader paints
+- *(hydrolysis)* bench harness builds and measures each Android painter
+- *(hydrolysis)* report HWUI painter work counters under frame-profile
+- *(hydrolysis)* [**breaking**] run wrapper opacity, offset, rotation and scale as engine layer animations
+- *(cherenkov-cpu)* run backdrop effect shaders on a lane executor
+- *(animation)* [**breaking**] one curve and spring evaluator shared by core and the engine
+- *(cherenkov)* [**breaking**] reduce a backdrop capture as a Gaussian pyramid
+- *(hydrolysis)* [**breaking**] render offscreen through cherenkov-cpu
+- *(graphics)* give backend, style and GpuContent contract types their owners' paths
+- *(shape)* morph shapes in shape space and draw them through Canvas
+- *(graphics)* Cx::text takes StyledStr directly
+- *(hydrolysis)* [**breaking**] drop the stepper size
+- *(hydrolysis)* [**breaking**] declare the stepper look
+- *(list)* [**breaking**] select List::content rows by the app's own values
+- *(hydrolysis)* keyframe segments with a steady share and token-following tracks
+- *(hydrolysis)* [**breaking**] declarative progress looks
+- *(list)* [**breaking**] let a Section hold a reactive collection
+- *(hydrolysis)* lay canvas text out with the session's text engine
+- *(apple)* honour Slider::step
+- *(hydrolysis)* [**breaking**] declare the slider look
+- *(hydrolysis)* [**breaking**] toggle looks own direction-aware motion, a backdrop, group opacity and the tint
+- *(hydrolysis)* [**breaking**] declare the switch and checkbox looks
+- *(hydrolysis)* ButtonSpec carries the resolved tint
+- *(graphics)* give Canvas its own CanvasView leaf
+- *(hydrolysis)* [**breaking**] live scope props and live label paint
+- *(controls)* [**breaking**] a menu's trigger takes its own button style and size
+- *(graphics)* spring-eased keyframes and keyframed layer properties
+- *(hydrolysis)* [**breaking**] declarative button look on live chrome operands
+- *(graphics)* run repeating keyframe tracks on recorded operands
+- *(hydrolysis)* deliver click count, scroll phase, resize and paste to surfaces
+- *(core)* let a change state that it must not animate
+- *(graphics)* let scene content update its installed recording per frame
+- *(cherenkov)* [**breaking**] edit recorded content in place through keyed regions
+- *(layout)* [**breaking**] order EdgeInsets edges as [top, leading, bottom, trailing]
+- *(graphics)* [**breaking**] expose waterui_graphics::canvas as waterui::canvas
+- *(hydrolysis)* [**breaking**] raise the HWUI painter's API floor to 34
+- *(theme)* add tertiary, disabled and unemphasized-selection color tokens
+- *(text)* platform bold trait distinct from weight 700
+- *(android)* [**breaking**] raise the API floor to 33
+- *(layout)* [**breaking**] add response geometry to the layout contract
+- *(graphics)* [**breaking**] give ExternalFrameView a release, input and presented-size contract
+- *(api)* add accessors to public structs ahead of private fields
+- *(hydrolysis)* iPadOS menu bar and key commands
+- *(hydrolysis)* pointer, trackpad and pencil input on iPad
+- *(hydrolysis)* resizable iPad scenes
+- *(hydrolysis)* host iOS on cocoa-ui instead of winit
+- *(apple)* [**breaking**] lower the deployment floor to 26 and gate the navigation policy on OS 27
+- *(webview)* navigation policy decided before the engine commits
+- *(hydrolysis)* make tap spans tappable and accessible
+- *(hydrolysis)* prune GPU dependencies from pure hwui builds
+- *(hydrolysis)* opt-in Android HWUI painter with retained RenderNodes
+- *(navigation)* [**breaking**] key Tabs by a reactive view collection
+- *(layout)* report actual scroll position from ScrollController
+- *(controls)* expose the field selection to selection-menu commands ([#1260](https://github.com/water-rs/waterui/pull/1260))
+- *(layout)* [**breaking**] a segmented picker takes the width it is offered
+- *(core)* [**breaking**] migrate to nami 0.13's Collection and List API
+- [**breaking**] mark evolving public types #[non_exhaustive] and enforce it with clippy
+- *(core)* [**breaking**] captures wait for content views owe through a ContentLedger
+- *(window)* support per-window icons
+- *(waterui)* add cancellable window close requests
+- *(hydrolysis)* modal layer for presented dialogs
+- *(controls)* render a Shortcut in its platform's notation
+- *(hydrolysis)* add embeddable Android host library
+- *(hydrolysis)* make the Android host embeddable as a View
+- *(hydrolysis)* install the window's frame wake through a required PlatformWindow method
+- *(record, hydrolysis)* logical-pixel extents and per-member chrome binding
+- *(hydrolysis)* the Android system WebView as a platform-view instance
+- *(hydrolysis)* generic platform-view instance seam and focus hand-off
+- *(hydrolysis)* union grouping and member outer extents on backdrop chrome ([#1788](https://github.com/water-rs/waterui/pull/1788))
+- *(hydrolysis)* mount backdrop-sampling chrome on per-node layers ([#1788](https://github.com/water-rs/waterui/pull/1788))
+- *(hydrolysis)* render previews on Android through Hydrolysis
+- *(hydrolysis)* present the macOS winit window through WindowTarget
+- *(graphics)* anchor backdrop group captures at a scope layer (water-rs/waterui#2097)
+- *(hydrolysis)* drive the native menu bar through waterkit-menu
+- *(cherenkov)* an animated Prop can start at a host-given instant
+- *(controls)* [**breaking**] add MenuItem::CloseWindow
+- *(hydrolysis)* blur behind a Material window on X11 and Wayland
+- *(hydrolysis)* blur behind a Material window on Windows
+- *(controls)* declare a text field's content type for autofill
+- *(controls)* [**breaking**] type shortcut keys as a character or a W3C named key
+- *(hydrolysis)* realize .material_group() as shared backdrop groups
+- *(apple)* jump a far list request to its approach row, clamp every flight frame
+- *(hydrolysis)* [**breaking**] animate programmatic scrolls along the request's curve
+- *(window)* realize a Material window background at the window
+- *(core)* [**breaking**] report view render failures as RenderError
+- *(cherenkov)* [**breaking**] scope host frames with FrameScope
+- *(hydrolysis)* realize within-window Material levels as a backdrop treatment
+- *(hydrolysis)* publish IME animation insets on Android
+- *(hydrolysis)* carry the keyboard region to the windowed host
+- *(app)* cooperative app termination hooks and Quit menu item
+- *(graphics)* [**breaking**] record scenes into cherenkov-record and gate the engine behind features ([#1767](https://github.com/water-rs/waterui/pull/1767))
+- *(hydrolysis)* touch-drag scrolling and fling for Android
+- *(graphics)* import Cherenkov and the filtrate family in-tree
+- *(hydrolysis)* bring Hydrolysis in-tree with an affected-only CI gate
+
+### Fixed
+
+- *(hydrolysis)* prevent embedded surfaces from intercepting modal keyboard input
+- *(hydrolysis)* sync NSWindow appearance and opaque background color on AppKit
+- *(hydrolysis)* clear DRAGGED state on pointer release and cancel
+- *(hydrolysis)* prioritize emoji font family in ParleyFontProvider::shape_request
+- *(hydrolysis)* prevent re-entrant RefCell borrow in AppKit window teardown
+- *(hydrolysis)* clip sheet surface, scroll overflow, and support interactive detent dragging
+- *(test-fonts)* fetch fonts-dejavu-core from archive.ubuntu.com
+- *(hydrolysis)* fill equal dialog action slots and preserve action label styling
+- *(hydrolysis)* schedule web runner wake deadlines via setTimeout
+- *(hydrolysis)* reject fallback WebGPU canvas adapters
+- *(hydrolysis)* capture web pointer drags and release off-root pointer streams
+- *(hydrolysis)* gate display_scale on hydrolysis_cherenkov for CPU effects builds
+- *(cherenkov-cpu,hydrolysis)* freeze first input frame for removal pixel transitions on CPU painter
+- *(apple,hydrolysis)* preserve AppKit input context across resets and wire stream IME for embedded surfaces
+- *(hydrolysis)* apply bidirectional gesture hit-test occlusion to text and surface targets
+- *(core)* [**breaking**] preserve pre-connection Dynamic metadata and remove DynamicInitialContent
+- *(hydrolysis)* match Capture::start_gpu cfg gate to video_capture_tests
+- *(hydrolysis,cherenkov,cli,ci)* fix nightly lint, dma-buf probe, font signal, and video capture tests
+- *(hydrolysis)* pass None to DCompositionCreateDevice2 and defer Win32 desktop signals
+- *(hydrolysis)* prepare retained subviews recursively before measurement
+- *(hydrolysis,text,features)* wire canvas feature for svg/gpu/cpu, fix nested layout memo thrashing, and cache syntect grammars
+- *(hydrolysis)* always expose register_interactive_pointer_target for disclosure
+- *(hydrolysis)* fall back to Win32 CPU painter when no hardware GPU exists
+- *(hydrolysis)* scope mut renderer binding to GPU painter in capture wait
+- *(hydrolysis)* check Features::SHADER_F16 in Android pick_adapter
+- *(hydrolysis)* wrap MinimalTestTheme in Rc for cpu painter HDR test
+- *(backends)* complete filtered-subtree and pixel-transition hosting
+- *(android-e2e)* guard missing build log, avoid SystemUI crash loop, and capture crash logcat
+- *(hydrolysis)* fix feature gates when list is enabled without toggle or menu
+- *(hydrolysis)* gate Content and LayoutSize imports in recording.rs
+- *(hydrolysis)* gate Recording::record_picture on cherenkov or test
+- *(hydrolysis)* observe resolved text font, colour, locale and direction signals
+- *(hydrolysis)* split runtime borrow in Win32 visibility handler
+- *(hydrolysis)* support backdrop chrome materials in popups and menus
+- *(hydrolysis)* handle Win32 restore wakes, WM_SHOWWINDOW, and DWM cloaking
+- *(hydrolysis)* prepare Wayland reads and honor withheld wl_surface::frame callbacks
+- *(hydrolysis)* diff Linux X11 and Wayland window properties before re-applying
+- *(hydrolysis)* restore X11 and Windows behind-window Material blur
+- *(hydrolysis)* start Windows locale listener after local executor init
+- *(hydrolysis)* pump mounted GpuView on_frame on producer redraws and wire web host wake
+- *(cli)* forward hydrolysis painter and derived control features for web builds
+- *(hydrolysis)* handle incremental AccessKit tree updates in web accessibility bridge
+- *(cherenkov-bench)* use zero-alloc FilterWake and gate wasm32-unused hydrolysis filter accessors
+- *(cherenkov-gpu)* pack filter dirty flags into one Arc and use SurfaceCore::filters_pending on CPU path
+- *(cherenkov-gpu)* compile native filter pipelines asynchronously off frame encode
+- *(hydrolysis)* gate Windows accessibility module and enable Win32_System_Variant
+- *(hydrolysis)* gate emit_resizable_split_accessibility on hydrolysis_cherenkov
+- satisfy clippy across iOS, minimal-feature, and test targets
+- *(hydrolysis)* gate DesktopState::request_required_termination for Linux host
+- *(hydrolysis)* preserve Image container and overlay child during single-child collapse
+- *(hydrolysis)* gate set_accessibility_root_label behind accessibility feature
+- *(hydrolysis)* [**breaking**] assemble host environment before app factory and add SystemColorScheme
+- *(hydrolysis)* gate focused_window and simplify Linux before_mount
+- *(hydrolysis)* prepare mid-flush Dynamic children before layout
+- *(hydrolysis,apple)* split non-accessibility canvas flush and iOS test rect
+- *(hydrolysis)* make android_color_mode_code const and gate test helper on winit
+- *(tooltip)* clean up UIKit clippy lints and enable Android HWUI flush
+- *(hydrolysis)* attach snackbar status metadata to row content and fill viewport frame
+- *(hydrolysis)* treat unbounded content minimum axes as unconstrained
+- *(hydrolysis)* lower concrete ColorMatrix<f32> in HWUI effects
+- *(hydrolysis)* prepare NavigationSplitView and Tabs retained children before measure
+- *(hydrolysis)* gate announcement channel history on headless cfg
+- *(hydrolysis)* keep popup_menu_window unreachable from selectable Text context menus
+- *(hydrolysis)* drop redundant CaretPaints re-export unused on HWUI
+- *(a11y)* fix iOS table apply_state arity and wasm32 clippy line count
+- *(a11y)* unify custom actions and host view overrides after main merge
+- *(picker)* wrap unsafe UIKit setters, use button_chrome::tint_signal, and watch wheel theme tokens
+- *(hydrolysis)* gate CaretPaints::selection_only behind hydrolysis_cherenkov
+- *(text)* gate Cherenkov selection paint on Android and avoid deprecated setSelectedRange on iOS
+- drop unused shape imports shadowed by prelude
+- *(hydrolysis)* remove redundant wildcard match arms in Android/iOS IME mapping
+- *(hydrolysis)* wrap unsafe UIKit SF Symbol calls on iOS
+- *(hydrolysis)* set OpenType opsz variation axis to font size in parley_engine
+- *(hydrolysis)* default font family to SystemUi, paint tab content before chrome, and add TabsLook::label_font
+- *(hydrolysis)* publish formatted Slider and Stepper values to accessibility
+- *(hydrolysis)* gate non-Android waterui and runtime deps behind features
+- *(hydrolysis)* derive accessibility_label for ListRowRenderState and CardRenderState
+- *(link)* address review items on LinkConfig, Apple native tests, and link a11y gating
+- *(hydrolysis)* avoid rooting snackbar flush in RenderNode
+- *(backend-core)* [**breaking**] align NativeBackend scene and picture cfg gates with cpu and canvas
+- *(hydrolysis)* compile is_accessibility_hidden stub when accessibility feature is disabled
+- *(list)* forward WidgetTheme::list_row_metrics in ErasedStyle and import Accent/Role via use
+- *(list)* [**breaking**] delegate Row to NativeBackend without duplicate row insets
+- *(card)* drop non_exhaustive on CardConfig, gate hwui helper, hide prelude shims
+- *(scroll)* fix iOS retain_base and non-list hydrolysis cfg gates
+- *(hydrolysis)* import Environment in wayland window_attributes test
+- *(hydrolysis)* drop stale stepper cfg branch on f64_as_i32 for wasm32
+- *(android)* bundle Android session appearance inputs into HostAppearance
+- *(hydrolysis)* satisfy clippy, android mount field, and iOS rustdoc
+- *(controls)* gate pointer-width cast expectations and import num_cast helpers
+- *(hydrolysis)* use ResolvedNestedMenu::items accessor in macOS build_app_menu
+- *(hydrolysis)* drop unused test imports in linux_appearance
+- *(hydrolysis)* join portal appearance queries without futures crate on linux
+- *(hydrolysis)* read reactive ReduceMotion in merged page transitions
+- *(hydrolysis)* add reason to expect(unused_mut) in winit_runner
+- *(sheet)* fix UIKit Debug lint and keep sheet modal_layer unreachable when unused
+- *(table)* address review findings on row-major Table
+- *(hydrolysis)* remove unused WindowState imports in winit test and Android test app
+- *(hydrolysis)* satisfy iOS clippy lints on UIKit locale observer
+- *(locale)* resolve platform-specific CI lint and iOS import errors
+- *(hydrolysis)* subscribe to control accessibility_label signals
+- *(webview)* retain state watcher in WebView::proxy and use snake_case KVO method
+- *(video)* [**breaking**] remove Video::loops and honour PlaybackSession RepeatMode
+- *(hydrolysis)* span popup menu command rows across full panel width
+- *(hydrolysis)* resolve TabsLook before prebuilding tab icons and import paths
+- *(android)* attach Choreographer vsync ID to ASurfaceTransaction commits
+- *(hydrolysis/android)* request wide color gamut and compare PNGs in linear Display P3
+- *(hydrolysis)* satisfy rustfmt and clippy on Android and frame runner
+- *(hydrolysis)* compute drag deformation bounds on press-scaled size and import Point
+- *(hydrolysis)* align Slider/Progress labels leading, draw circular Progress labels, and add SegmentedLook::show_label
+- *(hydrolysis)* clamp non-finite scroll cross-axis minimum to zero
+- *(hydrolysis)* gate softbuffer on desktop cpu builds for unused_dependencies
+- *(hydrolysis)* gate WindowLayoutState::invalidate on callers
+- *(hydrolysis)* satisfy clippy::match-like-matches-macro in web_runner
+- resolve cherenkov behaviour_suite, wasm32, and Android lint CI issues
+- resolve iOS, wasm32, Windows, Linux, Android, and Cherenkov CI issues
+- *(hydrolysis)* render popup menu dividers with MenuLook::record_separator
+- *(hydrolysis)* mirror navigation bar back button and slots in RTL
+- resolve iOS host CI lints, feature gates, and menu metadata
+- *(cherenkov,hydrolysis)* join offscreen render thread before teardown
+- resolve iOS/Android/test compilation, default LivePhoto::resizable to false, and import qualified paths
+- forward StyleSlot across Hooked decorators and add NavigationView::map_toolbar
+- *(apple,hydrolysis)* gate optional futures, serde_json, and tracing-log dependencies
+- *(hydrolysis,core)* scope backend-core dep by target and import qualified paths
+- *(hydrolysis)* gate HydroProvidedA11yHost and allow dead_code on Unavailable without capture
+- *(webview,hydrolysis)* resolve wasm32, android, and fmt lints
+- *(hydrolysis)* gate inspector-protocol, tracing-subscriber, and serde_json on wasm32
+- *(hydrolysis)* set User-Agent header in test-fonts installer
+- *(hydrolysis)* gate optional runtime deps behind painter and input features
+- *(hydrolysis)* gate waterkit-menu under winit instead of menu
+- *(window)* satisfy clippy, rustdoc, and typed window test checks
+- *(hydrolysis)* import the root window helpers where they are used, so hwui-only builds import nothing unused
+- *(hydrolysis)* name the Android app factory's output and import WindowContent where it is used
+- *(hydrolysis)* build the claimed-scope walk and row naming without accessibility
+- *(hydrolysis)* gate the renderer's helpers by the features that use them
+- *(hydrolysis)* keep the web view bridge imports under the system web view cfgs
+- *(hydrolysis)* count a scroll's content build like every other child build
+- *(hydrolysis)* compile the cache's pin for every lazy stack
+- *(hydrolysis)* compile the row-cache methods and the label walk's import with their callers
+- *(hydrolysis)* import Cow only where the erased label walk compiles
+- *(hydrolysis)* export the alignment guides a retained container's children answer
+- *(hydrolysis)* [**breaking**] draw the menu panel as a Surface and size popup windows by its elevation
+- *(hydrolysis)* render headless popup windows at the window's scale factor
+- *(hydrolysis)* compile the erased-view label walk only for lists and tables
+- *(hydrolysis)* keep normalizing children before the tree build
+- *(hydrolysis)* format the facade paths, gate the GPU painter note and the watcher set
+- *(bench)* scope frame timing to measured presentations
+- *(bench)* collect only current instrumentation reports
+- *(bench)* separate timed capture from interaction replay
+- *(bench)* bound journeys at individual interaction steps
+- *(bench)* stage Android launch environments outside measurement
+- *(hydrolysis)* preserve log tracer support and test dependency
+- *(hydrolysis)* gate Android log bridge on renderer selection
+- complete widget capability gates for scaffolds and HWUI fields
+- *(hydrolysis)* gate runtime dependencies with renderer capabilities
+- *(hydrolysis)* gate the semantic List subtree walk
+- *(hydrolysis)* align hosted semantic emission with painter selection
+- *(hydrolysis)* gate semantic-only traversal with its runtime
+- *(hydrolysis)* gate test style helpers by widget capability
+- *(hydrolysis)* keep minimal widget builds warning-free
+- *(hydrolysis)* support minimal widget capabilities on Android
+- *(hydrolysis)* add default impl for WidgetTheme::interaction_motion ([#4635](https://github.com/water-rs/waterui/pull/4635))
+- *(bench)* align Compose List editing controls
+- *(bench)* stream frame profiles before logcat overwrites them
+- *(bench)* profile HWUI stages without enabling the GPU backend
+- *(bench)* align List labels and layout with Material tokens
+- *(hydrolysis)* publish accessibility window viewport bounds
+- *(hydrolysis)* publish accessibility window viewport bounds
+- *(hydrolysis)* identify the host in accessibility subtree events
+- *(hydrolysis)* identify the host in accessibility subtree events
+- *(bench)* instrument explicit targets and reject failed runs
+- *(bench)* match List drag and swipe interactions in Compose
+- *(bench)* prepare the display immediately before each iteration
+- *(bench)* record resolved instrumentation artifact provenance
+- *(bench)* flush ART profiles before stopping journeys
+- *(android)* retain startup input until the first frame presents
+- *(android)* redraw after cancelling a resized frame
+- *(android)* create Vulkan devices off the UI executor
+- *(bench)* draw reference background behind system bars
+- *(bench)* keep list dividers inside row bounds
+- *(bench)* keep reference capture outside measured journeys
+- *(bench)* repair pre-existing reference readiness and deprecated APIs
+- *(android)* preserve input density during GPU startup
+- *(bench)* align Compose list state and Material typography
+- *(bench)* preserve campaign pins unless explicitly refreshed
+- *(bench)* distinguish retained HWUI nodes from Android views
+- *(android)* consume display callbacks for running animations
+- *(hydrolysis)* narrow wire inputs and validate malformed Cargo messages
+- *(hydrolysis)* generate Android wire during normal Cargo builds
+- *(hydrolysis)* gate accessibility-only widget helpers
+- *(android)* schedule animation frames at presentation time
+- *(hydrolysis)* accept toolchain differences in uninhabited lint
+- *(hydrolysis)* handle unsupported HWUI GPU surface formats
+- *(hydrolysis)* parse Android frame timing CSV and reported deadlines
+- *(android)* initialize and submit GPU frames asynchronously
+- *(hydrolysis)* accept smaller packages in the Android size gate
+- *(hydrolysis)* republish accessibility bounds when a transform motion moves
+- *(hydrolysis)* republish accessibility bounds when a transform motion moves
+- *(hydrolysis)* draw a field mounted disabled with its disabled label
+- *(hydrolysis)* rest and float a text field's label view at the leading inset
+- satisfy Rust 1.100 clippy on the Apple native tests and Android fonts
+- *(testing)* a capture renders again when its frame loses the GPU device
+- satisfy clippy on Rust 1.100
+- *(hydrolysis)* a switch's and a stepper's label leads its row instead of centring
+- *(hydrolysis)* compile the disabled-control target binder only where hosted views use it
+- *(hydrolysis)* a fired gesture action no longer refreshes the window
+- *(hydrolysis)* follow the look's label font across a spec change
+- *(hydrolysis)* float a mounted field's label and draw it in the look's font
+- *(hydrolysis)* keep the menu look's renderer-only parts quiet in a painterless build
+- *(ci)* pin the Roboto source at its repository's current path
+- *(hydrolysis)* keep the caret blink out of the settle queries
+- *(hydrolysis)* resolve a container group's effects under the change's motion
+- *(graphics)* [**breaking**] scene content says whether its next frame is finite or perpetual
+- *(hydrolysis)* count a dead GPU generation against the recovery budget once
+- *(webview)* clear the wasm and Android lints of the fallible open
+- *(hydrolysis)* gate the glass outline variants with the runtime and resolve GlassLook's doc link
+- *(graphics)* [**breaking**] end an unrecoverable GPU wait and skip foreign resources
+- *(webview)* [**breaking**] let a web engine fail to open a view
+- *(hydrolysis)* mirror a right-to-left slider's parts where they are listed
+- *(hydrolysis)* keep look parts' operands live after they record
+- *(hydrolysis)* rasterize HWUI effect layers at device resolution
+- *(hydrolysis)* gate the init_tracing re-export on the runtime cfg
+- *(components)* report contract violations instead of crashing a release app
+- *(theme)* re-derive colour tokens for a subtree's colour scheme
+- *(view)* resolve .on_change handlers in their modifier chain's environment
+- *(text)* [**breaking**] merge fonts instead of replacing them
+- *(a11y)* [**breaking**] merge nested accessibility state scopes field by field
+- *(hydrolysis)* [**breaking**] keep engine wrapper tracks whole across remounts and under platform views
+- *(hydrolysis)* harden the Android bench smoke path
+- *(hydrolysis)* publish AccessibilityRole::Header as a heading
+- *(hydrolysis)* keep public docs off private items and name the HWUI window pair
+- *(hydrolysis)* build the Android, wasm and Linux paths of the no-panic changes
+- *(hydrolysis)* define the HWUI stretch frame in the node's own pixels
+- *(hydrolysis)* render the next headless frame after a scale change
+- *(hydrolysis)* name SceneCaps by its backend path after the merge
+- *(hydrolysis)* refuse GPU-device views and #4065 capabilities by name on the CPU painter
+- *(hydrolysis)* draw a layer without a filter HWUI cannot register
+- *(hydrolysis)* report Android and HWUI contract violations instead of panicking
+- *(hydrolysis)* leave a backdrop member unbound on an invalid scale or extent
+- *(hydrolysis)* [**breaking**] create the engine with its GPU generation and end windows that cannot render
+- *(hydrolysis)* [**breaking**] report platform, text, engine and theme failures instead of panicking
+- *(hydrolysis)* report widget contract violations instead of panicking
+- *(hydrolysis)* [**breaking**] return GPU acquisition failures instead of panicking
+- *(hydrolysis)* report runner and platform contract violations instead of panicking
+- *(hydrolysis)* report renderer contract violations instead of panicking
+- *(cherenkov)* report contract violations in record, stroke and cpu
+- *(core)* [**breaking**] give handler extraction a failure path
+- *(hydrolysis)* keep the engine's running tracks in every build
+- *(hydrolysis)* count animations the engine runs as settle work
+- *(hydrolysis)* format the chrome imports and allow the painterless value-indicator container
+- *(hydrolysis)* gate toggle realization imports and mark the UIKit tint setter unsafe
+- *(hydrolysis)* align the menu picker label with its value
+- *(hydrolysis)* lay text out at its answer's width
+- *(hydrolysis)* honour the log level water run --logs sets
+- *(hydrolysis)* gate look realization on the runtime and fix a doc link
+- *(hydrolysis)* take the Android surface by shared reference to render
+- *(hydrolysis)* render Cherenkov surfaces at the renderer's frame instant
+- *(graphics)* stop sampling layers detached from the tree
+- *(hydrolysis)* sample looks on the frame clock and honour change animations
+- *(hydrolysis)* build the surface input conventions on every target
+- *(hydrolysis)* [**breaking**] render through a software adapter when no GPU is available
+- *(hydrolysis)* render the Android engine surface through a shared borrow
+- *(hydrolysis)* render the engine at the presented frame's instant
+- *(hydrolysis)* exclude trybuild from the Next::At dead_code expectation
+- *(hydrolysis)* measure text ink from each line's aligned start
+- *(hydrolysis)* measure list rows at the viewport's content width
+- *(hydrolysis)* draw and report a leaf at its response rectangle
+- *(hydrolysis)* lower the overscroll stretch to a RenderEffect on the HWUI painter
+- *(hydrolysis)* keep the GPU band's paint order while a gesture is latched
+- *(hydrolysis)* hit-test GPU-band platform views in logical coordinates
+- *(hydrolysis)* fail fast without a class loader for the HWUI colour shader
+- *(hydrolysis)* warp platform views by the overscroll stretch on Android
+- *(hydrolysis)* name Android bands by their platform view and colour space
+- *(hydrolysis)* draw band regions as image-backed views between platform views
+- *(hydrolysis)* read a platform view's clip as x, y, width, height on Android
+- *(graphics)* [**breaking**] render through DX12 only on Windows
+- *(hydrolysis)* give the real-engine file: scenario a temp directory of its own
+- *(hydrolysis)* list the macOS real-engine scenarios for nextest
+- *(graphics)* [**breaking**] render through Vulkan only on Linux and Android
+- *(hydrolysis)* make the frame-profile setters const
+- *(cherenkov)* report memory-query failures instead of zero usage
+- *(hydrolysis)* keep the blur-behind effect view inside the content view
+- *(graphics)* preserve unified Windows dependencies
+- *(hydrolysis)* restore discarded text display lists on reuse
+- *(hydrolysis)* restore the wasm32 web build
+- *(hydrolysis)* [**breaking**] let the style place the tab indicator
+- *(hydrolysis)* draw tab badges
+- *(hydrolysis)* show navigation bar actions icon-only by default
+- *(hydrolysis)* report trackpad rotation in radians, clockwise positive
+- *(hydrolysis)* end hover when the mouse leaves the window
+- *(hydrolysis)* satisfy clippy on the Linux portal client
+- *(hydrolysis)* follow the desktop colour scheme on Linux
+- *(hydrolysis)* mint platform-view ids per runtime, not from a global
+- *(hydrolysis)* make the hwui build pass clippy again
+- *(hydrolysis)* block a hosted HWUI view only under interactive targets
+- *(hydrolysis)* follow the Windows system theme
+- *(hydrolysis)* follow the page's prefers-color-scheme on the web
+- *(hydrolysis)* follow the Android system dark theme
+- *(hydrolysis)* repaint the window clear colour when the theme changes
+- *(hydrolysis)* apply Android window translucency after the native call returns
+- *(hydrolysis)* make the Android window translucent for a translucent background
+- *(hydrolysis)* follow the macOS system appearance
+- *(hydrolysis)* defer the Android soft-input request to native depth zero
+- *(webview)* lint fixes on the feature-gated WebView paths
+- *(webview)* tell app loads and redirects apart by their WKNavigation
+- *(text)* [**breaking**] keep parley out of FontCollection's public API
+- *(hydrolysis)* persist pipeline caches in host cache directories
+- *(layout)* lazy stacks follow the per-child cross extent rule in both backends
+- *(cherenkov)* admit images by stored bytes
+- *(hydrolysis)* expect runner-driven internals as dead on painter-less Android
+- *(hydrolysis)* gate content_redraw_handle to its hwui-only caller
+- *(hydrolysis)* complete gpu-dep gating for android package lane
+- *(hydrolysis)* place main-axis stretch items in lazy stacks
+- *(hydrolysis)* cfg-gate hwui-only fields and satisfy clippy lanes
+- *(hydrolysis)* fetch the DejaVu test font from the Ubuntu archive pool
+- *(navigation)* publish tab-selection relocations outside the state borrow
+- *(hydrolysis)* enable supported GPU path coverage
+- *(hydrolysis)* separate host compute enablement from memory fixes
+- *(hydrolysis)* enable bounded GPU path coverage
+- *(layout)* size ScrollView's non-scrolling axis to its content
+- *(hydrolysis)* drive continuous animations on display vsync
+- *(hydrolysis)* round ARR suggestions up to supported rates
+- *(hydrolysis)* refresh Android animation clock before callbacks
+- *(hydrolysis)* release peak refresh between delayed frames
+- *(hydrolysis)* preserve declared GPU stretch during live measurement
+- *(hydrolysis)* borrow the runner immutably to attach Windows chrome
+- *(hydrolysis)* key Android platform fonts by their declared locale
+- *(hydrolysis)* port the x11rb 0.14 and windows-sys 0.61 call sites
+- *(hydrolysis)* defer Android platform-view placement pulls to native depth zero
+- *(wasm)* restore the nightly wasm32 lint legs
+- *(hydrolysis)* mark the frame-profile report structs non_exhaustive
+- *(hydrolysis)* size the segmented picker row once for measure, render and accessibility
+- *(hydrolysis)* seat the bar's leading items after the back button
+- *(hydrolysis)* a resized text run spaces on its own face's metrics
+- *(hydrolysis)* resolve safe-area leading and trailing under the layout direction
+- *(hydrolysis)* size GPU content from its live measure, not the intrinsic snapshot
+- *(hydrolysis)* end the frame's context borrow before acquiring the surface
+- *(hydrolysis)* keep a hidden tap and the dialog scrim out of focus
+- *(hydrolysis)* keep keyboard activation off the layout path
+- *(hydrolysis)* correct tree_work call in the focus-move chrome test
+- *(hydrolysis)* drop the stale frame-work counters getter
+- *(hydrolysis)* re-express chrome members in the scope layer's space
+- *(hydrolysis)* propagate retained-subview layout marks through widget/scene leaves
+- *(hydrolysis)* stop applying display scale twice to GPU installs
+- *(hydrolysis)* keep tap activation off the layout path
+- *(hydrolysis)* keep focus moves off the layout path
+- *(runner)* roll frame-work counters at every presented frame boundary ([#2907](https://github.com/water-rs/waterui/pull/2907))
+- *(hydrolysis)* let TextSelection.replace("") delete the selection ([#1260](https://github.com/water-rs/waterui/pull/1260))
+- *(hydrolysis)* pump the IME-settled frame inside the traversal too ([#1913](https://github.com/water-rs/waterui/pull/1913))
+- *(hydrolysis)* keep the JNI schema in step and mark offscreen frames productive
+- *(hydrolysis)* render inside the IME progress traversal on Android ([#1913](https://github.com/water-rs/waterui/pull/1913))
+- *(hydrolysis)* attach safety comments to each destroy unsafe block
+- *(hydrolysis)* compose hardware dead keys on the Android view path
+- *(hydrolysis)* recreate a lost GPU device instead of ending the session
+- *(hydrolysis)* anchor accessibility popups in window space
+- *(hydrolysis)* guard Android session borrows against JNI re-entry
+- *(hydrolysis)* build the app inside run so startup events reach the log
+- *(hydrolysis)* mount view captures under the runner's environment
+- *(hydrolysis)* publish a tap gesture's activation in the accessibility tree
+- *(hydrolysis)* import widget_disabled without the accessibility feature
+- *(hydrolysis)* record the segmented picker container beneath its segments
+- *(hydrolysis)* a disabled segmented picker registers no taps and draws disabled
+- *(filtrate)* [**breaking**] require Effect::target_bytes and keep the retire trace honest
+- *(cherenkov-gpu)* [**breaking**] count filter chains' targets in Engine::memory
+- *(backend-core)* [**breaking**] deliver gesture events through the target's window-to-local transform
+- *(hydrolysis)* deliver hover-move points in the target's local space
+- *(hydrolysis)* keep caret positions on grapheme boundaries (fixes #1983)
+- *(cli)* [**breaking**] use private Android launch environment handoffs
+- *(hydrolysis)* preserve shaped glyph positions
+- *(hydrolysis)* register Noto Sans script fallbacks
+- *(inspector)* redact existing runtime credential diagnostics
+- *(graphics)* make wasm lint annotations feature-graph independent
+- *(hydrolysis)* request only the compute limits an adapter offers
+- *(hydrolysis)* stop requiring compute shaders in GPU adapter selection
+- *(hydrolysis)* load an application's own fonts on Android
+- adapt anchored-overlay consumers to the per-presentation builder
+- *(hydrolysis)* adapt the android system-WebView bridge to dev's webview surface
+- *(hydrolysis)* translucent scrim token, keyboard-focus dialog test
+- *(clippy)* set the Windows taskbar icon with the window icon and simplify the icon lookup
+- *(window)* fail fast on an invalid icon; keep the icon doc to this tree's backends
+- *(clippy)* clear macOS and iOS-simulator lint debt ([#2476](https://github.com/water-rs/waterui/pull/2476))
+- *(hydrolysis)* disabled list rows cannot be selected
+- *(hydrolysis)* convert the HTTP status to NSInteger with a checked conversion
+- *(hydrolysis)* dialog stack, modal accessibility, focus and Return
+- *(hydrolysis)* state why hosted focus is constant without hosted planes
+- *(hydrolysis)* tighten the hosted web view's focus, occlusion and lifecycle
+- *(hydrolysis)* answer Android bridge calls on the sender's reply proxy
+- *(hydrolysis)* host macOS web views on compositor planes
+- *(hydrolysis)* sync the Android bundled assets off the main thread
+- *(hydrolysis)* reserve exactly the theme's label band in a labeled field
+- *(hydrolysis)* serve a pre-render redraw in the Android frame it requested
+- *(hydrolysis)* wake the Android host for a cross-thread producer redraw
+- *(hydrolysis)* schedule the redraw an Android accessibility action owes
+- *(stepper)* stretch horizontally only while the label is visible
+- *(hydrolysis)* anchor scoped chrome groups at the scope's anchor layer
+- *(hydrolysis)* stop filling the never-drained dirty node and collection sets
+- *(hydrolysis)* an empty text field measures its one text line
+- *(hydrolysis)* text field width answers the proposal, never its text
+- *(hydrolysis)* drop the lint expectations measuring text no longer meets
+- *(hydrolysis)* hold the Android high-refresh demand across pump start and surface re-attach
+- *(hydrolysis)* refresh window-local insets on every drawing traversal
+- *(hydrolysis)* put the close handler last and route closes to the attached mount
+- *(hydrolysis)* drop a stale lint expectation and fix slot-keying test lints
+- *(hydrolysis)* replay enclosing material-group scopes on a partial descent
+- *(toggle)* stretch only a switch with a visible label
+- *(hydrolysis)* mark the web font constructors must_use
+- *(hydrolysis)* load the fonts a web page's visitor reads first
+- *(hydrolysis)* pin per-view animation slot owners and test slot keying without pixels
+- *(hydrolysis)* give the browser its turn when a web task yields
+- *(hydrolysis)* read the web-safe clock in filters and the gradient example
+- *(hydrolysis)* key per-view animation slots on the drawing view
+- *(hydrolysis)* re-derive logical insets on a density-only metrics push
+- *(hydrolysis)* name the tri-state checked contract by its platform constants
+- *(hydrolysis)* read the Gradle pin with tomllib and leave the frozen bench wrapper as imported
+- *(hydrolysis)* size hidden-label toggles to the switch
+- *(hydrolysis)* keep a hidden Android window's redraw request for the restore frame
+- *(hydrolysis)* move Android accessibility provider off deprecated APIs
+- *(cli)* pin every Gradle wrapper to its declared release
+- *(hydrolysis)* emit a collapsed NavigationSplitView's back button and only its front pane
+- *(hydrolysis)* keep JNI export names and restore the activity's edge-to-edge comment
+- *(hydrolysis)* intersect embedded insets with the view rect and bind on attach
+- *(hydrolysis)* refuse a second library in one process
+- *(hydrolysis)* keep the activity native library subclass-provided
+- *(hydrolysis)* fail fast when the UI thread's executor is already attached
+- *(hydrolysis)* sync packaged Android assets with the CLI stamp
+- *(hydrolysis)* release the Android WebView call registry before reporting render-process-gone
+- *(hydrolysis)* end an open Android WebView navigation only on its own error
+- *(hydrolysis)* scope the Android WebView navigation tracker's Ended drops by URL
+- *(hydrolysis)* complete frame profiling
+- *(hydrolysis)* drain Android redraw requests and verify host wakes
+- *(backdrop)* resolve anchor ownership and planning regressions
+- *(hydrolysis)* rebind a chrome member's clip from the shape's value now
+- *(hydrolysis)* re-key a no-program commit's chrome under the child canvas
+- *(hydrolysis)* import Rc for the winit window's frame_wake
+- *(hydrolysis)* gate the kurbo_rect import on accessibility and format test imports
+- *(hydrolysis)* post Android Choreographer frames from the FrameSignals wake
+- *(hydrolysis)* adapt the Android WebView to the deferred session teardown
+- *(hydrolysis)* inner-list anchor ownership and dead-scope registration sweep
+- *(hydrolysis)* open an Android WebView navigation at the URL the engine loads
+- *(hydrolysis)* finish an Android WebView navigation on its first 100% after the commit
+- *(hydrolysis)* drive Android WebView navigation events from one state machine
+- *(hydrolysis)* keep the AssetResponse constructor via :webview rules
+- *(hydrolysis)* gate every JNI command on the dead view once
+- *(hydrolysis)* pull platform-view focus at the top of each frame
+- *(cli)* drive webview-system and the Gradle flag from one predicate
+- *(hydrolysis)* keep the AssetResponse constructor and guard the released view
+- *(hydrolysis)* read platform-view focus at frame time instead of pushing it
+- *(hydrolysis)* string async tokens and dead-view gating in the Android WebView bridge
+- *(record)* keep Live single-use and add SharedLive for rebind sites
+- *(hydrolysis)* rebind members a rebuild could not reach
+- *(hydrolysis)* split backdrop membership from sample binding
+- *(hydrolysis)* defer Android teardown past in-flight native calls and post close requests
+- *(hydrolysis)* keep Android native calls off a destroyed session
+- *(cherenkov)* anchor captures read the level beneath an isolating canvas's first item
+- *(cherenkov)* rebuild hydrolysis anchor lifecycle and root-anchor rejection
+- *(cli)* lock Android previews only around device work and render the CI preview host through one path
+- *(cli)* serialize Android previews per device and project
+- *(cli)* harden the Android preview pipeline
+- *(hydrolysis)* anchor item carries the group anchor at list position
+- *(hydrolysis)* give the Android executor's looper wake drain a JNI local frame
+- *(hydrolysis)* run each Android executor task poll in its own JNI local frame
+- *(hydrolysis)* document the poll in the executor wake test
+- *(hydrolysis)* satisfy clippy in the CalledFromNative test parser
+- *(hydrolysis)* build the Android executor's host tests only on Linux
+- *(hydrolysis)* create the Android executor once at library load
+- *(hydrolysis)* keep Android host callbacks through one method table
+- *(testing)* stop tree queries from advancing a gliding scroll
+- *(hydrolysis)* key the toggle thumb animation by retained node
+- *(hydrolysis)* [**breaking**] split draw_tabs_bar into surface and divider calls
+- *(hydrolysis)* carry the frame origin in the List/Table lazy window
+- *(hydrolysis)* scroll List and Table through the inner-layer scroll offset
+- *(hydrolysis)* resume collection membership reversals from sampled presence
+- *(hydrolysis)* reconcile the dev merge with per-node layers
+- *(hydrolysis)* let the close request's send failure name its event
+- *(hydrolysis)* satisfy clippy on the Linux winit build
+- *(hydrolysis)* dispatch blur-behind from the window's own override
+- *(hydrolysis)* keep the blur-behind hook to the platforms that realize it
+- *(hydrolysis)* import ContentType only with accessibility, and format
+- *(hydrolysis)* blur behind a Material window on macOS
+- *(hydrolysis)* honour Window::closable on the title bar and on close requests
+- *(hydrolysis)* keep a window's declaration bindings subscribed for its lifetime
+- *(hydrolysis)* make native_item_arms const
+- *(testing)* scope declared fonts to the package under test and keep CLI hosts on staged fonts
+- *(hydrolysis)* [**breaking**] keep a touch drag scrolling while lazy rows measure
+- *(hydrolysis)* a plain-key shortcut fires unless a text editor has focus
+- *(hydrolysis)* web scrolling, focus and output colour space
+- *(testing)* resolve the package under test's declared crate-local fonts
+- *(hydrolysis)* scale Android wheel notches by the platform scroll factor
+- *(hydrolysis)* read view visibility through core-ktx isVisible
+- *(input)* deliver GPU surface scroll deltas in the documented W3C sign
+- *(hydrolysis)* die by the repeated termination signal
+- *(scroll)* apply the membership shift inside rebind, before the clamp
+- *(graphics)* draw a radial gradient's radius as a circle on every backend
+- *(hydrolysis)* anchor list membership changes by translation and claim scroll ownership only on real movement
+- *(hydrolysis)* settle a scroll request's outcome before anchoring, and share one claim model between runs and flings
+- *(hydrolysis)* track programmatic scroll runs by outcome, not offset
+- *(hydrolysis)* derive the bar surface extension from the chrome split
+- *(hydrolysis)* anchor docked boundaries to the content edge they cover
+- *(hydrolysis)* dock hosted content's bar edge on its band's inner edge
+- *(hydrolysis)* keep docked chrome under the keyboard
+- *(hydrolysis)* keep web taps on iOS Safari and lay out inside the safe area
+- *(hydrolysis)* publish the Application to ndk_context as a process-lifetime global reference
+- *(hydrolysis)* extend chrome bar surfaces under the regions they touch
+- *(hydrolysis)* invalidate cached retained-subview layout on signal updates
+- *(hydrolysis)* derive surface output alpha from cherenkov's mapping
+- *(hydrolysis)* decide window transparency from the background's blending alone
+- *(hydrolysis)* keep a GPU-content wake from holding the ProMotion demand
+- *(hydrolysis)* wake winit windows through the event loop, not the window
+- *(hydrolysis)* keep a consumed layout mark for the sub-view's own flush
+- *(hydrolysis)* blur material backdrops in encoded sRGB
+- *(hydrolysis)* keep the laid-out safe-area context for the node's lifetime
+- *(hydrolysis)* restore the pre-widening API surface and node size
+- *(hydrolysis)* host subtrees on inherited safe-area contexts
+- *(hydrolysis)* resolve safe-area review findings on touch and context
+- *(hydrolysis)* identify background slots before DirectionalLayout wraps them
+- *(hydrolysis)* restore the Exit access key in the Windows menu bar
+- *(hydrolysis)* pump messages while WM_ENDSESSION waits for on_terminate
+- *(hydrolysis)* await on_terminate before Windows ends the session
+- *(hydrolysis)* build the Quit command once and omit it where nothing can quit
+- *(hydrolysis)* measure a text again when its string changes inside a retained sub-view
+- *(hydrolysis)* read ZipInfo.filename in the Android bench size breakdown
+- *(hydrolysis)* clear the Windows-target clippy errors and gate the target
+- *(cherenkov)* accessor reads and one admission helper after dev merge
+- *(cherenkov)* fit decoded images to limits before registering
+- *(hydrolysis)* clamp a re-applied size limit on its own axis only
+- *(hydrolysis)* negotiate the web canvas colour space through Cherenkov
+- *(cherenkov)* a Layer drop removes only its own layer
+- *(hydrolysis)* acquire the surface texture after the engine render
+- *(hydrolysis)* wait for DirectWrite to resolve installed test fonts on Windows ([#1753](https://github.com/water-rs/waterui/pull/1753))
+- *(hydrolysis)* drop the unused Android log dependency
+- *(hydrolysis)* keep the frame-profile hooks crate-private
+- *(hydrolysis,cherenkov-bench)* clear clippy findings under frame-profile and skia-metal
+- *(hydrolysis)* rebuild the GPU frame profiler with the window's device state
+- *(hydrolysis)* size the prompt-as-label from its own line box
+- *(cli,hydrolysis)* carry --logs to an Android Hydrolysis app via intent extra
+- *(hydrolysis)* resolve test fonts via system discovery and strict family checks
+- *(hydrolysis)* import SemanticCore for the web-surface accessibility node
+- *(hydrolysis)* rebuild retained scene resources once on device replacement
+- *(hydrolysis)* ungate the render_window re-export for wasm web
+- *(hydrolysis)* clear the macOS clippy findings
+- *(hydrolysis)* show the Android software keyboard on activation, not every frame
+- *(hydrolysis)* let an immediate frame request replace a pending deadline frame on Android
+- *(hydrolysis)* construct the Android surface outside a const fn
+- *(hydrolysis)* give the Android cursor anchor its view-to-screen matrix
+- *(hydrolysis)* resolve ANativeWindow_setFrameRate at run time on Android
+
+### Other
+
+- *(hydrolysis)* click top-aligned full-screen sheet surface in gpu_surface_input test
+- *(release)* point split crates at crates.io and re-enable Layer 2 release
+- *(hydrolysis-style)* [**breaking**] expose dialog scrim, typography, and action weight on DialogLook
+- *(graphics,hydrolysis)* stabilize macOS Metal filter memory and text snapshot assertions
+- *(hydrolysis-style)* [**breaking**] extend DialogLook for glass surfaces, viewport margins, and equal-width actions
+- *(hydrolysis)* split web first frame across macrotasks and update waterui-map-gpu
+- *(cherenkov-gpu, hydrolysis)* inline-affine picture fast path, direct producer composite, and shelf-compacted atlas shrink
+- graphics, apple: let surface input handlers claim macOS key equivalents
+- *(cherenkov)* run Engine on the UI thread and offload blocking work
+- *(backend-core)* [**breaking**] share the input event vocabulary across backends
+- *(hydrolysis)* test optical-size weight preservation with pinned fonts
+- *(windows)* fix target-gated warnings and test clippy lints
+- *(hydrolysis)* ignore live Win32 DirectComposition visibility test on headless CI
+- share display lookup fallback in HydrolysisHostView
+- *(cli,hydrolysis)* stop optimizing and monomorphizing generated Hydrolysis preview root
+- *(hydrolysis)* backtick WinEvent in CloakEventHook doc comment
+- *(hydrolysis)* use assert_eq! for empty X11 blur-behind reply
+- *(hydrolysis)* backtick KWin in x11 blur-behind doc comment
+- *(android)* run Hydrolysis fixtures and dogfood apps on Android emulators
+- *(android)* fetch and SHA-256-verify baseline goldens from suite.toml
+- hydrolysis, cherenkov-gpu: render browser windows on WebGL2 when WebGPU is unavailable
+- *(core)* [**breaking**] update nami and rename StateList to BindingList
+- *(text,graphics)* encapsulate parley behind cherenkov and waterui-text contracts
+- *(reactive)* [**breaking**] unify IntoComputed into IntoSignal and bound IntoSignalF32 by 'static
+- honor ReduceMotion in decorative animations and parameterize FlowingGradient
+- seal SceneFrame fields, carry scale factor, and expose Cx::scale_factor
+- replace SceneInvalidator with RedrawHandle and expose Cx::redraw_handle
+- restore binding(impl Into<T>), Binding::container, and typed constructors
+- [**breaking**] seal WidgetTheme metric and motion struct fields
+- snapshot optional resize increments in x11 runner
+- [**breaking**] make AppParts and WindowParts fields private with accessors
+- *(deps)* [**breaking**] upgrade jiff to 1.0 and icu_* to 2.4
+- guard headless Next::At redraws on hidden state and add tests
+- *(core)* [**breaking**] extract animation_system and Angle into waterui-animation
+- *(core)* [**breaking**] move signal helpers and serial dispatch out of waterui-core
+- expose window_requires_transparency to desktop host tests
+- narrow window_requires_transparency and has_explicit_request cfg gates
+- fix cfg gates for iOS, CPU-only, and non-wasm builds
+- host Linux windows on Wayland and X11 instead of winit
+- *(core)* [**breaking**] move Dismiss into waterui-interaction
+- *(core)* [**breaking**] move Affine2, Vec2, and AutomaticLayoutDirection into waterui-layout
+- host macOS windows on cocoa-ui instead of winit
+- *(hydrolysis)* share desktop window management across hosts
+- *(graphics)* [**breaking**] replace SceneView, Picture and SceneContent with concrete backend contracts
+- switch DejaVu test font off archive.ubuntu.com and expose Lavapipe ICD under /etc/xdg
+- remove 0.6.0 style migration fallbacks and sync external style pins
+- *(hydrolysis)* measure post-seed baseline in idle collection insertion test
+- restore menu/recording feature gates after selectable-text merge
+- use f32 for ListStyleMetrics scalar fields
+- fix wheel picker feature gates and move WheelPickerLook to Chrome
+- move ListStyle geometry, separator policy, and container parts onto ListLook
+- add ShapeExt::stroke and shape-aware Border
+- make Android SessionInit pub to match AndroidSession::create
+- fix cross-target clippy lints in phase wiring
+- add ListStyle attribute and remove SidebarContent
+- accept gradients in shape fills and add ViewExt::mask
+- add AppPhase and App::on_phase_change lifecycle hook
+- suppress decorative glyph/SVG internals and expose labeled Image nodes
+- *(hydrolysis-style)* [**breaking**] require WidgetTheme::code implementation
+- *(backends)* drop waterui reverse dependencies from waterui-apple and hydrolysis
+- *(hydrolysis-style)* [**breaking**] unify remaining logical-pixel Look and Metrics fields on f32
+- *(backends)* [**breaking**] remove waterui reverse dependencies from waterui-backend-core and hydrolysis-style
+- *(style)* [**breaking**] remove legacy FloatingStyle shims from waterui
+- *(sheet)* [**breaking**] project Sheet content through backend child slot without AnyView
+- *(avatar)* [**breaking**] realize Avatar through NativeBackend
+- *(hydrolysis-style)* [**breaking**] unify logical-pixel widget metrics on f32
+- *(style)* [**breaking**] tighten Shadow, Scale, Rotation, Offset, and NavigationView struct representations
+- *(components)* [**breaking**] eliminate avoidable AnyView erasure in Icon, Label, and AnchoredOverlay
+- *(style)* fix floating doc comments and deduplicate legacy look builder
+- *(style)* [**breaking**] realize .floating() through NativeBackend metadata
+- *(link)* [**breaking**] delegate Link to NativeBackend and remove LinkTarget
+- *(runtime)* [**breaking**] move self-drawn Dialog, Sheet, and Divider compositions out of waterui
+- *(snackbar)* [**breaking**] delegate snackbar presentation to NativeBackend
+- *(card)* [**breaking**] realize Card through NativeBackend and WidgetTheme
+- *(graphics)* [**breaking**] use associated Params on GpuContent and remove Box<dyn GpuContent>
+- *(text-field)* disambiguate Str bindings for generic TextField::new
+- *(style)* [**breaking**] use TabStyle and NavigationSplitStyle enums and public Progress::style
+- *(style)* [**breaking**] switch Shadow::new to radius signal and drop four-arg shim
+- *(video)* [**breaking**] unify video ContentMode with waterui_layout::ContentMode and add resizable
+- *(interaction)* [**breaking**] remove Step 1 event compatibility shims
+- *(disclosure)* remove dead state and import paths inline
+- *(style)* import path items in shadow and border backends
+- *(reactive)* [**breaking**] adopt nami Binding::new, typed binding(), and writable equal_to
+- *(text)* [**breaking**] resolve Snackbar, Window, accessibility, and Command subtitle via IntoText
+- *(api)* [**breaking**] enforce struct-shape rule on ScrollPositionReport, menu, SnackbarAction, and OutOfRange
+- *(interaction)* exercise from_event and deduplicate tap env
+- *(interaction)* [**breaking**] import paths cleanly and bump waterui-map-gpu
+- *(interaction)* [**breaking**] pass typed event payloads to gesture, hover and key handlers
+- *(accessibility)* [**breaking**] unify reactive a11y_state, a11y_hidden, and boolean state builders
+- *(prelude)* [**breaking**] rename grid row helper to grid_row and drop list row from prelude
+- *(graphics)* [**breaking**] split GpuView authoring builder from backend GpuContentLeaf
+- *(layout)* [**breaking**] remove bare tuple EdgeInsets conversion and add axis builders
+- *(hydrolysis)* import f64_as_f32 in navigation_transition
+- *(navigation)* [**breaking**] build page transitions from core Transitions and rename to page_transition
+- *(controls)* [**breaking**] resolve ToggleStyle from environment instead of compile target
+- *(prelude)* [**breaking**] export StateList and SignalCollection in prelude
+- *(text)* [**breaking**] rename font and avatar size modifiers to font_size and side
+- *(prelude)* [**breaking**] rename media events and replace media glob export
+- *(window)* [**breaking**] make Window and App builder-only with WindowHandle state
+- *(transition)* [**breaking**] make TransitionProperties plain data and add PropertyTransition::offset
+- *(interaction)* [**breaking**] remove gesture aliases and require NonZeroU32 for TapGesture::repeat
+- *(list)* update remaining ListItem references to plain rows
+- *(interaction)* import symbols at module top for #4458 review
+- *(testing)* [**breaking**] remove TestHost and reuse painter across UiBuilder mounts
+- *(interaction)* [**breaking**] remove GesturePoint in favour of layout::Point
+- *(graphics)* [**breaking**] validate ShaderPaint WGSL and parameters
+- *(graphics)* [**breaking**] resolve Gradient stops reactively with UnitPoint anchors and unify mesh gradients
+- *(avatar)* [**breaking**] unify dynamic_range vocabulary and remove color_space
+- *(controls)* [**breaking**] restrict Shortcut named keys to armable ShortcutNamedKey
+- *(text)* [**breaking**] unify boolean trait modifiers and add Text::strikethrough
+- *(core)* [**breaking**] unify extractors onto a single State environment channel
+- *(graphics)* [**breaking**] rename per-frame redraw flags from animated
+- *(locale)* [**breaking**] replace system locale polling thread with platform signals
+- *(graphics)* import TextEngine and Str instead of inline paths
+- [**breaking**] accept a reactive line_limit signal on Text and TextField
+- feature-gate target serde dependency on android and wasm32
+- [**breaking**] take typed Locale in TranslationCatalog, unify parser, list locales
+- *(core)* remove entry and move Dynamic::connect to DynamicNode
+- *(hydrolysis)* import take and overlay placement helpers at module top
+- *(hydrolysis)* remove Android ADPF performance hints and headroom polling
+- *(hwui)* treat non-finite wrap width as unbounded
+- remove unused HeadlessSurface::on_painter wrapper and gate CapturedSnapshot on wasm32
+- wire --hdr and --video --hdr across Apple, Hydrolysis, and testing
+- *(android)* harden ADPF poller sync and cancelled-frame close
+- *(android)* add ADPF performance hints and headroom scheduling
+- *(hydrolysis)* skip unchanged List row re-measurement and compact static RunLayer re-recording
+- import external types and macros with use
+- preserve Display P3 and ExtendedLinearDisplayP3 HDR in Apple and Hydrolysis captures
+- *(android)* pace equal-work journeys and sample four-stage memory
+- *(hydrolysis)* cover ShaderPaintView reactivity on GPU-only builds
+- *(hydrolysis)* import segmented_intrinsic and loading with use
+- *(hydrolysis)* skip unchanged retained-window layout passes
+- *(cherenkov,hydrolysis)* import items with use in content-effect code
+- [**breaking**] remove SceneViewMergeToParent and default-path AnyView in components
+- *(release)* register crates in release-plz, rename apple-availability, and tighten feature gates
+- *(hydrolysis)* extract renderer-independent hydrolysis-style crate
+- *(core)* [**breaking**] finalize plugin, semantics, and capture contracts
+- *(waterui)* polish prelude exports, ErrorView/Suspense/Host ergonomics, and drop dead tree
+- *(controls,form,testing)* unify TextFieldConfig, MultiDatePicker BTreeSet, and fix testing rustdoc
+- *(core,skills)* fix skill snippets and import AppMenuBar paths
+- *(hydrolysis)* pass ContextMenuEffect by reference and drop redundant paths
+- *(core,apple)* parameterize App menu bar declaration over AppMenuBar
+- *(hydrolysis)* attach popup openers on widget registration
+- *(apple)* skip menu bar installation when App declares none
+- *(hydrolysis)* keep popup menu labels and anchored overlay builders typed
+- *(components)* remove default-path AnyView::new
+- *(backend-core,apple,hydrolysis)* bound erased reachability and realize provided payloads
+- *(backends)* remove backend-internal AnyView::new in Apple and Hydrolysis
+- *(webview)* pin waterui-browser-{cef,wpe} to refactor/4814-typed-webview-controller
+- *(hydrolysis)* fix AndroidContent unit test imports and payload slot
+- *(core)* extract accessibility and interaction crates
+- *(webview)* replace Environment-injected WebViewController with compile-time NativeBackend contract
+- *(capture)* [**breaking**] require typed OffscreenRenderer on NativeBackend
+- parameterize NavigationSplitLayout over ChildSlot
+- *(graphics)* [**breaking**] parameterize GpuView over GpuContent
+- rely on build.rs DEP_WATERUI_FEATURES for optional facade and graphics features
+- hydrolysis, apple: drop unused waterui-icon dep and qualify imports in tabs
+- provide type-safe SfSymbol and remove SystemIcon
+- *(window)* [**breaking**] preserve Window::toolbar view type through static dispatch
+- *(inspector)* extract runtime server into waterui-inspector-runtime
+- *(graphics)* gate text, input, and image decoders behind features
+- *(layout)* move Divider out of waterui-layout to drop waterui-color
+- move AnsweredNavigations out of waterui-webview
+- *(core)* [**breaking**] move capture, resources, and bootstrap out of waterui-core
+- *(core)* remove ActionObject, ConfigurableView, ViewConfiguration and stale docs
+- *(hydrolysis)* update stale downcast and body() comments in tree builder
+- *(android)* extract android_host_window from AndroidSession::create
+- fix hydrolysis, cli, and example lints
+- *(controls)* [**breaking**] keep control and label view types through backend dispatch
+- realize WebView through compile-time selected engine
+- *(reachability)* add .wreach gate on minimal release app
+- *(window)* [**breaking**] preserve window content types across runtime opens
+- *(graphics)* [**breaking**] FilteredView keeps its content's type
+- [**breaking**] context menu preview and accessory keep their view types
+- *(core)* [**breaking**] an erased view keeps only its dispatch entry
+- *(list)* [**breaking**] list rows keep their view type
+- *(core)* [**breaking**] erased content is never a default type parameter
+- clean up imports and list row type annotations
+- rows keep their view type
+- [**breaking**] scope engine realizations as hooks and backend methods
+- *(core)* [**breaking**] hooks are a type-level backend decorator
+- *(navigation)* [**breaking**] route-based navigation with typed pages and tab sets
+- *(app)* [**breaking**] application entry points keep the root view's type
+- *(core)* [**breaking**] Metadata keeps its content's type
+- *(layout)* [**breaking**] containers keep their children's types up to the backend
+- *(core)* [**breaking**] payload children keep their view type up to the backend
+- *(hydrolysis)* [**breaking**] read the remaining view probes from realized nodes
+- *(hydrolysis)* [**breaking**] build children without layout normalization
+- *(hydrolysis)* remove the AnyView measurement path
+- *(hydrolysis)* measure and name table headers and cells from realized nodes
+- *(hydrolysis)* realize list rows once and measure them from their nodes
+- *(hydrolysis)* derive accessibility labels from realized nodes
+- *(hydrolysis)* format the realized-pass changes
+- *(hydrolysis)* drop the stale needless_pass_by_ref_mut expectation
+- *(hydrolysis)* sample a lazy stack's estimate from its realized first item
+- *(hydrolysis)* build children without normalizing them first
+- *(hydrolysis)* [**breaking**] build the retained tree through NativeBackend
+- *(hydrolysis)* order the calendar grid imports
+- *(apple)* realize views through NativeBackend
+- *(core)* [**breaking**] strict metadata everywhere, OnChange as a composite over Retain
+- format the moved transition paths
+- *(core)* [**breaking**] move structural transitions out of waterui-core
+- *(hydrolysis)* dispatch micro-benchmarks
+- *(graphics)* [**breaking**] rename GpuContentView to GpuView
+- *(hydrolysis)* skip unused List intrinsic measurements
+- *(hydrolysis)* cover optional Inspector context menu entries
+- *(hydrolysis)* make Inspector runtime opt-in
+- remove legacy WidgetInteractionState and WidgetTheme getters ([#4631](https://github.com/water-rs/waterui/pull/4631))
+- *(hydrolysis)* separate keyboard dispatch from text editing
+- *(hydrolysis)* reuse retained List snapshots during measurement
+- *(hydrolysis)* reuse retained List snapshots during measurement
+- *(hydrolysis)* skip unchanged Android accessibility diffs
+- reconcile the HWUI lint fix with main
+- adopt single-trunk main workflow and nightly-certified release PRs ([#4587](https://github.com/water-rs/waterui/pull/4587))
+- resolve the Cargo 1.100 manifest lints ([#4581](https://github.com/water-rs/waterui/pull/4581))
+- *(cherenkov)* document Surface::storage_space and inherited blend spaces
+- *(hydrolysis)* link the theme docs' Recorder and Color by path
+- format the merged look imports
+- *(hydrolysis)* take the test colour by reference
+- *(hydrolysis)* accessible bounds follow a transform binding
+- *(hydrolysis)* group a list edit control's identity into one argument
+- *(hydrolysis)* clear the clippy findings in the list and table looks
+- *(hydrolysis)* drop the redundant crate visibility on the button label helper
+- *(hydrolysis)* satisfy the pedantic lints in the navigation and tabs looks
+- *(hydrolysis)* format the date picker's measurement
+- *(hydrolysis)* compute the date picker's value bounds in a helper
+- *(hydrolysis)* split the picker measurement and date picker label placement
+- *(hydrolysis)* derive the held-touch menu's clamped edge from its height
+- *(hydrolysis)* sample the glass press along the look's motion
+- *(hydrolysis)* assert a slider's lens knob sits on its painted knob mid-transition
+- *(hydrolysis)* capture a slider's lens knob beside its painted knob mid-transition
+- *(hydrolysis)* read the CPU painter's filter refusal as a contract violation
+- take the session guard through session! in the hosted-surface and video-plane natives
+- resolve material-group members through the theme's container recipe
+- *(hydrolysis)* gate the engine-motion mirror tests by the GPU painter
+- *(hydrolysis)* name painter-specific items without linking them
+- realize the GPU video player's Android decoder plane
+- let the GPU content scenes reach the network, move the video-gpu pin
+- GPU video and map acceptance scenes for the Android test app
+- host GPU content views under the HWUI painter
+- *(hydrolysis)* add an overscroll stretch scene to the Android test app
+- *(graphics)* [**breaking**] make the scene and picture types internal and drop the engine re-exports
+- *(hydrolysis)* remove the host-side repeating animation phases
+- *(list)* [**breaking**] give erased selection tags their own type
+- nest rotation stages instead of one long track
+- *(hydrolysis)* order the text test modules
+- *(hydrolysis)* sample the pumped frame instant through the look-based chrome API
+- *(hydrolysis)* drop the private intra-doc link from input_conventions
+- *(cherenkov)* keep content ops at their pre-edit size and layout
+- correct stale statements in the AGENTS.md files
+- name cherenkov-benchmarks and allow GPU/CPU render builds
+- *(hydrolysis)* describe cherenkov-cpu beyond the microcontroller design point
+- *(hydrolysis)* name HWUI as Hydrolysis's Android render target
+- fetch the test fonts' GitHub sources with the job token
+- hydrolysis android: present boundary bands over the window content
+- keep band replays idempotent and never degrade the paint order
+- interleave a presentation root per host-window boundary
+- order the top band's detach and pending state
+- complete the top band over embedded views
+- gate animation refresh plumbing on the gpu painter
+- cover host-window marks and satisfy clippy on the band plumbing
+- rustfmt the host-window band plumbing
+- present entries above embedded platform views in a second band
+- place fixtures by the centred stack block
+- import names used by the response-geometry code
+- *(filtrate)* [**breaking**] derive EffectInput and EffectOutput from their texture
+- *(layout)* route scroll and safe-area requests through accessors
+- [**breaking**] make the fields of non_exhaustive public structs private
+- *(graphics)* make native GLES support explicit
+- *(api)* consume owned values instead of cloning through accessors
+- *(api)* finish moving call sites onto the struct accessors
+- *(hydrolysis)* share the host executor, frame transaction and range editing; key the engine window on a view handle
+- *(cocoa-ui)* move the os_log tracing writer from waterui-apple
+- *(bench)* run every micro-benchmark on divan
+- *(hydrolysis)* describe benches/ as the text-measure benchmark
+- *(hydrolysis)* probe HWUI filter color spaces on device
+- *(hydrolysis)* enforce pure HWUI application dependency boundary
+- *(hydrolysis)* format the #2719 line-height push
+- *(hydrolysis)* keep #2719 coverage to the measured line metrics
+- *(hydrolysis)* follow the text-engine generic on NodeLayers ([#2002](https://github.com/water-rs/waterui/pull/2002))
+- *(hydrolysis)* restore the trailing newline in tabs.rs
+- *(hydrolysis)* expect image budget bytes
+- *(hydrolysis)* cover a capture shaping from the installed font collection
+- *(hydrolysis)* drop private intra-doc links on ParleyEngine
+- *(cherenkov)* retire replay scratch and share allocation policy
+- *(scroll)* satisfy all-targets clippy in position tests
+- *(hydrolysis)* select host output from rendered content
+- *(cherenkov)* select compact window storage from content range
+- *(gpu)* enable supported f16 arithmetic on production devices
+- *(hydrolysis)* pace Android framework animations by content
+- *(hydrolysis)* carry engine deadlines and content refresh demand to Android
+- *(hydrolysis)* present Android damage through native compositor surfaces
+- *(hydrolysis)* verify damage during visible property animations
+- *(hydrolysis)* retain cached text recordings across refreshes
+- *(hydrolysis)* verify caret blinks repaint only local regions
+- *(hydrolysis)* retain the text caret across redraws
+- *(hydrolysis)* retain live colour commands without host re-recording
+- *(hydrolysis)* build fontique scripts from their bytes
+- upgrade the text stack to parley/fontique 0.12, skrifa 0.48, read-fonts 0.45, skera 0.8
+- *(hydrolysis)* move the Windows window chrome setup out of create_runtime_window
+- *(deps)* upgrade the platform binding crates
+- *(deps)* upgrade outdated runtime dependencies
+- *(testing)* settle without waiting on repeat-forever animations
+- *(hydrolysis)* pin group opacity over a segment and a keyed mount
+- *(hydrolysis)* run the widget-leaf relayout test under both toggle styles
+- remove the leftover ESP-IDF target gates
+- *(hydrolysis)* extract the scope-material helpers the clippy limit wants
+- *(hydrolysis)* pin the nested-scope transform contract
+- *(window)* drop WindowHandle::raise and keep focus as the one request
+- *(controls)* name the selection driver CustomTextSelection and construct with TextSelection::new
+- *(hydrolysis)* install the Android capture renderer through a helper
+- *(hydrolysis)* drop an intra-doc link to a private trait method
+- apply rustfmt
+- apply rustfmt
+- apply rustfmt
+- apply rustfmt
+- apply rustfmt and fix typo flagged by typos
+- *(hydrolysis)* cover opacity binding reaching the flushed alpha
+- *(hydrolysis)* cover TextSelection.replace("") deleting the selection ([#1260](https://github.com/water-rs/waterui/pull/1260))
+- *(hydrolysis)* cover text input on a pushed navigation page ([#1938](https://github.com/water-rs/waterui/pull/1938))
+- gate the run-tracing test to targets that have run
+- *(hydrolysis)* lint the system webview bridges on their platforms
+- settle the clean-pump popup test on a virtual clock
+- *(hydrolysis)* use standard lowest-bit isolation
+- let a handle raise or focus its mapped window
+- require DXC for the DirectX 12 backend instead of probing for its DLLs
+- keep DX12-no-DXC behind Vulkan, and name the missing runtime
+- open the view renderer's surface through test selection in test builds
+- return impl View from the touch-scroll test helpers
+- draw the Android stretch overscroll as HWUI's edge-weighted warp
+- each scroll view owns its fling and overscroll effect
+- engine chrome primitives recorded once per mount
+- Material 3 stretch overscroll on non-Apple systems
+- UIKit scroll constants measured on device
+- *(hydrolysis)* [**breaking**] move the widget theme contract into Hydrolysis
+- UIScrollView deceleration and rubber-band overscroll on Apple systems
+- memory pressure drops filter chains' intermediate targets
+- filtrate, cherenkov-gpu: count images a filter chain uploads
+- release cached fonts and images when no recording names them
+- every platform window must provide a touch-scroll config
+- hydrolysis web: handle the non-exhaustive video enums in the web video bridge
+- admit the registered images' total at registration
+- hydrolysis web: place accessibility mirror nodes relative to their positioned ancestor
+- order the top_edge module declaration as rustfmt does
+- hydrolysis web: keep the accessibility mirror out of Safari's fixed-bar sampling
+- scope a backend rejection to the surfaces that draw it
+- hydrolysis web: order the fatal-error re-export as rustfmt does
+- hydrolysis web: report a missing WebGPU on the page instead of panicking
+- hydrolysis web: draw under Safari's toolbar and match its status-bar band
+- JSON-encode run_javascript results once in the page
+- reject creation-time script keys in the facade on every backend
+- let a conditional own its ghost and claim transitions only at the content root
+- animate a widget's press progress back on release
+- drive the page root's removal transition from an edge-drag pop
+- own transitions at navigation page roots, list rows and uncontained conditionals
+- answer awaited WKWebView calls without re-encoding; bound page loads separately
+- own structural transitions on erased rows, conditionals and overlays
+- admit the bridge at creation and gate state behind ready
+- *(hydrolysis)* fix private intra-doc links under runner features (fixes #2013)
+- open Vulkan devices with the on-chip composition extensions
+- fix remaining compile and lint fallout in moved tests
+- *(hydrolysis)* rustfmt the merged webview code paths
+- *(hydrolysis)* move tests off waterui-testing and hydrolysis-m3
+- drop the settle_blockers test helper
+- bound in-runtime waits in pumped frames
+- settle popup test on a controlled frame clock
+- fix doc-markdown and doc-paragraph lints from the clippy matrix
+- deliver mirrored state and bridge replies only to the admitted sending document
+- shield content painted over a web video's native controls
+- report an unrepresentable cookie expiry instead of panicking
+- the Fit contract's unspecified and maximum width probes
+- the occlusion publish is empty without hosted planes
+- one leaf contract for a Fit video
+- iterate the shared shield listeners
+- wait on the preview host's own readiness line and fix the staging race
+- *(hydrolysis)* repair the output-negotiation tests
+- stack the iframe shields above the engine's planes
+- admit file: documents under LocalFiles in the macOS web view
+- keep one Android preview host alive between renders
+- order the web platform re-exports as rustfmt does
+- shield the web <iframe> where Hydrolysis content covers it
+- hosted occlusion exposes its rects and their changes
+- tidy the web <iframe> bridge
+- realize WebView on the web as a hosted <iframe>
+- the web video yields wheel input to the page
+- pair the web video's buffering events
+- *(media)* generate the live photo motion clip instead of committing it
+- borrow the projection in the web video player hook
+- a source change keeps the web video's request to play
+- satisfy clippy in the web video bridge
+- fix the web video bridge's wasm32 build
+- bridge the browser's <video> element as the web video player
+- order the engine re-exports as rustfmt does
+- the page surface renders through a shared borrow
+- present the web runner through Cherenkov's DOM target
+- *(hydrolysis)* .dialog presentation, actions, dismissal, a11y
+- *(cherenkov)* [**breaking**] a non-empty ColorRangeInterval and one colour-space request setter
+- *(hydrolysis)* negotiate every host surface through select_output
+- report web panics to the console
+- drain the Android redraw latch only on a frame that renders
+- generate fixtures through nextest setup scripts
+- let a backdrop group composite its members in a chosen blend space
+- hand a backdrop shader its recording's display scale
+- *(hydrolysis android)* construct the focused-platform-view teardown session with its close handler
+- *(hydrolysis android)* construct the focus-invalidation session with its close handler
+- hydrolysis android: serve findAccessibilityNodeInfosByText from the virtual tree
+- *(hydrolysis)* log each Android WebView event at debug level
+- *(hydrolysis)* borrow the editable text a field measures
+- *(backend-core)* key animation slots by renderer owner identity only
+- *(hydrolysis)* declare the Android toolchain once in the host's version catalog
+- *(hydrolysis)* publish the host modules through one root convention
+- *(hydrolysis)* a partial re-record keeps its material-group scope
+- *(hydrolysis)* check that a scale rebuild re-points other cells' members
+- *(hydrolysis)* split host- and engine-presented surfaces cleanly
+- *(hydrolysis)* assert one-call-site signals animate independently per view
+- *(hydrolysis)* share one split column decision across measure, render and the semantic walk
+- *(hydrolysis)* cover the finish and cleared-store teardown paths
+- *(hydrolysis)* reflow the executor-attach error
+- *(hydrolysis)* run sync tests with packaged assets
+- *(hydrolysis)* split texture and window targets
+- update Android backend guidance and refresh captured fixtures
+- *(hydrolysis)* call the renderer entry the press dispatch calls
+- *(hydrolysis)* bind the joining member inside BackdropGroups::join
+- *(hydrolysis)* split window presentation into host-acquired and engine-presented types
+- *(hydrolysis)* synthetic clock pins the scope-move transition
+- *(hydrolysis)* tidy material group anchor tests
+- *(hydrolysis)* a scope moving between a node list and a scope list keeps one owner
+- *(hydrolysis)* rebuild binds stored payloads, press and signal rebinds
+- *(cherenkov)* satisfy wasm32 clippy on the anchor path
+- *(hydrolysis)* re-point material members on a group rebuild
+- *(hydrolysis)* per-node layers through Mount<T: LayerTarget>
+- fix the review findings on the windowless preview entry
+- *(hydrolysis)* build material-group test states from a session text engine
+- *(scroll)* share the far-row approach between backends, read the current row from the offset
+- *(hydrolysis)* keep assert_eq for exact float checks under an item-level allow
+- *(hydrolysis)* record-space placement deltas and owner-safe retained input
+- *(hydrolysis)* compare computed floats with a tolerance
+- *(hydrolysis)* drop the unfulfilled float_cmp expectation
+- *(app)* resolve MenuItem::Quit into a command once, in the framework
+- *(hydrolysis)* retained registries and node-local render contexts
+- *(hydrolysis)* node cells, placements and owner-attributed subscriptions
+- *(hydrolysis)* font discovery beside the parley engine
+- *(hydrolysis)* route text through a TextEngine seam
+- *(hydrolysis)* unify chrome bars under ChromeBar and tighten split internals
+- *(hydrolysis)* read the behind-window tint in the runtime's own colour scheme
+- *(hydrolysis)* share the grey colour-stage formula between the material tests
+- tidy RenderError plumbing after review
+- *(hydrolysis)* watch the test text node's own inputs
+- *(hydrolysis)* correct where an encoded-sRGB blur centres an edge
+- *(hydrolysis)* cover a material from the tree to its installed backdrop group
+- *(hydrolysis)* hold no material backdrop group under a transparent ancestry
+- check the Hydrolysis material table against the measured interiors
+- *(cherenkov)* [**breaking**] wake producers and filters through their surfaces
+- *(hydrolysis)* share the field binding pattern and name #1930
+- *(hydrolysis)* write the safe-area slots through &mut
+- *(hydrolysis)* name all content_area_for hosts in render_context
+- *(hydrolysis)* correct the safe-area and inset-animation comments
+- *(hydrolysis)* assert the layout facts behind the safe-area snapshots
+- *(hydrolysis)* satisfy clippy in the safe-area rework
+- *(hydrolysis)* cover the §7.1 safe-area behavior
+- *(hydrolysis)* [**breaking**] realize the keyboard region per §7.1
+- *(app)* runners get Quit from the termination machine
+- *(menu)* share the macOS reserved-chord check between both menu bars
+- *(cherenkov)* [**breaking**] fix a surface's wake target at creation
+- *(hydrolysis)* make RetainedSubview's lifecycle an explicit state
+- *(cherenkov)* move the retained layer tree into cherenkov-record
+- present a navigation page's own layers where the page is drawn ([#1824](https://github.com/water-rs/waterui/pull/1824))
+- *(hydrolysis)* name the recording vocabulary through waterui_graphics::draw
+- register navigation pages' hit targets where the page is drawn ([#1798](https://github.com/water-rs/waterui/pull/1798))
+- gate the windowed-runner examples on the targets that have run ([#1793](https://github.com/water-rs/waterui/pull/1793))
+- route Android system back through navigation ([#1778](https://github.com/water-rs/waterui/pull/1778))
+- *(android)* [**breaking**] raise the minimum API level to 31 ([#1754](https://github.com/water-rs/waterui/pull/1754))
+- *(hydrolysis)* measure each lazy cross-axis case in a fresh measurement frame ([#1738](https://github.com/water-rs/waterui/pull/1738))
+- *(hydrolysis)* drop the trailing blank line in gpu_profile.rs
+- *(hydrolysis)* format the Android logging setup
+- *(hydrolysis)* register the installed Roboto in the device-replacement scene test
+- *(hydrolysis)* drop unused adapter parameter from HydrolysisRenderer::new
+- resolve fixture font faces through system discovery ([#1668](https://github.com/water-rs/waterui/pull/1668))
+- *(hydrolysis)* share the press-consuming teardown
+- *(hydrolysis)* install the test fonts instead of embedding them
+- *(hydrolysis)* satisfy strict all-targets lint in the generation fixture
+- *(hydrolysis)* require blue glyph ink in the device-generation fixture
+- *(hydrolysis)* name the Spannable span flags in the protected-delete comment
+- import water-rs/hydrolysis 166c8f77c..c35e894
+
 ## [0.3.1](https://github.com/water-rs/hydrolysis/compare/v0.3.0...v0.3.1) - 2026-09-21
 
 ### Fixed

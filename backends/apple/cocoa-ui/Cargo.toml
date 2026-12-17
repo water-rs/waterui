@@ -6,9 +6,6 @@ rust-version.workspace = true
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/water-rs/waterui"
 readme = "README.md"
-# In-tree workspace crate — platform backend policy publishes nothing from
-# this repository; crates.io resolution stays on the standalone upstream.
-publish = false
 description = "A safe, idiomatic Rust API over AppKit and UIKit, built on objc2"
 keywords = ["appkit", "uikit", "objc2", "macos", "ios"]
 categories = ["gui", "os::macos-apis", "api-bindings"]
@@ -314,8 +311,8 @@ kurbo = { version = "0.13" }
 # source into its target's colour with — the filter working space's own
 # definition, so the two cannot drift apart.
 filtrate-core = { workspace = true }
-wgpu = { version = "30.0.2", default-features = false, optional = true }
-wgpu-hal = { version = "30.0.2", default-features = false, features = [
+wgpu = { version = "31.0.1", default-features = false, optional = true }
+wgpu-hal = { version = "31.0.1", default-features = false, features = [
     "metal",
 ], optional = true }
 # `os_log` is a family of C macros; this crate compiles the one-line wrapper
@@ -681,3 +678,6 @@ objc2-ui-kit = { version = "0.3", default-features = false, features = [
     "objc2-core-graphics",
     "block2",
 ] }
+
+[build-dependencies]
+apple-availability = { workspace = true, features = ["metal-build"] }

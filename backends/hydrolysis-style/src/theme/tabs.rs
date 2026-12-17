@@ -286,6 +286,50 @@ impl TabsDrag {
         let last = count.saturating_sub(1);
         (position.round().max(0.0) as usize).min(last)
     }
+
+    /// Signed pointer travel (pt) past the bar's first/last item center along
+    /// the bar axis (`Vec2::ZERO` while within bounds or at rest).
+    #[must_use]
+    pub fn overscroll(
+        &self,
+        selected: usize,
+        drag: Option<Vec2>,
+        items: &[TabItemGeometry],
+    ) -> Vec2 {
+        let Some(drag) = drag else {
+            return Vec2::ZERO;
+        };
+        if items.is_empty() {
+            return Vec2::ZERO;
+        }
+        let selected = selected.min(items.len() - 1);
+        let vertical = matches!(items[0].placement, TabStyle::Sidebar);
+        let axis = |rect: Rect| {
+            if vertical {
+                rect.center().y
+            } else {
+                rect.center().x
+            }
+        };
+        let delta = if vertical { drag.y } else { drag.x };
+        let target = axis(items[selected].bounds) + delta;
+        let first = axis(items[0].bounds);
+        let last = axis(items[items.len() - 1].bounds);
+        let min_c = first.min(last);
+        let max_c = first.max(last);
+        let excess = if target < min_c {
+            target - min_c
+        } else if target > max_c {
+            target - max_c
+        } else {
+            0.0
+        };
+        if vertical {
+            Vec2::new(0.0, excess)
+        } else {
+            Vec2::new(excess, 0.0)
+        }
+    }
 }
 
 /// What gives an item its chrome, from the item and its live selected flag.

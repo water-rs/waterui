@@ -4,16 +4,15 @@
 //!
 //! `Surface::update`, layer drops and bound-signal changes only queue
 //! owned ops; [`Engine::render`](crate::Engine::render) drains every
-//! surface's queue into one [`Message::Render`], so the render thread
-//! wakes once per frame. A hidden surface's queue drains inline instead:
-//! its changes leave as [`Message::Apply`] as they are made.
+//! visible surface's queue directly on the UI/main thread. A hidden surface's
+//! queue drains inline instead so its changes apply as they are made.
 //!
 //! [`Layer`]: crate::Layer
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::engine::EngineHandle;
 #[cfg(target_arch = "wasm32")]
 use crate::local::Sender;
-#[cfg(not(target_arch = "wasm32"))]
-use crossbeam_channel::Sender;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -24,27 +23,31 @@ use cherenkov_record::{
 
 use crate::WorkingColor;
 use crate::animation::Animation;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::backend::Renderer;
 use crate::backend::{Backend, Display, SurfaceInfo, Visibility};
 use crate::capability::{Backdrop, BackdropChain, BackdropRuns};
 use crate::engine::{FrameScope, SurfaceWaker};
 use crate::error::{RenderError, SurfaceError};
 use crate::frame::Readback;
+#[cfg(target_arch = "wasm32")]
 use crate::message::Message;
 use crate::record::Content;
 
 /// The engine's [`Queue`] endpoint for a [`Shared`].
 ///
-/// It holds the surface's host waker and the render-thread channel. A
-/// hidden surface drains inline — the drained [`ChangeSet`] leaves as
-/// `Message::Apply` in order with the surface's other messages — a
-/// visible one wakes the host for the frame's drain instead.
+/// It holds the surface's host waker and the handle to the engine state. A
+/// hidden surface drains inline — applying the drained [`ChangeSet`] directly
+/// to the engine — while a visible surface wakes the host for the next frame.
 pub struct EngineQueue<B: Backend> {
-    /// The surface's identifier on the render thread.
+    /// The surface's identifier.
     id: SurfaceId,
     /// The surface's host wake-up.
     waker: Arc<SurfaceWaker>,
-    /// The render loop, which a hidden surface's changes are sent to as
-    /// they are made.
+    /// The engine state a hidden surface's changes apply to as they are made.
+    #[cfg(not(target_arch = "wasm32"))]
+    engine: EngineHandle<B>,
+    #[cfg(target_arch = "wasm32")]
     tx: Sender<Message<B>>,
 }
 
@@ -57,8 +60,16 @@ impl<B: Backend> std::fmt::Debug for EngineQueue<B> {
 }
 
 impl<B: Backend> EngineQueue<B> {
-    /// A queue for the surface `id`: `waker` is the surface's host wake-up
-    /// and `tx` the render loop's channel.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) const fn new(
+        id: SurfaceId,
+        waker: Arc<SurfaceWaker>,
+        engine: EngineHandle<B>,
+    ) -> Self {
+        Self { id, waker, engine }
+    }
+
+    #[cfg(target_arch = "wasm32")]
     pub(crate) const fn new(
         id: SurfaceId,
         waker: Arc<SurfaceWaker>,
@@ -73,13 +84,22 @@ impl<B: Backend> Queue<B> for EngineQueue<B> {
         self.waker.visibility() == Visibility::Hidden
     }
 
-    fn apply(&self, changes: ChangeSet<B>) {
-        // A lost render thread fails the host's next render; there is
-        // nothing left to apply the change to.
-        let _ = self.tx.send(Message::Apply {
-            id: self.id,
-            changes,
-        });
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+    fn apply(&self, mut changes: ChangeSet<B>) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let id = self.id;
+            self.engine.run_or_defer(move |state| {
+                state.apply_hidden(id, &mut changes);
+            });
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = self.tx.send(Message::Apply {
+                id: self.id,
+                changes,
+            });
+        }
     }
 
     fn wake(&self) {
@@ -87,8 +107,8 @@ impl<B: Backend> Queue<B> for EngineQueue<B> {
     }
 }
 
-/// A surface: a render target plus its layer tree. `!Send`; dropping sends
-/// `Message::DestroySurface`.
+/// A surface: a render target plus its layer tree. `!Send`; dropping destroys
+/// the surface on the engine.
 pub struct Surface<B: Backend> {
     /// The shared pending-changes state, also registered with the engine
     /// for the per-frame drain.
@@ -110,6 +130,9 @@ pub struct Surface<B: Backend> {
     /// The surface's host wake-up — held here too so dropping the handle
     /// retires it without borrowing the shared state.
     pub(crate) waker: Arc<SurfaceWaker>,
+    #[cfg(not(target_arch = "wasm32"))]
+    engine: EngineHandle<B>,
+    #[cfg(target_arch = "wasm32")]
     tx: Sender<Message<B>>,
 }
 
@@ -123,7 +146,35 @@ impl<B: Backend> std::fmt::Debug for Surface<B> {
 }
 
 impl<B: Backend> Surface<B> {
-    /// Builds the UI-thread handle once `CreateSurface` succeeded.
+    /// Builds the UI-thread handle once surface creation succeeded.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn new(
+        id: SurfaceId,
+        info: SurfaceInfo,
+        engine: EngineHandle<B>,
+        waker: Arc<SurfaceWaker>,
+    ) -> Self {
+        let queue = EngineQueue::new(id, Arc::clone(&waker), engine.clone());
+        let shared = Rc::new(RefCell::new(Shared::new(id, queue)));
+        let root = Shared::root(&shared);
+        Self {
+            shared,
+            id,
+            size: Cell::new(info.size),
+            readable: info.readable,
+            max_dimension: info.max_dimension,
+            root,
+            next_frame: Rc::new(RefCell::new(crate::frame::Next::Idle)),
+            rate_vote: Rc::new(Cell::new(None)),
+            running_tracks: Rc::new(Cell::new(RunningTracks::default())),
+            waker,
+            engine,
+        }
+    }
+
+    /// Builds the UI-thread handle on wasm32 once `CreateSurface` succeeded.
+    #[cfg(target_arch = "wasm32")]
     #[must_use]
     pub fn new(
         id: SurfaceId,
@@ -176,7 +227,8 @@ impl<B: Backend> Surface<B> {
     /// Resizes the surface.
     ///
     /// # Errors
-    /// [`SurfaceError::Lost`] when the render thread is gone.
+    /// [`SurfaceError::TooLarge`] when `size` exceeds `max_dimension`, or
+    /// [`SurfaceError::Lost`] when the engine was shut down.
     pub fn resize(&self, size: (u32, u32)) -> Result<(), SurfaceError> {
         if size.0 > self.max_dimension || size.1 > self.max_dimension {
             return Err(SurfaceError::TooLarge {
@@ -185,73 +237,79 @@ impl<B: Backend> Surface<B> {
                 max: self.max_dimension,
             });
         }
-        self.tx
-            .send(Message::ResizeSurface { id: self.id, size })
-            .map_err(|_| SurfaceError::Lost)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.engine
+                .with_state_mut(|state| state.resize_surface(self.id, size))
+                .ok_or(SurfaceError::Lost)?;
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.tx
+                .send(Message::ResizeSurface { id: self.id, size })
+                .map_err(|_| SurfaceError::Lost)?;
+        }
         self.size.set(size);
         Ok(())
     }
 
     /// Announces the display's properties (scale and HDR headroom) to the
-    /// surface. On a surface whose backend presents (a window), the update
-    /// marks the next frame for presentation; on a retained target it
-    /// still lands but never marks a present (#98).
+    /// surface.
     ///
     /// # Errors
-    /// [`SurfaceError::Lost`] when the render thread is gone.
+    /// [`SurfaceError::Lost`] when the engine was shut down.
     pub fn display(&self, display: Display) -> Result<(), SurfaceError> {
-        self.tx
-            .send(Message::Display {
-                id: self.id,
-                display,
-            })
-            .map_err(|_| SurfaceError::Lost)
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.engine
+                .with_state_mut(|state| state.set_display(self.id, display))
+                .ok_or(SurfaceError::Lost)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.tx
+                .send(Message::Display {
+                    id: self.id,
+                    display,
+                })
+                .map_err(|_| SurfaceError::Lost)
+        }
     }
 
-    /// Announces the surface moved to another display: the next frame
-    /// carries [`SurfaceFrame::display_moved`] and a presenting backend
-    /// re-enumerates the surface's output capabilities (#98). Hosts call
-    /// this from the platform's display-change notification —
-    /// `NSWindowDidChangeScreenNotification`, a winit monitor change, an
-    /// Android display change — because a move to a numerically
-    /// identical display is invisible in [`Display`]'s values.
-    ///
-    /// [`SurfaceFrame::display_moved`]: crate::backend::SurfaceFrame::display_moved
+    /// Announces the surface moved to another display.
     ///
     /// # Errors
-    /// [`SurfaceError::Lost`] when the render thread is gone.
+    /// [`SurfaceError::Lost`] when the engine was shut down.
     pub fn display_moved(&self) -> Result<(), SurfaceError> {
-        self.tx
-            .send(Message::DisplayMoved { id: self.id })
-            .map_err(|_| SurfaceError::Lost)
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.engine
+                .with_state_mut(|state| state.set_display_moved(self.id))
+                .ok_or(SurfaceError::Lost)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.tx
+                .send(Message::DisplayMoved { id: self.id })
+                .map_err(|_| SurfaceError::Lost)
+        }
     }
 
     /// The next frame this surface asked for, published by each
-    /// [`Engine::render`](crate::Engine::render): its own animation and
-    /// backend deadline — not the engine's aggregate, which keeps
-    /// answering the whole engine's demand for hosts that run one
-    /// presentation loop. [`Next::Idle`](crate::Next::Idle) while nothing
-    /// on the surface runs; a surface that never rendered reads `Idle`.
+    /// [`Engine::render`](crate::Engine::render).
     #[must_use]
     pub fn next_frame(&self) -> crate::frame::Next {
         self.next_frame.borrow().clone()
     }
 
     /// The surface's combined refresh-rate vote published by the latest
-    /// [`Engine::render`](crate::Engine::render), including non-redrawing
-    /// source cadence votes (`Frame::set_source_rate` /
-    /// `FrameSink::set_source_rate`).
+    /// [`Engine::render`](crate::Engine::render).
     #[must_use]
     pub fn rate_vote(&self) -> Option<crate::FrameRate> {
         self.rate_vote.get()
     }
 
-    /// The animations still running on this surface: the layer tracks the
-    /// engine ran when it last rendered it (none for a layer whose track
-    /// the compositor owns, none before the first render), and the operand
-    /// animations its contents run or have queued. What a host asking
-    /// whether the surface has come to rest reads, since
-    /// [`Self::next_frame`] carries only a cadence.
+    /// The animations still running on this surface.
     ///
     /// # Panics
     /// Panics while a transaction on the surface holds its shared state.
@@ -262,67 +320,50 @@ impl<B: Backend> Surface<B> {
             .union(self.shared.borrow().running_operands())
     }
 
-    /// Announces whether the user can see the surface, from the platform's
-    /// visibility signal (window occlusion or minimization, the app moving
-    /// to the background, the view leaving its window, the document's
-    /// visibility state). Surfaces start [`Visible`](Visibility::Visible);
-    /// announcing the current visibility again does nothing.
-    ///
-    /// While the surface is hidden:
-    /// - Nothing on it asks for a frame. Animation tracks, live operands,
-    ///   bound signals, transactions, image replacements it draws, custom
-    ///   GPU content, filters and external-frame installs wake no host,
-    ///   and [`Engine::render`](crate::Engine::render) neither samples nor
-    ///   draws it, nor counts it in its [`Next`](crate::Next).
-    /// - Its changes are still accepted and applied. Transactions, layer
-    ///   creates and drops, bound signals and live operands are sent to the
-    ///   render thread as they are made, which applies them without
-    ///   sampling or drawing the surface — the changes queued before the
-    ///   surface hid included. Content installed while hidden therefore
-    ///   counts for resource releases like any other installed content,
-    ///   and nothing accumulates on the UI thread however long the surface
-    ///   stays hidden.
-    /// - A host renders only while a surface is visible: rendering while
-    ///   every surface of the engine is hidden fails with
-    ///   [`RenderError::Hidden`].
-    ///
-    /// Becoming visible asks the host for exactly one frame, even if it
-    /// dropped a frame it had been asked for while the surface was hidden.
-    /// That frame redraws the surface whole from its current state and
-    /// presents it. It samples every animation at its own time, so a track
-    /// that ran on while the surface was hidden shows where it is now, with
-    /// no replay of the frames it missed; a track committed while it was
-    /// hidden starts on that frame, like any other.
-    ///
-    /// Every wake on the surface's behalf stops the moment this returns,
-    /// whichever thread it starts on — the backend's producers and filters
-    /// included, which wake through the surface's own wake and read the
-    /// announced visibility when they fire rather than waiting for the
-    /// render thread to apply the change.
+    /// Announces whether the user can see the surface.
     ///
     /// # Errors
-    /// [`SurfaceError::Lost`] when the render thread is gone.
+    /// [`SurfaceError::Lost`] when the engine was shut down.
     pub fn visibility(&self, visibility: Visibility) -> Result<(), SurfaceError> {
         if self.waker.visibility() == visibility {
             return Ok(());
         }
-        let message = Message::Visibility {
-            id: self.id,
-            visibility,
-        };
         match visibility {
             Visibility::Hidden => {
                 self.waker.hide();
-                self.tx.send(message).map_err(|_| SurfaceError::Lost)?;
-                // What was queued for the next frame is applied now, like
-                // every later change: hiding switched the queue to its
-                // inline drain, which applies the backlog at once.
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.engine
+                        .with_state_mut(|state| state.set_visibility(self.id, visibility))
+                        .ok_or(SurfaceError::Lost)?;
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    self.tx
+                        .send(Message::Visibility {
+                            id: self.id,
+                            visibility,
+                        })
+                        .map_err(|_| SurfaceError::Lost)?;
+                }
                 self.shared.borrow_mut().flush();
             }
             Visibility::Visible => {
-                // The render loop learns first, so the frame the wake asks
-                // for lists the surface.
-                self.tx.send(message).map_err(|_| SurfaceError::Lost)?;
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.engine
+                        .with_state_mut(|state| state.set_visibility(self.id, visibility))
+                        .ok_or(SurfaceError::Lost)?;
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    self.tx
+                        .send(Message::Visibility {
+                            id: self.id,
+                            visibility,
+                        })
+                        .map_err(|_| SurfaceError::Lost)?;
+                }
                 self.waker.show();
             }
         }
@@ -330,66 +371,30 @@ impl<B: Backend> Surface<B> {
     }
 
     /// Announces that the host is building a frame that ends in
-    /// [`Engine::render`](crate::Engine::render), for as long as the
-    /// returned scope is held: until that render, nothing on the surface's
-    /// behalf wakes the host, because the render drains it.
-    ///
-    /// A host that drives its own frames and edits the surface inside its
-    /// frame callback opens the scope when the frame begins and holds it
-    /// across the frame's render, so the edits it makes for the frame it
-    /// is rendering do not ask for another one. A frame that ends without
-    /// its render still delivers what was asked for meanwhile when the
-    /// scope drops; [`FrameScope`] states the exact semantics.
-    ///
-    /// # Contract
-    /// A scope already open on the surface is a contract violation: the
-    /// returned scope is then inert, see [`FrameScope`].
+    /// [`Engine::render`](crate::Engine::render).
     #[must_use = "dropping the scope ends the frame; keep it until the frame's render"]
     pub fn begin_frame(&self) -> FrameScope {
         FrameScope::open(&self.waker)
     }
 
-    /// The clear colour, queued into the pending change set. Defaults to
-    /// transparent.
+    /// The clear colour, queued into the pending change set.
     pub fn clear_color(&self, color: WorkingColor) {
         self.shared.borrow_mut().set_clear(color);
     }
 
-    /// The space the surface's root canvas stores premultiplied pixels
-    /// in, queued into the pending change set; [`BlendSpace::Linear`]
-    /// until set.
-    ///
-    /// Every layer and group that declares no blend space composites in
-    /// it, so a surface storing [`BlendSpace::SrgbEncoded`] blends plain
-    /// translucent paints as sRGB-space alpha blends — Material, CSS and
-    /// Core Animation compositing — with no isolation per paint. A layer
-    /// or group declaring [`BlendSpace::Linear`] composites as a linear
-    /// island. Presentation and readback return the linear working space
-    /// whatever the surface stores.
-    ///
-    /// [`BlendSpace::Linear`]: crate::BlendSpace::Linear
-    /// [`BlendSpace::SrgbEncoded`]: crate::BlendSpace::SrgbEncoded
+    /// The space the surface's root canvas stores premultiplied pixels in.
     pub fn storage_space(&self, space: crate::BlendSpace) {
         self.shared.borrow_mut().set_storage_space(space);
     }
 
-    /// Records live content for this surface. The recording reads the root
-    /// layer's [`layout_size`](crate::LayerEdit::layout_size); content for another
-    /// layer that reads its size is recorded with
-    /// [`LayerEdit::record`].
-    ///
-    /// [`layout_size`]: cherenkov_record::LayerEdit::layout_size
-    /// [`LayerEdit::record`]: cherenkov_record::LayerEdit::record
+    /// Records live content for this surface.
     #[must_use]
     pub fn record(&self, body: impl FnOnce(&mut crate::Recorder)) -> Content {
         let size = self.shared.borrow_mut().layout_size(self.root.id());
         Content::record(&size, body)
     }
 
-    /// Queues a transaction's edits into the surface's change set. Nothing
-    /// is sent; [`Engine::render`](crate::Engine::render) drains the queue.
-    /// A hidden surface sends the edits at once instead (see
-    /// [`Surface::visibility`]).
+    /// Queues a transaction's edits into the surface's change set.
     ///
     /// # Panics
     /// Panics if `body` panics; the transaction is then dropped unapplied.
@@ -410,12 +415,7 @@ impl<B: Backend> Surface<B> {
         Shared::run_transaction(&self.shared, Some(animation.into()), None, body);
     }
 
-    /// Like [`Surface::update_animated`], starting every track at `start`
-    /// on the host's clock instead of the first frame that samples it.
-    /// A retarget then continues from the previous track's value and
-    /// velocity evaluated at `start`, so the tracks the host issues agree
-    /// with [`AnimationTrack::sample`](crate::AnimationTrack::sample) at
-    /// every instant.
+    /// Like [`Surface::update_animated`], starting every track at `start`.
     ///
     /// # Panics
     /// Panics if `body` panics.
@@ -429,29 +429,52 @@ impl<B: Backend> Surface<B> {
     }
 
     /// The pixels of the surface after the last
-    /// [`Engine::render`](crate::Engine::render). Only readable surfaces
-    /// (offscreen targets) answer.
+    /// [`Engine::render`](crate::Engine::render), waiting synchronously on the
+    /// calling thread. For offscreen, benchmark, and test hosts; async UI hosts
+    /// use [`Surface::readback_async`].
     ///
     /// # Errors
-    /// [`RenderError::NotReadable`] for a non-readable surface,
-    /// [`RenderError::Readback`] when the readback fails, or
-    /// [`RenderError::Thread`] when the render thread is gone.
+    /// [`RenderError::NotReadable`] for non-readable surfaces,
+    /// [`RenderError::Readback`] / [`RenderError::Timeout`] on failure, or
+    /// [`RenderError::Thread`] when the engine was shut down.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn readback(&self) -> Result<Readback, RenderError> {
         if !self.readable {
             return Err(RenderError::NotReadable);
         }
-        let (reply, rx) = std::sync::mpsc::channel();
-        self.tx
-            .send(Message::Readback {
-                surface: self.id,
-                reply,
-            })
-            .map_err(|_| RenderError::Thread)?;
-        rx.recv().map_err(|_| RenderError::Thread)?
+        let pending = self
+            .engine
+            .with_state_mut(|state| state.renderer.start_readback(self.id))
+            .ok_or(RenderError::Thread)??;
+        <B::Renderer as Renderer>::finish_readback(pending)
     }
 
-    /// Reads the last rendered pixels, yielding until browser mapping completes.
+    /// Reads the last rendered pixels without blocking the UI/main thread:
+    /// encodes the GPU copy on the main thread and offloads the blocking
+    /// `device.poll(Wait)` + buffer mapping + pixel decode onto
+    /// `blocking::unblock`.
+    ///
+    /// # Errors
+    /// [`RenderError::NotReadable`], [`RenderError::Readback`],
+    /// [`RenderError::Timeout`], or [`RenderError::Thread`].
+    #[cfg(not(target_arch = "wasm32"))]
+    #[expect(
+        clippy::future_not_send,
+        reason = "Surface is !Send — readback_async starts on the UI thread and awaits the blocking pool"
+    )]
+    pub async fn readback_async(&self) -> Result<Readback, RenderError> {
+        if !self.readable {
+            return Err(RenderError::NotReadable);
+        }
+        let pending = self
+            .engine
+            .with_state_mut(|state| state.renderer.start_readback(self.id))
+            .ok_or(RenderError::Thread)??;
+        blocking::unblock(move || <B::Renderer as Renderer>::finish_readback(pending)).await
+    }
+
+    /// Reads the last rendered pixels on wasm32, yielding until browser
+    /// mapping completes.
     ///
     /// # Errors
     /// Returns `NotReadable`, a readback error, or `Thread` if the executor stopped.
@@ -477,16 +500,18 @@ impl<B: Backend> Surface<B> {
 
 impl<B: Backend> Drop for Surface<B> {
     fn drop(&mut self) {
-        // The surface is gone: backend completions landing after this and
-        // ops a leaked layer still queues wake nobody.
         self.waker.retire();
-        let _ = self.tx.send(Message::DestroySurface { id: self.id });
+        let id = self.id;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.engine.run_or_defer(move |state| {
+            state.destroy_surface(id);
+        });
+        #[cfg(target_arch = "wasm32")]
+        let _ = self.tx.send(Message::DestroySurface { id });
     }
 }
 
 impl<B: Backdrop> Surface<B> {
-    /// Allocates a group id for `spec` and queues its registration
-    /// with `op`.
     fn new_backdrop_group(
         &self,
         spec: crate::BackdropSpec,
@@ -496,19 +521,34 @@ impl<B: Backdrop> Surface<B> {
     ) -> crate::BackdropGroup {
         let id = self.shared.borrow_mut().allocate_backdrop();
         let surface = self.id;
-        let _ = self.tx.send(Message::Resource(Box::new(move |r| {
-            op(r, surface, id);
-        })));
-        let tx = self.tx.clone();
-        crate::BackdropGroup::new(id, spec, move || {
-            let _ = tx.send(Message::Resource(Box::new(move |r| {
-                B::remove_backdrop_group(r, surface, id);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.engine.with_state_mut(|state| {
+                op(&mut state.renderer, surface, id);
+            });
+            let engine = self.engine.clone();
+            crate::BackdropGroup::new(id, spec, move || {
+                engine.run_or_defer(move |state| {
+                    B::remove_backdrop_group(&mut state.renderer, surface, id);
+                });
+            })
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = self.tx.send(Message::Resource(Box::new(move |r| {
+                op(r, surface, id);
             })));
-        })
+            let tx = self.tx.clone();
+            crate::BackdropGroup::new(id, spec, move || {
+                let _ = tx.send(Message::Resource(Box::new(move |r| {
+                    B::remove_backdrop_group(r, surface, id);
+                })));
+            })
+        }
     }
 
     /// Creates a backdrop group on this surface whose members sample the
-    /// unfiltered backdrop, captured per `spec` ([`BackdropSpec`](crate::BackdropSpec)).
+    /// unfiltered backdrop, captured per `spec`.
     #[must_use]
     pub fn backdrop_group_unfiltered(
         &self,
@@ -520,10 +560,7 @@ impl<B: Backdrop> Surface<B> {
         })
     }
 
-    /// Creates a backdrop group whose capture, taken per `spec`
-    /// ([`BackdropSpec`](crate::BackdropSpec)), runs through `filter` once; members share the
-    /// result. The filter runs on the reduced capture, its footprint
-    /// counted in capture texels.
+    /// Creates a backdrop group whose capture runs through `filter` once.
     #[must_use]
     pub fn backdrop_group<K, F>(
         &self,

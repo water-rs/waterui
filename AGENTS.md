@@ -251,6 +251,6 @@ cargo build -p waterui-apple
 cargo build -p hydrolysis
 cargo clippy -p hydrolysis --target aarch64-linux-android
 water create "My App"
-water run --platform ios                 # android; linux --backend hydrolysis
+water run --platform ios                 # android; linux; windows
 water preview my_view --platform macos --path ./app --output preview.png
 ```

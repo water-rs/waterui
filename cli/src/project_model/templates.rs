@@ -23,9 +23,20 @@ use smol::fs;
 use crate::project_types::{BundleIdentifier, CrateName, RustIdent};
 
 /// Normalize a path to use forward slashes for config files (Cargo.toml, package manifests, etc.)
-/// This is necessary because Windows uses backslashes but these config files expect forward slashes.
+/// This is necessary because Windows uses backslashes and extended-length verbatim prefixes
+/// (`\\?\`), whereas Cargo manifests expect plain forward-slash paths.
 fn normalize_path_for_config(path: &Path) -> String {
-    path.to_string_lossy().replace('\\', "/")
+    let normalized = dunce::simplified(path).to_string_lossy().replace('\\', "/");
+    if let Some(unc) = normalized
+        .strip_prefix("//?/UNC/")
+        .or_else(|| normalized.strip_prefix("//?/unc/"))
+    {
+        return format!("//{unc}");
+    }
+    if let Some(stripped) = normalized.strip_prefix("//?/") {
+        return stripped.to_string();
+    }
+    normalized
 }
 
 /// Canonicalize a path before computing a relative diff, tolerating trailing
@@ -532,12 +543,13 @@ impl BrowserTemplateContext {
     }
 }
 
-/// `[signing.android]` rendered into the generated Gradle project: the
-/// keystore path and key alias from `Water.toml`, escaped for the Kotlin
-/// string literals they render into. Passwords never enter the context — the
-/// generated `signingConfig` reads them from the environment at build time.
+/// A single Android keystore entry rendered into the generated Gradle project.
+///
+/// Carries the keystore path and key alias from `Water.toml`, escaped for the
+/// Kotlin string literals they render into, paired with the environment
+/// variables its generated `signingConfig` reads passwords from at build time.
 #[derive(Debug, Clone)]
-pub struct AndroidSigningTemplateEntry {
+pub struct AndroidKeystoreTemplateEntry {
     /// The keystore path as declared in `Water.toml` (project-root-relative),
     /// escaped for the Kotlin literal it renders into.
     pub keystore: String,
@@ -550,18 +562,57 @@ pub struct AndroidSigningTemplateEntry {
     /// The environment variable the generated `signingConfig` reads the key
     /// password from.
     pub key_password_env: &'static str,
-    /// The environment variable `water package --unsigned` sets so the
-    /// generated release `signingConfig` stays unused.
-    pub unsigned_env: &'static str,
 }
 
-impl From<&crate::android::signing::AndroidSigningConfig> for AndroidSigningTemplateEntry {
-    fn from(config: &crate::android::signing::AndroidSigningConfig) -> Self {
+impl AndroidKeystoreTemplateEntry {
+    fn for_debug(config: &crate::android::signing::AndroidKeystoreConfig) -> Self {
+        Self {
+            keystore: kotlin_string_literal(&config.keystore().to_string_lossy()),
+            key_alias: kotlin_string_literal(config.key_alias()),
+            store_password_env: crate::android::signing::DEBUG_STORE_PASSWORD_ENV,
+            key_password_env: crate::android::signing::DEBUG_KEY_PASSWORD_ENV,
+        }
+    }
+
+    fn for_release(config: &crate::android::signing::AndroidKeystoreConfig) -> Self {
         Self {
             keystore: kotlin_string_literal(&config.keystore().to_string_lossy()),
             key_alias: kotlin_string_literal(config.key_alias()),
             store_password_env: crate::android::signing::STORE_PASSWORD_ENV,
             key_password_env: crate::android::signing::KEY_PASSWORD_ENV,
+        }
+    }
+}
+
+/// `[signing.android]` rendered into the generated Gradle project: optional
+/// debug and release keystore entries. Passwords never enter the context — the
+/// generated `signingConfigs` read them from the environment at build time.
+#[derive(Debug, Clone)]
+pub struct AndroidSigningTemplateEntry {
+    /// `[signing.android.debug]` entry, if configured.
+    pub debug: Option<AndroidKeystoreTemplateEntry>,
+    /// `[signing.android.release]` entry, if configured.
+    pub release: Option<AndroidKeystoreTemplateEntry>,
+    /// The environment variable `water package --unsigned` sets so the
+    /// generated release `signingConfig` stays unused.
+    pub unsigned_env: &'static str,
+}
+
+impl AndroidSigningTemplateEntry {
+    /// Whether neither debug nor release signing is configured.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.debug.is_none() && self.release.is_none()
+    }
+}
+
+impl From<&crate::android::signing::AndroidSigningConfig> for AndroidSigningTemplateEntry {
+    fn from(config: &crate::android::signing::AndroidSigningConfig) -> Self {
+        Self {
+            debug: config.debug().map(AndroidKeystoreTemplateEntry::for_debug),
+            release: config
+                .release()
+                .map(AndroidKeystoreTemplateEntry::for_release),
             unsigned_env: crate::android::signing::UNSIGNED_ENV,
         }
     }
@@ -662,9 +713,11 @@ pub struct TemplateContext {
     /// root for a frontend referenced in place. `None` renders the demo
     /// `lib.rs` instead.
     pub web_frontend_arg: Option<String>,
-    /// Android release signing rendered into the Gradle project, from
-    /// `[signing.android]` in `Water.toml`. `None` renders no
-    /// `signingConfig`, and release packaging then fails in
+    /// Android debug and release signing rendered into the Gradle project.
+    ///
+    /// Populated from `[signing.android.debug]` and `[signing.android.release]`
+    /// in `Water.toml`. `None` renders no `signingConfigs`, so debug keeps
+    /// Gradle's default debug keystore and release packaging fails in
     /// `crate::android::signing::PreparedSigning::resolve` unless the caller
     /// asked for unsigned output.
     pub android_signing: Option<AndroidSigningTemplateEntry>,
@@ -688,6 +741,10 @@ pub struct TemplateContext {
     /// (`[network]` in `Water.toml`), lowered into Android's manifest and
     /// `waterui_network_security_config.xml`.
     pub network: crate::network::NetworkConfig,
+    /// Cross-platform deep links, Universal Links / App Links, and Passkey /
+    /// Web Credentials configuration (`[links]` in `Water.toml`), lowered into
+    /// Android's manifest and `waterui_asset_statements.xml`.
+    pub links: crate::links::LinksConfig,
     /// `package.embedded` in `Water.toml` — the host links the backend's
     /// published artifact rather than the companion's sources, so the
     /// Apple companion's Cargo manifest enables `swiftui` only then.
@@ -769,6 +826,7 @@ impl TemplateContext {
             hydrolysis_android_embedded: None,
             hydrolysis_theme: crate::backend::HydrolysisTheme::Material3,
             network: crate::network::NetworkConfig::default(),
+            links: crate::links::LinksConfig::default(),
             embedded: false,
         }
     }
@@ -812,6 +870,7 @@ impl TemplateContext {
             android_signing: manifest
                 .signing()
                 .android()
+                .filter(|config| !config.is_empty())
                 .map(AndroidSigningTemplateEntry::from),
             launch: LaunchTemplateEntry::default(),
             hydrolysis_android: None,
@@ -822,6 +881,7 @@ impl TemplateContext {
                 .and_then(crate::backend::HydrolysisConfig::theme)
                 .unwrap_or_default(),
             network: manifest.network().clone(),
+            links: manifest.links().clone(),
         }
     }
 
@@ -877,6 +937,7 @@ impl TemplateContext {
             hydrolysis_android_embedded: None,
             hydrolysis_theme: crate::backend::HydrolysisTheme::Material3,
             network: crate::network::NetworkConfig::default(),
+            links: crate::links::LinksConfig::default(),
             embedded: false,
         }
     }
@@ -1016,8 +1077,10 @@ impl TemplateContext {
 
     /// The `[signing.android]` entry the Gradle templates render, if any.
     #[must_use]
-    pub const fn android_signing(&self) -> Option<&AndroidSigningTemplateEntry> {
-        self.android_signing.as_ref()
+    pub fn android_signing(&self) -> Option<&AndroidSigningTemplateEntry> {
+        self.android_signing
+            .as_ref()
+            .filter(|entry| !entry.is_empty())
     }
 
     /// Set transport-security / cleartext HTTP settings for template rendering.
@@ -1037,6 +1100,20 @@ impl TemplateContext {
     #[must_use]
     pub const fn android_has_network_security_config(&self) -> bool {
         self.network.has_android_cleartext_policy()
+    }
+
+    /// Set deep link / associated domain settings for template rendering.
+    #[must_use]
+    pub fn with_links(mut self, links: crate::links::LinksConfig) -> Self {
+        self.links = links;
+        self
+    }
+
+    /// Whether Android's `<application>` should declare `<meta-data
+    /// android:name="asset_statements" android:resource="@string/asset_statements" />`.
+    #[must_use]
+    pub const fn android_has_asset_statements(&self) -> bool {
+        self.links.has_android_asset_statements()
     }
 
     /// Set iOS permissions for template rendering.
@@ -1725,6 +1802,7 @@ define_scaffold_templates! {
     HydrolysisAndroidEmbeddedSettingsTemplate => (HydrolysisAndroidEmbedded, "src/templates/hydrolysis_android_embedded/settings.gradle.kts.tpl"),
     HydrolysisAndroidEmbeddedModuleTemplate => (HydrolysisAndroidEmbedded, "src/templates/hydrolysis_android_embedded/waterui/build.gradle.kts.tpl"),
     HydrolysisAndroidEmbeddedWaterUiTemplate => (HydrolysisAndroidEmbedded, "src/templates/hydrolysis_android_embedded/waterui/src/main/java/WaterUi.kt.tpl"),
+    RootLibTemplate => (Root, "src/templates/lib.rs.tpl"),
     RootWebLibTemplate => (Root, "src/templates/web_lib.rs.tpl"),
     HydrolysisLibTemplate => (Hydrolysis, "src/templates/hydrolysis/src/lib.rs.tpl"),
     HydrolysisCefHelperTemplate => (Hydrolysis, "src/templates/hydrolysis/src/bin/waterui-cef-helper.rs.tpl"),
@@ -1806,6 +1884,7 @@ mod tests {
             hydrolysis_android_embedded: None,
             hydrolysis_theme: crate::backend::HydrolysisTheme::Material3,
             network: crate::network::NetworkConfig::default(),
+            links: crate::links::LinksConfig::default(),
             embedded: false,
             launch: LaunchTemplateEntry::default(),
         }
@@ -1941,6 +2020,40 @@ mod tests {
             .expect("template must be utf-8");
         render_scaffold_template(namespace, std::path::Path::new(relative), template, ctx)
             .unwrap_or_else(|error| panic!("template {relative} render: {error}"))
+    }
+
+    #[test]
+    fn root_lib_templates_render_app_display_name() {
+        let mut ctx = project_ctx();
+        ctx.app_display_name = "Bench282 Demo".to_owned();
+
+        for (relative, template) in [
+            ("lib.rs.tpl", include_str!("../templates/lib.rs.tpl")),
+            (
+                "web_lib.rs.tpl",
+                include_str!("../templates/web_lib.rs.tpl"),
+            ),
+        ] {
+            let rendered = render_scaffold_template(
+                TemplateNamespace::Root,
+                std::path::Path::new(relative),
+                template,
+                &ctx,
+            )
+            .unwrap_or_else(|error| panic!("template {relative} render: {error}"));
+            assert!(
+                rendered.contains("Window::new(\"Bench282 Demo\", main)"),
+                "root template {relative} must substitute app_display_name: {rendered}"
+            );
+            assert!(
+                !rendered.contains("{{"),
+                "root template {relative} must not leave unrendered placeholders: {rendered}"
+            );
+            assert!(
+                !rendered.contains('\r'),
+                "root template {relative} must use LF line endings"
+            );
+        }
     }
 
     #[test]
@@ -2665,35 +2778,36 @@ mod tests {
         // arbitrary build-script code — so it must be escaped like `"` and `\`.
         let escaped = super::kotlin_string_literal("a\"b\\c${d}");
         assert_eq!(escaped, "a\\\"b\\\\c\\${d}");
-        let entry = super::AndroidSigningTemplateEntry::from(
-            &crate::android::signing::AndroidSigningConfig::new("keys/$store.jks", "up${evil}")
+        let config = crate::android::signing::AndroidSigningConfig::new(
+            Some(
+                crate::android::signing::AndroidKeystoreConfig::new(
+                    "keys/$debug.jks",
+                    "dbg${evil}",
+                )
                 .expect("a config without control characters"),
+            ),
+            Some(
+                crate::android::signing::AndroidKeystoreConfig::new("keys/$store.jks", "up${evil}")
+                    .expect("a config without control characters"),
+            ),
         );
-        assert_eq!(entry.keystore, "keys/\\$store.jks");
-        assert_eq!(entry.key_alias, "up\\${evil}");
+        let entry = super::AndroidSigningTemplateEntry::from(&config);
+        let debug = entry.debug.expect("debug entry");
+        assert_eq!(debug.keystore, "keys/\\$debug.jks");
+        assert_eq!(debug.key_alias, "dbg\\${evil}");
+        let release = entry.release.expect("release entry");
+        assert_eq!(release.keystore, "keys/\\$store.jks");
+        assert_eq!(release.key_alias, "up\\${evil}");
     }
 
-    #[test]
-    fn hydrolysis_android_build_gradle_renders_release_signing_config() {
-        // `[signing.android]` is an Android platform contract: the Hydrolysis
-        // host's generated app signs its release variant the same way the
-        // Android backend's does.
+    fn render_hydrolysis_android_build_gradle(
+        android_signing: Option<super::AndroidSigningTemplateEntry>,
+    ) -> String {
         let template = embedded::HYDROLYSIS_ANDROID
             .get_file("app/build.gradle.kts.tpl")
             .expect("hydrolysis android build.gradle template must exist")
             .contents_utf8()
             .expect("hydrolysis android build.gradle template must be utf-8");
-
-        let render = |ctx: &TemplateContext| {
-            render_scaffold_template(
-                TemplateNamespace::HydrolysisAndroid,
-                std::path::Path::new("app/build.gradle.kts.tpl"),
-                template,
-                ctx,
-            )
-            .expect("hydrolysis android build.gradle render")
-        };
-
         let mut ctx =
             project_ctx().with_hydrolysis_android(super::HydrolysisAndroidTemplateEntry {
                 native_library_name: "waterui_test_hydrolysis".to_string(),
@@ -2707,23 +2821,181 @@ mod tests {
                 painter_region_band_import: None,
                 painter_region_band_class: None,
             });
-        let unsigned = render(&ctx);
-        assert!(!unsigned.contains("signingConfigs"));
-        assert!(!unsigned.contains("signingConfig ="));
+        ctx.android_signing = android_signing;
+        render_scaffold_template(
+            TemplateNamespace::HydrolysisAndroid,
+            std::path::Path::new("app/build.gradle.kts.tpl"),
+            template,
+            &ctx,
+        )
+        .expect("hydrolysis android build.gradle render")
+    }
 
-        ctx.android_signing = Some(super::AndroidSigningTemplateEntry::from(
-            &crate::android::signing::AndroidSigningConfig::new("release.jks", "upload")
-                .expect("a config without control characters"),
-        ));
-        let signed = render(&ctx);
-        assert!(signed.contains(r#"storeFile = projectRoot.resolve("release.jks")"#));
-        assert!(signed.contains(r#"keyAlias = "upload""#));
+    #[test]
+    fn hydrolysis_android_build_gradle_omits_signing_configs_when_unconfigured() {
+        let none = render_hydrolysis_android_build_gradle(None);
+        assert!(!none.contains("signingConfigs"), "{none}");
+        assert!(!none.contains("signingConfig ="), "{none}");
+
+        let empty =
+            render_hydrolysis_android_build_gradle(Some(super::AndroidSigningTemplateEntry::from(
+                &crate::android::signing::AndroidSigningConfig::default(),
+            )));
+        assert!(!empty.contains("signingConfigs"), "{empty}");
+        assert!(!empty.contains("signingConfig ="), "{empty}");
+    }
+
+    #[test]
+    fn hydrolysis_android_build_gradle_renders_debug_only_signing_config() {
+        let debug_ks = crate::android::signing::AndroidKeystoreConfig::new(
+            "debug.keystore",
+            "androiddebugkey",
+        )
+        .expect("valid debug keystore config");
+        let debug_only =
+            render_hydrolysis_android_build_gradle(Some(super::AndroidSigningTemplateEntry::from(
+                &crate::android::signing::AndroidSigningConfig::new(Some(debug_ks), None),
+            )));
+        assert!(debug_only.contains("signingConfigs {"), "{debug_only}");
         assert!(
-            signed.contains(r#"storePassword = System.getenv("WATERUI_ANDROID_STORE_PASSWORD")"#)
+            debug_only.contains(r#"getByName("debug") {"#),
+            "{debug_only}"
         );
-        assert!(signed.contains(r#"keyPassword = System.getenv("WATERUI_ANDROID_KEY_PASSWORD")"#));
-        assert!(signed.contains(r#"System.getenv("WATERUI_ANDROID_UNSIGNED") != "1""#));
-        assert!(signed.contains(r#"signingConfig = signingConfigs.getByName("release")"#));
+        assert!(!debug_only.contains(r#"create("debug")"#), "{debug_only}");
+        assert!(!debug_only.contains(r#"create("release")"#), "{debug_only}");
+        assert!(
+            debug_only.contains(r#"storeFile = projectRoot.resolve("debug.keystore")"#),
+            "{debug_only}"
+        );
+        assert!(
+            debug_only.contains(r#"keyAlias = "androiddebugkey""#),
+            "{debug_only}"
+        );
+        assert!(
+            debug_only.contains(
+                r#"storePassword = System.getenv("WATERUI_ANDROID_DEBUG_STORE_PASSWORD")"#
+            ),
+            "{debug_only}"
+        );
+        assert!(
+            debug_only
+                .contains(r#"keyPassword = System.getenv("WATERUI_ANDROID_DEBUG_KEY_PASSWORD")"#),
+            "{debug_only}"
+        );
+        assert!(
+            debug_only.contains(r#"signingConfig = signingConfigs.getByName("debug")"#),
+            "{debug_only}"
+        );
+        assert!(
+            !debug_only.contains(r#"signingConfig = signingConfigs.getByName("release")"#),
+            "{debug_only}"
+        );
+        assert!(
+            !debug_only.contains("WATERUI_ANDROID_UNSIGNED"),
+            "{debug_only}"
+        );
+    }
+
+    #[test]
+    fn hydrolysis_android_build_gradle_renders_release_only_signing_config() {
+        let release_ks =
+            crate::android::signing::AndroidKeystoreConfig::new("release.jks", "upload")
+                .expect("valid release keystore config");
+        let release_only =
+            render_hydrolysis_android_build_gradle(Some(super::AndroidSigningTemplateEntry::from(
+                &crate::android::signing::AndroidSigningConfig::new(None, Some(release_ks)),
+            )));
+        assert!(release_only.contains("signingConfigs {"), "{release_only}");
+        assert!(
+            !release_only.contains(r#"getByName("debug") {"#),
+            "{release_only}"
+        );
+        assert!(
+            release_only.contains(r#"create("release") {"#),
+            "{release_only}"
+        );
+        assert!(
+            release_only.contains(r#"storeFile = projectRoot.resolve("release.jks")"#),
+            "{release_only}"
+        );
+        assert!(
+            release_only.contains(r#"keyAlias = "upload""#),
+            "{release_only}"
+        );
+        assert!(
+            release_only
+                .contains(r#"storePassword = System.getenv("WATERUI_ANDROID_STORE_PASSWORD")"#),
+            "{release_only}"
+        );
+        assert!(
+            release_only.contains(r#"keyPassword = System.getenv("WATERUI_ANDROID_KEY_PASSWORD")"#),
+            "{release_only}"
+        );
+        assert!(
+            release_only.contains(r#"System.getenv("WATERUI_ANDROID_UNSIGNED") != "1""#),
+            "{release_only}"
+        );
+        assert!(
+            release_only.contains(r#"signingConfig = signingConfigs.getByName("release")"#),
+            "{release_only}"
+        );
+        assert!(
+            !release_only.contains(r#"signingConfig = signingConfigs.getByName("debug")"#),
+            "{release_only}"
+        );
+    }
+
+    #[test]
+    fn hydrolysis_android_build_gradle_renders_both_debug_and_release_signing_configs() {
+        let debug_ks = crate::android::signing::AndroidKeystoreConfig::new(
+            "debug.keystore",
+            "androiddebugkey",
+        )
+        .expect("valid debug keystore config");
+        let release_ks =
+            crate::android::signing::AndroidKeystoreConfig::new("release.jks", "upload")
+                .expect("valid release keystore config");
+        let both =
+            render_hydrolysis_android_build_gradle(Some(super::AndroidSigningTemplateEntry::from(
+                &crate::android::signing::AndroidSigningConfig::new(
+                    Some(debug_ks),
+                    Some(release_ks),
+                ),
+            )));
+        assert!(both.contains("signingConfigs {"), "{both}");
+        assert!(both.contains(r#"getByName("debug") {"#), "{both}");
+        assert!(!both.contains(r#"create("debug")"#), "{both}");
+        assert!(both.contains(r#"create("release") {"#), "{both}");
+        assert!(
+            both.contains(r#"storeFile = projectRoot.resolve("debug.keystore")"#),
+            "{both}"
+        );
+        assert!(
+            both.contains(r#"storeFile = projectRoot.resolve("release.jks")"#),
+            "{both}"
+        );
+        assert!(
+            both.contains(
+                r#"storePassword = System.getenv("WATERUI_ANDROID_DEBUG_STORE_PASSWORD")"#
+            ),
+            "{both}"
+        );
+        assert!(
+            both.contains(r#"storePassword = System.getenv("WATERUI_ANDROID_STORE_PASSWORD")"#),
+            "{both}"
+        );
+        assert!(
+            both.contains(r#"signingConfig = signingConfigs.getByName("debug")"#),
+            "{both}"
+        );
+        assert!(
+            both.contains(r#"signingConfig = signingConfigs.getByName("release")"#),
+            "{both}"
+        );
+        assert!(
+            both.contains(r#"System.getenv("WATERUI_ANDROID_UNSIGNED") != "1""#),
+            "{both}"
+        );
     }
 
     #[test]
@@ -2894,6 +3166,15 @@ mod tests {
                 "{mode} must enable the optional protocol dep: {features:?}"
             );
         }
+        let preview_mode = manifest["features"]["waterui-preview-mode"]
+            .as_array()
+            .expect("the preview mode feature should be an array");
+        assert!(
+            preview_mode
+                .iter()
+                .any(|feature| feature.as_str() == Some("hydrolysis/preview")),
+            "the preview binary runs on `hydrolysis::preview`: {preview_mode:?}"
+        );
         // Each of these is a separately versioned package. Borrowing a sibling's
         // pin reads fine while the numbers happen to coincide and emits an
         // unresolvable requirement the moment one of them bumps on its own.
@@ -3112,11 +3393,8 @@ mod tests {
             })
             .expect("preview_runtime.rs exists");
         assert!(preview_runtime.contains("config.color_scheme()"));
-        assert!(preview_runtime.contains("config.scale()"));
-        assert!(preview_runtime.contains("HeadlessColorFormat::HdrLinearDisplayP3"));
-        assert!(preview_runtime.contains("write_hdr_png"));
-        assert!(preview_runtime.contains("RawFrameStreamWriter::create_hdr"));
-        assert!(!preview_runtime.contains("assert!(\n        !config.hdr()"));
+        assert!(preview_runtime.contains("hydrolysis::preview::run("));
+        assert!(preview_runtime.contains("&config,"));
 
         let preview_test_runtime = with_glass
             .iter()
@@ -3126,8 +3404,8 @@ mod tests {
                 })
             })
             .expect("preview_test_runtime.rs exists");
-        assert!(preview_test_runtime.contains("config.hdr()"));
-        assert!(!preview_test_runtime.contains("!config.hdr()"));
+        assert!(preview_test_runtime.contains("hydrolysis::preview::run_session("));
+        assert!(preview_test_runtime.contains("waterui_testing::preview::drive_semantic("));
     }
 
     #[test]
@@ -3748,6 +4026,209 @@ mod tests {
         );
     }
 
+    /// A downstream split-repo workspace that pins `waterui` and its members
+    /// via `[patch.crates-io]` `git = "https://github.com/water-rs/waterui"`
+    /// while `waterui_path` resolves to Cargo's checkout directory must not
+    /// overwrite the checkout's `path` patches with `git` patches (#5803).
+    /// Direct `path` dependencies on the checkout plus `git` `[patch.crates-io]`
+    /// entries produce two `waterui-core` packages and a `links = "waterui"`
+    /// conflict. Local `path` overrides for the split repo's own crates and
+    /// external `git` pins remain intact.
+    #[test]
+    fn hydrolysis_manifest_keeps_local_checkout_paths_over_project_git_patches() {
+        let tempdir = tempdir().expect("temporary workspace dir");
+        let checkout = tempdir.path().join("cargo-git-waterui");
+        std::fs::create_dir_all(checkout.join("core")).expect("core dir");
+        std::fs::create_dir_all(checkout.join("backends/hydrolysis")).expect("hydrolysis dir");
+        std::fs::create_dir_all(checkout.join("graphics/cherenkov/shader"))
+            .expect("cherenkov-shader dir");
+        std::fs::write(
+            checkout.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"core\", \"backends/hydrolysis\", \"graphics/cherenkov/shader\"]\n\n\
+             [package]\nname = \"waterui\"\nversion = \"0.5.2\"\n\n\
+             [workspace.dependencies]\n\
+             hydrolysis = { version = \"0.3.1\", path = \"backends/hydrolysis\", default-features = false }\n\
+             hydrolysis-m3 = \"0.3.1\"\n\n\
+             [patch.crates-io]\n\
+             waterui = { path = \".\" }\n\
+             waterui-core = { path = \"core\" }\n\
+             hydrolysis = { path = \"backends/hydrolysis\" }\n\
+             hydrolysis-m3 = { git = \"https://github.com/water-rs/hydrolysis-m3\", branch = \"main\" }\n\
+             waterui-canvas = { git = \"https://github.com/water-rs/canvas\", branch = \"main\" }\n",
+        )
+        .expect("checkout manifest");
+        std::fs::write(
+            checkout.join("core/Cargo.toml"),
+            "[package]\nname = \"waterui-core\"\nversion = \"0.5.1\"\n",
+        )
+        .expect("core manifest");
+        std::fs::write(
+            checkout.join("backends/hydrolysis/Cargo.toml"),
+            "[package]\nname = \"hydrolysis\"\nversion = \"0.3.1\"\n",
+        )
+        .expect("hydrolysis manifest");
+        std::fs::write(
+            checkout.join("graphics/cherenkov/shader/Cargo.toml"),
+            "[package]\nname = \"cherenkov-shader\"\nversion = \"0.1.0\"\n",
+        )
+        .expect("cherenkov-shader manifest");
+
+        let split_repo = tempdir.path().join("canvas");
+        std::fs::create_dir_all(split_repo.join("examples/canvas")).expect("example dir");
+        std::fs::write(
+            split_repo.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"examples/*\"]\n\n\
+             [package]\nname = \"waterui-canvas\"\nversion = \"0.2.0\"\n\n\
+             [patch.crates-io]\n\
+             waterui-canvas = { path = \".\" }\n\
+             waterui = { git = \"https://github.com/water-rs/waterui\", branch = \"main\" }\n\
+             waterui-core = { git = \"https://github.com/water-rs/waterui\", branch = \"main\" }\n\
+             hydrolysis = { git = \"https://github.com/water-rs/waterui\", branch = \"main\" }\n\
+             cherenkov-shader = { git = \"https://github.com/water-rs/waterui\", branch = \"main\" }\n\
+             suiteki = { git = \"https://github.com/water-rs/suiteki\", branch = \"main\" }\n",
+        )
+        .expect("split repo manifest");
+        std::fs::write(
+            split_repo.join("examples/canvas/Cargo.toml"),
+            "[package]\nname = \"canvas-example\"\nversion = \"0.1.0\"\n\n\
+             [dependencies]\nwaterui = \"0.5.2\"\nwaterui-canvas = { path = \"../..\" }\n",
+        )
+        .expect("example manifest");
+
+        let hydrolysis_ctx = ctx(
+            Some(checkout.clone()),
+            Some(PathBuf::from("managed_backends/hydrolysis")),
+            Some(split_repo.join("examples/canvas")),
+        );
+        let cargo_toml = crate::templates::hydrolysis::rendered_outputs_with_painters(
+            &hydrolysis_ctx,
+            "canvas-example-hydrolysis",
+        )
+        .expect("hydrolysis outputs should render")
+        .into_iter()
+        .find_map(|(path, content)| {
+            (path == std::path::Path::new("Cargo.toml"))
+                .then(|| String::from_utf8(content).expect("Cargo.toml must be UTF-8"))
+        })
+        .expect("hydrolysis Cargo.toml output should exist");
+        let manifest = cargo_toml
+            .parse::<toml::Table>()
+            .expect("hydrolysis Cargo.toml should parse");
+        let crates_io = &manifest["patch"]["crates-io"];
+
+        assert_eq!(
+            crates_io["waterui"]["path"].as_str(),
+            Some(normalize_path_for_config(&checkout.join(".")).as_str()),
+            "waterui must stay pinned to the local checkout path"
+        );
+        assert!(crates_io["waterui"].get("git").is_none());
+        assert_eq!(
+            crates_io["waterui-core"]["path"].as_str(),
+            Some(normalize_path_for_config(&checkout.join("core")).as_str()),
+            "waterui-core must stay pinned to the local checkout path"
+        );
+        assert!(crates_io["waterui-core"].get("git").is_none());
+        assert_eq!(
+            crates_io["hydrolysis"]["path"].as_str(),
+            Some(normalize_path_for_config(&checkout.join("backends/hydrolysis")).as_str()),
+            "hydrolysis must stay pinned to the local checkout path"
+        );
+        assert!(crates_io["hydrolysis"].get("git").is_none());
+        assert_eq!(
+            crates_io["cherenkov-shader"]["path"].as_str(),
+            Some(normalize_path_for_config(&checkout.join("graphics/cherenkov/shader")).as_str()),
+            "checkout workspace members patched via framework git URL must redirect to checkout path"
+        );
+        assert!(crates_io["cherenkov-shader"].get("git").is_none());
+        assert_eq!(
+            crates_io["waterui-canvas"]["path"].as_str(),
+            Some(normalize_path_for_config(&split_repo.join(".")).as_str()),
+            "the split repo's local path override must win over the framework's git pin"
+        );
+        assert_eq!(
+            crates_io["suiteki"]["git"].as_str(),
+            Some("https://github.com/water-rs/suiteki"),
+            "external git patches must still propagate"
+        );
+    }
+
+    #[test]
+    fn with_project_patches_preserves_framework_path_over_git_and_allows_local_path_override() {
+        let tempdir = tempdir().expect("temporary dir");
+        let checkout = tempdir.path().join("waterui");
+        std::fs::create_dir_all(checkout.join("core")).expect("core dir");
+        std::fs::create_dir_all(checkout.join("graphics/cherenkov/stroke"))
+            .expect("cherenkov-stroke dir");
+        std::fs::write(
+            checkout.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"core\", \"graphics/cherenkov/stroke\"]\n\n\
+             [package]\nname = \"waterui\"\nversion = \"0.5.2\"\n\n\
+             [patch.crates-io]\n\
+             waterui = { path = \".\" }\n\
+             waterui-core = { path = \"core\" }\n\
+             hydrolysis-m3 = { git = \"https://github.com/water-rs/hydrolysis-m3\", branch = \"main\" }\n",
+        )
+        .expect("checkout manifest");
+        std::fs::write(
+            checkout.join("core/Cargo.toml"),
+            "[package]\nname = \"waterui-core\"\nversion = \"0.5.1\"\n",
+        )
+        .expect("core manifest");
+        std::fs::write(
+            checkout.join("graphics/cherenkov/stroke/Cargo.toml"),
+            "[package]\nname = \"cherenkov-stroke\"\nversion = \"0.1.0\"\n",
+        )
+        .expect("stroke manifest");
+
+        let members =
+            crate::framework::checkout_member_packages(&checkout).expect("checkout members");
+        let framework = super::collect_framework_checkout_patches(&checkout, &members)
+            .expect("framework patches");
+
+        let project = tempdir.path().join("theme-repo");
+        std::fs::create_dir_all(&project).expect("project dir");
+        std::fs::write(
+            project.join("Cargo.toml"),
+            "[package]\nname = \"hydrolysis-m3\"\nversion = \"0.3.1\"\n\n\
+             [patch.crates-io]\n\
+             hydrolysis-m3 = { path = \".\" }\n\
+             waterui-core = { git = \"https://github.com/water-rs/waterui.git\", branch = \"main\" }\n\
+             cherenkov-stroke = { git = \"https://github.com/water-rs/waterui\", branch = \"main\" }\n",
+        )
+        .expect("project manifest");
+
+        let merged =
+            super::with_project_patches(framework, Some(&project), None).expect("merged patches");
+        let crates_io = &merged["crates-io"];
+
+        let cargo_toml::Dependency::Detailed(core) = &crates_io["waterui-core"] else {
+            panic!("expected detailed waterui-core patch");
+        };
+        assert_eq!(
+            core.path.as_deref(),
+            Some(normalize_path_for_config(&checkout.join("core")).as_str())
+        );
+        assert!(core.git.is_none());
+
+        let cargo_toml::Dependency::Detailed(stroke) = &crates_io["cherenkov-stroke"] else {
+            panic!("expected detailed cherenkov-stroke patch");
+        };
+        assert_eq!(
+            stroke.path.as_deref(),
+            Some(normalize_path_for_config(&checkout.join("graphics/cherenkov/stroke")).as_str())
+        );
+        assert!(stroke.git.is_none());
+
+        let cargo_toml::Dependency::Detailed(m3) = &crates_io["hydrolysis-m3"] else {
+            panic!("expected detailed hydrolysis-m3 patch");
+        };
+        assert_eq!(
+            m3.path.as_deref(),
+            Some(normalize_path_for_config(&project.join(".")).as_str())
+        );
+        assert!(m3.git.is_none());
+    }
+
     fn test_facts(base_dir: &Path) -> crate::project_model::facts::Facts {
         let root = base_dir.parent().unwrap_or(base_dir);
         crate::project_model::facts::Facts::new(
@@ -3846,6 +4327,113 @@ mod tests {
         assert!(!main_bin.contains("waterui_cef_prepare_macos_application"));
     }
 
+    #[test]
+    fn apple_preview_scaffold_splits_runner_payload_and_optional_apple_runtime() {
+        let tempdir = tempdir().expect("temporary Apple preview scaffold dir");
+        let framework = tempdir.path().join("waterui");
+        let project_root = tempdir.path().join("app");
+        let preview_dir = tempdir.path().join("cache/managed_backends/apple-preview");
+        write_fake_framework_checkout(&framework, super::FORWARDED_FEATURES);
+        write_fixture_crate(
+            &framework.join("components/devtools/preview/protocol"),
+            "waterui-preview-protocol",
+            &[],
+        );
+        let mut apple_features: Vec<&str> = super::FORWARDED_FEATURES.to_vec();
+        apple_features.push("preview");
+        write_fixture_crate(
+            &framework.join("backends/apple"),
+            "waterui-apple",
+            &apple_features,
+        );
+        std::fs::create_dir_all(&project_root).expect("project root dir");
+        let ctx = ctx(
+            Some(PathBuf::from("../waterui")),
+            Some(preview_dir.clone()),
+            Some(project_root.clone()),
+        );
+        write_fixture_crate(&project_root, ctx.crate_name.as_str(), &[]);
+        std::fs::create_dir_all(preview_dir.join("src")).expect("legacy src dir");
+        std::fs::write(preview_dir.join("src/main.rs"), "// legacy\n").expect("legacy main");
+        let facts = test_facts(&preview_dir);
+        let apple = &crate::framework::default_preview_backends()["apple"];
+        smol::block_on(crate::templates::apple_preview::scaffold(
+            &facts,
+            &preview_dir,
+            &ctx,
+            "test-app-apple-preview",
+            "test-app-apple-preview-payload",
+            None,
+            apple,
+            true,
+            false,
+        ))
+        .expect("two-member Apple preview scaffold should succeed");
+
+        assert!(!preview_dir.join("src").exists());
+        let parse = |rel: &str| -> toml::Table {
+            std::fs::read_to_string(preview_dir.join(rel))
+                .expect(rel)
+                .parse()
+                .expect(rel)
+        };
+        let members_of = |table: &toml::Table| -> Vec<String> {
+            table["workspace"]["members"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap().to_owned())
+                .collect()
+        };
+        let root = parse("Cargo.toml");
+        assert!(root.get("package").is_none());
+        assert_eq!(root["workspace"]["resolver"].as_str(), Some("2"));
+        assert_eq!(members_of(&root), ["runner", "payload"]);
+
+        let runner = parse("runner/Cargo.toml");
+        let runner_deps = &runner["dependencies"];
+        assert!(runner_deps.get(ctx.crate_name.as_str()).is_none());
+        assert!(runner_deps.get("waterui-preview-protocol").is_some());
+        assert!(
+            runner["target"]["cfg(target_vendor = \"apple\")"]["dependencies"]
+                .get("waterui-apple")
+                .is_some()
+        );
+        assert!(preview_dir.join("runner/build.rs").is_file());
+        assert!(preview_dir.join("runner/src/main.rs").is_file());
+
+        let payload = parse("payload/Cargo.toml");
+        let payload_deps = &payload["dependencies"];
+        assert_eq!(payload["lib"]["crate-type"][0].as_str(), Some("cdylib"));
+        assert!(payload_deps.get(ctx.crate_name.as_str()).is_some());
+        assert!(payload_deps.get("waterui-preview-protocol").is_none());
+        assert!(payload.get("target").is_none());
+        assert!(preview_dir.join("payload/build.rs").is_file());
+        assert!(preview_dir.join("payload/src/lib.rs").is_file());
+
+        smol::block_on(crate::templates::apple_preview::scaffold(
+            &facts,
+            &preview_dir,
+            &ctx,
+            "test-app-apple-preview",
+            "test-app-apple-preview-payload",
+            Some("test-app-apple-preview-runtime"),
+            apple,
+            true,
+            false,
+        ))
+        .expect("three-member Apple preview scaffold should succeed");
+
+        assert_eq!(
+            members_of(&parse("Cargo.toml")),
+            ["runner", "payload", "apple-runtime"]
+        );
+        let runtime = parse("apple-runtime/Cargo.toml");
+        assert_eq!(runtime["lib"]["crate-type"][0].as_str(), Some("dylib"));
+        assert!(preview_dir.join("apple-runtime/build.rs").is_file());
+        assert!(preview_dir.join("apple-runtime/src/lib.rs").is_file());
+    }
+
     /// A generated manifest filters each forward by the feature table of
     /// the package its destination resolves to — a `waterui-apple` without
     /// `inspector` drops that entry, and a feature no destination declares
@@ -3922,6 +4510,30 @@ mod tests {
         assert_eq!(
             super::feature_forwards("video", &older_tables),
             Vec::<String>::new()
+        );
+
+        // `webview-cef` must not forward `waterui-apple/webview-cef` unless the
+        // manifest also links `waterui-browser-cef`, otherwise Cargo's lockfile
+        // resolver pulls the optional CEF dependency tree into non-CEF Apple apps.
+        let mut non_cef_tables = super::FeatureTables::new();
+        non_cef_tables.insert(
+            "waterui-apple".to_string(),
+            std::collections::BTreeSet::from(["webview-cef".to_string()]),
+        );
+        assert_eq!(
+            super::feature_forwards("webview-cef", &non_cef_tables),
+            Vec::<String>::new()
+        );
+        non_cef_tables.insert(
+            "waterui-browser-cef".to_string(),
+            std::collections::BTreeSet::from(["webview".to_string()]),
+        );
+        assert_eq!(
+            super::feature_forwards("webview-cef", &non_cef_tables),
+            vec![
+                "waterui-browser-cef/webview".to_string(),
+                "waterui-apple/webview-cef".to_string(),
+            ]
         );
     }
 
@@ -7313,7 +7925,7 @@ pub mod winui {
             .entry("crates-io".to_string())
             .or_default()
             .insert("gpu-allocator".to_string(), gpu_allocator_patch);
-        super::with_project_patches(patch, ctx.project_root_path.as_deref())
+        super::with_project_patches_for_context(ctx, patch)
     }
 }
 
@@ -7322,7 +7934,7 @@ pub mod hydrolysis {
     use super::{
         FeatureTables, GeneratedBinSection, GeneratedCargoManifest, GeneratedDependencyDetail,
         GeneratedDependencyValue, GeneratedTargetSection, GeneratedWorkspaceSection, HYDROLYSIS,
-        NativeBackendDependencySource, NativeBackendDependencySpec, Path, PathBuf, TemplateContext,
+        NativeBackendDependencySource, NativeBackendDependencySpec, Path, TemplateContext,
         TemplateNamespace, embedded, io, scaffold_dir, write_generated_cargo_toml,
     };
     use std::collections::BTreeMap;
@@ -7500,13 +8112,17 @@ pub mod hydrolysis {
             // support-app crate.
             (
                 "waterui-preview-mode".to_string(),
-                vec!["dep:waterui-preview-protocol".to_string()],
+                vec![
+                    "dep:waterui-preview-protocol".to_string(),
+                    "hydrolysis/preview".to_string(),
+                ],
             ),
             (
                 "waterui-preview-test-mode".to_string(),
                 vec![
                     "dep:waterui-testing".to_string(),
                     "dep:waterui-preview-protocol".to_string(),
+                    "hydrolysis/preview".to_string(),
                 ],
             ),
             (
@@ -7855,17 +8471,7 @@ pub mod hydrolysis {
             ),
             (
                 "hydrolysis-m3".to_string(),
-                GeneratedDependencyValue::detailed(
-                    super::generated_dependency_from_spec(
-                        ctx,
-                        NativeBackendDependencySpec::new(
-                            "hydrolysis-m3",
-                            &[],
-                            NativeBackendDependencySource::WorkspaceDependency,
-                        ),
-                    )?
-                    .with_default_features(false),
-                ),
+                hydrolysis_m3_dependency_value(ctx)?,
             ),
             (
                 "jni".to_string(),
@@ -7937,7 +8543,7 @@ pub mod hydrolysis {
                         ctx,
                         NativeBackendDependencySpec::new(
                             "waterui-testing",
-                            &[],
+                            &["session"],
                             NativeBackendDependencySource::WorkspaceSubdir("testing"),
                         ),
                     )?
@@ -7947,17 +8553,7 @@ pub mod hydrolysis {
             ),
             (
                 "hydrolysis-m3".to_string(),
-                GeneratedDependencyValue::detailed(
-                    super::generated_dependency_from_spec(
-                        ctx,
-                        NativeBackendDependencySpec::new(
-                            "hydrolysis-m3",
-                            &[],
-                            NativeBackendDependencySource::WorkspaceDependency,
-                        ),
-                    )?
-                    .with_default_features(false),
-                ),
+                hydrolysis_m3_dependency_value(ctx)?,
             ),
         ]);
         let mut dependencies = dependencies;
@@ -7965,6 +8561,30 @@ pub mod hydrolysis {
             dependencies.insert("hydrolysis-glass".to_string(), glass);
         }
         Ok(dependencies)
+    }
+
+    fn hydrolysis_m3_dependency_value(
+        ctx: &TemplateContext,
+    ) -> io::Result<GeneratedDependencyValue> {
+        if let Some(project_root) = ctx.project_root_path.as_deref()
+            && let Some(local_path) =
+                super::local_project_crate_path(project_root, "hydrolysis-m3")?
+        {
+            return Ok(GeneratedDependencyValue::detailed(
+                GeneratedDependencyDetail::path(&local_path).with_default_features(false),
+            ));
+        }
+        Ok(GeneratedDependencyValue::detailed(
+            super::generated_dependency_from_spec(
+                ctx,
+                NativeBackendDependencySpec::new(
+                    "hydrolysis-m3",
+                    &[],
+                    NativeBackendDependencySource::WorkspaceDependency,
+                ),
+            )?
+            .with_default_features(false),
+        ))
     }
 
     fn hydrolysis_glass_dependency_value(
@@ -7989,7 +8609,8 @@ pub mod hydrolysis {
         ctx: &TemplateContext,
     ) -> io::Result<Option<GeneratedDependencyDetail>> {
         if let Some(project_root) = ctx.project_root_path.as_deref()
-            && let Some(local_path) = local_project_glass_path(project_root)?
+            && let Some(local_path) =
+                super::local_project_crate_path(project_root, "hydrolysis-glass")?
         {
             return Ok(Some(GeneratedDependencyDetail::path(&local_path)));
         }
@@ -8012,32 +8633,6 @@ pub mod hydrolysis {
         .map(Some)
     }
 
-    fn local_project_glass_path(project_root: &Path) -> io::Result<Option<PathBuf>> {
-        use cargo_toml::Dependency;
-
-        use super::parse_cargo_manifest;
-
-        let manifest_path = project_root.join("Cargo.toml");
-        if !manifest_path.is_file() {
-            return Ok(None);
-        }
-        let manifest = parse_cargo_manifest(&manifest_path)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        if manifest
-            .package
-            .as_ref()
-            .is_some_and(|package| package.name == "hydrolysis-glass")
-        {
-            return Ok(Some(project_root.to_path_buf()));
-        }
-        if let Some(Dependency::Detailed(detail)) = manifest.dependencies.get("hydrolysis-glass")
-            && let Some(path) = detail.path.as_deref()
-        {
-            return Ok(Some(project_root.join(path)));
-        }
-        Ok(None)
-    }
-
     fn wasm_target_dependencies(
         ctx: &TemplateContext,
     ) -> io::Result<BTreeMap<String, GeneratedDependencyValue>> {
@@ -8052,17 +8647,7 @@ pub mod hydrolysis {
             ),
             (
                 "hydrolysis-m3".to_string(),
-                GeneratedDependencyValue::detailed(
-                    super::generated_dependency_from_spec(
-                        ctx,
-                        NativeBackendDependencySpec::new(
-                            "hydrolysis-m3",
-                            &[],
-                            NativeBackendDependencySource::WorkspaceDependency,
-                        ),
-                    )?
-                    .with_default_features(false),
-                ),
+                hydrolysis_m3_dependency_value(ctx)?,
             ),
         ]);
         if let Some(glass) = hydrolysis_glass_dependency_value(ctx)? {
@@ -8103,6 +8688,14 @@ fn hydrolysis_android_rendered_outputs(
             xml.into_bytes(),
         ));
     }
+    if matches!(namespace, TemplateNamespace::HydrolysisAndroid)
+        && let Some(xml) = ctx.links.render_android_asset_statements()?
+    {
+        outputs.push((
+            PathBuf::from(crate::links::ANDROID_ASSET_STATEMENTS_PATH),
+            xml.into_bytes(),
+        ));
+    }
     Ok(outputs)
 }
 
@@ -8128,6 +8721,16 @@ async fn scaffold_hydrolysis_android_project(
         && !ctx.android_has_network_security_config()
     {
         let stale = base_dir.join(crate::network::ANDROID_NETWORK_SECURITY_CONFIG_PATH);
+        match fs::remove_file(&stale).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    if matches!(namespace, TemplateNamespace::HydrolysisAndroid)
+        && !ctx.android_has_asset_statements()
+    {
+        let stale = base_dir.join(crate::links::ANDROID_ASSET_STATEMENTS_PATH);
         match fs::remove_file(&stale).await {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -8468,7 +9071,7 @@ pub mod tui {
                 });
             }
         }
-        super::with_project_patches(patch, ctx.project_root_path.as_deref())
+        super::with_project_patches_for_context(ctx, patch)
     }
 
     fn path_dependency_patch(path: &Path) -> Dependency {
@@ -8603,11 +9206,49 @@ pub fn collect_framework_checkout_patches(
 /// The `[patch]` tables a generated crate resolves with: the framework's
 /// ([`framework_crate_patches`]) with the project's own merged over them
 /// through [`with_project_patches`].
+fn local_project_crate_path(project_root: &Path, crate_name: &str) -> io::Result<Option<PathBuf>> {
+    use cargo_toml::Dependency;
+
+    let manifest_path = project_root.join("Cargo.toml");
+    if !manifest_path.is_file() {
+        return Ok(None);
+    }
+    let manifest = parse_cargo_manifest(&manifest_path)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    if manifest
+        .package
+        .as_ref()
+        .is_some_and(|package| package.name == crate_name)
+    {
+        return Ok(Some(project_root.to_path_buf()));
+    }
+    if let Some(Dependency::Detailed(detail)) = manifest.dependencies.get(crate_name)
+        && let Some(path) = detail.path.as_deref()
+    {
+        return Ok(Some(project_root.join(path)));
+    }
+    Ok(None)
+}
+
 fn generated_crate_patches(ctx: &TemplateContext) -> io::Result<cargo_toml::PatchSet> {
-    with_project_patches(
-        framework_crate_patches(ctx)?,
-        ctx.project_root_path.as_deref(),
-    )
+    let mut patches = with_project_patches_for_context(ctx, framework_crate_patches(ctx)?)?;
+    if let Some(project_root) = ctx.project_root_path.as_deref() {
+        for crate_name in ["hydrolysis-m3", "hydrolysis-glass"] {
+            if let Some(local_path) = local_project_crate_path(project_root, crate_name)? {
+                let resolved = dunce::canonicalize(&local_path).unwrap_or(local_path);
+                let crates_io = patches.entry("crates-io".to_string()).or_default();
+                let detail = cargo_toml::DependencyDetail {
+                    path: Some(normalize_path_for_config(&resolved)),
+                    ..Default::default()
+                };
+                crates_io.insert(
+                    crate_name.to_string(),
+                    cargo_toml::Dependency::Detailed(Box::new(detail)),
+                );
+            }
+        }
+    }
+    Ok(patches)
 }
 
 /// The framework's `[patch]` tables for a generated crate: the checkout's own
@@ -8634,7 +9275,15 @@ fn framework_crate_patches(ctx: &TemplateContext) -> io::Result<cargo_toml::Patc
 /// Every source key the project patches is carried, and its `path` entries
 /// are made absolute, since the generated crate lives outside the project.
 /// A crate both sides patch takes the project's entry, as the project's own
-/// build does (see [`crate::patch_tables::merge`]).
+/// build does (see [`crate::patch_tables::merge`]), except when `framework`
+/// already resolves that crate to a local checkout `path` and the project's
+/// entry is non-`path` (for instance a downstream workspace's
+/// `[patch.crates-io]` pinning `waterui-*` to `git = "https://github.com/water-rs/waterui"`):
+/// generated manifests link the checkout by `path` directly, so replacing a
+/// checkout `path` patch with a `git` patch splits the graph into two copies
+/// and trips `links = "waterui"` (#5803). Any remaining project `git` patch
+/// targeting the framework repository for another member of that local
+/// checkout is redirected to the checkout member's `path` as well.
 ///
 /// # Errors
 ///
@@ -8642,12 +9291,119 @@ fn framework_crate_patches(ctx: &TemplateContext) -> io::Result<cargo_toml::Patc
 pub fn with_project_patches(
     framework: cargo_toml::PatchSet,
     project_root: Option<&Path>,
+    checkout: Option<(&Path, &[crate::framework::CheckoutMember])>,
 ) -> io::Result<cargo_toml::PatchSet> {
     let Some(project_root) = project_root else {
         return Ok(framework);
     };
     let project = collect_workspace_patches(project_root)?;
-    Ok(crate::patch_tables::merge(framework, project))
+    let reconciled = reconcile_project_patches(&framework, project, checkout);
+    Ok(crate::patch_tables::merge(framework, reconciled))
+}
+
+fn with_project_patches_for_context(
+    ctx: &TemplateContext,
+    framework: cargo_toml::PatchSet,
+) -> io::Result<cargo_toml::PatchSet> {
+    let checkout_root = ctx.waterui_workspace_root();
+    let checkout = checkout_root
+        .as_deref()
+        .map(|root| (root, ctx.local_sources.workspace_members()));
+    with_project_patches(framework, ctx.project_root_path.as_deref(), checkout)
+}
+
+fn is_path_patch(dependency: &cargo_toml::Dependency) -> bool {
+    matches!(
+        dependency,
+        cargo_toml::Dependency::Detailed(detail) if detail.path.is_some()
+    )
+}
+
+fn framework_checkout_root(framework: &cargo_toml::PatchSet) -> Option<PathBuf> {
+    let dependency = framework.get("crates-io")?.get("waterui")?;
+    let cargo_toml::Dependency::Detailed(detail) = dependency else {
+        return None;
+    };
+    detail
+        .path
+        .as_deref()
+        .map(|path| collapse_dotdot(Path::new(path)))
+}
+
+fn reconcile_project_patches(
+    framework: &cargo_toml::PatchSet,
+    project: cargo_toml::PatchSet,
+    checkout: Option<(&Path, &[crate::framework::CheckoutMember])>,
+) -> cargo_toml::PatchSet {
+    let framework_repo = framework_git_source();
+    let framework_repo_canonical =
+        crate::project_model::framework::canonical_git_url(&framework_repo);
+    let inferred_root = checkout
+        .map(|(root, _)| root.to_path_buf())
+        .or_else(|| framework_checkout_root(framework));
+    let mut loaded_members: Option<Vec<crate::framework::CheckoutMember>> = None;
+
+    let mut reconciled = cargo_toml::PatchSet::new();
+    for (registry, dependencies) in project {
+        let mut table = std::collections::BTreeMap::new();
+        for (name, dependency) in dependencies {
+            if !is_path_patch(&dependency)
+                && framework
+                    .get(&registry)
+                    .and_then(|existing| existing.get(&name))
+                    .is_some_and(is_path_patch)
+            {
+                tracing::debug!(
+                    source = %registry,
+                    package = %name,
+                    "keeping local framework path patch over non-path project patch"
+                );
+                continue;
+            }
+
+            let redirected = if !is_path_patch(&dependency)
+                && let cargo_toml::Dependency::Detailed(detail) = &dependency
+                && let Some(git) = detail.git.as_deref()
+                && crate::project_model::framework::canonical_git_url(git)
+                    == framework_repo_canonical
+                && let Some(root) = inferred_root.as_deref()
+            {
+                let members: &[crate::framework::CheckoutMember] =
+                    if let Some((_, members)) = checkout {
+                        members
+                    } else {
+                        loaded_members.get_or_insert_with(|| {
+                            crate::framework::checkout_member_packages(root).unwrap_or_default()
+                        })
+                    };
+                let package_name = detail.package.as_deref().unwrap_or(&name);
+                members
+                    .iter()
+                    .find(|member| member.name == package_name)
+                    .map(|member| {
+                        tracing::debug!(
+                            source = %registry,
+                            package = %name,
+                            checkout_member = %member.name,
+                            "redirecting framework git patch to local checkout member path"
+                        );
+                        cargo_toml::Dependency::Detailed(Box::new(cargo_toml::DependencyDetail {
+                            package: detail.package.clone(),
+                            path: Some(normalize_path_for_config(&root.join(&member.dir))),
+                            ..cargo_toml::DependencyDetail::default()
+                        }))
+                    })
+            } else {
+                None
+            };
+
+            table.insert(name, redirected.unwrap_or(dependency));
+        }
+        if !table.is_empty() {
+            reconciled.insert(registry, table);
+        }
+    }
+    reconciled
 }
 
 /// The stamp recording what a managed crate's `Cargo.lock` was last seeded
@@ -9287,6 +10043,14 @@ fn declares(tables: &FeatureTables, dep: &str, feature: &str) -> bool {
 /// the facade side never declared the feature: `map` still reaches
 /// `waterui-apple/map` when an older facade drops out of the forward.
 fn feature_forwards(name: &str, tables: &FeatureTables) -> Vec<String> {
+    // `webview-cef` activates `waterui-apple/webview-cef`, which pulls the
+    // optional `waterui-browser-cef` crate into Cargo's lockfile resolution
+    // whenever the generated manifest declares the feature at all. Forward it
+    // only when the manifest itself declares `waterui-browser-cef` (i.e. CEF
+    // runtime is enabled for the project).
+    if name == "webview-cef" && !declares(tables, "waterui-browser-cef", "webview") {
+        return Vec::new();
+    }
     let mut forwards = Vec::new();
     // The `waterui` facade forwards ride with the native runtime the
     // generated crate links — Apple's, or the Hydrolysis launcher's `gpu`
@@ -9994,24 +10758,47 @@ pub mod apple_companion {
     }
 }
 
-/// The managed Apple in-process preview binary's templates.
+/// Unified `main.rs` template for standalone generated preview binaries
+/// (`gtk4`, `winui`, `tui`, and any metadata-declared backend).
+#[derive(askama::Template)]
+#[template(path = "src/templates/preview_main.rs.tpl", escape = "none")]
+struct PreviewMainTemplate<'a> {
+    backend_label: &'a str,
+    crate_name_ident: &'a str,
+    has_app: bool,
+    preamble: Option<&'a str>,
+    entry: &'a str,
+    semantic_session_entry: Option<&'a str>,
+}
+
+/// The managed Apple in-process preview workspace's templates.
 ///
-/// `water preview --platform macos` builds and execs this package: its
-/// dependency, patch and feature-forward tables come from
-/// [`configure_apple_target_tables`], the same function the Apple companion
-/// uses, so the `waterui` facade and `libwaterui_dylib` resolve to the
-/// `water run --platform macos` build in the shared target directory. The
-/// package's only edges beyond the app crate are the framework members
-/// that function names — the facade and `waterui-apple`, nothing else.
+/// `water preview --platform macos` and `--platform ios` build a single virtual
+/// workspace in one Cargo invocation with two members:
 ///
-/// `waterui-apple/preview` — the in-process preview entry — is the one
-/// deliberate feature addition on the `waterui-apple` edge; the companion
-/// build never enables it, so the two manifests describe deliberately
-/// different `waterui-apple` units while everything they share stays
-/// identical.
+/// - `runner` (`[[bin]]`): links `waterui-apple` (`features = ["preview"]`),
+///   `waterui-preview-protocol`, `waterui`, and `waterui-dylib` — never the
+///   user crate — so incremental user edits keep `runner` 100% fresh and its
+///   staged Mach-O executable preserves its warm validated inode.
+/// - `payload` (`[lib] crate-type = ["cdylib"]`): links only the user crate,
+///   `waterui`, and `waterui-dylib`, exporting the `extern "C"` entry thunks
+///   (`waterui_preview_compose_env`, `waterui_preview_load_view`, and
+///   `waterui_preview_run_semantic` in semantic test mode) that `runner` loads
+///   with `dlopen`.
+///
+/// When the application crate itself depends directly on `waterui-apple` (for
+/// example `AppleView` / `SfSymbol`), or when semantic preview tests link
+/// `PreviewSession` across `runner` and `payload`, a third member
+/// `apple-runtime` (`dylib`) anchors `waterui-apple` once for both `runner` and
+/// `payload` so static state and Objective-C class registrations are never
+/// duplicated across the `dlopen` boundary.
 pub mod apple_preview {
     use askama::Template;
-    use cargo_toml::{Dependency, Manifest, Package};
+    use cargo_toml::{
+        Dependency, DependencyDetail, Manifest, Package, Product, Resolver, Workspace,
+    };
+
+    use crate::framework::PreviewBackendCoordinates;
 
     use super::{
         NativeBackendDependencySource, NativeBackendDependencySpec, Path, TemplateContext,
@@ -10019,33 +10806,680 @@ pub mod apple_preview {
         write_file_if_changed,
     };
 
-    /// `main` for the generated preview binary, typed like every generated
-    /// entry point.
+    /// `runner/src/main.rs` template: opens the staged payload dylib and hands
+    /// its thunks to the metadata-declared Apple preview entry.
     #[derive(Template)]
     #[template(path = "src/templates/apple_preview_main.rs.tpl", escape = "none")]
     struct ApplePreviewMainTemplate<'a> {
-        crate_name_ident: &'a str,
+        apple_runtime_ident: Option<&'a str>,
+        preamble: Option<&'a str>,
+        entry: &'a str,
+        semantic_session_entry: Option<&'a str>,
     }
 
-    /// Write the preview package's manifest and entry source to `base_dir`.
+    /// `payload/src/lib.rs` template: exports `waterui_preview_compose_env`,
+    /// `waterui_preview_load_view`, and optionally `waterui_preview_run_semantic`.
+    #[derive(Template)]
+    #[template(
+        path = "src/templates/apple_preview_payload_lib.rs.tpl",
+        escape = "none"
+    )]
+    struct ApplePreviewPayloadLibTemplate<'a> {
+        crate_name_ident: &'a str,
+        has_app: bool,
+        apple_runtime_ident: Option<&'a str>,
+        semantic_test: bool,
+    }
+
+    /// `build.rs` template for `runner`, `payload`, and optional
+    /// `apple-runtime`: adds `-Wl,-rpath,@loader_path` without disturbing
+    /// dependency fingerprints.
+    #[derive(Template)]
+    #[template(path = "src/templates/apple_preview_build.rs.tpl", escape = "none")]
+    struct ApplePreviewBuildTemplate<'a> {
+        link_arg_directive: &'a str,
+    }
+
+    /// `apple-runtime/src/lib.rs` template: re-exports `waterui_apple` from a
+    /// shared dynamic library when `runner` and `payload` share it.
+    #[derive(Template)]
+    #[template(
+        path = "src/templates/apple_preview_runtime_lib.rs.tpl",
+        escape = "none"
+    )]
+    struct ApplePreviewRuntimeLibTemplate;
+
+    /// Write the preview workspace's root manifest and member crates
+    /// (`runner`, `payload`, and optional `apple-runtime`) to `base_dir`.
     ///
-    /// `main` is rendered from the askama template and the generated files
-    /// go through `write_file_if_changed`, so a re-scaffold that produced
-    /// nothing new dirties no unit.
+    /// Every generated file goes through `write_file_if_changed`, so a
+    /// re-scaffold that produced nothing new dirties no Cargo unit. Any legacy
+    /// single-crate `src/` directory left by an earlier layout is removed.
     ///
     /// # Errors
     ///
-    /// Returns an error if file operations fail.
+    /// Returns an error if file or probe operations fail.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "scaffolds the multi-member Apple preview workspace with coordinates and mode flags"
+    )]
     pub async fn scaffold(
         facts: &super::Facts,
         base_dir: &Path,
         ctx: &TemplateContext,
-        package_name: &str,
+        runner_package_name: &str,
+        payload_package_name: &str,
+        apple_runtime_package_name: Option<&str>,
+        coordinates: &PreviewBackendCoordinates,
+        has_app: bool,
+        semantic_test: bool,
     ) -> io::Result<()> {
-        generate_cargo_toml(facts, base_dir, ctx, package_name).await?;
+        remove_dir_if_exists(&base_dir.join("src")).await?;
+        if apple_runtime_package_name.is_none() {
+            remove_dir_if_exists(&base_dir.join("apple-runtime")).await?;
+        }
+        let semantic_session_entry = if semantic_test {
+            let entry = coordinates.session_entry.as_deref().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "preview backend `{}` declares no `session-entry` for semantic preview tests",
+                        coordinates.name
+                    ),
+                )
+            })?;
+            Some(entry)
+        } else {
+            None
+        };
+        // Probe the combined dependency graph once to derive the filtered
+        // capability forwards and projected `[patch]` rows for the workspace.
+        let mut probe = Manifest::<()>::default();
+        let mut probe_pkg = Package::new(runner_package_name.to_string(), cargo_semver("0.1.0"));
+        probe_pkg.edition = cargo_toml::Inheritable::Set(cargo_toml::Edition::E2024);
+        probe.package = Some(probe_pkg);
+        probe.dependencies.insert(
+            "waterui-preview-protocol".to_string(),
+            Dependency::Detailed(Box::new(preview_protocol_dependency(ctx)?)),
+        );
+        if semantic_test {
+            probe.dependencies.insert(
+                "waterui-testing".to_string(),
+                Dependency::Detailed(Box::new(testing_dependency(ctx)?)),
+            );
+        }
+        let feature = coordinates.feature.as_str();
+        super::configure_apple_target_tables(facts, &mut probe, ctx, base_dir, &[feature]).await?;
+
+        let runtime_ident = apple_runtime_package_name.map(|name| name.replace('-', "_"));
+
+        write_workspace_root_manifest(
+            base_dir,
+            ctx,
+            probe.patch,
+            apple_runtime_package_name.is_some(),
+        )
+        .await?;
+        write_runner_member(
+            base_dir,
+            ctx,
+            runner_package_name,
+            probe.features,
+            apple_runtime_package_name,
+            runtime_ident.as_deref(),
+            coordinates,
+            semantic_session_entry,
+        )
+        .await?;
+        write_payload_member(
+            base_dir,
+            ctx,
+            payload_package_name,
+            apple_runtime_package_name,
+            runtime_ident.as_deref(),
+            has_app,
+            semantic_test,
+        )
+        .await?;
+        if let Some(runtime_pkg) = apple_runtime_package_name {
+            write_apple_runtime_member(base_dir, ctx, runtime_pkg, feature).await?;
+        }
+        Ok(())
+    }
+
+    async fn remove_dir_if_exists(path: &Path) -> io::Result<()> {
+        match fs::remove_dir_all(path).await {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn preview_protocol_dependency(
+        ctx: &TemplateContext,
+    ) -> io::Result<cargo_toml::DependencyDetail> {
+        Ok(generated_dependency_from_spec(
+            ctx,
+            NativeBackendDependencySpec::new(
+                "waterui-preview-protocol",
+                &[],
+                NativeBackendDependencySource::WorkspaceSubdir(
+                    "components/devtools/preview/protocol",
+                ),
+            ),
+        )?
+        .with_default_features(false)
+        .into_cargo())
+    }
+
+    fn testing_dependency(ctx: &TemplateContext) -> io::Result<cargo_toml::DependencyDetail> {
+        Ok(generated_dependency_from_spec(
+            ctx,
+            NativeBackendDependencySpec::new(
+                "waterui-testing",
+                &["session"],
+                NativeBackendDependencySource::WorkspaceSubdir("testing"),
+            ),
+        )?
+        .with_default_features(false)
+        .into_cargo())
+    }
+
+    fn waterui_dependency(ctx: &TemplateContext) -> io::Result<cargo_toml::DependencyDetail> {
+        Ok(generated_dependency_from_spec(
+            ctx,
+            NativeBackendDependencySpec::new(
+                "waterui",
+                &[],
+                NativeBackendDependencySource::WateruiRoot,
+            ),
+        )?
+        .with_default_features(false)
+        .into_cargo())
+    }
+
+    fn waterui_dylib_dependency(ctx: &TemplateContext) -> io::Result<cargo_toml::DependencyDetail> {
+        Ok(generated_dependency_from_spec(
+            ctx,
+            NativeBackendDependencySpec::new(
+                "waterui-dylib",
+                &[],
+                NativeBackendDependencySource::WorkspaceSubdir("utils/dylib"),
+            ),
+        )?
+        .with_default_features(false)
+        .with_optional()
+        .into_cargo())
+    }
+
+    async fn write_workspace_root_manifest(
+        base_dir: &Path,
+        ctx: &TemplateContext,
+        patch: cargo_toml::PatchSet,
+        has_apple_runtime: bool,
+    ) -> io::Result<()> {
+        let mut members = vec!["runner".to_string(), "payload".to_string()];
+        if has_apple_runtime {
+            members.push("apple-runtime".to_string());
+        }
+        let manifest = Manifest::<()> {
+            workspace: Some(Workspace {
+                members,
+                resolver: Some(Resolver::V2),
+                ..Workspace::default()
+            }),
+            profile: generated_profiles(ctx.project_packages.as_ref())?,
+            patch,
+            ..Manifest::default()
+        };
+
+        let toml_string = toml::to_string_pretty(&manifest)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        fs::create_dir_all(base_dir).await?;
+        write_file_if_changed(&base_dir.join("Cargo.toml"), toml_string.as_bytes()).await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "runner member scaffolding threads coordinates, features, and optional runtime anchor"
+    )]
+    async fn write_runner_member(
+        base_dir: &Path,
+        ctx: &TemplateContext,
+        package_name: &str,
+        mut features: cargo_toml::FeatureSet,
+        apple_runtime_package_name: Option<&str>,
+        apple_runtime_ident: Option<&str>,
+        coordinates: &PreviewBackendCoordinates,
+        semantic_session_entry: Option<&str>,
+    ) -> io::Result<()> {
+        let runner_dir = base_dir.join("runner");
+        let runner_ctx = ctx.clone().with_backend_project_path(runner_dir.clone());
+
+        let mut manifest = Manifest::<()>::default();
+        let mut package = Package::new(package_name.to_string(), cargo_semver("0.1.0"));
+        package.edition = cargo_toml::Inheritable::Set(cargo_toml::Edition::E2024);
+        manifest.package = Some(package);
+
+        manifest.dependencies.insert(
+            "waterui".to_string(),
+            Dependency::Detailed(Box::new(waterui_dependency(&runner_ctx)?)),
+        );
+        manifest.dependencies.insert(
+            "waterui-dylib".to_string(),
+            Dependency::Detailed(Box::new(waterui_dylib_dependency(&runner_ctx)?)),
+        );
+        manifest.dependencies.insert(
+            "waterui-preview-protocol".to_string(),
+            Dependency::Detailed(Box::new(preview_protocol_dependency(&runner_ctx)?)),
+        );
+        if semantic_session_entry.is_some() {
+            manifest.dependencies.insert(
+                "waterui-testing".to_string(),
+                Dependency::Detailed(Box::new(testing_dependency(&runner_ctx)?)),
+            );
+        }
+        if let Some(runtime_pkg) = apple_runtime_package_name {
+            manifest.dependencies.insert(
+                runtime_pkg.to_string(),
+                Dependency::Detailed(Box::new(DependencyDetail {
+                    path: Some("../apple-runtime".to_string()),
+                    ..Default::default()
+                })),
+            );
+            features
+                .entry("dev".to_string())
+                .or_default()
+                .push(format!("{runtime_pkg}/dev"));
+        }
+        if runner_ctx.apple_pieces {
+            let mut waterui_apple = runner_ctx.waterui_apple_dependency()?;
+            waterui_apple.features.push(coordinates.feature.clone());
+            manifest
+                .target
+                .entry("cfg(target_vendor = \"apple\")".to_string())
+                .or_default()
+                .dependencies
+                .insert(
+                    "waterui-apple".to_string(),
+                    Dependency::Detailed(Box::new(waterui_apple.into_cargo())),
+                );
+        }
+        if runner_ctx.cef_runtime_enabled() {
+            let browser = generated_dependency_from_spec(
+                &runner_ctx,
+                NativeBackendDependencySpec::new(
+                    "waterui-browser-cef",
+                    &["cef-runtime"],
+                    NativeBackendDependencySource::WorkspaceDependency,
+                ),
+            )?
+            .with_default_features(false)
+            .into_cargo();
+            manifest
+                .target
+                .entry("cfg(target_os = \"macos\")".to_string())
+                .or_default()
+                .dependencies
+                .insert(
+                    "waterui-browser-cef".to_string(),
+                    Dependency::Detailed(Box::new(browser)),
+                );
+        }
+        manifest.features = features;
+
+        let toml_string = toml::to_string_pretty(&manifest)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        fs::create_dir_all(runner_dir.join("src")).await?;
+        write_file_if_changed(&runner_dir.join("Cargo.toml"), toml_string.as_bytes()).await?;
+
+        let build_rs = ApplePreviewBuildTemplate {
+            link_arg_directive: "rustc-link-arg-bins",
+        }
+        .render()
+        .map_err(io::Error::other)?;
+        write_file_if_changed(&runner_dir.join("build.rs"), build_rs.as_bytes()).await?;
+
+        let main_rs = ApplePreviewMainTemplate {
+            apple_runtime_ident,
+            preamble: coordinates.preamble.as_deref(),
+            entry: coordinates.entry.as_str(),
+            semantic_session_entry,
+        }
+        .render()
+        .map_err(io::Error::other)?;
+        write_file_if_changed(&runner_dir.join("src/main.rs"), main_rs.as_bytes()).await
+    }
+
+    async fn write_payload_member(
+        base_dir: &Path,
+        ctx: &TemplateContext,
+        package_name: &str,
+        apple_runtime_package_name: Option<&str>,
+        apple_runtime_ident: Option<&str>,
+        has_app: bool,
+        semantic_test: bool,
+    ) -> io::Result<()> {
+        let payload_dir = base_dir.join("payload");
+        let payload_ctx = ctx.clone().with_backend_project_path(payload_dir.clone());
+
+        let mut manifest = Manifest::<()>::default();
+        let mut package = Package::new(package_name.to_string(), cargo_semver("0.1.0"));
+        package.edition = cargo_toml::Inheritable::Set(cargo_toml::Edition::E2024);
+        manifest.package = Some(package);
+        manifest.lib = Some(Product {
+            crate_type: vec!["cdylib".to_string()],
+            ..Default::default()
+        });
+
+        manifest.dependencies.insert(
+            payload_ctx.crate_name.to_string(),
+            Dependency::Detailed(Box::new(DependencyDetail {
+                path: Some(payload_ctx.project_root_relative_path()),
+                ..Default::default()
+            })),
+        );
+        manifest.dependencies.insert(
+            "waterui".to_string(),
+            Dependency::Detailed(Box::new(waterui_dependency(&payload_ctx)?)),
+        );
+        manifest.dependencies.insert(
+            "waterui-dylib".to_string(),
+            Dependency::Detailed(Box::new(waterui_dylib_dependency(&payload_ctx)?)),
+        );
+        if semantic_test {
+            manifest.dependencies.insert(
+                "waterui-testing".to_string(),
+                Dependency::Detailed(Box::new(testing_dependency(&payload_ctx)?)),
+            );
+        }
+        let mut dev_features = vec!["dep:waterui-dylib".to_string()];
+        if let Some(runtime_pkg) = apple_runtime_package_name {
+            manifest.dependencies.insert(
+                runtime_pkg.to_string(),
+                Dependency::Detailed(Box::new(DependencyDetail {
+                    path: Some("../apple-runtime".to_string()),
+                    ..Default::default()
+                })),
+            );
+            dev_features.push(format!("{runtime_pkg}/dev"));
+        }
+        manifest.features.insert("dev".to_string(), dev_features);
+
+        let toml_string = toml::to_string_pretty(&manifest)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        fs::create_dir_all(payload_dir.join("src")).await?;
+        write_file_if_changed(&payload_dir.join("Cargo.toml"), toml_string.as_bytes()).await?;
+
+        let build_rs = ApplePreviewBuildTemplate {
+            link_arg_directive: "rustc-link-arg-cdylib",
+        }
+        .render()
+        .map_err(io::Error::other)?;
+        write_file_if_changed(&payload_dir.join("build.rs"), build_rs.as_bytes()).await?;
+
         let crate_name_ident = ctx.crate_name.rust_ident();
-        let rendered = ApplePreviewMainTemplate {
+        let lib_rs = ApplePreviewPayloadLibTemplate {
             crate_name_ident: crate_name_ident.as_str(),
+            has_app,
+            apple_runtime_ident,
+            semantic_test,
+        }
+        .render()
+        .map_err(io::Error::other)?;
+        write_file_if_changed(&payload_dir.join("src/lib.rs"), lib_rs.as_bytes()).await
+    }
+
+    async fn write_apple_runtime_member(
+        base_dir: &Path,
+        ctx: &TemplateContext,
+        package_name: &str,
+        feature: &str,
+    ) -> io::Result<()> {
+        let runtime_dir = base_dir.join("apple-runtime");
+        let runtime_ctx = ctx.clone().with_backend_project_path(runtime_dir.clone());
+
+        let mut manifest = Manifest::<()>::default();
+        let mut package = Package::new(package_name.to_string(), cargo_semver("0.1.0"));
+        package.edition = cargo_toml::Inheritable::Set(cargo_toml::Edition::E2024);
+        manifest.package = Some(package);
+        manifest.lib = Some(Product {
+            crate_type: vec!["dylib".to_string()],
+            ..Default::default()
+        });
+
+        manifest.dependencies.insert(
+            "waterui-dylib".to_string(),
+            Dependency::Detailed(Box::new(waterui_dylib_dependency(&runtime_ctx)?)),
+        );
+        if runtime_ctx.apple_pieces {
+            let mut waterui_apple = runtime_ctx.waterui_apple_dependency()?;
+            waterui_apple.features.push(feature.to_string());
+            manifest
+                .target
+                .entry("cfg(target_vendor = \"apple\")".to_string())
+                .or_default()
+                .dependencies
+                .insert(
+                    "waterui-apple".to_string(),
+                    Dependency::Detailed(Box::new(waterui_apple.into_cargo())),
+                );
+        }
+        manifest
+            .features
+            .insert("dev".to_string(), vec!["dep:waterui-dylib".to_string()]);
+
+        let toml_string = toml::to_string_pretty(&manifest)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        fs::create_dir_all(runtime_dir.join("src")).await?;
+        write_file_if_changed(&runtime_dir.join("Cargo.toml"), toml_string.as_bytes()).await?;
+
+        let build_rs = ApplePreviewBuildTemplate {
+            link_arg_directive: "rustc-link-arg",
+        }
+        .render()
+        .map_err(io::Error::other)?;
+        write_file_if_changed(&runtime_dir.join("build.rs"), build_rs.as_bytes()).await?;
+
+        let lib_rs = ApplePreviewRuntimeLibTemplate
+            .render()
+            .map_err(io::Error::other)?;
+        write_file_if_changed(&runtime_dir.join("src/lib.rs"), lib_rs.as_bytes()).await
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use askama::Template as _;
+
+        use crate::framework::default_preview_backends;
+
+        use super::super::PreviewMainTemplate;
+        use super::{
+            ApplePreviewBuildTemplate, ApplePreviewMainTemplate, ApplePreviewPayloadLibTemplate,
+        };
+
+        #[test]
+        fn apple_preview_payload_template_extracts_env_via_into_parts() {
+            let rendered = ApplePreviewPayloadLibTemplate {
+                crate_name_ident: "demo_app",
+                has_app: true,
+                apple_runtime_ident: None,
+                semantic_test: false,
+            }
+            .render()
+            .expect("render Apple preview payload template");
+            assert!(
+                rendered.contains(
+                    "demo_app::app(waterui::configure_environment!(*env))\n        .into_parts()\n        .into_env()"
+                ),
+                "{rendered}"
+            );
+            assert!(
+                rendered.contains("pub unsafe extern \"C\" fn waterui_preview_compose_env"),
+                "{rendered}"
+            );
+            assert!(
+                rendered.contains("pub extern \"C\" fn waterui_preview_load_view"),
+                "{rendered}"
+            );
+            assert!(!rendered.contains("waterui_preview_run_semantic"));
+
+            let semantic_payload = ApplePreviewPayloadLibTemplate {
+                crate_name_ident: "demo_app",
+                has_app: true,
+                apple_runtime_ident: Some("demo_app_apple_preview_runtime"),
+                semantic_test: true,
+            }
+            .render()
+            .expect("render Apple semantic preview payload template");
+            assert!(
+                semantic_payload
+                    .contains("pub unsafe extern \"C\" fn waterui_preview_run_semantic"),
+                "{semantic_payload}"
+            );
+
+            let library_payload = ApplePreviewPayloadLibTemplate {
+                crate_name_ident: "component_lib",
+                has_app: false,
+                apple_runtime_ident: None,
+                semantic_test: false,
+            }
+            .render()
+            .expect("render Apple library preview payload template");
+            assert!(
+                !library_payload.contains("component_lib::app("),
+                "{library_payload}"
+            );
+        }
+
+        #[test]
+        fn apple_preview_runner_template_loads_payload_via_dlopen_without_user_crate() {
+            let apple = &default_preview_backends()["apple"];
+            let rendered = ApplePreviewMainTemplate {
+                apple_runtime_ident: None,
+                preamble: apple.preamble.as_deref(),
+                entry: apple.entry.as_str(),
+                semantic_session_entry: None,
+            }
+            .render()
+            .expect("render Apple preview runner template");
+            assert!(
+                rendered.contains("WATERUI_PREVIEW_PAYLOAD_LIB"),
+                "{rendered}"
+            );
+            assert!(rendered.contains("dlopen("), "{rendered}");
+            assert!(
+                rendered.contains("waterui_preview_compose_env"),
+                "{rendered}"
+            );
+            assert!(rendered.contains("waterui_preview_load_view"), "{rendered}");
+            assert!(
+                rendered.contains("waterui_apple::preview_info_plist!();"),
+                "{rendered}"
+            );
+            assert!(
+                rendered.contains("waterui_apple::preview::run("),
+                "{rendered}"
+            );
+            assert!(!rendered.contains("mod preview_target;"), "{rendered}");
+
+            let semantic = PreviewMainTemplate {
+                backend_label: "tui",
+                crate_name_ident: "demo_app",
+                has_app: false,
+                preamble: None,
+                entry: "waterui_tui::preview::run",
+                semantic_session_entry: Some("waterui_tui::preview::run_session"),
+            }
+            .render()
+            .expect("render generic semantic preview main template");
+            assert!(!semantic.contains("demo_app::app("), "{semantic}");
+            assert!(
+                semantic.contains("waterui_tui::preview::run_session("),
+                "{semantic}"
+            );
+            assert!(
+                semantic.contains("waterui_testing::preview::drive_semantic("),
+                "{semantic}"
+            );
+        }
+
+        #[test]
+        fn apple_preview_build_script_sets_loader_path_rpath_and_rerun() {
+            let bins = ApplePreviewBuildTemplate {
+                link_arg_directive: "rustc-link-arg-bins",
+            }
+            .render()
+            .expect("render runner build.rs");
+            assert!(bins.contains("cargo::rerun-if-changed=build.rs"), "{bins}");
+            assert!(
+                bins.contains("cargo::rustc-link-arg-bins=-Wl,-rpath,@loader_path"),
+                "{bins}"
+            );
+
+            let cdylib = ApplePreviewBuildTemplate {
+                link_arg_directive: "rustc-link-arg-cdylib",
+            }
+            .render()
+            .expect("render payload build.rs");
+            assert!(
+                cdylib.contains("cargo::rustc-link-arg-cdylib=-Wl,-rpath,@loader_path"),
+                "{cdylib}"
+            );
+        }
+    }
+}
+
+/// Scaffolding for any standalone preview binary driven purely from its
+/// `[package.metadata.waterui.preview-backends]` coordinates.
+pub mod generic_preview {
+    use askama::Template;
+    use cargo_toml::{Dependency, DependencyDetail, Manifest, Package};
+
+    use crate::framework::PreviewBackendCoordinates;
+
+    use super::{
+        NativeBackendDependencySource, NativeBackendDependencySpec, Path, PreviewMainTemplate,
+        TemplateContext, cargo_semver, fs, generated_dependency_from_spec, generated_profiles, io,
+        write_file_if_changed,
+    };
+
+    /// Write a standalone preview binary crate for `coordinates` to `base_dir`.
+    ///
+    /// # Errors
+    /// Returns an error if the backend dependency cannot be resolved or file
+    /// operations fail.
+    pub async fn scaffold(
+        base_dir: &Path,
+        ctx: &TemplateContext,
+        package_name: &str,
+        coordinates: &PreviewBackendCoordinates,
+        has_app: bool,
+        semantic_test: bool,
+    ) -> io::Result<()> {
+        generate_cargo_toml(base_dir, ctx, package_name, coordinates, semantic_test).await?;
+        let crate_name_ident = ctx.crate_name.rust_ident();
+        let semantic_session_entry = if semantic_test {
+            let entry = coordinates.session_entry.as_deref().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "preview backend `{}` declares no `session-entry` for semantic preview tests",
+                        coordinates.name
+                    ),
+                )
+            })?;
+            Some(entry)
+        } else {
+            None
+        };
+        let rendered = PreviewMainTemplate {
+            backend_label: coordinates.name.as_str(),
+            crate_name_ident: crate_name_ident.as_str(),
+            has_app,
+            preamble: coordinates.preamble.as_deref(),
+            entry: coordinates.entry.as_str(),
+            semantic_session_entry,
         }
         .render()
         .map_err(io::Error::other)?;
@@ -10054,16 +11488,40 @@ pub mod apple_preview {
     }
 
     async fn generate_cargo_toml(
-        facts: &super::Facts,
         base_dir: &Path,
         ctx: &TemplateContext,
         package_name: &str,
+        coordinates: &PreviewBackendCoordinates,
+        semantic_test: bool,
     ) -> io::Result<()> {
         let mut manifest = Manifest::<()>::default();
         let mut package = Package::new(package_name.to_string(), cargo_semver("0.1.0"));
         package.edition = cargo_toml::Inheritable::Set(cargo_toml::Edition::E2024);
         manifest.package = Some(package);
         manifest.profile = generated_profiles(ctx.project_packages.as_ref())?;
+
+        manifest.dependencies.insert(
+            ctx.crate_name.to_string(),
+            Dependency::Detailed(Box::new(DependencyDetail {
+                path: Some(ctx.project_root_relative_path()),
+                ..Default::default()
+            })),
+        );
+
+        let waterui = generated_dependency_from_spec(
+            ctx,
+            NativeBackendDependencySpec::new(
+                "waterui",
+                &[],
+                NativeBackendDependencySource::WateruiRoot,
+            ),
+        )?
+        .with_default_features(false)
+        .into_cargo();
+        manifest.dependencies.insert(
+            "waterui".to_string(),
+            Dependency::Detailed(Box::new(waterui)),
+        );
 
         let preview_protocol = generated_dependency_from_spec(
             ctx,
@@ -10082,8 +11540,47 @@ pub mod apple_preview {
             Dependency::Detailed(Box::new(preview_protocol)),
         );
 
-        super::configure_apple_target_tables(facts, &mut manifest, ctx, base_dir, &["preview"])
-            .await?;
+        if semantic_test {
+            let testing = generated_dependency_from_spec(
+                ctx,
+                NativeBackendDependencySpec::new(
+                    "waterui-testing",
+                    &["session"],
+                    NativeBackendDependencySource::WorkspaceSubdir("testing"),
+                ),
+            )?
+            .with_default_features(false)
+            .into_cargo();
+            manifest.dependencies.insert(
+                "waterui-testing".to_string(),
+                Dependency::Detailed(Box::new(testing)),
+            );
+        }
+
+        let backend_dep = resolve_backend_crate_dependency(ctx, coordinates)?;
+        manifest.dependencies.insert(
+            coordinates.crate_name.clone(),
+            Dependency::Detailed(Box::new(backend_dep)),
+        );
+
+        manifest.workspace = Some(cargo_toml::Workspace::default());
+        let mut patch =
+            super::with_project_patches_for_context(ctx, super::framework_crate_patches(ctx)?)?;
+        if let Some(project_root) = ctx.project_root_path.as_deref()
+            && let Some(local_path) =
+                super::local_project_crate_path(project_root, coordinates.crate_name.as_str())?
+        {
+            let resolved = dunce::canonicalize(&local_path).unwrap_or(local_path);
+            let crates_io = patch.entry("crates-io".to_string()).or_default();
+            crates_io.insert(
+                coordinates.crate_name.clone(),
+                Dependency::Detailed(Box::new(DependencyDetail {
+                    path: Some(super::normalize_path_for_config(&resolved)),
+                    ..Default::default()
+                })),
+            );
+        }
+        manifest.patch = patch;
 
         let toml_string = toml::to_string_pretty(&manifest)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
@@ -10092,30 +11589,43 @@ pub mod apple_preview {
         Ok(())
     }
 
-    #[cfg(test)]
-    mod tests {
-        use askama::Template as _;
-
-        use super::ApplePreviewMainTemplate;
-
-        #[test]
-        fn apple_preview_main_template_extracts_env_via_into_parts() {
-            let rendered = ApplePreviewMainTemplate {
-                crate_name_ident: "demo_app",
-            }
-            .render()
-            .expect("render Apple preview main template");
-            assert!(
-                rendered.contains(
-                    "demo_app::app(waterui::configure_environment!(env)).into_parts().into_env()"
-                ),
-                "{rendered}"
-            );
-            assert!(
-                !rendered.contains("demo_app::app(waterui::configure_environment!(env)).env"),
-                "{rendered}"
-            );
+    fn resolve_backend_crate_dependency(
+        ctx: &TemplateContext,
+        coordinates: &PreviewBackendCoordinates,
+    ) -> io::Result<DependencyDetail> {
+        let pkg = coordinates.crate_name.as_str();
+        let feature = coordinates.feature.as_str();
+        if let Some(project_root) = ctx.project_root_path.as_deref()
+            && let Some(local_path) = super::local_project_crate_path(project_root, pkg)?
+        {
+            let resolved = dunce::canonicalize(&local_path).unwrap_or(local_path);
+            return Ok(DependencyDetail {
+                path: Some(super::normalize_path_for_config(&resolved)),
+                features: vec![feature.to_string()],
+                ..Default::default()
+            });
         }
+        if let Some(member) = ctx
+            .local_sources
+            .workspace_members()
+            .iter()
+            .find(|member| member.name == pkg)
+        {
+            return Ok(DependencyDetail {
+                path: Some(super::normalize_path_for_config(&member.dir)),
+                features: vec![feature.to_string()],
+                ..Default::default()
+            });
+        }
+        Ok(generated_dependency_from_spec(
+            ctx,
+            NativeBackendDependencySpec::new(
+                pkg,
+                &[feature],
+                NativeBackendDependencySource::WorkspaceDependency,
+            ),
+        )?
+        .into_cargo())
     }
 }
 
@@ -10645,5 +12155,26 @@ mod write_file_if_changed_tests {
                 .expect("changed bytes are written");
             assert_eq!(std::fs::read(&path).expect("contents"), b"second");
         });
+    }
+}
+
+#[cfg(test)]
+mod normalize_path_for_config_tests {
+    use std::path::Path;
+
+    #[test]
+    fn strips_windows_verbatim_drive_and_unc_prefixes() {
+        assert_eq!(
+            super::normalize_path_for_config(Path::new(r"\\?\D:\a\winui-backend\winui-backend")),
+            "D:/a/winui-backend/winui-backend"
+        );
+        assert_eq!(
+            super::normalize_path_for_config(Path::new(r"\\?\UNC\server\share\crate")),
+            "//server/share/crate"
+        );
+        assert_eq!(
+            super::normalize_path_for_config(Path::new("/Users/dev/project")),
+            "/Users/dev/project"
+        );
     }
 }

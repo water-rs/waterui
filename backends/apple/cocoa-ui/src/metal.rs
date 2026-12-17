@@ -123,14 +123,19 @@ pub unsafe fn import_texture(
         format,
         usage,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     };
     // SAFETY: the HAL texture above came from the same Metal device `device`
     // wraps, and the caller supplies its synchronized handoff state.
+    // `wgpu-core`'s `create_texture_from_hal` installs `TextureClearMode::None`,
+    // so marking `cleared: true` preserves wgpu 30's ownership contract where
+    // the caller clears/writes the texture before reading it.
     unsafe {
         device.create_texture_from_hal::<wgpu_hal::api::Metal>(
             hal_texture,
             &descriptor,
             initial_state,
+            true,
         )
     }
 }

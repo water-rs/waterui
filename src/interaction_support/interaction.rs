@@ -19,5 +19,5 @@
 //! ```
 
 pub use waterui_interaction::interaction::{
-    Disabled, Hittable, InteractionReport, InteractionState, Selected, StateValue,
+    Disabled, Hittable, InteractionReport, InteractionState, Selected, StateValue, WindowDragRegion,
 };

@@ -21,10 +21,12 @@ use std::rc::Rc;
 use parley::fontique::{Blob, Collection, FamilyId, Script, ScriptExt};
 #[cfg(any(not(target_arch = "wasm32"), feature = "web"))]
 use parley::fontique::{FallbackKey, FontInfo, GenericFamily};
-use parley::{LayoutContext, PositionedLayoutItem, StyleProperty};
-use waterui_text::font::{FontDesign, FontWeight, ResolvedFont};
+use parley::{Alignment, AlignmentOptions, LayoutContext, StyleProperty};
+use waterui_core::Str;
 use waterui_text::{
-    FontBytes, FontCollection, FontFace, FontProvider, ShapedGlyph, ShapedRun, ShapedText,
+    FontBytes, FontCollection, FontFace, FontFamilyName, FontProvider, FontSlant, FontSynthesis,
+    GenericFontFamily, ShapeRequest, ShapedCluster, ShapedClusterGlyph, ShapedGlyph,
+    ShapedLineMetrics, ShapedRun, ShapedText,
 };
 
 /// The faces, in order, that can answer a Common-script symbol on this
@@ -72,29 +74,49 @@ fn configure_fallbacks(collection: &mut Collection) {
     collection.append_fallbacks(Script::from_bytes(*b"Zyyy"), families.iter().copied());
 }
 
-const fn weight_value(weight: FontWeight) -> f32 {
-    match weight {
-        FontWeight::Thin => 100.0,
-        FontWeight::UltraLight => 200.0,
-        FontWeight::Light => 300.0,
-        FontWeight::Normal => 400.0,
-        FontWeight::Medium => 500.0,
-        FontWeight::SemiBold => 600.0,
-        FontWeight::Bold => 700.0,
-        FontWeight::UltraBold => 800.0,
-        FontWeight::Black => 900.0,
+const fn parley_generic_family(generic: GenericFontFamily) -> parley::style::GenericFamily {
+    match generic {
+        GenericFontFamily::Serif => parley::style::GenericFamily::Serif,
+        GenericFontFamily::Monospace => parley::style::GenericFamily::Monospace,
+        GenericFontFamily::Cursive => parley::style::GenericFamily::Cursive,
+        GenericFontFamily::Fantasy => parley::style::GenericFamily::Fantasy,
+        GenericFontFamily::SystemUi => parley::style::GenericFamily::SystemUi,
+        GenericFontFamily::Emoji => parley::style::GenericFamily::Emoji,
+        GenericFontFamily::Math => parley::style::GenericFamily::Math,
+        GenericFontFamily::UiSansSerif => parley::style::GenericFamily::UiSansSerif,
+        GenericFontFamily::UiSerif => parley::style::GenericFamily::UiSerif,
+        GenericFontFamily::UiMonospace => parley::style::GenericFamily::UiMonospace,
+        GenericFontFamily::UiRounded => parley::style::GenericFamily::UiRounded,
+        GenericFontFamily::FangSong => parley::style::GenericFamily::FangSong,
+        GenericFontFamily::SansSerif | _ => parley::style::GenericFamily::SansSerif,
     }
 }
 
-fn parley_weight(font: &ResolvedFont) -> parley::FontWeight {
-    let base = weight_value(font.weight());
-    let resolved = if font.bold() {
-        font.bold_weight()
-            .map_or_else(|| (base + 300.0).min(1000.0), weight_value)
-    } else {
-        base
-    };
-    parley::FontWeight::new(resolved)
+fn parley_family_name(entry: &FontFamilyName) -> parley::FontFamilyName<'_> {
+    match entry {
+        FontFamilyName::Named(name) => parley::FontFamilyName::Named(Cow::Borrowed(name)),
+        FontFamilyName::Generic(generic) => {
+            parley::FontFamilyName::Generic(parley_generic_family(*generic))
+        }
+        _ => parley::FontFamilyName::Generic(parley::style::GenericFamily::SansSerif),
+    }
+}
+
+fn parley_family_list(families: &[FontFamilyName]) -> parley::FontFamily<'_> {
+    if families.is_empty() {
+        return parley::FontFamily::from(parley::style::GenericFamily::SansSerif);
+    }
+    let list: Vec<parley::FontFamilyName<'_>> = families.iter().map(parley_family_name).collect();
+    parley::FontFamily::List(Cow::Owned(list))
+}
+
+fn emoji_parley_family_list(families: &[FontFamilyName]) -> parley::FontFamily<'_> {
+    if families.is_empty() {
+        return super::prepend_emoji_family([parley::FontFamilyName::Generic(
+            parley::style::GenericFamily::SansSerif,
+        )]);
+    }
+    super::prepend_emoji_family(families.iter().map(parley_family_name))
 }
 
 fn cache_blob(blobs: &mut BTreeMap<u64, FontBytes>, blob: &Blob<u8>) -> FontBytes {
@@ -142,7 +164,194 @@ impl ParleyFontProvider {
     }
 }
 
+fn build_parley_layout(
+    fonts: &mut parley::FontContext,
+    layouts: &mut LayoutContext<()>,
+    request: &ShapeRequest<'_>,
+) -> parley::Layout<()> {
+    let text = request.text();
+    let mut builder = layouts.ranged_builder(fonts, text, 1.0, request.get_quantize());
+    builder.push_default(StyleProperty::FontSize(request.size()));
+    builder.push_default(StyleProperty::FontWeight(parley::FontWeight::new(
+        request.get_weight(),
+    )));
+    builder.push_default(StyleProperty::FontStyle(match request.get_slant() {
+        FontSlant::Italic => parley::FontStyle::Italic,
+        FontSlant::Oblique(angle) => parley::FontStyle::Oblique(angle),
+        FontSlant::Normal | _ => parley::FontStyle::Normal,
+    }));
+    builder.push_default(StyleProperty::FontFamily(parley_family_list(
+        request.get_families(),
+    )));
+    builder.push_default(StyleProperty::LetterSpacing(request.get_letter_spacing()));
+    if let Some(line_height) = request.get_line_height() {
+        builder.push_default(StyleProperty::LineHeight(parley::LineHeight::Absolute(
+            line_height,
+        )));
+    }
+    if !request.get_features().is_empty() {
+        let features: Vec<parley::style::FontFeature> = request
+            .get_features()
+            .iter()
+            .map(|feature| {
+                parley::style::FontFeature::new(
+                    parley::setting::Tag::from_bytes(feature.tag.bytes()),
+                    feature.value,
+                )
+            })
+            .collect();
+        builder.push_default(StyleProperty::FontFeatures(
+            parley::style::FontFeatures::List(Cow::Owned(features)),
+        ));
+    }
+    if !request.get_variations().is_empty() {
+        let variations: Vec<parley::style::FontVariation> = request
+            .get_variations()
+            .iter()
+            .map(|variation| {
+                parley::style::FontVariation::new(
+                    parley::setting::Tag::from_bytes(variation.tag.bytes()),
+                    variation.value,
+                )
+            })
+            .collect();
+        builder.push_default(StyleProperty::FontVariations(
+            parley::style::FontVariations::List(Cow::Owned(variations)),
+        ));
+    }
+    for (range, families) in request.get_family_ranges() {
+        builder.push(
+            StyleProperty::FontFamily(parley_family_list(families)),
+            range.clone(),
+        );
+    }
+    super::push_emoji_cluster_families(&mut builder, text, |start| {
+        let families = request
+            .get_family_ranges()
+            .iter()
+            .rev()
+            .find(|(span, _)| span.contains(&start))
+            .map_or_else(
+                || request.get_families(),
+                |(_, families)| families.as_slice(),
+            );
+        emoji_parley_family_list(families)
+    });
+
+    let mut layout = builder.build(text);
+    layout.break_all_lines(request.get_max_width());
+    layout.align(Alignment::Start, AlignmentOptions::default());
+    layout
+}
+
+fn extract_line_metrics(line: &parley::Line<'_, ()>) -> ShapedLineMetrics {
+    let line_metrics = line.metrics();
+    let ascent = line_metrics.baseline - line_metrics.content_block_min_coord;
+    let descent = line_metrics.content_block_max_coord - line_metrics.baseline;
+    let leading = line_metrics.line_height - (ascent + descent);
+    let (underline_offset, underline_size, strikethrough_offset, strikethrough_size) =
+        line.runs().next().map_or((0.0, 0.0, 0.0, 0.0), |run| {
+            let fm = run.font_metrics();
+            (
+                fm.underline_offset,
+                fm.underline_size,
+                fm.strikethrough_offset,
+                fm.strikethrough_size,
+            )
+        });
+    ShapedLineMetrics {
+        ascent,
+        descent,
+        leading,
+        baseline: line_metrics.baseline,
+        advance: line_metrics.advance,
+        underline_offset,
+        underline_size,
+        strikethrough_offset,
+        strikethrough_size,
+    }
+}
+
+fn extract_shaped_run(
+    run: &parley::Run<'_, ()>,
+    baseline: f32,
+    pen_x: &mut f32,
+    blobs: &mut BTreeMap<u64, FontBytes>,
+) -> Option<ShapedRun> {
+    let mut clusters = Vec::new();
+    let mut cluster_glyphs = Vec::new();
+    let mut positioned_glyphs = Vec::new();
+    let mut run_x = *pen_x;
+    for cluster in run.visual_clusters() {
+        let glyph_start = cluster_glyphs.len();
+        for glyph in cluster.glyphs() {
+            cluster_glyphs.push(ShapedClusterGlyph {
+                id: glyph.id,
+                x: glyph.x,
+                y: glyph.y,
+                advance: glyph.advance,
+            });
+            positioned_glyphs.push(ShapedGlyph {
+                id: glyph.id,
+                x: run_x + glyph.x,
+                y: baseline + glyph.y,
+            });
+            run_x += glyph.advance;
+        }
+        let glyph_end = cluster_glyphs.len();
+        clusters.push(ShapedCluster {
+            text_range: cluster.text_range(),
+            advance: cluster.advance(),
+            glyph_range: glyph_start..glyph_end,
+        });
+    }
+    *pen_x = run_x;
+    if positioned_glyphs.is_empty() {
+        return None;
+    }
+    let font_data = run.font();
+    let face = FontFace::new(cache_blob(blobs, &font_data.data), font_data.index);
+    let coords = run
+        .normalized_coords()
+        .iter()
+        .map(|coord| coord.to_bits())
+        .collect();
+    let raw_synthesis = run.synthesis();
+    let synthesis = FontSynthesis {
+        embolden: raw_synthesis.embolden(),
+        skew: raw_synthesis.skew(),
+    };
+    Some(ShapedRun::with_details(
+        face,
+        run.font_size(),
+        coords,
+        positioned_glyphs.into(),
+        synthesis,
+        clusters,
+        cluster_glyphs,
+    ))
+}
+
 impl FontProvider for ParleyFontProvider {
+    fn has_family(&self, family: &str) -> bool {
+        self.state
+            .borrow_mut()
+            .fonts
+            .collection
+            .family_id(family)
+            .is_some()
+    }
+
+    fn families(&self) -> Vec<Str> {
+        self.state
+            .borrow_mut()
+            .fonts
+            .collection
+            .family_names()
+            .map(|name| Str::from(name.to_owned()))
+            .collect()
+    }
+
     fn faces(&self, family: &str) -> Vec<FontFace> {
         let mut state = self.state.borrow_mut();
         let ParleyProviderState { fonts, blobs, .. } = &mut *state;
@@ -166,58 +375,29 @@ impl FontProvider for ParleyFontProvider {
             .collect()
     }
 
-    fn shape(&self, text: &str, font: &ResolvedFont, max_width: Option<f32>) -> ShapedText {
+    fn shape_request(&self, request: &ShapeRequest<'_>) -> ShapedText {
         let mut state = self.state.borrow_mut();
         let ParleyProviderState {
             fonts,
             layouts,
             blobs,
         } = &mut *state;
-        let mut builder = layouts.ranged_builder(fonts, text, 1.0, true);
-        builder.push_default(StyleProperty::FontSize(font.size()));
-        builder.push_default(StyleProperty::FontWeight(parley_weight(font)));
-        let family = font.family().map_or_else(
-            || match font.design() {
-                FontDesign::Monospaced => parley::style::GenericFamily::Monospace.into(),
-                FontDesign::Default => parley::style::GenericFamily::SansSerif.into(),
-            },
-            |family| parley::FontFamily::Source(Cow::Borrowed(family.as_str())),
-        );
-        builder.push_default(StyleProperty::FontFamily(family));
-        builder.push_default(StyleProperty::LetterSpacing(font.letter_spacing()));
-        if let Some(line_height) = font.line_height() {
-            builder.push_default(StyleProperty::LineHeight(parley::LineHeight::Absolute(
-                line_height,
-            )));
-        }
-        let mut layout = builder.build(text);
-        layout.break_all_lines(max_width);
+        let layout = build_parley_layout(fonts, layouts, request);
         let mut runs = Vec::new();
+        let mut lines = Vec::new();
         for line in layout.lines() {
-            for item in line.items() {
-                let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
-                    continue;
-                };
-                let run = glyph_run.run();
-                let font_data = run.font();
-                let face = FontFace::new(cache_blob(blobs, &font_data.data), font_data.index);
-                let coords = run
-                    .normalized_coords()
-                    .iter()
-                    .map(|coord| coord.to_bits())
-                    .collect();
-                let glyphs = glyph_run
-                    .positioned_glyphs()
-                    .map(|glyph| ShapedGlyph {
-                        id: glyph.id,
-                        x: glyph.x,
-                        y: glyph.y,
-                    })
-                    .collect();
-                runs.push(ShapedRun::new(face, run.font_size(), coords, glyphs));
+            lines.push(extract_line_metrics(&line));
+            let line_metrics = line.metrics();
+            let mut pen_x = line_metrics.inline_min_coord + line_metrics.offset;
+            for run in line.runs() {
+                if let Some(shaped) =
+                    extract_shaped_run(&run, line_metrics.baseline, &mut pen_x, blobs)
+                {
+                    runs.push(shaped);
+                }
             }
         }
-        ShapedText::new(layout.width(), layout.height(), runs)
+        ShapedText::with_lines(layout.width(), layout.height(), runs, lines)
     }
 
     fn identity(&self) -> usize {
@@ -867,5 +1047,550 @@ mod tests {
         );
         assert_eq!(FontRole::of("Noto Sans Arabic"), Some(FontRole::Arabic));
         assert_eq!(FontRole::of("Noto Sans Cherokee"), None);
+    }
+
+    /// Semantic family discovery (`has_family` and `families`) exposes staged
+    /// and declared faces alongside platform faces without downcasting.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn semantic_family_discovery_sees_staged_and_declared_fonts() {
+        let roboto = super::installed_font_bytes("Roboto");
+        let bungee = super::installed_font_bytes("Bungee Color");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let declared = dir.path().join("BungeeColor-Regular.ttf");
+        std::fs::write(&declared, &bungee).expect("the declared face is written");
+        let (mut env, _) = staged_environment(dir.path(), &[("Roboto-Regular.ttf", &roboto)]);
+        env.insert(crate::text::DeclaredFonts::new([declared]));
+
+        let collection = super::native_collection(&env);
+        assert!(collection.has_family("Roboto"));
+        assert!(collection.has_family("Bungee Color"));
+        assert!(!collection.has_family("WaterUI test: no such family"));
+        let families = collection.families();
+        assert!(families.iter().any(|name| name.as_str() == "Roboto"));
+        assert!(families.iter().any(|name| name.as_str() == "Bungee Color"));
+    }
+
+    /// An isolated collection carrying a single regular face must report
+    /// synthetic embolden and skew flags when asked for bold italic.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn parley_provider_reports_synthetic_bold_and_oblique() {
+        use parley::fontique::{Blob, Collection, CollectionOptions};
+        use waterui_text::{FontSlant, ShapeRequest};
+
+        let roboto = super::installed_font_bytes("Roboto");
+        let mut isolated_cx = parley::FontContext {
+            collection: Collection::new(CollectionOptions {
+                shared: false,
+                system_fonts: false,
+            }),
+            source_cache: parley::fontique::SourceCache::default(),
+        };
+        isolated_cx
+            .collection
+            .register_fonts(Blob::new(std::sync::Arc::new(roboto.to_vec())), None);
+        let isolated = super::from_parley_context(isolated_cx);
+        assert!(isolated.has_family("Roboto"));
+        assert!(!isolated.has_family("Bungee Color"));
+
+        let bold_italic = isolated.shape_request(
+            &ShapeRequest::new("Hello", 16.0)
+                .family("Roboto")
+                .weight(700.0)
+                .slant(FontSlant::Italic)
+                .quantize(false),
+        );
+        assert_eq!(bold_italic.runs().len(), 1);
+        assert_eq!(bold_italic.line_metrics().len(), 1);
+        let metrics = bold_italic.line_metrics()[0];
+        assert!(metrics.ascent > 0.0);
+        assert!(metrics.baseline > 0.0);
+        assert!(metrics.advance > 0.0);
+        assert!(metrics.underline_size > 0.0);
+        assert!(metrics.strikethrough_size > 0.0);
+        let synthesis = bold_italic.runs()[0].synthesis();
+        assert!(
+            synthesis.embolden,
+            "single regular face must request synthetic embolden for weight 700"
+        );
+        assert!(
+            synthesis.skew.is_some(),
+            "single regular face must request synthetic skew for italic"
+        );
+    }
+
+    /// `ShapeRequest::family_range` routes the overridden byte range to the
+    /// requested face while leaving surrounding text on the default stack.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn parley_provider_routes_family_ranges_to_distinct_faces() {
+        use parley::fontique::{Blob, Collection, CollectionOptions};
+        use waterui_text::{FontFamilyName, FontFeature, FontTag, FontVariation, ShapeRequest};
+
+        let roboto = super::installed_font_bytes("Roboto");
+        let bungee = super::installed_font_bytes("Bungee Color");
+        let mut two_face_cx = parley::FontContext {
+            collection: Collection::new(CollectionOptions {
+                shared: false,
+                system_fonts: false,
+            }),
+            source_cache: parley::fontique::SourceCache::default(),
+        };
+        two_face_cx
+            .collection
+            .register_fonts(Blob::new(std::sync::Arc::new(roboto.to_vec())), None);
+        two_face_cx
+            .collection
+            .register_fonts(Blob::new(std::sync::Arc::new(bungee.to_vec())), None);
+        let two_face = super::from_parley_context(two_face_cx);
+        let ranged = two_face.shape_request(
+            &ShapeRequest::new("AB CD", 16.0)
+                .family("Roboto")
+                .feature(FontFeature::new(FontTag::new(*b"liga"), 1))
+                .variation(FontVariation::new(FontTag::new(*b"wght"), 400.0))
+                .family_range(3..5, [FontFamilyName::from("Bungee Color")]),
+        );
+        assert!(
+            ranged.runs().len() >= 2,
+            "family_range must split the text into distinct font runs"
+        );
+        assert!(
+            ranged
+                .runs()
+                .iter()
+                .any(|run| run.font().bytes().as_ref() == roboto.as_ref()),
+            "default range resolves to Roboto"
+        );
+        assert!(
+            ranged
+                .runs()
+                .iter()
+                .any(|run| run.font().bytes().as_ref() == bungee.as_ref()),
+            "overridden range resolves to Bungee Color"
+        );
+    }
+
+    /// Native Hydrolysis collection shapes mixed ASCII, CJK (Chinese, Japanese,
+    /// Korean), and emoji with valid UTF-8 cluster ranges and glyph slices.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn parley_provider_shapes_multibyte_clusters_and_line_metrics() {
+        use waterui_text::{GenericFontFamily, ShapeRequest};
+
+        let roboto = super::installed_font_bytes("Roboto");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (env, _) = staged_environment(dir.path(), &[("Roboto-Regular.ttf", &roboto)]);
+        let native = super::native_collection(&env);
+        let sample = "Term 中文 日本語 한국어 😀";
+        let shaped = native.shape_request(
+            &ShapeRequest::new(sample, 14.0)
+                .family("Roboto")
+                .family(GenericFontFamily::Monospace)
+                .family(GenericFontFamily::Emoji)
+                .quantize(false),
+        );
+        assert!(!shaped.runs().is_empty());
+        assert_eq!(shaped.line_metrics().len(), 1);
+        let mut covered = 0usize;
+        for run in shaped.runs() {
+            assert_eq!(run.glyphs().len(), run.cluster_glyphs().len());
+            for cluster in run.clusters() {
+                assert!(sample.is_char_boundary(cluster.text_range.start));
+                assert!(sample.is_char_boundary(cluster.text_range.end));
+                assert_eq!(
+                    run.glyphs_for_cluster(cluster).len(),
+                    cluster.glyph_range.len()
+                );
+                covered += cluster.text_range.len();
+            }
+        }
+        assert_eq!(covered, sample.len());
+    }
+
+    #[test]
+    fn emoji_parley_family_list_prepends_and_deduplicates_emoji_generic() {
+        use std::borrow::Cow;
+        use waterui_text::{FontFamilyName, GenericFontFamily};
+
+        assert_eq!(
+            super::emoji_parley_family_list(&[]),
+            parley::FontFamily::List(Cow::Owned(vec![
+                parley::FontFamilyName::Generic(parley::GenericFamily::Emoji),
+                parley::FontFamilyName::Generic(parley::GenericFamily::SansSerif),
+            ]))
+        );
+        let families = [
+            FontFamilyName::from("Menlo"),
+            FontFamilyName::from(GenericFontFamily::Monospace),
+            FontFamilyName::from(GenericFontFamily::Emoji),
+        ];
+        assert_eq!(
+            super::emoji_parley_family_list(&families),
+            parley::FontFamily::List(Cow::Owned(vec![
+                parley::FontFamilyName::Generic(parley::GenericFamily::Emoji),
+                parley::FontFamilyName::Named(Cow::Borrowed("Menlo")),
+                parley::FontFamilyName::Generic(parley::GenericFamily::Monospace),
+            ]))
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn test_font_bytes(file: &str) -> Vec<u8> {
+        std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("test-fonts")
+                .join(file),
+        )
+        .unwrap_or_else(|err| panic!("the test-fonts setup generates {file}: {err}"))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn isolated_font_collection(faces: &[(&str, &[u8], bool)]) -> waterui_text::FontCollection {
+        use parley::fontique::{Blob, Collection, CollectionOptions};
+
+        let mut cx = parley::FontContext {
+            collection: Collection::new(CollectionOptions {
+                shared: false,
+                system_fonts: false,
+            }),
+            source_cache: parley::fontique::SourceCache::default(),
+        };
+        let mut resource_fonts = super::ResourceFontFamilies::default();
+        for &(name, bytes, classify) in faces {
+            let registered = cx
+                .collection
+                .register_fonts(Blob::new(std::sync::Arc::new(bytes.to_vec())), None);
+            if classify {
+                resource_fonts.classify(name, &registered);
+            }
+        }
+        resource_fonts.install(&mut cx.collection);
+        super::from_parley_context(cx)
+    }
+
+    /// Whether the collection's `GenericFamily::Emoji` faces map every
+    /// codepoint in `codepoints`.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn emoji_generic_covers(
+        collection: &waterui_text::FontCollection,
+        codepoints: &[char],
+    ) -> bool {
+        use parley::fontique::GenericFamily;
+        use skrifa::MetadataProvider as _;
+
+        collection
+            .provider::<super::ParleyFontProvider>()
+            .expect("collection uses ParleyFontProvider")
+            .with_context(|fonts| {
+                let emoji_families: Vec<_> = fonts
+                    .collection
+                    .generic_families(GenericFamily::Emoji)
+                    .collect();
+                for family_id in emoji_families {
+                    let Some(info) = fonts.collection.family(family_id) else {
+                        continue;
+                    };
+                    if info.fonts().iter().any(|font| {
+                        let Some(blob) = font.load(Some(&mut fonts.source_cache)) else {
+                            return false;
+                        };
+                        let Ok(face) = skrifa::FontRef::from_index(blob.data(), font.index())
+                        else {
+                            return false;
+                        };
+                        let charmap = face.charmap();
+                        codepoints
+                            .iter()
+                            .all(|&ch| charmap.map(ch).is_some_and(|glyph| glyph.to_u32() != 0))
+                    }) {
+                        return true;
+                    }
+                }
+                false
+            })
+    }
+
+    /// `ParleyFontProvider::shape_request` must prioritize `GenericFamily::Emoji`
+    /// for emoji-presentation grapheme clusters so ZWJ sequences such as `👩‍💻`
+    /// shape as a single ligated emoji cluster instead of splitting across text
+    /// and emoji faces (water-rs/waterui#5890).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn parley_provider_shapes_zwj_emoji_as_single_cluster() {
+        use waterui_text::{GenericFontFamily, ShapeRequest};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (env, _) = staged_environment(dir.path(), &[]);
+        let native = super::native_collection(&env);
+
+        let sample = "👩‍💻";
+        let shaped = native.shape_request(
+            &ShapeRequest::new(sample, 16.0)
+                .family("Menlo")
+                .family(GenericFontFamily::Monospace)
+                .family(GenericFontFamily::Emoji)
+                .quantize(false),
+        );
+
+        let mut covered = 0usize;
+        for run in shaped.runs() {
+            assert_eq!(run.glyphs().len(), run.cluster_glyphs().len());
+            for cluster in run.clusters() {
+                assert!(sample.is_char_boundary(cluster.text_range.start));
+                assert!(sample.is_char_boundary(cluster.text_range.end));
+                covered += cluster.text_range.len();
+            }
+        }
+        assert_eq!(covered, sample.len());
+
+        let has_zwj_emoji_face = emoji_generic_covers(&native, &['\u{1F469}', '\u{1F4BB}']);
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        assert!(
+            has_zwj_emoji_face,
+            "macOS and Windows system emoji faces must cover U+1F469 and U+1F4BB"
+        );
+        if has_zwj_emoji_face {
+            assert_eq!(
+                shaped.runs().len(),
+                1,
+                "ZWJ emoji sequence must stay in a single font run rather than splitting across text and emoji faces"
+            );
+            let run = &shaped.runs()[0];
+            assert_eq!(
+                run.clusters().len(),
+                1,
+                "ZWJ emoji sequence must shape into a single cluster"
+            );
+            assert_eq!(run.clusters()[0].text_range, 0..sample.len());
+            assert_eq!(
+                run.glyphs().len(),
+                1,
+                "ZWJ emoji sequence must ligate into a single glyph"
+            );
+            assert_ne!(run.glyphs()[0].id, 0, "ZWJ emoji glyph must not be .notdef");
+        }
+    }
+
+    /// Mixed CJK (Chinese, Japanese, Korean), ASCII, and ZWJ emoji text shaped
+    /// through `ParleyFontProvider::shape_request` must cover every byte on
+    /// valid UTF-8 boundaries and keep the ZWJ emoji sequence intact.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn parley_provider_shapes_mixed_cjk_ascii_and_zwj_emoji() {
+        use waterui_text::{GenericFontFamily, ShapeRequest};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (env, _) = staged_environment(dir.path(), &[]);
+        let native = super::native_collection(&env);
+
+        let zwj = "👩‍💻";
+        let sample = "中文 日本語 한국어 👩‍💻 text";
+        let zwj_start = sample.find(zwj).expect("sample contains ZWJ emoji");
+        let zwj_range = zwj_start..zwj_start + zwj.len();
+
+        let shaped = native.shape_request(
+            &ShapeRequest::new(sample, 16.0)
+                .family("Menlo")
+                .family(GenericFontFamily::Monospace)
+                .family(GenericFontFamily::Emoji)
+                .quantize(false),
+        );
+        assert!(!shaped.runs().is_empty());
+        assert_eq!(shaped.line_metrics().len(), 1);
+
+        let mut covered = 0usize;
+        let mut zwj_clusters = Vec::new();
+        for (run_idx, run) in shaped.runs().iter().enumerate() {
+            assert_eq!(run.glyphs().len(), run.cluster_glyphs().len());
+            for cluster in run.clusters() {
+                assert!(sample.is_char_boundary(cluster.text_range.start));
+                assert!(sample.is_char_boundary(cluster.text_range.end));
+                assert_eq!(
+                    run.glyphs_for_cluster(cluster).len(),
+                    cluster.glyph_range.len()
+                );
+                covered += cluster.text_range.len();
+                if cluster.text_range.start < zwj_range.end
+                    && cluster.text_range.end > zwj_range.start
+                {
+                    zwj_clusters.push((
+                        run_idx,
+                        cluster.text_range.clone(),
+                        run.glyphs_for_cluster(cluster).to_vec(),
+                    ));
+                }
+            }
+        }
+        assert_eq!(covered, sample.len());
+
+        let has_zwj_emoji_face = emoji_generic_covers(&native, &['\u{1F469}', '\u{1F4BB}']);
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        assert!(
+            has_zwj_emoji_face,
+            "macOS and Windows system emoji faces must cover U+1F469 and U+1F4BB"
+        );
+        if has_zwj_emoji_face {
+            assert_eq!(
+                zwj_clusters.len(),
+                1,
+                "ZWJ emoji inside mixed CJK/ASCII text must stay a single cluster"
+            );
+            assert_eq!(zwj_clusters[0].1, zwj_range);
+            assert_eq!(zwj_clusters[0].2.len(), 1);
+            assert_ne!(zwj_clusters[0].2[0].id, 0);
+        }
+    }
+
+    /// Variation selectors U+FE0E (text presentation) and U+FE0F (emoji
+    /// presentation) must control whether `ParleyFontProvider::shape_request`
+    /// promotes a cluster to the colour emoji face ahead of a monochrome text
+    /// face that also maps the same codepoint.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn parley_provider_respects_emoji_and_text_variation_selectors() {
+        use waterui_text::ShapeRequest;
+
+        let dejavu = test_font_bytes("DejaVuSansEmojiCoverage.ttf");
+        let noto_emoji = test_font_bytes("NotoColorEmojiSubset.ttf");
+        let isolated = isolated_font_collection(&[
+            ("DejaVuSansEmojiCoverage.ttf", &dejavu, false),
+            ("NotoColorEmojiSubset.ttf", &noto_emoji, true),
+        ]);
+
+        // Default emoji presentation (U+1F600) and explicit emoji presentation
+        // (U+2764 + U+FE0F) must select the colour emoji face ahead of DejaVu Sans.
+        for emoji_text in ["😀", "❤\u{FE0F}"] {
+            let shaped = isolated.shape_request(
+                &ShapeRequest::new(emoji_text, 16.0)
+                    .family("DejaVu Sans")
+                    .quantize(false),
+            );
+            assert_eq!(
+                shaped.runs().len(),
+                1,
+                "{emoji_text:?} should shape in one run"
+            );
+            assert_eq!(
+                shaped.runs()[0].font().bytes().as_ref(),
+                noto_emoji.as_slice(),
+                "{emoji_text:?} must resolve to the colour emoji face"
+            );
+        }
+
+        // Explicit text presentation (U+FE0E) must NOT promote to the colour
+        // emoji face, even for a codepoint whose default presentation is emoji.
+        for text_presentation in ["❤\u{FE0E}", "😀\u{FE0E}"] {
+            let shaped = isolated.shape_request(
+                &ShapeRequest::new(text_presentation, 16.0)
+                    .family("DejaVu Sans")
+                    .quantize(false),
+            );
+            assert_eq!(
+                shaped.runs().len(),
+                1,
+                "{text_presentation:?} should shape in one run"
+            );
+            assert_eq!(
+                shaped.runs()[0].font().bytes().as_ref(),
+                dejavu.as_slice(),
+                "{text_presentation:?} must stay on the text face rather than promoting to colour emoji"
+            );
+        }
+    }
+
+    /// Emoji cluster prioritization must preserve per-range family overrides
+    /// from `ShapeRequest::family_range` as the fallback behind
+    /// `GenericFamily::Emoji` and leave non-emoji / U+FE0E clusters on the
+    /// overridden family.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn parley_provider_emoji_prioritization_preserves_family_ranges() {
+        use waterui_text::{FontFamilyName, ShapeRequest};
+
+        let roboto = test_font_bytes("Roboto-Regular.ttf");
+        let dejavu = test_font_bytes("DejaVuSansEmojiCoverage.ttf");
+        let noto_emoji = test_font_bytes("NotoColorEmojiSubset.ttf");
+
+        // 1. With a colour emoji face installed: within a family_range override,
+        // U+FE0E stays on the overridden family while U+FE0F promotes to emoji.
+        let with_emoji = isolated_font_collection(&[
+            ("Roboto-Regular.ttf", &roboto, false),
+            ("DejaVuSansEmojiCoverage.ttf", &dejavu, false),
+            ("NotoColorEmojiSubset.ttf", &noto_emoji, true),
+        ]);
+
+        let text_heart = "❤\u{FE0E}";
+        let emoji_heart = "❤\u{FE0F}";
+        let sample = format!("A{text_heart}{emoji_heart}");
+        let shaped = with_emoji.shape_request(
+            &ShapeRequest::new(&sample, 16.0)
+                .family("Roboto")
+                .family_range(1..sample.len(), [FontFamilyName::from("DejaVu Sans")])
+                .quantize(false),
+        );
+        let run_for_offset = |offset: usize| {
+            shaped
+                .runs()
+                .iter()
+                .find(|run| {
+                    run.clusters()
+                        .iter()
+                        .any(|cluster| cluster.text_range.contains(&offset))
+                })
+                .expect("offset is covered by a shaped run")
+        };
+        assert_eq!(
+            run_for_offset(0).font().bytes().as_ref(),
+            roboto.as_slice(),
+            "prefix outside family_range uses default Roboto"
+        );
+        assert_eq!(
+            run_for_offset(1).font().bytes().as_ref(),
+            dejavu.as_slice(),
+            "U+FE0E inside family_range uses overridden DejaVu Sans"
+        );
+        assert_eq!(
+            run_for_offset(1 + text_heart.len()).font().bytes().as_ref(),
+            noto_emoji.as_slice(),
+            "U+FE0F inside family_range promotes to colour emoji"
+        );
+
+        // 2. Without any colour emoji face installed: an emoji cluster inside a
+        // family_range must fall through GenericFamily::Emoji to the range's
+        // overridden family (DejaVu Sans) rather than the default (Roboto).
+        let without_emoji = isolated_font_collection(&[
+            ("Roboto-Regular.ttf", &roboto, false),
+            ("DejaVuSansEmojiCoverage.ttf", &dejavu, false),
+        ]);
+
+        let fallback_sample = "A😀";
+        let fallback_shaped = without_emoji.shape_request(
+            &ShapeRequest::new(fallback_sample, 16.0)
+                .family("Roboto")
+                .family_range(
+                    1..fallback_sample.len(),
+                    [FontFamilyName::from("DejaVu Sans")],
+                )
+                .quantize(false),
+        );
+        let emoji_run = fallback_shaped
+            .runs()
+            .iter()
+            .find(|run| {
+                run.clusters()
+                    .iter()
+                    .any(|cluster| cluster.text_range.start == 1)
+            })
+            .expect("emoji cluster is covered");
+        assert_eq!(
+            emoji_run.font().bytes().as_ref(),
+            dejavu.as_slice(),
+            "emoji cluster without an emoji face must fall back to the family_range override"
+        );
+        assert!(
+            emoji_run.glyphs().iter().all(|glyph| glyph.id != 0),
+            "fallback to DejaVu Sans must produce a non-.notdef glyph"
+        );
     }
 }

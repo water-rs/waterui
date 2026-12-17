@@ -1,3 +1,4 @@
+use crate::platform::PointerKind;
 #[cfg(feature = "accessibility")]
 use crate::renderer::AccessibilityActionTarget;
 use crate::renderer::chrome::{ChromeContent, IndicatorContent, LiveChromeParts, SliderContent};
@@ -8,7 +9,8 @@ use crate::renderer::{
     slider_value_epsilon,
 };
 use crate::theme::{
-    DragMapping, Inputs, SliderLayout, SliderLook, SliderSpec, SpecTint, WidgetTheme,
+    DragMapping, Inputs, Knob, SliderDrag, SliderLayout, SliderLook, SliderSpec, SpecTint,
+    WidgetTheme,
 };
 #[cfg(feature = "accessibility")]
 use accesskit::{
@@ -562,31 +564,54 @@ fn knob_center(track: Rect, value: f64, direction: LayoutDirection) -> Point {
     )
 }
 
-/// The value a drag to `local` sets, normalized to the range, under
-/// `mapping`; `None` when the mapping needs a press point and there is none.
+/// Resolves the drag mapping for `kind` from `drag`.
+const fn drag_mapping_for(drag: SliderDrag, kind: PointerKind) -> DragMapping {
+    match kind {
+        PointerKind::Touch => drag.touch,
+        PointerKind::Mouse => drag.mouse,
+        PointerKind::Pen => drag.pen,
+    }
+}
+
+/// The `(clamped_value, overscroll_pt)` a drag to `local` sets, normalized to
+/// `[0.0, 1.0]` plus signed pointer travel past `[0.0, 1.0]` in look-local
+/// logical points; `None` when the mapping needs a press point and there is none.
 fn dragged_value(
     mapping: DragMapping,
+    knob: Knob,
     track: Rect,
     direction: LayoutDirection,
     local: Point,
     press: Option<(Point, f64)>,
-) -> Option<f64> {
+) -> Option<(f64, f64)> {
     if track.width() <= 0.0 {
         // A collapsed track (reported when it was placed) has no positions to map to.
         return None;
     }
     let rtl = matches!(direction, LayoutDirection::RightToLeft);
     let toward_end = |along: f64| if rtl { -along } else { along };
+    let absolute =
+        || toward_end((local.x - track.x0) / track.width() - if rtl { 1.0 } else { 0.0 });
     let value = match mapping {
-        DragMapping::Absolute => {
-            toward_end((local.x - track.x0) / track.width() - if rtl { 1.0 } else { 0.0 })
-        }
+        DragMapping::Absolute => absolute(),
         DragMapping::Relative { .. } => {
             let (press, value) = press?;
             value + toward_end((local.x - press.x) / track.width())
         }
+        DragMapping::SeekOnTrack => match press {
+            Some((press_point, press_value))
+                if knob
+                    .frame(knob_center(track, press_value, direction))
+                    .contains(press_point) =>
+            {
+                press_value + toward_end((local.x - press_point.x) / track.width())
+            }
+            _ => absolute(),
+        },
     };
-    Some(value.clamp(0.0, 1.0))
+    let clamped = value.clamp(0.0, 1.0);
+    let overscroll_pt = (value - clamped) * track.width();
+    Some((clamped, overscroll_pt))
 }
 
 /// Binds the slider's interaction, lays its look out and lists it: the
@@ -951,19 +976,22 @@ pub fn render_slider_parts<E: crate::text::TextEngine>(
     // re-recording it (a scroll, a transition).
     let placement = ctx.renderer_mut().current_placement();
     let value_epsilon = slider_value_epsilon(span, track.width());
-    let mapping = look.get_drag();
+    let drag = look.get_drag();
     let drag_value = value_binding.clone();
     let drag_chrome = Rc::clone(&live);
-    // A drag that holds the knob alone takes only a press on the knob, at
-    // the knob's position as the press lands; any other press reaches
-    // whatever lies beneath, a scroll view's drag among them. The value is
-    // read for that one press, not watched.
-    let press_filter: Option<PressFilter> = (mapping
-        == (DragMapping::Relative { knob_only: true }))
-    .then(|| {
+    // A pointer kind whose mapping holds the knob alone takes only a press on
+    // the knob, at the knob's position as the press lands; any other press
+    // reaches whatever lies beneath, a scroll view's drag among them. The
+    // value is read for that one press, not watched.
+    let needs_knob_filter =
+        [drag.touch, drag.mouse, drag.pen].contains(&DragMapping::Relative { knob_only: true });
+    let press_filter: Option<PressFilter> = needs_knob_filter.then(|| {
         let placement = placement.clone();
         let value = value_binding.clone();
-        Rc::new(move |point: Point| {
+        Rc::new(move |point: Point, pointer_kind: PointerKind| {
+            if drag_mapping_for(drag, pointer_kind) != (DragMapping::Relative { knob_only: true }) {
+                return true;
+            }
             let local = placement.resolved_transform(true).inverse() * point;
             let normalized = (value.snapshot().clamp(range_start, range_end) - range_start) / span;
             knob.target(knob_center(track, normalized, direction))
@@ -979,16 +1007,29 @@ pub fn render_slider_parts<E: crate::text::TextEngine>(
         press_slot,
         press_filter,
         move |renderer, point, _env| {
+            let Some(pointer_kind) = renderer.active_pointer_kind() else {
+                contract_violation!(
+                    "hydrolysis slider drag target invoked without an active pointer; ignoring drag"
+                );
+                return false;
+            };
+            let mapping = drag_mapping_for(drag, pointer_kind);
             let local = placement.resolved_transform(true).inverse() * point;
             let press = drag_chrome
                 .press_point()
                 .map(|press| (press, drag_chrome.press_value()));
-            let Some(along) = dragged_value(mapping, track, direction, local, press) else {
+            let Some((along, overscroll_x)) =
+                dragged_value(mapping, knob, track, direction, local, press)
+            else {
                 return false;
             };
             let next = snap(span.mul_add(along, range_start), &drag_range, step);
             if let Some((press, _)) = press {
-                drag_chrome.set_drag(Some(local - press), renderer.frame_instant());
+                drag_chrome.set_drag(
+                    Some(local - press),
+                    kurbo::Vec2::new(overscroll_x, 0.0),
+                    renderer.frame_instant(),
+                );
             }
             if (drag_value.snapshot() - next).abs() <= value_epsilon {
                 return false;
@@ -1157,9 +1198,14 @@ mod tests {
     #[test]
     fn a_collapsed_track_maps_no_drag_position() {
         let track = Rect::new(10.0, 0.0, 10.0, 20.0);
+        let knob = Knob {
+            size: Size::new(24.0, 24.0),
+            hit: HitRegion::NONE,
+        };
         assert_eq!(
             dragged_value(
                 DragMapping::Absolute,
+                knob,
                 track,
                 LayoutDirection::LeftToRight,
                 Point::new(10.0, 10.0),

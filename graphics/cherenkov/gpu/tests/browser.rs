@@ -457,9 +457,10 @@ async fn filters_keep_redraw_requests_made_during_async_setup() {
 )]
 async fn browser_incremental_matches_full_lowering() {
     use cherenkov::Backend;
-    let (mut renderer, _) = Gpu::init(GpuConfig::default())
+    let (prepared, _) = Gpu::init(GpuConfig::default())
         .await
         .expect("WebGPU adapter required");
+    let mut renderer = Gpu::adopt(prepared);
     let font = cherenkov::FontData {
         data: include_bytes!("../../scenes/fonts/NotoSans.ttf")
             .as_slice()
@@ -539,6 +540,7 @@ const fn plane_desc(
         format,
         usage,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     }
 }
 

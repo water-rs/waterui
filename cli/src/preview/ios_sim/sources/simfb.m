@@ -107,6 +107,11 @@ static uint32_t gFrameBytesPerElement;
 static uint64_t gFrameSeq;
 static char gColorSpaceName[128];
 
+typedef void (*waterui_simfb_frame_cb_t)(uint64_t seq, void *user_data);
+static os_unfair_lock gFrameCbLock = OS_UNFAIR_LOCK_INIT;
+static waterui_simfb_frame_cb_t gFrameCb;
+static void *gFrameCbUserData;
+
 static uint32_t env_u32(const char *key, uint32_t fallback) {
     const char *val = getenv(key);
     if (!val || !val[0]) {
@@ -150,7 +155,8 @@ static WaterUISFBDisp *main_display(void) {
     return gMainDisplay;
 }
 
-static void record_surface_frame(IOSurfaceRef surf, CGRect dirty, uint64_t seq) {
+static bool record_surface_frame(IOSurfaceRef surf, CGRect dirty, uint64_t seq) {
+    bool updated = false;
     IOSurfaceLock(surf, kIOSurfaceLockReadOnly, NULL);
     size_t w = IOSurfaceGetWidth(surf);
     size_t h = IOSurfaceGetHeight(surf);
@@ -217,6 +223,7 @@ static void record_surface_frame(IOSurfaceRef surf, CGRect dirty, uint64_t seq) 
             gFramePixelFormat = fmt;
             gFrameBytesPerElement = (uint32_t)bpe;
             gFrameSeq = seq;
+            updated = true;
             if (cs_name[0] != '\0') {
                 strlcpy(gColorSpaceName, cs_name, sizeof(gColorSpaceName));
             }
@@ -225,9 +232,17 @@ static void record_surface_frame(IOSurfaceRef surf, CGRect dirty, uint64_t seq) 
     }
 
     IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL);
+    return updated;
 }
 
 // ---- WaterUI in-process frame readback exports ----
+
+EXPORT void waterui_simfb_set_frame_callback(waterui_simfb_frame_cb_t cb, void *user_data) {
+    os_unfair_lock_lock(&gFrameCbLock);
+    gFrameCb = cb;
+    gFrameCbUserData = user_data;
+    os_unfair_lock_unlock(&gFrameCbLock);
+}
 
 EXPORT uint64_t waterui_simfb_frame_count(void) {
     os_unfair_lock_lock(&gFrameLock);
@@ -560,14 +575,26 @@ EXPORT bool SFBSwapchainSwapSubmit(CFTypeRef s, CFErrorRef *err) {
     }
     sc->pending = NO;
     uint64_t seq = sc->seq;
+    bool updated = false;
     for (NSUInteger i = 0; i < sc->surfaces.count; i++) {
         IOSurfaceRef surf = (__bridge IOSurfaceRef)sc->surfaces[i];
         CGRect rect = CGRectZero;
         [sc->rects[i] getValue:&rect size:sizeof(rect)];
-        record_surface_frame(surf, rect, seq);
+        if (record_surface_frame(surf, rect, seq)) {
+            updated = true;
+        }
     }
     [sc->surfaces removeAllObjects];
     [sc->rects removeAllObjects];
+    if (updated) {
+        os_unfair_lock_lock(&gFrameCbLock);
+        waterui_simfb_frame_cb_t cb = gFrameCb;
+        void *ud = gFrameCbUserData;
+        os_unfair_lock_unlock(&gFrameCbLock);
+        if (cb) {
+            cb(seq, ud);
+        }
+    }
     if (sc->cb) {
         SFBSwapCallback cb = sc->cb;
         void *ctx = sc->cb_ctx;

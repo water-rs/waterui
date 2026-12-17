@@ -15,6 +15,15 @@ use smol::{
 use target_lexicon::{OperatingSystem, Triple};
 use tracing::info;
 
+#[cfg(target_os = "macos")]
+use crate::{
+    apple::app_bundle::{AppleAppLayout, SigningFiles, sign_apple_app},
+    macos_bundle::{
+        MacOsAppMetadata, MacOsAppNames, MacOsUsageDescription, package_binary_as_app,
+        package_cef_helper_app,
+    },
+    project::BrowserRuntimePlan,
+};
 use crate::{
     assets, browser_runtime,
     build::{
@@ -23,18 +32,9 @@ use crate::{
     },
     device::Artifact,
     hydrolysis::backend::HydrolysisBackend,
-    platform::{PackageOptions, TargetPlatform},
+    platform::{PackageAudience, PackageOptions, TargetPlatform, WindowsPackageFormat},
     project::Project,
     utils::command,
-};
-#[cfg(target_os = "macos")]
-use crate::{
-    macos_bundle::{
-        MacOsAppMetadata, MacOsAppNames, MacOsSigning, MacOsUsageDescription,
-        package_binary_as_app, package_cef_helper_app, sign_macos_app as sign_app,
-    },
-    platform::PackageAudience,
-    project::BrowserRuntimePlan,
 };
 
 #[cfg(target_os = "macos")]
@@ -150,7 +150,7 @@ async fn build_services(
 /// Whether `platform`'s package installs the services the app's graph
 /// declares.
 const fn packages_services(platform: TargetPlatform) -> bool {
-    matches!(platform, TargetPlatform::Linux)
+    matches!(platform, TargetPlatform::Linux | TargetPlatform::Windows)
 }
 
 /// Build hydrolysis binary for the host platform.
@@ -617,6 +617,7 @@ pub async fn package_hydrolysis(
                 backend_path: &backend_path,
                 binary_path: final_binary_path,
                 profile_directory,
+                built_features: &built.features,
                 cef_helper: built.cef_helper.as_deref(),
                 runtime_plan,
                 shared_libraries: shared_libraries.as_ref(),
@@ -673,6 +674,13 @@ pub async fn package_hydrolysis(
     // the binary inside the dist directory (water-rs/hydrolysis#182).
     crate::platforming::packaging::stage_backend_resources(&backend_path, &runtime_dir).await?;
 
+    if platform == TargetPlatform::Windows
+        && let Some(package) =
+            package_windows(project, built, &options, &runtime_dir, binary_name.as_str()).await?
+    {
+        return Ok(Artifact::new(project.bundle_identifier(), package));
+    }
+
     if platform == TargetPlatform::Linux {
         crate::platforming::linux_share::write_linux_share_material(
             project,
@@ -692,6 +700,190 @@ pub async fn package_hydrolysis(
     Ok(Artifact::new(project.bundle_identifier(), packaged_binary))
 }
 
+/// Writes the staged Windows runtime directory as an MSIX package.
+///
+/// `None` means the directory format selected for `water run`; a packaging
+/// pass selects MSIX through `PackageOptions::packaging`.
+async fn package_windows(
+    project: &Project,
+    built: &BuiltTarget,
+    options: &PackageOptions,
+    runtime_dir: &Path,
+    binary: &str,
+) -> eyre::Result<Option<PathBuf>> {
+    use crate::platforming::msix_package::{
+        MsixPackage, MsixPayloadFile, MsixService, msix_architecture, msix_version,
+    };
+
+    if options.windows_format() == WindowsPackageFormat::Msix
+        && options.audience() == PackageAudience::Distribution
+    {
+        bail!(
+            "Windows distribution MSIX signing is not implemented; build a development MSIX and sign it before distribution"
+        );
+    }
+
+    let services = scan_and_stage_services(project, built, runtime_dir, binary, ".exe").await?;
+    if options.windows_format() == WindowsPackageFormat::Dir {
+        return Ok(None);
+    }
+    let bundle_id = project.bundle_identifier().to_string();
+    let display_name = project.manifest().package().name().to_owned();
+    let metadata = project.distribution_metadata().await?;
+    let publisher_display_name = metadata
+        .authors
+        .iter()
+        .find(|author| !author.trim().is_empty())
+        .cloned()
+        .unwrap_or_else(|| display_name.clone());
+    let description = metadata
+        .description
+        .filter(|description| !description.trim().is_empty())
+        .unwrap_or_else(|| display_name.clone());
+
+    let icon = assets::project_icon(project)?;
+    let small_logo = assets::icon::encode_png(&icon.render(44)?)?;
+    let medium_logo = assets::icon::encode_png(&icon.render(150)?)?;
+    let package = MsixPackage {
+        identity_name: bundle_id.clone(),
+        version: msix_version(&project.crate_version().await?)?,
+        architecture: msix_architecture(&TargetPlatform::Windows.triple())?.to_owned(),
+        display_name: display_name.clone(),
+        publisher_display_name,
+        description,
+        executable: format!("{binary}.exe"),
+        services: services
+            .iter()
+            .map(|service| MsixService {
+                name: assets::services::windows_service_name(&bundle_id, service),
+                executable: format!(
+                    "{}.exe",
+                    assets::services::service_binary_name(binary, service.name())
+                ),
+                startup_type: service.windows_startup_type(),
+                start_account: service.windows_start_account(),
+                arguments: service.windows_arguments().map(ToOwned::to_owned),
+            })
+            .collect(),
+        payload: Vec::new(),
+    };
+    let runtime_dir = runtime_dir.to_path_buf();
+    let dist = runtime_dir
+        .parent()
+        .ok_or_else(|| eyre::eyre!("the staged Windows app directory has no parent"))?
+        .to_path_buf();
+    smol::unblock(move || {
+        let mut payload = vec![
+            MsixPayloadFile {
+                path: "Assets/Square44x44Logo.png".to_owned(),
+                bytes: small_logo,
+            },
+            MsixPayloadFile {
+                path: "Assets/Square150x150Logo.png".to_owned(),
+                bytes: medium_logo,
+            },
+        ];
+        payload.extend(collect_msix_payload(&runtime_dir)?);
+        MsixPackage { payload, ..package }.write(&dist).map(Some)
+    })
+    .await
+}
+
+/// Reads a staged Windows runtime directory into MSIX payload entries with
+/// OPC forward-slash package paths.
+fn collect_msix_payload(
+    runtime_dir: &Path,
+) -> eyre::Result<Vec<crate::platforming::msix_package::MsixPayloadFile>> {
+    let mut files = Vec::new();
+    for entry in walkdir::WalkDir::new(runtime_dir) {
+        let entry = entry.wrap_err_with(|| {
+            format!(
+                "Failed to enumerate staged Windows app directory {}",
+                runtime_dir.display()
+            )
+        })?;
+        if entry.file_type().is_dir() {
+            continue;
+        }
+        eyre::ensure!(
+            entry.file_type().is_file(),
+            "MSIX payload entry {} is not a regular file; symlinks cannot be represented in a ZIP/OPC package",
+            entry.path().display()
+        );
+        let relative = entry.path().strip_prefix(runtime_dir).wrap_err_with(|| {
+            format!(
+                "Staged Windows payload entry {} escaped {}",
+                entry.path().display(),
+                runtime_dir.display()
+            )
+        })?;
+        let mut parts = Vec::new();
+        for component in relative.components() {
+            let std::path::Component::Normal(part) = component else {
+                bail!(
+                    "Staged Windows payload entry {} has a path MSIX cannot represent",
+                    entry.path().display()
+                );
+            };
+            parts.push(part.to_str().ok_or_else(|| {
+                eyre::eyre!(
+                    "Staged Windows payload entry {} is not valid Unicode",
+                    entry.path().display()
+                )
+            })?);
+        }
+        files.push(crate::platforming::msix_package::MsixPayloadFile {
+            path: parts.join("/"),
+            bytes: std::fs::read(entry.path()).wrap_err_with(|| {
+                format!(
+                    "Failed to read staged Windows payload entry {}",
+                    entry.path().display()
+                )
+            })?,
+        });
+    }
+    files.sort_by_key(|file| file.path.to_lowercase());
+    Ok(files)
+}
+
+/// Scans the service graph and stages each declared service's executable
+/// beside the app in `runtime_dir`, returning the resolved declarations.
+async fn scan_and_stage_services(
+    project: &Project,
+    built: &BuiltTarget,
+    runtime_dir: &Path,
+    binary: &str,
+    executable_suffix: &str,
+) -> eyre::Result<assets::services::Services> {
+    let backend_path = project.backend_path::<HydrolysisBackend>();
+    let cargo_toml = backend_path.join("Cargo.toml");
+    let features: Vec<String> = built.features.clone();
+    let services = assets::scan_services(project, &cargo_toml, &features).await?;
+    for service in services.iter() {
+        let (_, service_built) = built
+            .services
+            .iter()
+            .find(|(name, _)| name == service.name())
+            .ok_or_else(|| {
+                eyre::eyre!(
+                    "the `{}` service was declared but not built",
+                    service.name()
+                )
+            })?;
+        let executable = format!(
+            "{}{executable_suffix}",
+            assets::services::service_binary_name(binary, service.name())
+        );
+        crate::platforming::packaging::stage_binary_as(
+            &service_built.artifact,
+            runtime_dir,
+            &executable,
+        )
+        .await?;
+    }
+    Ok(services)
+}
+
 /// Stages each declared service's executable beside the app in
 /// `runtime_dir` and, for a deb or rpm format, writes the package into the
 /// dist directory. `None` for the directory format.
@@ -706,32 +898,13 @@ async fn package_linux(
     use crate::platforming::linux_package::{
         LinuxPackage, LinuxPackageFormat, collect_entries, package_version,
     };
-    let backend_path = project.backend_path::<HydrolysisBackend>();
-    let cargo_toml = backend_path.join("Cargo.toml");
-    let features: Vec<String> = built.features.clone();
-    let services = assets::scan_services(project, &cargo_toml, &features).await?;
+    let services = scan_and_stage_services(project, built, runtime_dir, binary, "").await?;
     let bundle_id = project.bundle_identifier().to_string();
     let bundle_id = bundle_id.as_str();
     let mut units = Vec::new();
     let mut policies = Vec::new();
     for service in services.iter() {
-        let (_, service_built) = built
-            .services
-            .iter()
-            .find(|(name, _)| name == service.name())
-            .ok_or_else(|| {
-                eyre::eyre!(
-                    "the `{}` service was declared but not built",
-                    service.name()
-                )
-            })?;
         let executable = assets::services::service_binary_name(binary, service.name());
-        crate::platforming::packaging::stage_binary_as(
-            &service_built.artifact,
-            runtime_dir,
-            &executable,
-        )
-        .await?;
         units.push((
             assets::services::systemd_unit_name(bundle_id, service),
             assets::services::systemd_unit(
@@ -795,6 +968,9 @@ struct HydrolysisMacosPackage<'a> {
     binary_path: &'a Path,
     /// The Cargo profile directory staged resources resolve against.
     profile_directory: &'a Path,
+    /// The features Cargo built the launcher with, used to resolve crate-declared
+    /// Apple entitlements and `Info.plist` entries.
+    built_features: &'a [String],
     /// The CEF helper binary's own build result — `Some` when the project
     /// declared a helper `[[bin]]`; its `artifact` is the packaged helper's
     /// source, never a name reconstructed under the profile directory.
@@ -808,6 +984,28 @@ struct HydrolysisMacosPackage<'a> {
 }
 
 #[cfg(target_os = "macos")]
+async fn merge_apple_declarations_into_info_plist(
+    info_plist_path: &Path,
+    declarations: &assets::AppleDeclarations,
+) -> eyre::Result<()> {
+    let mut info_plist = plist::Value::from_file(info_plist_path)
+        .wrap_err_with(|| format!("failed to parse {}", info_plist_path.display()))?
+        .into_dictionary()
+        .ok_or_else(|| {
+            eyre::eyre!(
+                "generated Info.plist at {} is not a dictionary",
+                info_plist_path.display()
+            )
+        })?;
+    declarations.merge_into_info_plist(&mut info_plist)?;
+    let mut encoded_plist = Vec::new();
+    plist::to_writer_xml(&mut encoded_plist, &plist::Value::Dictionary(info_plist))
+        .wrap_err("failed to serialize merged macOS Info.plist")?;
+    fs::write(info_plist_path, encoded_plist).await?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
 async fn package_hydrolysis_macos(
     HydrolysisMacosPackage {
         project,
@@ -815,6 +1013,7 @@ async fn package_hydrolysis_macos(
         backend_path,
         binary_path,
         profile_directory,
+        built_features,
         cef_helper,
         runtime_plan,
         shared_libraries,
@@ -827,6 +1026,12 @@ async fn package_hydrolysis_macos(
         .bundle_identifier()
         .apple_bundle_identifier()
         .map_err(|error| eyre::eyre!("{error}"))?;
+    let build_manifest = backend_path.join("Cargo.toml");
+    let mut declarations =
+        assets::scan_apple_declarations(project, &build_manifest, built_features).await?;
+    declarations.supply_app_values(project.manifest().app_values())?;
+    let (_, deployment_target) =
+        crate::apple::platform::apple_deployment_target(project, platform).await?;
     let app_name = project
         .manifest()
         .package()
@@ -867,6 +1072,8 @@ async fn package_hydrolysis_macos(
         &dist_dir,
     )
     .await?;
+    merge_apple_declarations_into_info_plist(&app_path.join("Contents/Info.plist"), &declarations)
+        .await?;
     synchronize_shared_runtime(
         project.host(),
         &app_path.join("Contents/Frameworks"),
@@ -891,19 +1098,21 @@ async fn package_hydrolysis_macos(
         let _helper_apps =
             package_cef_helper_app(&app_path, &main_binary, helper_binary, &bundle_id).await?;
     }
-    let signing = match options.audience() {
-        PackageAudience::Development => MacOsSigning::Development {
-            requires_stable_identity: !usage_descriptions.is_empty(),
-            entitlements: None,
+    let layout = AppleAppLayout::for_app(&app_path, "macosx");
+    sign_apple_app(
+        &layout,
+        platform,
+        options,
+        &SigningFiles {
+            project_entitlements: None,
+            scratch_root: backend_path,
+            name: &app_name,
         },
-        PackageAudience::Distribution => {
-            MacOsSigning::Distribution(crate::macos_bundle::DistributionSigning::from_manifest(
-                project.manifest().signing().macos(),
-                None,
-            )?)
-        }
-    };
-    sign_app(project.host(), &app_path, &bundle_id, &signing).await?;
+        project,
+        &deployment_target,
+        &declarations,
+    )
+    .await?;
     Ok(Artifact::new(project.bundle_identifier(), app_path))
 }
 
@@ -1376,6 +1585,28 @@ mod tests {
         project_types::{BundleIdentifier, CrateName, declares_cef_helper},
         templates::TemplateContext,
     };
+
+    #[test]
+    fn collect_msix_payload_uses_sorted_forward_slash_relative_paths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join("nested")).expect("nested directory");
+        std::fs::write(dir.path().join("app.exe"), b"app").expect("app");
+        std::fs::write(dir.path().join("nested").join("config.toml"), b"config").expect("config");
+        std::fs::write(dir.path().join("empty.bin"), b"").expect("empty");
+
+        let files = super::collect_msix_payload(dir.path()).expect("collect payload");
+
+        assert_eq!(
+            files
+                .iter()
+                .map(|file| file.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["app.exe", "empty.bin", "nested/config.toml"]
+        );
+        assert_eq!(files[0].bytes, b"app");
+        assert_eq!(files[1].bytes, b"");
+        assert_eq!(files[2].bytes, b"config");
+    }
 
     fn demo_context() -> TemplateContext {
         TemplateContext::for_support_app(

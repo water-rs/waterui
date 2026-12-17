@@ -7,7 +7,7 @@ water-rs/apple-backend#282. No measurement results have been accepted.
 
 | Side | apple-backend | waterui | CLI |
 | --- | --- | --- | --- |
-| old | `c7908d7e3b7ec6b4d00f2af294be4ea5404ec92c` | `8cf506ce4ecce482878983e74eb2723a46f1b9bb` | `3927ddc56039512777db22f0d4fd8b2f3f71a1d0` |
+| old | `c7908d7e3b7ec6b4d00f2af294be4ea5404ec92c` | `8cf506ce4ecce482878983e74eb2723a46f1b9bb` | `2b458b28c9d05799e50c4f3211b0a230e47398bd` |
 | new | — *tracked `backends/apple` member of the waterui checkout* | Required `BENCH282_NEW_WATERUI_SHA` | — *tracked `cli` member (`waterui-cli`) of the same waterui checkout* |
 
 The old triplet is the pairing resolved by Nightly E2E run 36561768882.
@@ -129,10 +129,15 @@ the source tests use explicit runtime-response fixtures, not a local simulator.
 
 ## Subjects and manifest compatibility
 
-Both sides use the generated fresh app and the same form source from
-`waterui@8cf506ce:examples/form`. Fresh source must match byte for byte.
-Form source hashes must match the staged pinned source on both sides.
-Parity fingerprints all app source files and four Cargo lockfiles.
+Both sides use their generated fresh app and side-local `examples/form` source
+so cross-major API migrations between `waterui@8cf506ce` (`0.5.x`) and the new
+`0.6.x` framework compile cleanly while preserving the same view structure and
+incremental edit markers. Each staged `form` project inherits the side-local
+`[patch]` table from its `fresh` app and the `waterui` feature list from its
+checkout's `examples/form/Cargo.toml`. Parity records the exact unified diffs
+(`logs/parity-fresh.diff`, `logs/parity-form.diff`), checks that every subject
+carries its incremental edit marker, and fingerprints all app source files and
+four Cargo lockfiles.
 Each measurement checks the current source, exact backend binding, checkout
 HEADs and tracked checkout changes; each record carries its input digest.
 

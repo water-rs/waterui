@@ -227,6 +227,9 @@ pub struct Inputs<'a, V> {
     /// Exponentially smoothed pointer drag velocity in logical points per
     /// second; `None` at rest.
     pub velocity: Option<Vec2>,
+    /// Signed pointer travel in logical points past a draggable control's
+    /// travel bounds (`Vec2::ZERO` at rest or within bounds).
+    pub overscroll: Vec2,
 }
 
 impl<V> Clone for Inputs<'_, V> {
@@ -249,6 +252,7 @@ impl<'a, V> Inputs<'a, V> {
             drag: None,
             press_point: None,
             velocity: None,
+            overscroll: Vec2::ZERO,
         }
     }
 }
@@ -277,6 +281,7 @@ pub struct Driven<T, V = ()> {
     value_motion: Option<ValueMotionOf<V>>,
     repeating: Option<Repeating>,
     smoothstep_window: Option<(f64, f64)>,
+    value_pulse: Option<ValuePulse<T, V>>,
 }
 
 /// The track a repeating value runs, built for the frame it records on.
@@ -284,6 +289,23 @@ type Repeating = Rc<dyn Fn(Rect) -> KeyframeAnimation>;
 
 /// The value motion of a change to a given value.
 type ValueMotionOf<V> = Rc<dyn Fn(&V) -> ValueMotion>;
+
+/// Mid-flight peak value for an animated value-change pulse (`from -> peak -> to`).
+type ValuePulsePeak<T, V> = Rc<dyn Fn(&T, &T, &Inputs<'_, V>) -> T>;
+
+struct ValuePulse<T, V> {
+    peak: ValuePulsePeak<T, V>,
+    duration: Duration,
+}
+
+impl<T, V> Clone for ValuePulse<T, V> {
+    fn clone(&self) -> Self {
+        Self {
+            peak: Rc::clone(&self.peak),
+            duration: self.duration,
+        }
+    }
+}
 
 impl<T, V> Clone for Driven<T, V> {
     fn clone(&self) -> Self {
@@ -294,6 +316,7 @@ impl<T, V> Clone for Driven<T, V> {
             value_motion: self.value_motion.clone(),
             repeating: self.repeating.clone(),
             smoothstep_window: self.smoothstep_window,
+            value_pulse: self.value_pulse.clone(),
         }
     }
 }
@@ -306,6 +329,7 @@ impl<T, V> core::fmt::Debug for Driven<T, V> {
             .field("value_motion", &self.value_motion.is_some())
             .field("repeating", &self.repeating.is_some())
             .field("smoothstep_window", &self.smoothstep_window)
+            .field("value_pulse", &self.value_pulse.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -321,6 +345,7 @@ impl<T: 'static, V: 'static> Driven<T, V> {
             value_motion: None,
             repeating: None,
             smoothstep_window: None,
+            value_pulse: None,
         }
     }
 
@@ -351,6 +376,7 @@ impl<T: 'static, V: 'static> Driven<T, V> {
                 KeyframeAnimation::new(keyframes(frame), repeat)
             })),
             smoothstep_window: None,
+            value_pulse: None,
         }
     }
 
@@ -388,6 +414,7 @@ impl<T: 'static, V: 'static> Driven<T, V> {
                 source.with_ref(|value| KeyframeAnimation::new(keyframes(value, frame), repeat))
             })),
             smoothstep_window: None,
+            value_pulse: None,
         }
     }
 
@@ -421,6 +448,7 @@ impl<T: 'static, V: 'static> Driven<T, V> {
             value_motion: None,
             repeating: None,
             smoothstep_window: None,
+            value_pulse: None,
         }
     }
 
@@ -471,6 +499,23 @@ impl<T: 'static, V: 'static> Driven<T, V> {
     #[must_use]
     pub const fn get_smoothstep_window(&self) -> Option<(f64, f64)> {
         self.smoothstep_window
+    }
+
+    /// Pulses this driven value through `peak(from, to, inputs)` over
+    /// `duration` whenever an animated value change occurs (even when `from ==
+    /// to`, such as lifting a refractive selection lens during a tab tap
+    /// glide).
+    #[must_use]
+    pub fn value_change_pulse(
+        mut self,
+        duration: Duration,
+        peak: impl Fn(&T, &T, &Inputs<'_, V>) -> T + 'static,
+    ) -> Self {
+        self.value_pulse = Some(ValuePulse {
+            peak: Rc::new(peak),
+            duration,
+        });
+        self
     }
 
     /// The motion of a change of the widget's value *to* the value `motion`
@@ -560,6 +605,7 @@ impl<T: 'static, V: 'static> Driven<T, V> {
             value_motion: self.value_motion.clone(),
             repeating: None,
             smoothstep_window: self.smoothstep_window,
+            value_pulse: None,
         }
     }
 
@@ -621,14 +667,36 @@ impl<T: 'static, V: 'static> Driven<T, V> {
     }
 
     /// Retargets `operand` to `inputs` under `change`, honoring
-    /// [`Self::smoothstep_window`].
+    /// [`Self::smoothstep_window`] and [`Self::value_change_pulse`].
     #[doc(hidden)]
     pub fn apply_to(&self, operand: &Operand<T>, inputs: &Inputs<'_, V>, change: Change<'_>)
     where
         T: Clone + PartialEq,
     {
         let (animation, reverse) = self.resolve_change(inputs, change);
-        self.apply_value_to(operand, self.target(inputs), animation.as_ref(), reverse);
+        let target = self.target(inputs);
+        if matches!(change, Change::Value { .. })
+            && animation.is_some()
+            && let Some(pulse) = &self.value_pulse
+            && !pulse.duration.is_zero()
+        {
+            let from = operand.snapshot();
+            let mid = (pulse.peak)(&from, &target, inputs);
+            let smooth = Curve::bezier(Duration::from_secs(1), 1.0 / 3.0, 0.0, 2.0 / 3.0, 1.0);
+            let linear = Curve::linear(Duration::from_secs(1));
+            let track = Keyframes::new(pulse.duration, from.clone())
+                .then(0.28, smooth, mid.clone())
+                .then(0.62, linear, mid)
+                .then(1.0, smooth, target.clone());
+            let anim = KeyframeAnimation::new(track, Repeat::ONCE);
+            if from == target {
+                operand.run(&anim);
+            } else {
+                operand.set_keyframed(target, anim);
+            }
+            return;
+        }
+        self.apply_value_to(operand, target, animation.as_ref(), reverse);
     }
 
     /// Returns an `Animation` shaped by [`Self::smoothstep_window`] for
@@ -1811,6 +1879,12 @@ pub struct Knob {
 
 #[cfg(waterui_feature = "slider")]
 impl Knob {
+    /// The knob's resting visual frame when centred on `center`.
+    #[must_use]
+    pub fn frame(&self, center: Point) -> Rect {
+        Rect::from_center_size(center, self.size)
+    }
+
     /// The knob's touch target when centred on `center`.
     #[must_use]
     pub fn target(&self, center: Point) -> Rect {
@@ -1830,7 +1904,7 @@ impl Knob {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[expect(
     clippy::exhaustive_enums,
-    reason = "closed: a drag sets the value from the pointer's position or from its movement"
+    reason = "closed: a drag sets the value from the pointer's position, from its movement, or seeks on the track while keeping knob grabs relative"
 )]
 #[cfg(waterui_feature = "slider")]
 pub enum DragMapping {
@@ -1845,6 +1919,43 @@ pub enum DragMapping {
         /// Whether only a press on the knob drags.
         knob_only: bool,
     },
+    /// A press outside the knob's resting visual frame ([`Knob::frame`]) moves
+    /// the value to the pointer's position along the track and tracks it
+    /// absolutely; a press inside the knob's visual frame moves nothing by
+    /// itself and tracks relatively from the press offset.
+    SeekOnTrack,
+}
+
+/// How a slider drag maps to its value for each pointer device kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(waterui_feature = "slider")]
+pub struct SliderDrag {
+    /// How a touch drag maps to the value.
+    pub touch: DragMapping,
+    /// How a mouse drag maps to the value.
+    pub mouse: DragMapping,
+    /// How a pen or stylus drag maps to the value.
+    pub pen: DragMapping,
+}
+
+#[cfg(waterui_feature = "slider")]
+impl SliderDrag {
+    /// Uses `mapping` for touch, mouse and pen input alike.
+    #[must_use]
+    pub const fn uniform(mapping: DragMapping) -> Self {
+        Self {
+            touch: mapping,
+            mouse: mapping,
+            pen: mapping,
+        }
+    }
+}
+
+#[cfg(waterui_feature = "slider")]
+impl From<DragMapping> for SliderDrag {
+    fn from(mapping: DragMapping) -> Self {
+        Self::uniform(mapping)
+    }
 }
 
 /// The value a slider shows above its knob while it is held: the bubble's
@@ -1980,7 +2091,7 @@ pub struct SliderLook {
     chrome: Chrome,
     layout: SliderLayout,
     knob: Knob,
-    drag: DragMapping,
+    drag: SliderDrag,
     parts: Vec<Rc<dyn CustomPart<f64>>>,
     indicator: Option<ValueIndicator>,
     group_opacity: Driven<f32>,
@@ -2009,7 +2120,12 @@ impl SliderLook {
     /// `motion` and dragged by `drag`; it draws nothing until parts are
     /// added.
     #[must_use]
-    pub fn new(layout: SliderLayout, knob: Knob, drag: DragMapping, motion: Motion) -> Self {
+    pub fn new(
+        layout: SliderLayout,
+        knob: Knob,
+        drag: impl Into<SliderDrag>,
+        motion: Motion,
+    ) -> Self {
         use waterui_graphics::color::token::Foreground;
 
         // The chrome carries what Hydrolysis binds interaction with — the
@@ -2027,7 +2143,7 @@ impl SliderLook {
             chrome,
             layout,
             knob,
-            drag,
+            drag: drag.into(),
             parts: Vec::new(),
             indicator: None,
             group_opacity: Driven::constant(1.0),
@@ -2083,9 +2199,9 @@ impl SliderLook {
         &self.knob
     }
 
-    /// How a drag maps to the value.
+    /// How a drag maps to the value for each pointer kind.
     #[must_use]
-    pub const fn get_drag(&self) -> DragMapping {
+    pub const fn get_drag(&self) -> SliderDrag {
         self.drag
     }
 

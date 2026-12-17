@@ -129,6 +129,7 @@ impl Gpu {
             // iOS Metal offers 15 inter-stage varyings (60 components)
             // where `Limits::default` asks for 16.
             required_limits: wgpu::Limits::default().or_worse_values_from(&adapter.limits()),
+            default_queue: wgpu::QueueDescriptor::default(),
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
             memory_hints: MemoryHints::Performance,
             trace: wgpu::Trace::Off,
@@ -194,6 +195,7 @@ impl Target {
             format,
             usage: TARGET_USAGES,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         Self {
@@ -313,14 +315,14 @@ pub fn wait(gpu: &Gpu, submission: Option<SubmissionIndex>, what: &str) -> Resul
 fn map_read(
     gpu: &Gpu,
     slice: wgpu::BufferSlice<'_>,
-    submission: SubmissionIndex,
+    submission: Option<SubmissionIndex>,
     what: &str,
 ) -> Result<(), BenchError> {
     let (tx, rx) = std::sync::mpsc::channel();
     slice.map_async(MapMode::Read, move |result| {
         let _ = tx.send(result);
     });
-    wait(gpu, Some(submission), what)?;
+    wait(gpu, submission, what)?;
     match rx.try_recv() {
         Ok(Ok(())) => Ok(()),
         Ok(Err(e)) => Err(BenchError::Gpu(format!("{what}: map failed: {e}"))),

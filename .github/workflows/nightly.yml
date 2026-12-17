@@ -174,6 +174,37 @@ jobs:
       ref: ${{ needs.target.outputs.sha }}
       cli_artifact: water-cli-Linux-X64
 
+  gallery-hydrolysis:
+    name: Visual Gallery (Hydrolysis / Linux)
+    uses: water-rs/.github/.github/workflows/visual-gallery.yml@main
+    needs: [target, cli-build]
+    permissions:
+      contents: read
+      actions: read
+    with:
+      ref: ${{ needs.target.outputs.sha }}
+      backend: hydrolysis
+      platform: linux
+      path: backends/hydrolysis/gallery
+      water-artifact: water-cli-Linux-X64
+      artifact-name: visual-gallery-hydrolysis
+
+  gallery-apple:
+    name: Visual Gallery (Apple / macOS)
+    uses: water-rs/.github/.github/workflows/visual-gallery.yml@main
+    needs: [target, cli-build]
+    permissions:
+      contents: read
+      actions: read
+    with:
+      ref: ${{ needs.target.outputs.sha }}
+      backend: apple
+      platform: macos
+      runs-on: xcode-27
+      path: components/devtools/preview/catalog
+      water-artifact: water-cli-macOS-ARM64
+      artifact-name: visual-gallery-apple
+
   # The whole-workspace MSRV sweep: the per-change gate runs this check
   # only when a diff touches a toolchain boundary, so the nightly carries
   # the standing signal that `main` still compiles on the declared
@@ -240,9 +271,18 @@ jobs:
     needs: target
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    env:
+      # LLVM source-based coverage (`-C instrument-coverage`) embeds coverage
+      # mappings directly without DWARF debuginfo; omitting dev/test debuginfo
+      # keeps the instrumented target dir from exhausting runner disk (#4109).
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     # A full instrumented rebuild shares nothing with the ordinary builds, so
     # it belongs to the nightly matrix, not to any per-change gate.
     steps:
+      - name: Free unused runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.target.outputs.sha }}
@@ -1752,7 +1792,7 @@ jobs:
 
   promote:
     name: Certify nightly
-    needs: [target, test, coverage, feature-checks, webview-js, ts-js, msrv, test-report, apple-e2e, android-e2e, cli-e2e, reachability]
+    needs: [target, test, coverage, feature-checks, webview-js, ts-js, msrv, test-report, apple-e2e, android-e2e, gallery-hydrolysis, gallery-apple, cli-e2e, reachability]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1800,7 +1840,10 @@ jobs:
     needs: [target, promote]
     if: needs.promote.outputs.certified == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # Cold-building cargo-semver-checks and release-plz takes ~14 min before
+    # release-plz walks git history across all workspace crates; 20 min cut
+    # the job off before release-pr finished or saved its tool caches.
+    timeout-minutes: 60
     permissions:
       contents: write
       pull-requests: write
@@ -1831,17 +1874,22 @@ jobs:
       # opened or pushed until they are approved, and the required CI checks
       # report only from those runs.
       - name: Approve the release PR's CI
-        if: fromJSON(steps.release_plz.outputs.report).prs[0] != null
+        if: steps.release_plz.outputs.report != ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR_NUMBER: ${{ fromJSON(steps.release_plz.outputs.report).prs[0].number }}
-        run: bash .github/scripts/approve-held-runs.sh "${PR_NUMBER}"
+          REPORT: ${{ steps.release_plz.outputs.report }}
+        run: |
+          set -euo pipefail
+          PR_NUMBER="$(jq -r '.prs[0]?.number // ""' <<< "${REPORT}")"
+          if [ -n "${PR_NUMBER}" ]; then
+            bash .github/scripts/approve-held-runs.sh "${PR_NUMBER}"
+          fi
 
   # One issue per broken nightly on main, updated in place while it stays red, so a
   # failure that nobody was watching at 08:11 UTC is on the board by morning.
   report:
     name: Report failure
-    needs: [target, test, coverage, feature-checks, webview-js, ts-js, msrv, promote, apple-e2e, android-e2e, cli-e2e, reachability]
+    needs: [target, test, coverage, feature-checks, webview-js, ts-js, msrv, promote, apple-e2e, android-e2e, gallery-hydrolysis, gallery-apple, cli-e2e, reachability]
     if: failure() && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 5

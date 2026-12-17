@@ -322,7 +322,7 @@ impl Dirty {
 }
 
 /// Recorded content: an ordered list of commands.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 #[cfg_attr(
     feature = "serde",
     derive(serde::Serialize, serde::Deserialize),
@@ -330,6 +330,16 @@ impl Dirty {
 )]
 pub struct DisplayList {
     commands: Vec<Command>,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    has_blends: bool,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    has_translucent: bool,
+}
+
+impl PartialEq for DisplayList {
+    fn eq(&self, other: &Self) -> bool {
+        self.commands == other.commands
+    }
 }
 
 /// A display list's commands before their scopes are validated: the form it
@@ -409,9 +419,16 @@ impl TryFrom<DisplayListData> for DisplayList {
                 | Command::Text { .. } => {}
             }
         }
-        match open.pop() {
-            Some((begin, _)) => Err(ScopeError::Unclosed { begin }),
-            None => Ok(Self { commands }),
+        if let Some((begin, _)) = open.pop() {
+            Err(ScopeError::Unclosed { begin })
+        } else {
+            let mut list = Self {
+                commands,
+                has_blends: false,
+                has_translucent: false,
+            };
+            list.recompute_flags();
+            Ok(list)
         }
     }
 }
@@ -423,6 +440,8 @@ impl DisplayList {
     pub(crate) fn with_capacity(capacity: usize) -> Self {
         Self {
             commands: Vec::with_capacity(capacity),
+            has_blends: false,
+            has_translucent: false,
         }
     }
 
@@ -436,6 +455,70 @@ impl DisplayList {
 
     pub(crate) fn clear(&mut self) {
         self.commands.clear();
+        self.has_blends = false;
+        self.has_translucent = false;
+    }
+
+    #[inline]
+    fn note_command_flags(&mut self, command: &Command) {
+        match command {
+            Command::Fill { .. }
+            | Command::Stroke { .. }
+            | Command::Glyphs { .. }
+            | Command::Text { .. }
+            | Command::Image { .. }
+            | Command::Shadow { .. } => {
+                self.has_translucent = true;
+            }
+            Command::BeginGroup { group, .. } => {
+                if group.blend != BlendMode::Normal {
+                    self.has_blends = true;
+                }
+                if group.opacity < 1.0 || group.filter.is_some() {
+                    self.has_translucent = true;
+                }
+            }
+            Command::Picture { picture, .. } => {
+                let inner = picture.display_list();
+                self.has_blends |= inner.has_blends;
+                self.has_translucent |= inner.has_translucent;
+            }
+            Command::BeginClip { .. } | Command::BeginTransform { .. } | Command::End => {}
+        }
+    }
+
+    fn recompute_flags(&mut self) {
+        self.has_blends = false;
+        self.has_translucent = false;
+        for command in &self.commands {
+            match command {
+                Command::Fill { .. }
+                | Command::Stroke { .. }
+                | Command::Glyphs { .. }
+                | Command::Text { .. }
+                | Command::Image { .. }
+                | Command::Shadow { .. } => {
+                    self.has_translucent = true;
+                }
+                Command::BeginGroup { group, .. } => {
+                    if group.blend != BlendMode::Normal {
+                        self.has_blends = true;
+                    }
+                    if group.opacity < 1.0 || group.filter.is_some() {
+                        self.has_translucent = true;
+                    }
+                }
+                Command::Picture { picture, .. } => {
+                    let inner = picture.display_list();
+                    self.has_blends |= inner.has_blends;
+                    self.has_translucent |= inner.has_translucent;
+                }
+                Command::BeginClip { .. } | Command::BeginTransform { .. } | Command::End => {}
+            }
+            if self.has_blends && self.has_translucent {
+                break;
+            }
+        }
     }
 
     /// The commands.
@@ -516,6 +599,7 @@ impl DisplayList {
     /// produced this list, so either is a bug.
     pub fn apply(&mut self, updates: impl IntoIterator<Item = SlotUpdate>) -> Dirty {
         let mut dirty = Vec::new();
+        let mut group_changed = false;
         for SlotUpdate { command, value } in updates {
             let index = command as usize;
             let len = self.commands.len();
@@ -578,6 +662,7 @@ impl DisplayList {
                 }
                 (Command::BeginGroup { group, end }, Operand::Group(new)) => {
                     *group = new;
+                    group_changed = true;
                     *end
                 }
                 (target, value) => panic!(
@@ -586,6 +671,9 @@ impl DisplayList {
                 ),
             };
             dirty.push(command..end + 1);
+        }
+        if group_changed {
+            self.recompute_flags();
         }
         Dirty::from_unsorted(dirty)
     }
@@ -630,9 +718,23 @@ impl DisplayList {
     }
 
     // The recorders append through this.
+    #[inline]
     pub(crate) fn push(&mut self, command: Command) -> u32 {
         let index = u32::try_from(self.commands.len())
             .expect("a display list holds at most u32::MAX commands");
+        self.note_command_flags(&command);
+        self.commands.push(command);
+        index
+    }
+
+    // Fast path for commands that unconditionally contribute to `has_translucent`
+    // and never carry a non-`Normal` group blend (`Fill`, `Stroke`, `Shadow`,
+    // `Glyphs`, `Image`, `Text`).
+    #[inline]
+    pub(crate) fn push_translucent(&mut self, command: Command) -> u32 {
+        let index = u32::try_from(self.commands.len())
+            .expect("a display list holds at most u32::MAX commands");
+        self.has_translucent = true;
         self.commands.push(command);
         index
     }
@@ -690,13 +792,19 @@ impl DisplayList {
                 command
             }),
         );
+        if splice.remove > 0 {
+            self.recompute_flags();
+        } else {
+            self.has_blends |= splice.insert.has_blends;
+            self.has_translucent |= splice.insert.has_translucent;
+        }
     }
 
     /// The `len` commands at `at` as a list of their own, scope ends
     /// counted from its start — what a [`Splice`] inserts to move them.
     pub(crate) fn extract(&self, at: u32, len: u32) -> Self {
         let range = at as usize..(at + len) as usize;
-        Self {
+        let mut list = Self {
             commands: self.commands[range]
                 .iter()
                 .map(|command| {
@@ -707,7 +815,11 @@ impl DisplayList {
                     command
                 })
                 .collect(),
-        }
+            has_blends: false,
+            has_translucent: false,
+        };
+        list.recompute_flags();
+        list
     }
 
     /// Closes the scope opened by the `Begin*` command at `begin`.
@@ -991,6 +1103,12 @@ impl Picture {
 /// way.
 #[must_use]
 pub fn translucent_within(list: &DisplayList, range: Range<usize>) -> bool {
+    if !list.has_translucent {
+        return false;
+    }
+    if range.start == 0 && range.end == list.commands.len() {
+        return true;
+    }
     for command in &list.commands()[range] {
         match command {
             Command::Fill { .. }
@@ -1024,6 +1142,12 @@ pub fn translucent_within(list: &DisplayList, range: Range<usize>) -> bool {
 /// outer `SrcOver` group this rule isolates.
 #[must_use]
 pub fn blends_within(list: &DisplayList, range: Range<usize>) -> bool {
+    if !list.has_blends {
+        return false;
+    }
+    if range.start == 0 && range.end == list.commands.len() {
+        return true;
+    }
     for command in &list.commands()[range] {
         match command {
             Command::BeginGroup { group, .. } => {
@@ -1279,5 +1403,79 @@ mod tests {
         assert!(picture.try_recycle());
         assert!(picture.display_list().is_empty());
         assert_eq!(picture.display_list().commands().as_ptr(), pointer);
+    }
+
+    #[test]
+    fn blends_and_translucent_flags_track_mutations() {
+        use super::{Splice, blends_within, translucent_within};
+        use crate::style::{BlendMode, Group};
+        use kurbo::Affine;
+
+        let mut list = DisplayList::default();
+        assert!(!blends_within(&list, 0..0));
+        assert!(!translucent_within(&list, 0..0));
+
+        let begin = list.push(Command::BeginTransform {
+            transform: Affine::IDENTITY,
+            end: 0,
+        });
+        list.end(begin);
+        assert!(!blends_within(&list, 0..list.len()));
+        assert!(!translucent_within(&list, 0..list.len()));
+
+        let g = list.push(Command::BeginGroup {
+            group: Group {
+                blend: BlendMode::Multiply,
+                ..Group::default()
+            },
+            end: 0,
+        });
+        list.end(g);
+        assert!(blends_within(&list, 0..list.len()));
+        assert!(!blends_within(&list, 0..2));
+        assert!(!translucent_within(&list, 0..list.len()));
+
+        // Updating the group back to Normal clears the cached blend flag.
+        list.apply([SlotUpdate {
+            command: g,
+            value: Operand::Group(Group {
+                opacity: 0.5,
+                ..Group::default()
+            }),
+        }]);
+        assert!(!blends_within(&list, 0..list.len()));
+        assert!(translucent_within(&list, 0..list.len()));
+
+        // Splicing out the translucent group clears the cached translucent flag.
+        list.splice(&Splice {
+            at: g,
+            remove: 2,
+            insert: DisplayList::default(),
+        });
+        assert!(!blends_within(&list, 0..list.len()));
+        assert!(!translucent_within(&list, 0..list.len()));
+
+        // Nested pictures propagate flags.
+        let mut inner = DisplayList::default();
+        let ig = inner.push(Command::BeginGroup {
+            group: Group {
+                blend: BlendMode::Screen,
+                opacity: 0.8,
+                ..Group::default()
+            },
+            end: 0,
+        });
+        inner.end(ig);
+        let pic = Picture::from_list(inner);
+        list.push(Command::Picture {
+            picture: pic,
+            transform: Affine::IDENTITY,
+        });
+        assert!(blends_within(&list, 0..list.len()));
+        assert!(translucent_within(&list, 0..list.len()));
+
+        list.clear();
+        assert!(!blends_within(&list, 0..0));
+        assert!(!translucent_within(&list, 0..0));
     }
 }

@@ -7,6 +7,12 @@ on:
   # `release-plz` pull request lands). `nightly.yml` owns `release-pr`.
   push:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      cli_tag:
+        description: "Rebuild and upload CLI dist assets for an existing cli/v<version> tag"
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -18,10 +24,87 @@ env:
   DIST_VERSION: 0.30.2
 
 jobs:
+  # Publishing runs on `push` to `main` (crates.io OIDC rejects `workflow_run`),
+  # but only when a `release-plz-*` pull request actually landed in that push.
+  # Regular feature/fix merges into `main` must skip publishing so newly added
+  # crates whose initial Cargo.toml version exceeds a crates.io 0.0.0
+  # placeholder are not released before a certified release PR is merged.
+  detect:
+    name: Detect merged release PR
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: github.event_name == 'push'
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      should_release: ${{ steps.check.outputs.should_release }}
+    steps:
+      - name: Check whether this push landed a release-plz pull request
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.event.after }}
+        run: |
+          set -euo pipefail
+          sha="${AFTER}"
+          seen=0
+          should_release="false"
+          while [[ -n "${sha}" && "${sha}" != "${BEFORE}" && "${seen}" -lt 200 ]]; do
+            commit_json="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${sha}")"
+            count="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${sha}/pulls" \
+              --jq '[.[] | select(.merged_at != null and (.head.ref | startswith("release-plz-")))] | length')"
+            if [[ "${count}" -gt 0 ]]; then
+              echo "Commit ${sha} landed a merged release-plz pull request."
+              should_release="true"
+              break
+            fi
+            # GitHub's `commits/<sha>/pulls` index can lag behind a merge-queue
+            # `push` event by several seconds (#5917). When the commit is a PR
+            # merge commit, verify the pull request directly via `/pulls/<N>`.
+            subject="$(jq -r '.commit.message | split("\n")[0]' <<< "${commit_json}")"
+            if [[ "${subject}" =~ ^Merge\ pull\ request\ \#([0-9]+)\ from\  ]]; then
+              pr_num="${BASH_REMATCH[1]}"
+              for attempt in 1 2 3 4 5; do
+                pr_json="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${pr_num}")"
+                pr_head="$(jq -r '.head.ref // ""' <<< "${pr_json}")"
+                pr_merged="$(jq -r '.merged_at // ""' <<< "${pr_json}")"
+                pr_merge_sha="$(jq -r '.merge_commit_sha // ""' <<< "${pr_json}")"
+                if [[ "${pr_head}" != release-plz-* ]]; then
+                  break
+                fi
+                if [[ -n "${pr_merged}" && "${pr_merge_sha}" == "${sha}" ]]; then
+                  echo "Commit ${sha} landed merged release-plz pull request #${pr_num} (${pr_head})."
+                  should_release="true"
+                  break
+                fi
+                sleep 3
+              done
+              if [[ "${should_release}" == "true" ]]; then
+                break
+              fi
+            fi
+            seen=$((seen + 1))
+            if [[ "${BEFORE}" == "0000000000000000000000000000000000000000" ]]; then
+              break
+            fi
+            sha="$(jq -r '.parents[0].sha // ""' <<< "${commit_json}")"
+          done
+          if [[ "${should_release}" != "true" && "${seen}" -ge 200 && "${sha}" != "${BEFORE}" ]]; then
+            echo "::error::push ${BEFORE}..${AFTER} exceeded 200 first-parent commits without reaching BEFORE"
+            exit 1
+          fi
+          echo "should_release=${should_release}" >> "$GITHUB_OUTPUT"
+          if [[ "${should_release}" != "true" ]]; then
+            echo "No merged release-plz pull request in ${BEFORE}..${AFTER}; skipping release."
+          fi
+
   release:
     name: Release unpublished packages
+    needs: detect
     runs-on: ubuntu-latest
-    if: github.event_name == 'push'
+    if: needs.detect.outputs.should_release == 'true'
     concurrency:
       group: release-${{ github.ref_name }}
       cancel-in-progress: false
@@ -159,24 +242,39 @@ jobs:
 
       # Same report, different package: the CLI's tag is namespaced
       # (`cli/v<version>`, release-plz.toml) so it never collides
-      # with the facade's `v<version>`. There is no fallback path here —
-      # unlike framework.json there is nothing to certify on a tag that
-      # missed the report; the dist legs simply do not run.
+      # with the facade's `v<version>`. Mirror the framework fallback above:
+      # when a run publishes `waterui-cli` and then fails on a later package
+      # (for instance OIDC token expiry), `cli/v<version>` exists without
+      # dist assets, and on the rerun `waterui-cli` is already published and
+      # absent from the report. Fall back to the checked-out CLI version when
+      # its release exists without `waterui-cli-installer.sh`.
       - name: Detect CLI release tag
         id: cli_tag
         if: ${{ !cancelled() }}
         shell: bash
         env:
+          GH_TOKEN: ${{ github.token }}
           REPORT: ${{ steps.release_plz.outputs.report }}
         run: |
           set -euo pipefail
           TAG="$(jq -r '[.releases[]? | select(.package_name == "waterui-cli") | .tag] | last // ""' <<< "${REPORT:-}")"
-          echo "cli_tag=${TAG}" >> "$GITHUB_OUTPUT"
           if [[ -n "${TAG}" ]]; then
             echo "release-plz released waterui-cli as ${TAG}."
           else
-            echo "release-plz released no waterui-cli this run."
+            VERSION="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "waterui-cli") | .version')"
+            CANDIDATE="cli/v${VERSION}"
+            if ASSETS="$(gh release view "${CANDIDATE}" --json assets --jq '[.assets[].name] | join(" ")' 2>/dev/null)"; then
+              if [[ " ${ASSETS} " == *" waterui-cli-installer.sh "* ]]; then
+                echo "${CANDIDATE} already carries CLI release assets."
+              else
+                TAG="${CANDIDATE}"
+                echo "${CANDIDATE} exists without CLI release assets; building dist artifacts."
+              fi
+            else
+              echo "release-plz released no waterui-cli this run and ${CANDIDATE} does not exist."
+            fi
           fi
+          echo "cli_tag=${TAG}" >> "$GITHUB_OUTPUT"
 
       # The manifest is built from the tagged tree itself: the script checks
       # the tag out and records that revision's scaffold table and lock.
@@ -202,13 +300,13 @@ jobs:
     # Empty for the non-Linux legs, which GitHub reads as "no container".
     container: ${{ matrix.container }}
     needs: release
-    if: needs.release.outputs.cli_tag != ''
+    if: always() && (github.event_name == 'workflow_dispatch' && inputs.cli_tag != '' || (needs.release.result == 'success' && needs.release.outputs.cli_tag != ''))
     permissions:
       contents: read
       attestations: write
       id-token: write
     env:
-      TAG: ${{ needs.release.outputs.cli_tag }}
+      TAG: ${{ inputs.cli_tag || needs.release.outputs.cli_tag }}
     strategy:
       fail-fast: false
       matrix:
@@ -274,7 +372,7 @@ jobs:
         shell: bash
         run: |
           curl --proto '=https' --tlsv1.2 -LsSf \
-            --connect-timeout 30 --retry 8 --retry-delay 10 --retry-all-errors \
+            --connect-timeout 30 --retry 8 --retry-delay 10 --retry-connrefused \
             "https://github.com/axodotdev/cargo-dist/releases/download/v${{ env.DIST_VERSION }}/cargo-dist-installer.sh" | sh
 
       # The manifest goes to stdout; the global build reads it back from
@@ -314,14 +412,14 @@ jobs:
   cli-release-assets:
     name: Upload CLI release assets
     needs: [release, cli-dist]
-    if: needs.release.outputs.cli_tag != '' && needs.cli-dist.result == 'success'
+    if: always() && (github.event_name == 'workflow_dispatch' && inputs.cli_tag != '' || (needs.release.result == 'success' && needs.release.outputs.cli_tag != '')) && needs.cli-dist.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: write
       attestations: write
       id-token: write
     env:
-      TAG: ${{ needs.release.outputs.cli_tag }}
+      TAG: ${{ inputs.cli_tag || needs.release.outputs.cli_tag }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -351,12 +449,19 @@ jobs:
       # load-bearing: if dist's template ever changes shape, the release fails
       # here rather than silently shipping an unpatched installer.
       #
-      # The loop must name every external command the script forks that dist
-      # does not already check itself (#150): `tar xf` execs xz for .tar.xz
-      # archives, check_glibc() pipes `ldd --version` through awk, the receipt
-      # and rc-file rewriting runs sed, install() moves binaries with mv,
-      # get_home() falls back to getent/cut/id when HOME and USER are unset,
-      # and the pinned checksum verification needs sha256sum.
+      # The checks must cover every external command the script forks that dist
+      # does not already check itself (#150):
+      #   - portable Unix: awk (rc-file selection, verify_checksum, Linux
+      #     check_glibc), sed (receipt and rc-file rewriting), mv (install),
+      #     cut and id (get_home fallback).
+      #   - Linux only (`uname -s = Linux`): xz (`tar xf` execs xz on GNU tar,
+      #     whereas macOS bsdtar decompresses .tar.xz via libarchive), ldd
+      #     (get_architecture and check_glibc), getent (get_home fallback), and
+      #     sha256sum (pinned SHA-256 verification).
+      #   - non-Linux (macOS and other Unix): at least one of sha256sum,
+      #     shasum, or openssl, paired with patching verify_checksum's sha256
+      #     branch to use shasum/openssl when sha256sum is absent rather than
+      #     silently skipping verification while reporting it verified.
       - name: Inject prerequisite checks into the shell installer
         shell: bash
         run: |
@@ -370,30 +475,104 @@ jobs:
               # Every external command this script forks beyond cargo-dist's own
               # checks above. Each failure names the command and the package
               # that provides it:
-              #   xz              - the decompressor `tar xf` execs for .tar.xz
-              #   ldd, awk        - check_glibc() parses `ldd --version` via awk
-              #   sed             - install receipt and rc-file rewriting
-              #   mv              - install() moves binaries into place
-              #   getent, cut, id - get_home() when HOME and USER are both unset
-              #   sha256sum       - the pinned SHA-256 checksum verification
-              for _dep in "xz:xz-utils or xz" "awk:gawk or mawk" \
-                          "ldd:glibc or libc-bin" "sed:sed" "mv:coreutils" \
-                          "getent:libc-bin or glibc" "cut:coreutils" \
-                          "id:coreutils" "sha256sum:coreutils"; do
+              #   awk       - rc-file selection, verify_checksum(), Linux check_glibc()
+              #   sed       - install receipt and rc-file rewriting
+              #   mv        - install() moves binaries into place
+              #   cut, id   - get_home() when HOME and USER are unset
+              for _dep in "awk:gawk or mawk" "sed:sed" "mv:coreutils" \
+                          "cut:coreutils" "id:coreutils"; do
                   check_cmd "${_dep%%:*}" \
                       || err "need '${_dep%%:*}' (command not found; install '${_dep##*:}')"
               done
+
+              # Linux-only prerequisites:
+              #   xz        - the decompressor GNU `tar xf` execs for .tar.xz
+              #               (macOS tar decompresses .tar.xz natively via libarchive)
+              #   ldd       - get_architecture() and check_glibc() on Linux
+              #   getent    - get_home() Linux fallback when HOME is unset
+              #   sha256sum - pinned SHA-256 checksum verification
+              if [ "$(uname -s)" = "Linux" ]; then
+                  for _dep in "xz:xz-utils or xz" "ldd:glibc or libc-bin" \
+                              "getent:libc-bin or glibc" "sha256sum:coreutils"; do
+                      check_cmd "${_dep%%:*}" \
+                          || err "need '${_dep%%:*}' (command not found; install '${_dep##*:}')"
+                  done
+              else
+                  if ! check_cmd sha256sum && ! check_cmd shasum && ! check_cmd openssl; then
+                      err "need 'sha256sum', 'shasum', or 'openssl' (command not found)"
+                  fi
+              fi
           EOF
-          sed -i '/^    need_cmd cat$/r '"$block" "$installer"
+          awk -v block="$block" '
+            { print }
+            /^    need_cmd cat$/ {
+              while ((getline line < block) > 0) print line
+              close(block)
+            }
+          ' "$installer" > "$installer.patched"
+          mv "$installer.patched" "$installer"
           rm -f "$block"
-          grep -q 'for _dep in "xz:xz-utils or xz"' "$installer"
+          grep -Fq 'for _dep in "awk:gawk or mawk"' "$installer"
+          # `$(uname -s)` is matched literally in the generated installer script.
+          # shellcheck disable=SC2016
+          grep -Fq 'if [ "$(uname -s)" = "Linux" ]; then' "$installer"
+          grep -Fq 'for _dep in "xz:xz-utils or xz"' "$installer"
+
+          # cargo-dist's sha256 branch only tries `sha256sum` and silently skips
+          # verification when it is absent (true on stock macOS). Patch it to
+          # fall back to `shasum -a 256` and `openssl dgst -sha256`, and fail if
+          # none is available so the install-success message stays true.
+          test "$(grep -c '^        sha256)$' "$installer")" = "1"
+          test "$(grep -c "skipping sha256 checksum verification (it requires the 'sha256sum' command)" "$installer")" = "1"
+
+          sha256_block="$(mktemp)"
+          cat > "$sha256_block" <<'EOF'
+                  sha256)
+                      if check_cmd sha256sum; then
+                          _calculated_checksum="$(sha256sum -b "$_file" | awk '{printf $1}')"
+                      elif check_cmd shasum; then
+                          _calculated_checksum="$(shasum -a 256 -b "$_file" | awk '{printf $1}')"
+                      elif check_cmd openssl; then
+                          _calculated_checksum="$(openssl dgst -sha256 "$_file" | awk '{printf $NF}')"
+                      else
+                          err "need 'sha256sum', 'shasum', or 'openssl' (command not found)"
+                      fi
+                      ;;
+          EOF
+          awk -v block="$sha256_block" '
+            /^        sha256\)$/ {
+              in_sha256 = 1
+              while ((getline line < block) > 0) print line
+              close(block)
+              next
+            }
+            in_sha256 && /^            ;;$/ {
+              in_sha256 = 0
+              next
+            }
+            !in_sha256 { print }
+            END { if (in_sha256) exit 1 }
+          ' "$installer" > "$installer.patched"
+          mv "$installer.patched" "$installer"
+          rm -f "$sha256_block"
+          grep -Fq 'elif check_cmd shasum;' "$installer"
+          if grep -Fq 'skipping sha256 checksum verification' "$installer"; then
+            exit 1
+          fi
 
           # `unzip` is only required when the selected archive is a .zip, so it
           # is guarded inside that case branch rather than the loop above.
           # `$_file` and `$_dir` are the installer's own variables, matched
-          # and written back literally.
+          # literally.
           # shellcheck disable=SC2016
-          sed -i 's|^\( *\)ensure unzip -q "\$_file" -d "\$_dir"$|\1need_cmd unzip\n&|' "$installer"
+          awk '
+            /^[ ]*ensure unzip -q "\$_file" -d "\$_dir"$/ {
+              indent = substr($0, 1, match($0, /[^ ]/) - 1)
+              print indent "need_cmd unzip"
+            }
+            { print }
+          ' "$installer" > "$installer.patched"
+          mv "$installer.patched" "$installer"
           grep -q 'need_cmd unzip' "$installer"
 
           sh -n "$installer"

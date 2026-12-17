@@ -77,8 +77,8 @@ const ARGS_COMPLEX_EDGES: u64 = 0;
 const ARGS_TILES: u64 = 12;
 /// Byte offset of `finalize_complex_pixels`'s indirect dispatch arguments in `buffers.args`.
 const ARGS_COMPLEX_PIX: u64 = 24;
-/// u32 words per linked-list fragment node: `next`, `packed`, `local.xyzw`.
-const NODE_WORDS: u32 = 6;
+/// u32 words per linked-list fragment node: `next`, `packed`, `local.xy`, `local.zw` (zero-preserving unorm2x16).
+const NODE_WORDS: u32 = 4;
 /// u32 words per active tile record: `tile_id`, `tile_head`, `seed[4]`.
 const ACTIVE_TILE_WORDS: u32 = 6;
 /// u32 words per complex-pixel job: `pix_head`, `rmeta`, `seed`, `dst_or_link`.
@@ -92,6 +92,17 @@ const MAX_BATCH_SEGMENTS: u32 = 1 << 24;
 const DIRECT_BIN_RATIO: usize = 8;
 /// Maximum grid width representable in a `GpuPath` cell/span record.
 const MAX_TOKEN_WIDTH: usize = 32768;
+/// Maximum grid height representable in a packed 16-bit relative record
+/// (leaving room for the 2-px origin guard bias).
+const MAX_TOKEN_HEIGHT: usize = 65500;
+/// Maximum per-axis corner device displacement (in pixels) under which a resident
+/// coverage entry is replayed with an integer shift instead of re-rasterized.
+/// Kept strictly below 0.25 px so quarter-pixel subpixel steps remain distinct.
+const REUSE_TOL_PX: f64 = 0.24;
+/// Per-batch generation scratch target when a path carries a row-slicing profile
+/// under a finite GPU memory budget: keeps transient Frame-0 scratch bounded on
+/// high-resolution surfaces instead of baking tens of MiB into peak footprint.
+const SCRATCH_SLICE_LIMIT: u64 = 4 << 20;
 /// Decision R2's hard per-batch cap on the coverage buffers' total
 /// size. A path whose own bound passes it is routed to the CPU sweep
 /// ([`CoverageLimit::admits`]); paths that pass it together go into
@@ -103,13 +114,14 @@ const GPU_COV_MAX_BYTES: u64 = 256 << 20;
 const FRAME_FIXED_BYTES: u64 =
     PARAMS_BLOCKS * (PARAMS_STRIDE as u64) + DISPATCH_ARGS_WORDS * 4 + WORK_HEADER_WORDS as u64 * 4;
 
-/// u32 words of one geometry record in the arena: the device bounds
-/// vec4 plus `(texel offset, interior)`; an all-ones offset denotes a span.
-const GEOMETRY_WORDS: u32 = 6;
+/// u32 words of one packed geometry record in the arena:
+/// `(x0_rel | x1_rel << 16)`, `(y0_rel | (sh-1)<<16 | int_s<<18 | int_e<<23)`,
+/// and `texel_offset` (`0xffffffff` denotes a span).
+const GEOMETRY_WORDS: u32 = 3;
 /// u32 words of one block's header: the emitted instance count, then the
-/// first instance and texel words a following row slice starts from, and
-/// pad (water-rs/waterui#4108).
-const BLOCK_HEADER_WORDS: u32 = 4;
+/// first instance and texel words a following row slice starts from
+/// (water-rs/waterui#4108). Exact multiple of [`GEOMETRY_WORDS`].
+const BLOCK_HEADER_WORDS: u32 = 3;
 /// The `GpuPath` record word marking a record that continues an entry an
 /// earlier batch began; the host reads it, the kernels do not.
 const CONTINUES_WORD: usize = 45;
@@ -131,6 +143,8 @@ const BOUNCE_BYTES: u64 = 4 << 20;
 /// prologue time, after any compaction has settled (water-rs/waterui#3081).
 #[derive(Clone, Copy)]
 struct Draw {
+    /// The entry's `(content, rule, surface)` bucket.
+    bucket: ContentBucket,
     /// The entry's retention key.
     key: CoverageKey,
     /// The integer translation the anchor's `shape.half` carries into
@@ -139,7 +153,272 @@ struct Draw {
     shift: [i32; 2],
 }
 
+/// Reconstructs the full device-space raster, visible rect, integer offset,
+/// and clipped flag of a `GpuDraw` from its generation-frame fields.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "integer placement offsets fit f32 device coordinates"
+)]
+fn draw_device_frame(draw: &GpuDraw) -> (Affine, [f32; 4], [i32; 2], bool) {
+    let gen_offset = draw.shift;
+    let [xx, yx, xy, yy, tx, ty] = draw.raster.as_coeffs();
+    let full_raster = Affine::new([
+        xx,
+        yx,
+        xy,
+        yy,
+        tx + f64::from(gen_offset[0]),
+        ty + f64::from(gen_offset[1]),
+    ]);
+    let [x0, y0, x1, y1] = draw.path.bound.rect;
+    let (ox, oy) = (gen_offset[0] as f32, gen_offset[1] as f32);
+    let full_rect = [x0 + ox, y0 + oy, x1 + ox, y1 + oy];
+    (full_raster, full_rect, gen_offset, draw.path.bound.clipped)
+}
+
+type ContentBucket = (u64, u32, [u32; 2]);
+
+struct EntrySlot {
+    key: CoverageKey,
+    entry: Entry,
+}
+
+/// Inline single-entry storage per `(content, rule, surface)` bucket so the
+/// common single-placement-per-path case needs one 16-byte hash lookup and
+/// zero heap allocations.
+enum EntryBucket {
+    One(EntrySlot),
+    Many(Vec<EntrySlot>),
+}
+
+impl EntryBucket {
+    const fn as_slice(&self) -> &[EntrySlot] {
+        match self {
+            Self::One(slot) => std::slice::from_ref(slot),
+            Self::Many(slots) => slots.as_slice(),
+        }
+    }
+
+    const fn as_mut_slice(&mut self) -> &mut [EntrySlot] {
+        match self {
+            Self::One(slot) => std::slice::from_mut(slot),
+            Self::Many(slots) => slots.as_mut_slice(),
+        }
+    }
+
+    fn push(&mut self, slot: EntrySlot) {
+        match self {
+            Self::One(_) => {
+                let placeholder = EntrySlot {
+                    key: slot.key,
+                    entry: Entry {
+                        base: 0,
+                        texel_base: 0,
+                        words: 0,
+                        geometry_slots: 0,
+                        record: 0,
+                        slices: 0,
+                        generated: false,
+                        retained: false,
+                        src: None,
+                        last_used: 0,
+                        clipped: false,
+                        origin: [0.0; 2],
+                        full_raster: Affine::IDENTITY,
+                        full_rect: [0.0; 4],
+                        gen_offset: [0; 2],
+                    },
+                };
+                let Self::One(first) = std::mem::replace(self, Self::One(placeholder)) else {
+                    unreachable!();
+                };
+                *self = Self::Many(vec![first, slot]);
+            }
+            Self::Many(slots) => slots.push(slot),
+        }
+    }
+
+    fn remove_key(&mut self, key: &CoverageKey) -> (Option<Entry>, bool) {
+        match self {
+            Self::One(slot) => {
+                if slot.key == *key {
+                    (Some(slot.entry), true)
+                } else {
+                    (None, false)
+                }
+            }
+            Self::Many(slots) => {
+                let Some(pos) = slots.iter().position(|s| s.key == *key) else {
+                    return (None, false);
+                };
+                let removed = slots.swap_remove(pos).entry;
+                if slots.len() == 1 {
+                    let only = slots.pop().expect("len == 1");
+                    *self = Self::One(only);
+                    (Some(removed), false)
+                } else {
+                    (Some(removed), slots.is_empty())
+                }
+            }
+        }
+    }
+}
+
+/// Retained coverage entry map indexed by `(content, rule, surface)` for O(1)
+/// exact-key and sub-pixel transform reuse in a single hash table.
+struct EntryTable {
+    map: FxHashMap<ContentBucket, EntryBucket>,
+    count: usize,
+}
+
+impl EntryTable {
+    fn new() -> Self {
+        Self {
+            map: FxHashMap::default(),
+            count: 0,
+        }
+    }
+
+    const fn len(&self) -> usize {
+        self.count
+    }
+
+    const fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.count = 0;
+    }
+
+    fn capacity_bytes(&self) -> usize {
+        self.map.capacity() * std::mem::size_of::<(ContentBucket, EntryBucket)>()
+    }
+
+    fn get_in_bucket(&self, bucket: ContentBucket, key: &CoverageKey) -> Option<&Entry> {
+        let slots = self.map.get(&bucket)?.as_slice();
+        slots.iter().find(|s| s.key == *key).map(|s| &s.entry)
+    }
+
+    fn get_in_bucket_mut(
+        &mut self,
+        bucket: ContentBucket,
+        key: &CoverageKey,
+    ) -> Option<&mut Entry> {
+        let slots = self.map.get_mut(&bucket)?.as_mut_slice();
+        slots
+            .iter_mut()
+            .find(|s| s.key == *key)
+            .map(|s| &mut s.entry)
+    }
+
+    fn insert(&mut self, bucket: ContentBucket, key: CoverageKey, entry: Entry) {
+        use std::collections::hash_map::Entry as MapEntry;
+        match self.map.entry(bucket) {
+            MapEntry::Vacant(slot) => {
+                slot.insert(EntryBucket::One(EntrySlot { key, entry }));
+                self.count += 1;
+            }
+            MapEntry::Occupied(mut slot) => {
+                let bucket_val = slot.get_mut();
+                if let Some(existing) = bucket_val.as_mut_slice().iter_mut().find(|s| s.key == key)
+                {
+                    existing.entry = entry;
+                } else {
+                    bucket_val.push(EntrySlot { key, entry });
+                    self.count += 1;
+                }
+            }
+        }
+    }
+
+    fn remove_in_bucket(&mut self, bucket: ContentBucket, key: &CoverageKey) -> Option<Entry> {
+        let (removed, empty) = self.map.get_mut(&bucket)?.remove_key(key);
+        if empty {
+            self.map.remove(&bucket);
+        }
+        if removed.is_some() {
+            self.count -= 1;
+        }
+        removed
+    }
+
+    fn retain(&mut self, mut pred: impl FnMut(&Entry) -> bool) -> usize {
+        let mut removed = 0usize;
+        self.map.retain(|_, bucket| match bucket {
+            EntryBucket::One(slot) => {
+                if pred(&slot.entry) {
+                    true
+                } else {
+                    removed += 1;
+                    false
+                }
+            }
+            EntryBucket::Many(slots) => {
+                let before = slots.len();
+                slots.retain(|slot| pred(&slot.entry));
+                removed += before - slots.len();
+                if slots.len() == 1 {
+                    let only = slots.pop().expect("len == 1");
+                    *bucket = EntryBucket::One(only);
+                    true
+                } else {
+                    !slots.is_empty()
+                }
+            }
+        });
+        self.count -= removed;
+        removed
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (ContentBucket, CoverageKey, &Entry)> {
+        self.map
+            .iter()
+            .flat_map(|(&bucket, b)| b.as_slice().iter().map(move |s| (bucket, s.key, &s.entry)))
+    }
+
+    fn values(&self) -> impl Iterator<Item = &Entry> {
+        self.map
+            .values()
+            .flat_map(|b| b.as_slice().iter().map(|s| &s.entry))
+    }
+
+    fn values_mut(&mut self) -> impl Iterator<Item = &mut Entry> {
+        self.map
+            .values_mut()
+            .flat_map(|b| b.as_mut_slice().iter_mut().map(|s| &mut s.entry))
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, key: &CoverageKey) -> bool {
+        self.iter().any(|(_, k, _)| k == *key)
+    }
+
+    #[cfg(test)]
+    fn get_by_key_mut(&mut self, key: &CoverageKey) -> Option<&mut Entry> {
+        self.map
+            .values_mut()
+            .flat_map(|b| b.as_mut_slice().iter_mut())
+            .find(|s| s.key == *key)
+            .map(|s| &mut s.entry)
+    }
+}
+
+#[cfg(test)]
+impl std::ops::Index<&CoverageKey> for EntryTable {
+    type Output = Entry;
+
+    fn index(&self, key: &CoverageKey) -> &Self::Output {
+        self.iter()
+            .find(|(_, k, _)| k == key)
+            .map(|(_, _, e)| e)
+            .expect("entry key present")
+    }
+}
+
 /// A retained coverage entry: one arena block per placement key.
+#[derive(Clone, Copy)]
 struct Entry {
     /// First word of the block — the count word's address.
     base: u32,
@@ -166,14 +445,51 @@ struct Entry {
     src: Option<u32>,
     /// Commit epoch of last use — the undrawn-eviction order.
     last_used: u64,
+    /// Whether the generating placement was clipped to the surface.
+    clipped: bool,
+    /// Biased generation-frame grid origin `(bound.rect.xy - 2.0)` that packed
+    /// 3-word geometry records are encoded relative to.
+    origin: [f32; 2],
+    /// Full device-space raster transform the block was generated under.
+    full_raster: Affine,
+    /// Full device-space visible rect `[x0, y0, x1, y1]` under `full_raster`.
+    full_rect: [f32; 4],
+    /// Integer generation offset subtracted from unclipped arena geometry.
+    gen_offset: [i32; 2],
 }
+
+/// Consecutive zero-miss frames before releasing large generation scratch buffers on Metal.
+#[cfg(target_vendor = "apple")]
+const IDLE_HIT_FRAMES: u32 = 4;
+/// Minimum resident scratch size (bytes) eligible for early hit-streak release on Metal.
+#[cfg(target_vendor = "apple")]
+const IDLE_SCRATCH_THRESHOLD: u64 = 512 << 10;
+/// Minimum saved bytes required to trigger async single-entry arena compaction on Metal.
+#[cfg(target_vendor = "apple")]
+const ASYNC_SHRINK_MIN_SAVED_BYTES: u64 = 512 << 10;
 
 /// A compaction's pending copies: the buffer live content sits in and
 /// each generated entry's `(src, dst, len)` byte range into the fresh
 /// arena (water-rs/waterui#3081 §3.3).
 struct Compaction {
     source: wgpu::Buffer,
+    #[cfg(target_vendor = "apple")]
+    source_mtl: Option<RawMtlBuffer>,
     copies: Vec<(u64, u64, u64)>,
+    /// When planned by async single-entry arena shrink, remembers
+    /// `(key, old_texel_base_word, new_geom_words, texel_words)` so a
+    /// same-frame `compact()` preserves the two non-contiguous source ranges.
+    #[cfg(target_vendor = "apple")]
+    split_shrink: Option<(CoverageKey, u32, u32, u32)>,
+}
+
+#[cfg(target_vendor = "apple")]
+struct PendingArenaShrink {
+    key: CoverageKey,
+    bucket: ContentBucket,
+    arena_gen: u64,
+    header_buf: RawMtlBuffer,
+    ready: std::sync::Arc<std::sync::atomic::AtomicU8>,
 }
 
 /// The retained coverage arena: one storage buffer whose per-entry
@@ -183,8 +499,73 @@ struct Compaction {
 /// compaction under the 2× rule (§3.3) — in place while the buffer
 /// holds the live set and its headroom, into a larger buffer only when
 /// it does not (water-rs/waterui#4108).
+#[cfg(target_vendor = "apple")]
+type MtlBufferRef<'a> = &'a objc2::runtime::ProtocolObject<dyn objc2_metal::MTLBuffer>;
+
+#[cfg(target_vendor = "apple")]
+#[derive(Clone)]
+struct RawMtlBuffer(
+    objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLBuffer>>,
+);
+
+#[cfg(target_vendor = "apple")]
+#[expect(
+    clippy::non_send_fields_in_send_ty,
+    reason = "owned exclusively by GpuCoverage on GpuRenderer's render thread"
+)]
+// SAFETY: owned exclusively by `GpuCoverage` on `GpuRenderer`'s render thread.
+unsafe impl Send for RawMtlBuffer {}
+
+#[cfg(target_vendor = "apple")]
+// SAFETY: owned exclusively by `GpuCoverage` on `GpuRenderer`'s render thread.
+unsafe impl Sync for RawMtlBuffer {}
+
+#[cfg(target_vendor = "apple")]
+fn create_metal_private_buffer(
+    device: &wgpu::Device,
+    label: &'static str,
+    size: u64,
+    usage: wgpu::BufferUsages,
+) -> (wgpu::Buffer, Option<RawMtlBuffer>) {
+    use objc2_metal::{MTLDevice as _, MTLResourceOptions};
+    let len = usize::try_from(size.max(16)).unwrap_or(usize::MAX);
+    // SAFETY: `device` is a live wgpu device; `as_hal` returns `None` if not Metal.
+    let mtl = unsafe {
+        device.as_hal::<wgpu::hal::metal::Api>().and_then(|hal| {
+            hal.raw_device()
+                .newBufferWithLength_options(len, MTLResourceOptions::StorageModePrivate)
+        })
+    };
+    if let Some(mtl) = mtl {
+        // SAFETY: `mtl` was allocated on this Metal device with `size` bytes.
+        let buffer = unsafe {
+            let hal_buf = wgpu::hal::metal::Device::buffer_from_raw(mtl.clone());
+            device.create_buffer_from_hal::<wgpu::hal::metal::Api>(
+                hal_buf,
+                &wgpu::BufferDescriptor {
+                    label: Some(label),
+                    size,
+                    usage,
+                    mapped_at_creation: false,
+                },
+            )
+        };
+        return (buffer, Some(RawMtlBuffer(mtl)));
+    }
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size,
+        usage,
+        mapped_at_creation: false,
+    });
+    (buffer, None)
+}
+
 struct CoverageArena {
     buffer: Option<wgpu::Buffer>,
+    /// Native Metal handle for direct fast-path encoding on Apple targets.
+    #[cfg(target_vendor = "apple")]
+    mtl: Option<RawMtlBuffer>,
     /// Words `buffer` holds.
     words: u32,
     /// Bump frontier, always 8-word aligned.
@@ -197,17 +578,23 @@ struct CoverageArena {
     /// The staging buffer in-place compactions move blocks through,
     /// created by the first one.
     bounce: Option<wgpu::Buffer>,
+    #[cfg(target_vendor = "apple")]
+    bounce_mtl: Option<RawMtlBuffer>,
 }
 
 impl CoverageArena {
     const fn new() -> Self {
         Self {
             buffer: None,
+            #[cfg(target_vendor = "apple")]
+            mtl: None,
             words: 0,
             tail: 0,
             pending: false,
             generation: 0,
             bounce: None,
+            #[cfg(target_vendor = "apple")]
+            bounce_mtl: None,
         }
     }
 
@@ -223,6 +610,11 @@ impl CoverageArena {
 
     fn trim(&mut self) {
         self.buffer = None;
+        #[cfg(target_vendor = "apple")]
+        {
+            self.mtl = None;
+            self.bounce_mtl = None;
+        }
         self.bounce = None;
         self.words = 0;
         self.tail = 0;
@@ -233,20 +625,24 @@ impl CoverageArena {
 
 /// Pipelines for the sparse boundary coverage stages.
 struct Pipes {
-    prepare_dispatch: wgpu::ComputePipeline,
     prepare_tiles: wgpu::ComputePipeline,
     prepare_complex: wgpu::ComputePipeline,
-    flatten: wgpu::ComputePipeline,
-    emit_fragments_direct: wgpu::ComputePipeline,
-    bin: wgpu::ComputePipeline,
-    fragment_bins: wgpu::ComputePipeline,
     prefix_strips: wgpu::ComputePipeline,
     tile_solve_and_emit: wgpu::ComputePipeline,
     integrate_complex_edges: wgpu::ComputePipeline,
     finalize_complex_pixels: wgpu::ComputePipeline,
     finalize_headers: wgpu::ComputePipeline,
+    flatten: Option<wgpu::ComputePipeline>,
+    emit_fragments_direct: Option<wgpu::ComputePipeline>,
+    bins: Option<BinPipes>,
     strokes: Option<StrokePipes>,
     dashes: Option<DashPipes>,
+}
+
+struct BinPipes {
+    prepare_dispatch: wgpu::ComputePipeline,
+    bin: wgpu::ComputePipeline,
+    fragment_bins: wgpu::ComputePipeline,
 }
 
 struct StrokePipes {
@@ -264,17 +660,31 @@ struct DashPipes {
     bin_dashes: wgpu::ComputePipeline,
 }
 
+#[cfg(target_vendor = "apple")]
+struct MetalBuffers {
+    params: RawMtlBuffer,
+    elements: RawMtlBuffer,
+    paths: RawMtlBuffer,
+    segments: RawMtlBuffer,
+    coverage: Option<RawMtlBuffer>,
+    strokes: RawMtlBuffer,
+    args: RawMtlBuffer,
+    work: Option<RawMtlBuffer>,
+}
+
 /// The frame's coverage scratch buffers, sized exactly by the R2 bound.
 struct Buffers {
     params: wgpu::Buffer,
     elements: wgpu::Buffer,
     paths: wgpu::Buffer,
     segments: wgpu::Buffer,
-    coverage: wgpu::Buffer,
+    coverage: Option<wgpu::Buffer>,
     /// The stroke records, then the dash tables.
     strokes: wgpu::Buffer,
     args: wgpu::Buffer,
-    work: wgpu::Buffer,
+    work: Option<wgpu::Buffer>,
+    #[cfg(target_vendor = "apple")]
+    mtl: Option<MetalBuffers>,
 }
 
 /// The retained coverage arena and one commit's dispatch context.
@@ -288,8 +698,16 @@ pub struct GpuCoverage {
     batch: Batch,
     batches: Vec<Batch>,
     uploads: Vec<wgpu::Buffer>,
-    /// Retained coverage entries by placement key (water-rs/waterui#3081).
-    entries: FxHashMap<CoverageKey, Entry>,
+    /// Retained coverage entries indexed by `(content, rule, surface)`
+    /// (water-rs/waterui#3081).
+    entries: EntryTable,
+    /// True while `entries` may hold an entry whose `generated` flag has not
+    /// been flipped by `submitted()` yet; avoids scanning `entries` on steady
+    /// `begin_frame()` calls.
+    has_ungenerated: bool,
+    /// Key that missed in `touch_draw` during this commit, letting `draw()`
+    /// skip a redundant lookup when no new entry was generated in between.
+    last_touch_miss: Option<CoverageKey>,
     /// Commit ordinal — `Entry::last_used`'s clock.
     epoch: u64,
     /// Coverage generations this commit — `stats.paths_rasterized`.
@@ -336,6 +754,15 @@ pub struct GpuCoverage {
     draw_args: Vec<u32>,
     /// The per-draw indirect records: `INDIRECT | COPY_DST`.
     draws_buffer: Option<wgpu::Buffer>,
+    /// Native Metal handle for `draws_buffer` on Apple targets.
+    #[cfg(target_vendor = "apple")]
+    draws_mtl: Option<RawMtlBuffer>,
+    /// Snapshot of `(arena_gen, draw_args, entry_bases)` last written into
+    /// `draws_buffer`; steady hit frames whose draws match skip prologue upload
+    /// and count-word copies completely.
+    draws_synced: Option<(u64, Vec<u32>, Vec<u32>)>,
+    /// Per-batch scratch cap used to slice large high-resolution misses.
+    scratch_limit: u64,
     /// The coverage arena: geometry records and texels, one block per entry.
     arena: CoverageArena,
     /// The prologue went into some surface's encoder already.
@@ -361,10 +788,59 @@ pub struct GpuCoverage {
     /// The time of the last commit that needed the generation scratch; the
     /// idle interval is measured from it ([`GpuCoverage::idle_deadline`]).
     scratch_used: Option<Instant>,
+    /// Consecutive submitted frames with GPU draws and zero misses; used to
+    /// release large idle generation scratch promptly between rare misses on Metal.
+    #[cfg(target_vendor = "apple")]
+    hit_streak: u32,
+    /// Pending async header readback for right-sizing a single-entry Metal arena.
+    #[cfg(target_vendor = "apple")]
+    pending_shrink: Option<PendingArenaShrink>,
+    /// Reusable 16-byte shared Metal buffer for async arena header readback.
+    #[cfg(target_vendor = "apple")]
+    header_rb_pool: Option<RawMtlBuffer>,
+    /// Signaled by the last miss command buffer's completion handler on Metal so
+    /// retired scratch buffers are released only after GPU completion.
+    #[cfg(target_vendor = "apple")]
+    last_miss_done: Option<std::sync::Arc<std::sync::atomic::AtomicU8>>,
     /// Test-only snapshot of the compute stroker's scratch before later stages
     /// alias the front of `buffers.coverage`.
     #[cfg(test)]
     stroke_snapshot: Option<(wgpu::Buffer, u64)>,
+}
+
+/// Inline storage for a slice's input index runs so unsliced misses avoid
+/// allocating a transient 1-element `Vec` on every commit.
+enum SliceRuns {
+    Empty,
+    One([u32; 2]),
+    Many(Vec<[u32; 2]>),
+}
+
+impl SliceRuns {
+    const fn as_slice(&self) -> &[[u32; 2]] {
+        match self {
+            Self::Empty => &[],
+            Self::One(run) => std::slice::from_ref(run),
+            Self::Many(runs) => runs.as_slice(),
+        }
+    }
+
+    fn push_coalesced(&mut self, next: [u32; 2]) {
+        match self {
+            Self::Empty => *self = Self::One(next),
+            Self::One(run) => {
+                if run[1] == next[0] {
+                    run[1] = next[1];
+                } else {
+                    *self = Self::Many(vec![*run, next]);
+                }
+            }
+            Self::Many(runs) => match runs.last_mut() {
+                Some(run) if run[1] == next[0] => run[1] = next[1],
+                _ => runs.push(next),
+            },
+        }
+    }
 }
 
 /// One generation record of a miss: the bound of the rows it generates,
@@ -376,7 +852,7 @@ struct Slice {
     inputs: InputCounts,
     /// Runs `[first, end)` of the path's elements, or of its stroke
     /// records, each a whole number of [`InputUnit`]s.
-    runs: Vec<[u32; 2]>,
+    runs: SliceRuns,
     /// Precomputed `(rows, totals)` against an empty batch, reused by `place`
     /// whenever the slice starts a fresh batch.
     solo: (BufferBounds, FrameTotals),
@@ -396,7 +872,11 @@ impl Slice {
             bound,
             clip,
             inputs,
-            runs: (count > 0).then_some([0, count]).into_iter().collect(),
+            runs: if count > 0 {
+                SliceRuns::One([0, count])
+            } else {
+                SliceRuns::Empty
+            },
             solo,
         }
     }
@@ -518,19 +998,27 @@ impl GpuCoverage {
     }
 
     fn with_limits(limits: &wgpu::Limits, suballocation: Option<u64>, budget: u64) -> Self {
+        let limit = CoverageLimit::new(limits);
+        let scratch_limit = if budget == u64::MAX {
+            limit.bytes
+        } else {
+            SCRATCH_SLICE_LIMIT.min(limit.bytes)
+        };
         Self {
             cache: super::PipelineCache::default(),
             paths: Vec::new(),
             batch: Batch::default(),
             batches: Vec::new(),
             uploads: Vec::new(),
-            entries: FxHashMap::default(),
+            entries: EntryTable::new(),
+            has_ungenerated: false,
+            last_touch_miss: None,
             epoch: 0,
             generated: 0,
             live_words: 0,
             undrawn_bytes: 0,
             budget,
-            limit: CoverageLimit::new(limits),
+            limit,
             suballocation,
             compaction: None,
             elements: Vec::new(),
@@ -544,6 +1032,10 @@ impl GpuCoverage {
             draws: Vec::new(),
             draw_args: Vec::new(),
             draws_buffer: None,
+            #[cfg(target_vendor = "apple")]
+            draws_mtl: None,
+            draws_synced: None,
+            scratch_limit,
             arena: CoverageArena::new(),
             encoded: false,
             layout: None,
@@ -556,6 +1048,14 @@ impl GpuCoverage {
             generation_bytes: 0,
             frame_time: None,
             scratch_used: None,
+            #[cfg(target_vendor = "apple")]
+            hit_streak: 0,
+            #[cfg(target_vendor = "apple")]
+            pending_shrink: None,
+            #[cfg(target_vendor = "apple")]
+            header_rb_pool: None,
+            #[cfg(target_vendor = "apple")]
+            last_miss_done: None,
             #[cfg(test)]
             stroke_snapshot: None,
         }
@@ -586,11 +1086,32 @@ impl GpuCoverage {
         self.draws.clear();
         self.draw_args.clear();
         self.generated = 0;
-        self.entries.retain(|_, e| e.generated);
-        self.live_words = self.entries.values().map(|e| u64::from(e.words)).sum();
+        self.last_touch_miss = None;
+        if self.has_ungenerated {
+            if self.entries.retain(|e| e.generated) > 0 {
+                self.draws_synced = None;
+            }
+            self.live_words = self.entries.values().map(|e| u64::from(e.words)).sum();
+            self.has_ungenerated = false;
+        }
         // Every surviving entry predates the bumped epoch: all undrawn.
         self.undrawn_bytes = self.live_words * 4;
         self.encoded = false;
+    }
+
+    fn draws_already_synced(&self) -> bool {
+        let Some((arena_gen, args, bases)) = self.draws_synced.as_ref() else {
+            return false;
+        };
+        self.draws_buffer.is_some()
+            && *arena_gen == self.arena.generation
+            && *args == self.draw_args
+            && bases.len() == self.draws.len()
+            && bases.iter().zip(&self.draws).all(|(&base, draw)| {
+                self.entries
+                    .get_in_bucket(draw.bucket, &draw.key)
+                    .is_some_and(|e| e.base == base)
+            })
     }
 
     /// Whether the frame carries GPU draws — the prologue and the
@@ -601,8 +1122,10 @@ impl GpuCoverage {
 
     /// Whether the frame's draws still need the coverage prologue
     /// recorded on the first encoded surface.
-    pub const fn needs_prologue(&self) -> bool {
-        self.has_draws() && !self.encoded
+    pub fn needs_prologue(&self) -> bool {
+        self.has_draws()
+            && !self.encoded
+            && (self.has_misses() || self.compaction.is_some() || !self.draws_already_synced())
     }
 
     /// GPU buffer bytes resident — the `Engine::memory()` contribution
@@ -653,13 +1176,13 @@ impl GpuCoverage {
     fn planned_generation_bytes(&self) -> u64 {
         let resident = self.buffers.as_ref().map(|b| {
             [
-                b.coverage.size(),
+                b.coverage.as_ref().map_or(0, wgpu::Buffer::size),
                 b.elements.size(),
                 b.strokes.size(),
                 b.paths.size(),
                 b.segments.size(),
                 b.args.size(),
-                b.work.size(),
+                b.work.as_ref().map_or(0, wgpu::Buffer::size),
             ]
         });
         scratch_bytes(
@@ -685,10 +1208,10 @@ impl GpuCoverage {
                 + b.elements.size()
                 + b.paths.size()
                 + b.segments.size()
-                + b.coverage.size()
+                + b.coverage.as_ref().map_or(0, wgpu::Buffer::size)
                 + b.strokes.size()
                 + b.args.size()
-                + b.work.size()
+                + b.work.as_ref().map_or(0, wgpu::Buffer::size)
         })
     }
 
@@ -704,7 +1227,7 @@ impl GpuCoverage {
 
     /// Retained host input/draw-list allocation capacities.
     pub fn cpu_bytes(&self) -> u64 {
-        (self.entries.capacity() * std::mem::size_of::<(CoverageKey, Entry)>()
+        (self.entries.capacity_bytes()
             + self.uploads.capacity() * std::mem::size_of::<wgpu::Buffer>()
             + self.batches.capacity() * std::mem::size_of::<Batch>()
             + self.paths.capacity() * std::mem::size_of::<[u32; PATH_WORDS]>()
@@ -724,6 +1247,15 @@ impl GpuCoverage {
     /// `ENGINE_GROUP0` binding 4.
     pub const fn arena(&self) -> Option<&wgpu::Buffer> {
         self.arena.buffer()
+    }
+
+    /// Native Metal handles for `(arena, draws_buffer)` on Apple targets.
+    #[cfg(target_vendor = "apple")]
+    pub fn raw_mtl(&self) -> Option<(MtlBufferRef<'_>, MtlBufferRef<'_>)> {
+        Some((
+            self.arena.mtl.as_ref()?.0.as_ref(),
+            self.draws_mtl.as_ref()?.0.as_ref(),
+        ))
     }
 
     /// Bumped whenever the arena's buffer is replaced or dropped.
@@ -756,13 +1288,150 @@ impl GpuCoverage {
 
     /// Mark `key`'s entry live for this commit before any miss may
     /// evict it: the frame's drawn entries are never evicted (§3.3).
+    #[cfg(test)]
     pub fn touch(&mut self, key: CoverageKey) {
-        if let Some(entry) = self.entries.get_mut(&key)
+        if let Some(entry) = self.entries.get_by_key_mut(&key)
             && entry.last_used != self.epoch
         {
             self.undrawn_bytes -= u64::from(entry.words) * 4;
             entry.last_used = self.epoch;
         }
+    }
+
+    /// Mark the resident entry matching `draw` (exact key or sub-pixel reuse
+    /// within [`REUSE_TOL_PX`]) live for this commit before any miss may
+    /// evict it.
+    pub fn touch_draw(&mut self, draw: &GpuDraw) {
+        let epoch = self.epoch;
+        if let Some((_, _, entry)) = self.match_entry_mut(draw) {
+            if entry.last_used != epoch {
+                let words = u64::from(entry.words);
+                entry.last_used = epoch;
+                self.undrawn_bytes -= words * 4;
+            }
+        } else {
+            self.last_touch_miss = Some(draw.key);
+        }
+    }
+
+    /// Look up a resident entry matching `draw` in its single
+    /// `(content, rule, surface)` bucket: exact key first, then any entry
+    /// whose corners under `draw`'s transform land within [`REUSE_TOL_PX`] of
+    /// an integer-shifted replay of the cached entry.
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::too_many_lines,
+        reason = "integer shift is bounded by target coordinates and keeps exact/translation/affine reuse in one lookup"
+    )]
+    fn match_entry_mut(&mut self, draw: &GpuDraw) -> Option<(CoverageKey, [i32; 2], &mut Entry)> {
+        let bucket = (draw.key.content(), draw.rule, draw.key.surface());
+        let entry_bucket = self.entries.map.get_mut(&bucket)?;
+        let slots = match entry_bucket {
+            EntryBucket::One(slot) => {
+                if slot.key == draw.key {
+                    return Some((slot.key, draw.shift, &mut slot.entry));
+                }
+                std::slice::from_mut(slot)
+            }
+            EntryBucket::Many(slots) => {
+                if let Some(pos) = slots.iter().position(|s| s.key == draw.key) {
+                    let slot = &mut slots[pos];
+                    return Some((slot.key, draw.shift, &mut slot.entry));
+                }
+                slots.as_mut_slice()
+            }
+        };
+        let [xx, yx, xy, yy, ntx, nty] = draw.raster.as_coeffs();
+        let draw_t = [
+            ntx + f64::from(draw.shift[0]),
+            nty + f64::from(draw.shift[1]),
+        ];
+        let new_clipped = draw.path.bound.clipped;
+        let new_linear = draw.key.linear();
+        for slot in slots {
+            let cand_key = slot.key;
+            let entry = &slot.entry;
+            // A resident unclipped block holds the complete path, so it stays
+            // valid even if a drifted conservative hull nudges past a viewport
+            // edge (render pass scissor clips it). Only a clipped resident
+            // block cannot serve an unclipped draw.
+            if entry.clipped && !new_clipped {
+                continue;
+            }
+            if cand_key.linear() == new_linear {
+                let [_, _, _, _, otx, oty] = entry.full_raster.as_coeffs();
+                let dx = draw_t[0] - otx;
+                let dy = draw_t[1] - oty;
+                if entry.clipped {
+                    if dx.abs() <= REUSE_TOL_PX && dy.abs() <= REUSE_TOL_PX {
+                        return Some((cand_key, [0, 0], &mut slot.entry));
+                    }
+                } else {
+                    let rx = dx.round();
+                    let ry = dy.round();
+                    if (dx - rx).abs() <= REUSE_TOL_PX
+                        && (dy - ry).abs() <= REUSE_TOL_PX
+                        && rx.is_finite()
+                        && ry.is_finite()
+                        && rx.abs() < 1e9
+                        && ry.abs() < 1e9
+                        && let (Some(sx), Some(sy)) = (
+                            entry.gen_offset[0].checked_add(rx as i32),
+                            entry.gen_offset[1].checked_add(ry as i32),
+                        )
+                    {
+                        return Some((cand_key, [sx, sy], &mut slot.entry));
+                    }
+                }
+                continue;
+            }
+            if entry.full_raster.determinant().abs() <= 1e-12 {
+                continue;
+            }
+            let new_raster = Affine::new([xx, yx, xy, yy, draw_t[0], draw_t[1]]);
+            let delta = new_raster * entry.full_raster.inverse();
+            let [a, b, c, d, tx, ty] = delta.as_coeffs();
+            let [x0, y0, x1, y1] = entry.full_rect.map(f64::from);
+            let (ds, draw_shift) = if entry.clipped {
+                ([0_i32, 0_i32], [0_i32, 0_i32])
+            } else {
+                let cx = f64::midpoint(x0, x1);
+                let cy = f64::midpoint(y0, y1);
+                let ncx = a.mul_add(cx, c.mul_add(cy, tx));
+                let ncy = b.mul_add(cx, d.mul_add(cy, ty));
+                let delta_x = (ncx - cx).round();
+                let delta_y = (ncy - cy).round();
+                if !(delta_x.is_finite()
+                    && delta_y.is_finite()
+                    && delta_x.abs() < 1e9
+                    && delta_y.abs() < 1e9)
+                {
+                    continue;
+                }
+                let ds = [delta_x as i32, delta_y as i32];
+                let Some(sx) = entry.gen_offset[0].checked_add(ds[0]) else {
+                    continue;
+                };
+                let Some(sy) = entry.gen_offset[1].checked_add(ds[1]) else {
+                    continue;
+                };
+                (ds, [sx, sy])
+            };
+            let shift_x = f64::from(ds[0]);
+            let shift_y = f64::from(ds[1]);
+            let mut max_err = 0.0_f64;
+            for &(x, y) in &[(x0, y0), (x1, y0), (x0, y1), (x1, y1)] {
+                let nx = a.mul_add(x, c.mul_add(y, tx));
+                let ny = b.mul_add(x, d.mul_add(y, ty));
+                max_err = max_err
+                    .max((nx - (x + shift_x)).abs())
+                    .max((ny - (y + shift_y)).abs());
+            }
+            if max_err <= REUSE_TOL_PX {
+                return Some((cand_key, draw_shift, &mut slot.entry));
+            }
+        }
+        None
     }
 
     /// The frame's submit landed: entries it generated are replayable
@@ -771,10 +1440,40 @@ impl GpuCoverage {
         // The generation scratch outlives the frame that sized it, so the
         // next generating frame reuses it instead of allocating its own
         // (water-rs/waterui#4174): a buffer of a size no frame outgrows is
-        // allocated once. A frame that generates nothing neither needs nor
-        // releases it: it is released once no frame has needed it for an
-        // idle interval ([`Self::release_idle`]), so an application that
-        // alternates replaying and generating keeps one set.
+        // allocated once. After `IDLE_HIT_FRAMES` consecutive hit-only frames,
+        // release large scratch (>= 512 KiB) so steady-state memory drops
+        // promptly between infrequent sub-pixel misses while preserving
+        // single-replay reuse and `idle_deadline`.
+        #[cfg(target_vendor = "apple")]
+        if self.has_misses() {
+            self.hit_streak = 0;
+        } else if self.has_draws() {
+            self.hit_streak = self.hit_streak.saturating_add(1);
+            if self.hit_streak >= IDLE_HIT_FRAMES
+                && self.buffers.as_ref().is_some_and(|b| {
+                    b.coverage.as_ref().map_or(0, wgpu::Buffer::size)
+                        + b.work.as_ref().map_or(0, wgpu::Buffer::size)
+                        >= IDLE_SCRATCH_THRESHOLD
+                })
+                && self
+                    .last_miss_done
+                    .as_ref()
+                    .is_none_or(|f| f.load(std::sync::atomic::Ordering::Acquire) != 0)
+            {
+                if let Some(bufs) = self.buffers.as_mut() {
+                    bufs.coverage = None;
+                    bufs.work = None;
+                    if let Some(m) = bufs.mtl.as_mut() {
+                        m.coverage = None;
+                        m.work = None;
+                    }
+                }
+                self.buffers_gen += 1;
+                self.cached_binds = None;
+                self.work_dirty_prefix_bytes = 0;
+                self.scratch_used = None;
+            }
+        }
         if !self.encoded {
             return;
         }
@@ -782,8 +1481,18 @@ impl GpuCoverage {
             entry.generated = true;
             entry.src = None;
         }
+        self.has_ungenerated = false;
         self.compaction = None;
         self.uploads.clear();
+    }
+
+    /// Whether large generation scratch buffers (`coverage` / `work`) are currently unallocated.
+    #[cfg(target_vendor = "apple")]
+    pub const fn scratch_idle_released(&self) -> bool {
+        match self.buffers.as_ref() {
+            None => true,
+            Some(b) => b.coverage.is_none() && b.work.is_none(),
+        }
     }
 
     /// Join one applied `GpuPath` draw into the frame, as the path's
@@ -796,14 +1505,21 @@ impl GpuCoverage {
     /// ([`GpuCoverage::finish_pictures`]). Nothing is allocated here:
     /// `ensure` creates the planned arena once admission accepted it.
     pub fn draw(&mut self, draw: &GpuDraw, retain: bool) -> Result<u32, RenderError> {
-        let &GpuDraw { key, shift, .. } = draw;
-        if let Some(entry) = self.entries.get_mut(&key) {
+        if self.last_touch_miss == Some(draw.key) {
+            return self.draw_miss(draw, retain);
+        }
+        let epoch = self.epoch;
+        let bucket = (draw.key.content(), draw.rule, draw.key.surface());
+        if let Some((key, shift, entry)) = self.match_entry_mut(draw) {
             entry.retained |= retain;
-            if entry.last_used != self.epoch {
-                self.undrawn_bytes -= u64::from(entry.words) * 4;
-                entry.last_used = self.epoch;
-            }
-            self.draws.push(Draw { key, shift });
+            let words = if entry.last_used == epoch {
+                0
+            } else {
+                entry.last_used = epoch;
+                u64::from(entry.words)
+            };
+            self.undrawn_bytes -= words * 4;
+            self.draws.push(Draw { bucket, key, shift });
             return Ok(u32::try_from(self.draws.len() - 1).expect("draw count fits u32"));
         }
         self.draw_miss(draw, retain)
@@ -822,10 +1538,20 @@ impl GpuCoverage {
             path_rows(prepared, &prepared.inputs(), &bound, FrameTotals::default())
             && rows.fits(self.limit)
         {
+            if rows.largest_scratch() > self.scratch_limit
+                && prepared.has_slicing_profile()
+                && let Ok(slices) =
+                    self.slices_with_scratch(prepared, raster, clip, self.scratch_limit)
+            {
+                let sum_segs: usize = slices.iter().map(|s| s.bound.segments).sum();
+                if sum_segs * 2 <= bound.segments * 3 {
+                    return self.generate(draw, &slices, retain);
+                }
+            }
             let whole = Slice::whole(prepared, bound, clip, (rows, totals));
             return self.generate(draw, std::slice::from_ref(&whole), retain);
         }
-        let slices = self.slices(prepared, raster, clip)?;
+        let slices = self.slices_with_scratch(prepared, raster, clip, self.limit.bytes)?;
         self.generate(draw, &slices, retain)
     }
 
@@ -847,17 +1573,88 @@ impl GpuCoverage {
             ..
         } = draw;
         // One block holds every slice's output, each slice's capacity
-        // after the previous one's.
-        let geometry_slots: usize = slices.iter().map(|slice| slice.bound.instance_cap).sum();
+        // after the previous one's. Because row slices partition the
+        // path's strips disjointly, their combined output never exceeds
+        // the whole path's bound.
+        let geometry_slots: usize = slices
+            .iter()
+            .map(|slice| slice.bound.instance_cap)
+            .sum::<usize>()
+            .min(prepared.bound.instance_cap);
         let texels: usize = slices
             .iter()
-            .map(|slice| slice.bound.texels.div_ceil(4) + slice.bound.cell_cap)
-            .sum();
+            .map(|slice| slice.bound.texels.div_ceil(4))
+            .sum::<usize>()
+            .min(prepared.bound.texels.div_ceil(4));
         let geometry_slots = u32::try_from(geometry_slots).expect("instance cap fits u32");
         let texels = u32::try_from(texels).expect("texel words fit u32");
-        self.evict_superseded(key.content());
-        let (base, texel_base, block_words) = self.alloc_block(geometry_slots, texels)?;
+        let bucket = (key.content(), rule, key.surface());
+        let block_words = (BLOCK_HEADER_WORDS + geometry_slots * GEOMETRY_WORDS + texels)
+            .next_multiple_of(GEOMETRY_WORDS);
         let record = u32::try_from(self.paths.len()).expect("path count fits u32");
+        // Bias the relative origin by -2 px so a 1-ULP f32 bbox undershoot
+        // inside `grid_rect` never wraps the unsigned 16-bit relative offset.
+        let origin = [prepared.bound.rect[0] - 2.0, prepared.bound.rect[1] - 2.0];
+        let (full_raster, full_rect, gen_offset, clipped) = draw_device_frame(draw);
+        let slice_count = u32::try_from(slices.len()).expect("slice count fits u32");
+        let (base, texel_base) = if self.entries.len() == 1
+            && block_words <= self.arena.words
+            && let Some(EntryBucket::One(slot)) = self.entries.map.get_mut(&bucket)
+            && slot.entry.last_used < self.epoch
+        {
+            // Single-entry steady-state replacement: reuse the bucket slot and
+            // arena front in place with one hash lookup and zero allocations.
+            let old_words = u64::from(slot.entry.words);
+            let texel_base = BLOCK_HEADER_WORDS + geometry_slots * GEOMETRY_WORDS;
+            slot.key = key;
+            slot.entry = Entry {
+                base: 0,
+                texel_base,
+                words: block_words,
+                geometry_slots,
+                record,
+                slices: slice_count,
+                generated: false,
+                retained: retain,
+                src: None,
+                last_used: self.epoch,
+                clipped,
+                origin,
+                full_raster,
+                full_rect,
+                gen_offset,
+            };
+            self.undrawn_bytes -= old_words * 4;
+            self.live_words = u64::from(block_words);
+            self.arena.tail = block_words;
+            self.compaction = None;
+            (0, texel_base)
+        } else {
+            self.evict_superseded(bucket);
+            let (base, texel_base, block_words) = self.alloc_block(geometry_slots, texels)?;
+            self.entries.insert(
+                bucket,
+                key,
+                Entry {
+                    base,
+                    texel_base,
+                    words: block_words,
+                    geometry_slots,
+                    record,
+                    slices: slice_count,
+                    generated: false,
+                    retained: retain,
+                    src: None,
+                    last_used: self.epoch,
+                    clipped,
+                    origin,
+                    full_raster,
+                    full_rect,
+                    gen_offset,
+                },
+            );
+            (base, texel_base)
+        };
         for (index, slice) in slices.iter().enumerate() {
             self.push_slice(
                 prepared,
@@ -865,25 +1662,13 @@ impl GpuCoverage {
                 index > 0,
                 (rule, raster),
                 (base, texel_base),
+                origin,
             );
         }
-        self.entries.insert(
-            key,
-            Entry {
-                base,
-                texel_base,
-                words: block_words,
-                geometry_slots,
-                record,
-                slices: u32::try_from(slices.len()).expect("slice count fits u32"),
-                generated: false,
-                retained: retain,
-                src: None,
-                last_used: self.epoch,
-            },
-        );
+        self.has_ungenerated = true;
+        self.last_touch_miss = None;
         self.generated += 1;
-        self.draws.push(Draw { key, shift });
+        self.draws.push(Draw { bucket, key, shift });
         Ok(u32::try_from(self.draws.len() - 1).expect("draw count fits u32"))
     }
 
@@ -907,22 +1692,36 @@ impl GpuCoverage {
     /// one of whose strips does not fit an empty batch, or whose slices'
     /// blocks together pass the binding limit, refuses the draw before
     /// anything is appended.
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        clippy::cast_precision_loss,
-        reason = "the placed bound's rows are integers, and strip indices are clamped to them"
-    )]
+    #[cfg(test)]
     fn slices(
         &self,
         prepared: &GpuPath,
         raster: Affine,
         clip: [f32; 4],
     ) -> Result<Vec<Slice>, RenderError> {
+        self.slices_with_scratch(prepared, raster, clip, self.limit.bytes)
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss,
+        clippy::too_many_lines,
+        reason = "the placed bound's rows are integers, and strip indices are clamped to them"
+    )]
+    fn slices_with_scratch(
+        &self,
+        prepared: &GpuPath,
+        raster: Affine,
+        clip: [f32; 4],
+        scratch_cap: u64,
+    ) -> Result<Vec<Slice>, RenderError> {
         let bound = prepared.bound;
+        let scratch_cap = scratch_cap.min(self.limit.bytes);
         if let Ok((rows, totals)) =
             path_rows(prepared, &prepared.inputs(), &bound, FrameTotals::default())
             && rows.fits(self.limit)
+            && rows.largest_scratch() <= scratch_cap
         {
             return Ok(vec![Slice::whole(prepared, bound, clip, (rows, totals))]);
         }
@@ -972,21 +1771,23 @@ impl GpuCoverage {
             slice.segments = inputs.segments;
             let (rows, totals) = path_rows(prepared, &inputs, &slice, FrameTotals::default())?;
             let [_, rows_top, _, rows_bottom] = slice.rect;
-            Ok(rows.fits(self.limit).then(|| {
-                let slice = Slice {
-                    bound: slice,
-                    clip: [
-                        clip[0],
-                        clip[1].max(rows_top),
-                        clip[2],
-                        clip[3].min(rows_bottom),
-                    ],
-                    inputs,
-                    runs: Vec::new(),
-                    solo: (rows, totals),
-                };
-                (slice, rows.arena)
-            }))
+            Ok(
+                (rows.fits(self.limit) && rows.largest_scratch() <= scratch_cap).then(|| {
+                    let slice = Slice {
+                        bound: slice,
+                        clip: [
+                            clip[0],
+                            clip[1].max(rows_top),
+                            clip[2],
+                            clip[3].min(rows_bottom),
+                        ],
+                        inputs,
+                        runs: SliceRuns::Empty,
+                        solo: (rows, totals),
+                    };
+                    (slice, rows.arena)
+                }),
+            )
         };
         let mut slices = Vec::new();
         // The slice each strip falls in.
@@ -1010,7 +1811,7 @@ impl GpuCoverage {
                 (fitting, to) = (larger, to + 1);
             }
             arena += fitting.1;
-            if arena > self.limit.bytes {
+            if arena.min(block_bytes(&bound)) > self.limit.bytes {
                 return Err(RenderError::Unsupported(
                     "GPU coverage output exceeds device buffer limit",
                 ));
@@ -1023,10 +1824,7 @@ impl GpuCoverage {
         // reaches.
         for (first, last, unit) in units() {
             for slice in &mut slices[slice_of[first]..=slice_of[last]] {
-                match slice.runs.last_mut() {
-                    Some(run) if run[1] == unit.inputs[0] => run[1] = unit.inputs[1],
-                    _ => slice.runs.push(unit.inputs),
-                }
+                slice.runs.push_coalesced(unit.inputs);
             }
         }
         Ok(slices)
@@ -1059,7 +1857,10 @@ impl GpuCoverage {
                 .and_then(|(rows, totals)| {
                     let mut next = self.batch.bound;
                     next.add(&rows);
-                    next.fits(self.limit).then_some((next, totals))
+                    (next.fits(self.limit)
+                        && (next.largest_scratch() <= self.scratch_limit
+                            || slice.solo.0.largest_scratch() > self.scratch_limit))
+                        .then_some((next, totals))
                 });
             append.unwrap_or_else(|| {
                 let fresh = empty(self.paths.len());
@@ -1088,6 +1889,7 @@ impl GpuCoverage {
         continues: bool,
         (rule, raster): (u32, Affine),
         (base, texel_base): (u32, u32),
+        origin: [f32; 2],
     ) {
         let GpuPath {
             elements,
@@ -1156,6 +1958,8 @@ impl GpuCoverage {
             [words[42], words[43]] = dash.phase;
         }
         words[CONTINUES_WORD] = u32::from(continues);
+        words[46] = origin[0].to_bits();
+        words[47] = origin[1].to_bits();
 
         self.paths.push(words);
         self.batch.end = self.paths.len();
@@ -1175,7 +1979,7 @@ impl GpuCoverage {
         }
         self.dash_sources.push(dash.clone());
         let first_run = self.input_runs.len();
-        self.input_runs.extend_from_slice(runs);
+        self.input_runs.extend_from_slice(runs.as_slice());
         self.record_runs.push(first_run..self.input_runs.len());
         self.batch.seg_total += u32::try_from(bound.segments).expect("segments");
         self.batch.bin_total += u32::try_from(bound.bins).expect("bins");
@@ -1196,27 +2000,156 @@ impl GpuCoverage {
     #[inline]
     pub fn settle(&mut self, draws_coverage: bool) {
         self.evict_undrawn();
+        #[cfg(target_vendor = "apple")]
+        self.try_async_arena_shrink(draws_coverage);
         if draws_coverage && u64::from(self.arena.tail) > 2 * self.live_words {
             self.compact(0)
                 .expect("the live blocks fit the arena they came from");
         }
     }
 
-    /// Drop undrawn placements of the same path `content` before allocating a
-    /// new placement for it: a transforming or scaling path supersedes its
-    /// prior-frame placement rather than retaining dead copies until the
-    /// undrawn budget fills. Entries drawn this frame (`last_used == epoch`)
-    /// are untouched.
-    fn evict_superseded(&mut self, content: u64) {
-        let mut evicted = 0u64;
-        self.entries.retain(|key, entry| {
-            if key.content() == content && entry.last_used < self.epoch {
-                evicted += u64::from(entry.words);
-                false
-            } else {
-                true
-            }
+    /// Non-blocking single-entry arena right-sizing on Apple Metal: once the
+    /// miss command buffer's 12-byte header readback finishes, repack the single
+    /// resident entry into an exact-fit arena when doing so reclaims at least
+    /// `ASYNC_SHRINK_MIN_SAVED_BYTES` and 25% of the allocated buffer.
+    #[cfg(target_vendor = "apple")]
+    fn try_async_arena_shrink(&mut self, draws_coverage: bool) {
+        use objc2_metal::MTLBuffer as _;
+        use std::sync::atomic::Ordering;
+        if !draws_coverage
+            || self.compaction.is_some()
+            || self.last_touch_miss.is_some()
+            || self.arena.pending
+            || self.entries.len() != 1
+        {
+            return;
+        }
+        let Some(ready) = self
+            .pending_shrink
+            .as_ref()
+            .map(|p| p.ready.load(Ordering::Acquire) != 0)
+        else {
+            return;
+        };
+        if !ready {
+            return;
+        }
+        let pending = self.pending_shrink.take().expect("checked above");
+        // SAFETY: `pending.header_buf` is a 16-byte `StorageModeShared` buffer
+        // whose 12-byte GPU copy completed before `ready` was released.
+        let header: [u32; 3] = unsafe {
+            let ptr = pending.header_buf.0.contents().as_ptr().cast::<u32>();
+            [*ptr, *ptr.add(1), *ptr.add(2)]
+        };
+        self.header_rb_pool = Some(pending.header_buf);
+
+        if pending.arena_gen != self.arena.generation {
+            return;
+        }
+        let Some(entry) = self.entries.get_in_bucket(pending.bucket, &pending.key) else {
+            return;
+        };
+        if !entry.generated || entry.base != 0 || entry.last_used != self.epoch {
+            return;
+        }
+        let inst_count = header[0];
+        let texel_words = header[2];
+        if inst_count > entry.geometry_slots
+            || entry.texel_base.saturating_add(texel_words) > entry.words
+        {
+            return;
+        }
+        let new_geom_words = BLOCK_HEADER_WORDS + inst_count * GEOMETRY_WORDS;
+        let new_words = (new_geom_words + texel_words)
+            .next_multiple_of(GEOMETRY_WORDS)
+            .max(16);
+        let cur_words = self.arena.words;
+        if cur_words <= new_words
+            || u64::from(cur_words - new_words) * 4 < ASYNC_SHRINK_MIN_SAVED_BYTES
+            || u64::from(new_words) * 4 > u64::from(cur_words) * 3
+        {
+            return;
+        }
+        let Some(old_buf) = self.arena.buffer.clone() else {
+            return;
+        };
+        let old_mtl = self.arena.mtl.clone();
+        let old_texel_base = entry.texel_base;
+        let mut copies = Vec::with_capacity(2);
+        copies.push((0u64, 0u64, u64::from(new_geom_words) * 4));
+        if texel_words > 0 {
+            copies.push((
+                u64::from(old_texel_base) * 4,
+                u64::from(new_geom_words) * 4,
+                u64::from(texel_words) * 4,
+            ));
+        }
+        let entry_mut = self
+            .entries
+            .get_in_bucket_mut(pending.bucket, &pending.key)
+            .expect("entry checked above");
+        entry_mut.base = 0;
+        entry_mut.texel_base = new_geom_words;
+        entry_mut.geometry_slots = inst_count;
+        entry_mut.words = new_words;
+        entry_mut.src = Some(0);
+
+        self.live_words = u64::from(new_words);
+        self.arena.tail = new_words;
+        self.arena.words = new_words;
+        self.arena.pending = true;
+        self.draws_synced = None;
+        self.compaction = Some(Compaction {
+            source: old_buf,
+            source_mtl: old_mtl,
+            copies,
+            split_shrink: Some((pending.key, old_texel_base, new_geom_words, texel_words)),
         });
+    }
+
+    /// Drop undrawn placements in the same `(content, rule, surface)` bucket
+    /// before allocating a new placement for it: a transforming or scaling path
+    /// supersedes its prior-frame placement in O(1) without allocating or
+    /// retaining dead copies until the undrawn budget fills. Entries drawn this
+    /// frame (`last_used == epoch`) are untouched.
+    fn evict_superseded(&mut self, bucket: ContentBucket) {
+        let mut evicted = 0u64;
+        let mut removed_count = 0usize;
+        let remove_bucket = match self.entries.map.get_mut(&bucket) {
+            None => return,
+            Some(EntryBucket::One(slot)) => {
+                if slot.entry.last_used < self.epoch {
+                    evicted += u64::from(slot.entry.words);
+                    removed_count += 1;
+                    true
+                } else {
+                    false
+                }
+            }
+            Some(EntryBucket::Many(slots)) => {
+                let epoch = self.epoch;
+                slots.retain(|slot| {
+                    if slot.entry.last_used < epoch {
+                        evicted += u64::from(slot.entry.words);
+                        removed_count += 1;
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if slots.len() == 1 {
+                    let only = slots.pop().expect("len == 1");
+                    self.entries.map.insert(bucket, EntryBucket::One(only));
+                    false
+                } else {
+                    slots.is_empty()
+                }
+            }
+        };
+        if remove_bucket {
+            self.entries.map.remove(&bucket);
+        }
+        self.entries.count -= removed_count;
         if evicted > 0 {
             self.undrawn_bytes -= evicted * 4;
             self.live_words -= evicted;
@@ -1231,18 +2164,21 @@ impl GpuCoverage {
         if self.undrawn_bytes <= self.budget {
             return;
         }
-        let mut undrawn: Vec<CoverageKey> = self
+        let mut undrawn: Vec<(ContentBucket, CoverageKey, u64)> = self
             .entries
             .iter()
-            .filter(|(_, e)| e.last_used < self.epoch)
-            .map(|(&key, _)| key)
+            .filter(|(_, _, e)| e.last_used < self.epoch)
+            .map(|(bucket, key, e)| (bucket, key, e.last_used))
             .collect();
-        undrawn.sort_by_key(|&key| self.entries[&key].last_used);
-        for key in undrawn {
+        undrawn.sort_by_key(|&(_, _, last_used)| last_used);
+        for (bucket, key, _) in undrawn {
             if self.undrawn_bytes <= self.budget {
                 break;
             }
-            let entry = self.entries.remove(&key).expect("undrawn entry");
+            let entry = self
+                .entries
+                .remove_in_bucket(bucket, &key)
+                .expect("undrawn entry");
             self.undrawn_bytes -= u64::from(entry.words) * 4;
             self.live_words -= u64::from(entry.words);
         }
@@ -1286,18 +2222,21 @@ impl GpuCoverage {
     #[cold]
     #[inline(never)]
     fn evict_undrawn_to_fit(&mut self, extra: u32) {
-        let mut undrawn: Vec<CoverageKey> = self
+        let mut undrawn: Vec<(ContentBucket, CoverageKey, u64)> = self
             .entries
             .iter()
-            .filter(|(_, e)| e.last_used < self.epoch)
-            .map(|(&key, _)| key)
+            .filter(|(_, _, e)| e.last_used < self.epoch)
+            .map(|(bucket, key, e)| (bucket, key, e.last_used))
             .collect();
-        undrawn.sort_by_key(|&key| self.entries[&key].last_used);
-        for key in undrawn {
+        undrawn.sort_by_key(|&(_, _, last_used)| last_used);
+        for (bucket, key, _) in undrawn {
             if self.live_words + u64::from(extra) <= self.limit.words() {
                 break;
             }
-            let entry = self.entries.remove(&key).expect("undrawn entry");
+            let entry = self
+                .entries
+                .remove_in_bucket(bucket, &key)
+                .expect("undrawn entry");
             self.undrawn_bytes -= u64::from(entry.words) * 4;
             self.live_words -= u64::from(entry.words);
         }
@@ -1307,18 +2246,25 @@ impl GpuCoverage {
     /// ones redirect their dispatch record to the new block.
     #[cold]
     #[inline(never)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "arena compaction handles live entry relocation, split shrink, and Metal buffer sync"
+    )]
     fn compact(&mut self, extra: u32) -> Result<(), RenderError> {
         if self.live_words + u64::from(extra) > self.limit.words() {
             self.evict_undrawn_to_fit(extra);
         }
-        let mut order: Vec<CoverageKey> = self.entries.keys().copied().collect();
-        order.sort_by_key(|key| self.entries[key].base);
+        let mut order: Vec<(ContentBucket, CoverageKey, u32, u32)> = self
+            .entries
+            .iter()
+            .map(|(bucket, key, entry)| (bucket, key, entry.base, entry.words))
+            .collect();
+        order.sort_by_key(|&(_, _, base, _)| base);
         let mut tail = 0u32;
         let mut moves = Vec::with_capacity(order.len());
-        for key in order {
-            let entry = &self.entries[&key];
-            moves.push((key, tail));
-            tail += entry.words;
+        for (bucket, key, _, words) in order {
+            moves.push((bucket, key, tail));
+            tail += words;
         }
         if u64::from(tail) + u64::from(extra) > self.limit.words() {
             return Err(RenderError::Unsupported(
@@ -1332,10 +2278,12 @@ impl GpuCoverage {
         // newly generated words, where doubling would hold the live set's
         // size again in empty capacity. Clamped to what one binding can
         // address; the live set plus the immediate need already fit.
+        // A single-entry arena (`tail == 0`) needs only modest growth slack
+        // (1/16) rather than 1/4 empty padding; multi-entry arenas keep 1/4
+        // headroom to amortize repacks across live entries.
         let need = u64::from(tail) + u64::from(extra);
-        let words = (need + u64::from(extra).max(need / 4))
-            .min(self.limit.words())
-            .max(16);
+        let headroom = if tail == 0 { need / 16 } else { need / 4 };
+        let words = (need + headroom).min(self.limit.words()).max(16);
         // Generated content's source: an unrecorded compaction's buffer
         // still holds it, otherwise the live arena does.
         let source = self
@@ -1343,6 +2291,17 @@ impl GpuCoverage {
             .as_ref()
             .map(|compaction| compaction.source.clone())
             .or_else(|| self.arena.buffer.clone());
+        #[cfg(target_vendor = "apple")]
+        let source_mtl = self
+            .compaction
+            .as_ref()
+            .and_then(|compaction| compaction.source_mtl.clone())
+            .or_else(|| self.arena.mtl.clone());
+        #[cfg(target_vendor = "apple")]
+        let prev_split_shrink = self
+            .compaction
+            .as_ref()
+            .and_then(|compaction| compaction.split_shrink);
         // `words` is the capacity the arena will have at `ensure`: the
         // resident buffer's, or an earlier repack's planned replacement,
         // and zero with neither. A planned replacement too small for this
@@ -1350,17 +2309,47 @@ impl GpuCoverage {
         if u64::from(self.arena.words) < words {
             self.arena.words = u32::try_from(words).expect("arena words fit u32");
             self.arena.pending = true;
+            #[cfg(target_vendor = "apple")]
+            {
+                self.pending_shrink = None;
+            }
         }
         // Content repacked within the buffer it already lives in moves
         // only where its block shifts; a planned replacement receives
         // every generated block.
         let in_place = !self.arena.pending && source.as_ref() == self.arena.buffer.as_ref();
         let mut copies = Vec::new();
-        for (key, new_base) in moves {
-            let entry = self.entries.get_mut(&key).expect("compaction entry");
+        for (bucket, key, new_base) in moves {
+            let entry = self
+                .entries
+                .get_in_bucket_mut(bucket, &key)
+                .expect("compaction entry");
             if entry.generated {
                 let src = entry.src.unwrap_or(entry.base);
-                if !(in_place && src == new_base) {
+                #[cfg(target_vendor = "apple")]
+                let handled_split = if let Some((split_key, old_tex, geom_w, tex_w)) =
+                    prev_split_shrink
+                    && split_key == key
+                {
+                    copies.push((
+                        u64::from(src) * 4,
+                        u64::from(new_base) * 4,
+                        u64::from(geom_w) * 4,
+                    ));
+                    if tex_w > 0 {
+                        copies.push((
+                            u64::from(old_tex) * 4,
+                            u64::from(new_base + geom_w) * 4,
+                            u64::from(tex_w) * 4,
+                        ));
+                    }
+                    true
+                } else {
+                    false
+                };
+                #[cfg(not(target_vendor = "apple"))]
+                let handled_split = false;
+                if !(handled_split || in_place && src == new_base) {
                     copies.push((
                         u64::from(src) * 4,
                         u64::from(new_base) * 4,
@@ -1382,7 +2371,14 @@ impl GpuCoverage {
         }
         self.compaction = source
             .filter(|_| !copies.is_empty())
-            .map(|source| Compaction { source, copies });
+            .map(|source| Compaction {
+                source,
+                #[cfg(target_vendor = "apple")]
+                source_mtl,
+                copies,
+                #[cfg(target_vendor = "apple")]
+                split_shrink: prev_split_shrink,
+            });
         self.arena.tail = tail;
         Ok(())
     }
@@ -1399,8 +2395,14 @@ impl GpuCoverage {
     )]
     pub fn write_draw(&mut self, index: u32, anchor_global: u32, anchor: &mut Instance) {
         let draw = self.draws[index as usize];
-        let entry = &self.entries[&draw.key];
-        anchor.shape.half = [draw.shift[0] as f32, draw.shift[1] as f32];
+        let entry = self
+            .entries
+            .get_in_bucket(draw.bucket, &draw.key)
+            .expect("drawn entry exists");
+        anchor.shape.half = [
+            draw.shift[0] as f32 + entry.origin[0],
+            draw.shift[1] as f32 + entry.origin[1],
+        ];
         anchor.uv[0] = f32::from_bits(entry.texel_base);
         anchor.uv[1] = 0.0;
         let first_vertex = (anchor_global + 1) * 8;
@@ -1410,8 +2412,9 @@ impl GpuCoverage {
             self.draw_args.resize(base + ARGS_WORDS as usize, 0);
         }
         self.draw_args[base..base + ARGS_WORDS as usize].copy_from_slice(&[
-            // opaque: draw_indirect(8, n, first_vertex, first_instance)
-            8,
+            // opaque: draw_indirect(4, n, first_vertex, first_instance) — GPU
+            // coverage only emits 4-vertex quads (KIND_SPAN / KIND_REGION).
+            4,
             0,
             first_vertex,
             first_instance,
@@ -1447,28 +2450,59 @@ impl GpuCoverage {
     /// Its generation tells the renderer whether `bind0` is stale.
     pub fn ensure(&mut self, device: &wgpu::Device) -> Result<(), RenderError> {
         self.materialize_arena(device);
-        self.draws_buffer = Some(sized_buffer(
-            device,
-            self.draws_buffer.as_ref(),
-            "gpu draws",
-            (self.draws.len() as u64).max(1) * u64::from(ARGS_WORDS) * 4,
-            wgpu::BufferUsages::INDIRECT
+        let prev_draws = self.draws_buffer.as_ref().map(wgpu::Buffer::size);
+        let needed_draws = (self.draws.len() as u64).max(1) * u64::from(ARGS_WORDS) * 4;
+        if prev_draws.is_none_or(|sz| sz < needed_draws) {
+            self.draws_synced = None;
+            let usage = wgpu::BufferUsages::INDIRECT
                 | wgpu::BufferUsages::COPY_DST
                 | if cfg!(test) {
                     wgpu::BufferUsages::COPY_SRC
                 } else {
                     wgpu::BufferUsages::empty()
-                },
-        ));
+                };
+            #[cfg(target_vendor = "apple")]
+            {
+                let (buf, mtl) =
+                    create_metal_private_buffer(device, "gpu draws", needed_draws, usage);
+                self.draws_buffer = Some(buf);
+                self.draws_mtl = mtl;
+            }
+            #[cfg(not(target_vendor = "apple"))]
+            {
+                self.draws_buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("gpu draws"),
+                    size: needed_draws,
+                    usage,
+                    mapped_at_creation: false,
+                }));
+            }
+        }
         if let Some(copies) = self.in_place_copies() {
             let size = bounce_size(copies);
-            self.arena.bounce = Some(sized_buffer(
-                device,
-                self.arena.bounce.as_ref(),
-                "coverage bounce",
-                size,
-                wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
-            ));
+            #[cfg(target_vendor = "apple")]
+            {
+                let (buf, mtl) = sized_metal_buffer(
+                    device,
+                    self.arena.bounce.as_ref(),
+                    self.arena.bounce_mtl.as_ref(),
+                    "coverage bounce",
+                    size,
+                    wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                );
+                self.arena.bounce = Some(buf);
+                self.arena.bounce_mtl = mtl;
+            }
+            #[cfg(not(target_vendor = "apple"))]
+            {
+                self.arena.bounce = Some(sized_buffer(
+                    device,
+                    self.arena.bounce.as_ref(),
+                    "coverage bounce",
+                    size,
+                    wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                ));
+            }
         }
         if self.has_misses() {
             self.size_buffers(device, self.generation_sizes())?;
@@ -1489,14 +2523,25 @@ impl GpuCoverage {
 
     fn materialize_arena(&mut self, device: &wgpu::Device) {
         if self.arena.pending {
-            self.arena.buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("coverage arena"),
-                size: u64::from(self.arena.words) * 4,
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_SRC
-                    | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }));
+            let size = u64::from(self.arena.words) * 4;
+            let usage = wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST;
+            #[cfg(target_vendor = "apple")]
+            {
+                let (buf, mtl) = create_metal_private_buffer(device, "coverage arena", size, usage);
+                self.arena.buffer = Some(buf);
+                self.arena.mtl = mtl;
+            }
+            #[cfg(not(target_vendor = "apple"))]
+            {
+                self.arena.buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("coverage arena"),
+                    size,
+                    usage,
+                    mapped_at_creation: false,
+                }));
+            }
             self.arena.pending = false;
             self.arena.generation += 1;
         }
@@ -1505,9 +2550,7 @@ impl GpuCoverage {
     /// All surfaces have encoded their draws. Picture-only coverage can leave
     /// now: submitted commands own the old arena until its readers complete.
     pub fn finish_pictures(&mut self) {
-        let before = self.entries.len();
-        self.entries.retain(|_, entry| entry.retained);
-        if self.entries.len() == before {
+        if self.entries.retain(|entry| entry.retained) == 0 {
             return;
         }
         self.live_words = self
@@ -1523,6 +2566,10 @@ impl GpuCoverage {
             .sum();
         if self.entries.is_empty() {
             self.compaction = None;
+            #[cfg(target_vendor = "apple")]
+            {
+                self.pending_shrink = None;
+            }
             self.arena.trim();
         }
         // Mixed arenas reuse their existing storage. The next commit's
@@ -1556,6 +2603,8 @@ impl GpuCoverage {
     pub fn trim(&mut self) {
         self.generation_bytes = 0;
         self.entries.clear();
+        self.has_ungenerated = false;
+        self.last_touch_miss = None;
         self.compaction = None;
         self.live_words = 0;
         self.undrawn_bytes = 0;
@@ -1564,9 +2613,416 @@ impl GpuCoverage {
         self.cached_binds = None;
         self.work_dirty_prefix_bytes = 0;
         self.scratch_used = None;
+        #[cfg(target_vendor = "apple")]
+        {
+            self.hit_streak = 0;
+            self.pending_shrink = None;
+            self.header_rb_pool = None;
+            self.last_miss_done = None;
+        }
         self.uploads.clear();
         self.draws_buffer = None;
+        #[cfg(target_vendor = "apple")]
+        {
+            self.draws_mtl = None;
+        }
+        self.draws_synced = None;
         self.arena.trim();
+    }
+
+    /// Direct Apple Metal coverage prologue: encodes compaction blits, batch
+    /// staging copies, work clears, compute dispatches (with SIMD-parallel
+    /// `prefix_strips_simd` and `tile_solve_and_emit_simd`), draw-arg copies,
+    /// and optional async arena-header readback directly onto `encoder`'s
+    /// underlying `MTLCommandBuffer` — avoiding `split_encoder` and per-miss
+    /// wgpu compute recording. Returns `None` when the frame must fall back to
+    /// [`Self::record_prologue`] (e.g. dashed strokes).
+    #[cfg(target_vendor = "apple")]
+    #[expect(
+        clippy::too_many_lines,
+        clippy::cast_possible_truncation,
+        reason = "prepares batch staging slices and dispatches the direct Metal prologue on 64-bit Apple targets"
+    )]
+    pub fn record_prologue_metal(
+        &mut self,
+        fast: &mut super::metal_fast::MetalFastPass,
+        encoder: &mut wgpu::CommandEncoder,
+        timestamps: bool,
+    ) -> super::FastEncode {
+        use super::metal_fast::{
+            MetalCovBatch, MetalCovCompaction, MetalCovPrologue, MetalCovScratch,
+        };
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicU8;
+
+        enum SliceSrc {
+            Empty,
+            Direct(usize),
+            Packed(Range<usize>),
+        }
+        struct PrepBatch {
+            params: [u32; PARAMS_WORDS],
+            elem_src: SliceSrc,
+            stroke_src: SliceSrc,
+            path_range: Range<usize>,
+            clear_work_bytes: usize,
+            element_total: u32,
+            stroke_total: u32,
+            seg_total: u32,
+            strip_total: u32,
+            tile_total: u32,
+            path_count: u32,
+            uses_bins: bool,
+            seeded_range: Range<usize>,
+        }
+
+        if self.encoded || !self.has_draws() {
+            return super::FastEncode::Untimed;
+        }
+        if !self.has_misses() && self.compaction.is_none() && self.draws_already_synced() {
+            self.encoded = true;
+            return super::FastEncode::Untimed;
+        }
+        #[cfg(test)]
+        if self.stroke_snapshot.is_some() {
+            return super::FastEncode::Skipped;
+        }
+        if self.has_misses() {
+            for b in self.batches.iter().chain(std::iter::once(&self.batch)) {
+                if b.dash_total > 0 {
+                    return super::FastEncode::Skipped;
+                }
+            }
+        }
+        let Some(arena_mtl) = self.arena.mtl.as_ref().map(|b| b.0.as_ref()) else {
+            return super::FastEncode::Skipped;
+        };
+        let Some(draws_mtl) = self.draws_mtl.as_ref().map(|b| b.0.as_ref()) else {
+            return super::FastEncode::Skipped;
+        };
+
+        let mut prep_batches = Vec::new();
+        let mut seeded_all: Vec<(u64, u64)> = Vec::new();
+        let mut dirty_prefix = self.work_dirty_prefix_bytes;
+
+        if self.has_misses() {
+            let Some(work_size) = self
+                .buffers
+                .as_ref()
+                .and_then(|b| b.work.as_ref())
+                .map(wgpu::Buffer::size)
+            else {
+                return super::FastEncode::Skipped;
+            };
+            self.elements.clear();
+            self.strokes.clear();
+            let batch_count = self.batches.len() + 1;
+            prep_batches.reserve(batch_count);
+            for index in 0..batch_count {
+                let batch = self.batches.get(index).copied().unwrap_or(self.batch);
+                let plan = BatchPlan::new(batch);
+                let BatchPlan {
+                    params,
+                    work_clear_bytes,
+                    uses_bins,
+                    ..
+                } = plan;
+                let clear_bytes = work_clear_bytes.max(dirty_prefix).min(work_size);
+                dirty_prefix = work_clear_bytes;
+
+                let elem_src = if batch.element_total > 0 {
+                    let direct_fill = batch.end - batch.start == 1
+                        && self.record_runs[batch.start].len() == 1
+                        && self.input_runs[self.record_runs[batch.start].start]
+                            == [
+                                0,
+                                u32::try_from(self.element_sources[batch.start].len())
+                                    .expect("elements fit u32"),
+                            ];
+                    if direct_fill {
+                        SliceSrc::Direct(batch.start)
+                    } else {
+                        let start = self.elements.len();
+                        for (rel, runs) in
+                            self.record_runs[batch.start..batch.end].iter().enumerate()
+                        {
+                            let source = &self.element_sources[batch.start + rel];
+                            if source.is_empty() {
+                                continue;
+                            }
+                            let path_i = u32::try_from(rel).expect("path index");
+                            let mut slot = 0;
+                            for &[first, end] in &self.input_runs[runs.clone()] {
+                                self.elements.extend(
+                                    source[first as usize..end as usize].iter().map(|&element| {
+                                        let mut element = element;
+                                        element.head[2] = path_i;
+                                        element.head[3] = slot;
+                                        slot += element.head[1];
+                                        element
+                                    }),
+                                );
+                            }
+                        }
+                        SliceSrc::Packed(start..self.elements.len())
+                    }
+                } else {
+                    SliceSrc::Empty
+                };
+
+                let stroke_total = params[18];
+                let stroke_src = if stroke_total > 0 {
+                    let direct_stroke = batch.end - batch.start == 1
+                        && self.record_runs[batch.start].len() == 1
+                        && self.input_runs[self.record_runs[batch.start].start]
+                            == [
+                                0,
+                                u32::try_from(self.stroke_sources[batch.start].len())
+                                    .expect("stroke records fit u32"),
+                            ];
+                    if direct_stroke {
+                        self.paths[batch.start][36] = 0;
+                        SliceSrc::Direct(batch.start)
+                    } else {
+                        let start = self.strokes.len();
+                        for (rel, runs) in
+                            self.record_runs[batch.start..batch.end].iter().enumerate()
+                        {
+                            let source = &self.stroke_sources[batch.start + rel];
+                            if source.is_empty() {
+                                continue;
+                            }
+                            let path_i = u32::try_from(rel).expect("path index");
+                            let path_first = self.strokes.len() - start;
+                            self.paths[batch.start + rel][36] =
+                                u32::try_from(path_first).expect("stroke records fit u32");
+                            let mut slot = 0;
+                            for &[first, end] in &self.input_runs[runs.clone()] {
+                                let at = u32::try_from((self.strokes.len() - start) - path_first)
+                                    .expect("stroke records fit u32");
+                                let relink = |link: u32| {
+                                    if link == u32::MAX {
+                                        link
+                                    } else {
+                                        link - first * SLOTS + at * SLOTS
+                                    }
+                                };
+                                self.strokes.extend(
+                                    source[first as usize..end as usize].iter().map(|&record| {
+                                        let mut record = record;
+                                        record.head[2] = path_i;
+                                        record.head[3] = slot;
+                                        slot += record.head[1];
+                                        record.link = record.link.map(relink);
+                                        record
+                                    }),
+                                );
+                            }
+                        }
+                        SliceSrc::Packed(start..self.strokes.len())
+                    }
+                } else {
+                    SliceSrc::Empty
+                };
+
+                let seeded_start = seeded_all.len();
+                for (rel, path) in self.paths[batch.start..batch.end].iter().enumerate() {
+                    if path[CONTINUES_WORD] != 0 {
+                        seeded_all.push((
+                            u64::from(path[14] - BLOCK_HEADER_WORDS) * 4,
+                            (rel * PATH_WORDS * 4) as u64 + SEEDED_COUNTERS,
+                        ));
+                    }
+                }
+                let Ok(clear_work_bytes) = usize::try_from(clear_bytes) else {
+                    return super::FastEncode::Skipped;
+                };
+                prep_batches.push(PrepBatch {
+                    params,
+                    elem_src,
+                    stroke_src,
+                    path_range: batch.start..batch.end,
+                    clear_work_bytes,
+                    element_total: params[0],
+                    stroke_total,
+                    seg_total: batch.seg_total,
+                    strip_total: params[2],
+                    tile_total: params[4],
+                    path_count: params[3],
+                    uses_bins,
+                    seeded_range: seeded_start..seeded_all.len(),
+                });
+            }
+        }
+
+        let compaction = if let Some(comp) = &self.compaction {
+            let Some(source_raw) = comp.source_mtl.as_ref() else {
+                return super::FastEncode::Skipped;
+            };
+            let source_mtl = source_raw.0.as_ref();
+            let in_place = self.arena.buffer.as_ref() == Some(&comp.source);
+            let bounce = if in_place {
+                let Some(b) = self.arena.bounce_mtl.as_ref() else {
+                    return super::FastEncode::Skipped;
+                };
+                Some(b.0.as_ref())
+            } else {
+                None
+            };
+            let retire_source = if in_place {
+                None
+            } else {
+                Some(source_raw.0.clone())
+            };
+            Some(MetalCovCompaction {
+                source: source_mtl,
+                bounce,
+                copies: &comp.copies,
+                retire_source,
+            })
+        } else {
+            None
+        };
+
+        let scratch = if prep_batches.is_empty() {
+            None
+        } else {
+            let Some(m) = self.buffers.as_ref().and_then(|b| b.mtl.as_ref()) else {
+                return super::FastEncode::Skipped;
+            };
+            let Some(coverage) = m.coverage.as_ref().map(|b| b.0.as_ref()) else {
+                return super::FastEncode::Skipped;
+            };
+            let Some(work) = m.work.as_ref().map(|b| b.0.as_ref()) else {
+                return super::FastEncode::Skipped;
+            };
+            Some(MetalCovScratch {
+                params: m.params.0.as_ref(),
+                elements: m.elements.0.as_ref(),
+                paths: m.paths.0.as_ref(),
+                segments: m.segments.0.as_ref(),
+                coverage,
+                strokes: m.strokes.0.as_ref(),
+                args: m.args.0.as_ref(),
+                work,
+            })
+        };
+
+        let mut bases = Vec::with_capacity(self.draws.len());
+        let mut draw_count_copies = Vec::with_capacity(self.draws.len());
+        for (index, draw) in self.draws.iter().enumerate() {
+            let base = self
+                .entries
+                .get_in_bucket(draw.bucket, &draw.key)
+                .expect("drawn entry exists")
+                .base;
+            bases.push(base);
+            let count_word = u64::from(base) * 4;
+            let record = index as u64 * u64::from(ARGS_WORDS) * 4;
+            draw_count_copies.push((record, count_word));
+        }
+
+        // Single-entry miss in a large arena: schedule a 12-byte async header
+        // copy so `settle()` can right-size the arena once this CB finishes.
+        let shrink_target = if self.has_misses()
+            && self.entries.len() == 1
+            && u64::from(self.arena.words) * 4 >= ASYNC_SHRINK_MIN_SAVED_BYTES
+        {
+            self.entries
+                .iter()
+                .next()
+                .filter(|(_, _, e)| e.base == 0)
+                .map(|(bucket, key, _)| (bucket, key))
+        } else {
+            None
+        };
+        let shrink_buf = shrink_target.and_then(|_| {
+            self.header_rb_pool
+                .take()
+                .or_else(|| fast.create_shared_buffer(16).map(RawMtlBuffer))
+        });
+        let shrink_ready = shrink_buf.as_ref().map(|_| Arc::new(AtomicU8::new(0)));
+
+        let metal_batches: Vec<MetalCovBatch<'_>> = prep_batches
+            .iter()
+            .map(|b| {
+                let elements: &[u8] = match &b.elem_src {
+                    SliceSrc::Empty => &[],
+                    SliceSrc::Direct(i) => bytemuck::cast_slice(&self.element_sources[*i]),
+                    SliceSrc::Packed(r) => bytemuck::cast_slice(&self.elements[r.clone()]),
+                };
+                let strokes: &[u8] = match &b.stroke_src {
+                    SliceSrc::Empty => &[],
+                    SliceSrc::Direct(i) => bytemuck::cast_slice(&self.stroke_sources[*i]),
+                    SliceSrc::Packed(r) => bytemuck::cast_slice(&self.strokes[r.clone()]),
+                };
+                MetalCovBatch {
+                    params: bytemuck::cast_slice(&b.params),
+                    elements,
+                    strokes,
+                    paths: bytemuck::cast_slice(self.paths[b.path_range.clone()].as_flattened()),
+                    clear_work_bytes: b.clear_work_bytes,
+                    element_total: b.element_total,
+                    stroke_total: b.stroke_total,
+                    seg_total: b.seg_total,
+                    strip_total: b.strip_total,
+                    tile_total: b.tile_total,
+                    path_count: b.path_count,
+                    uses_bins: b.uses_bins,
+                    seeded_counters: &seeded_all[b.seeded_range.clone()],
+                }
+            })
+            .collect();
+
+        let header_readback = shrink_buf
+            .as_ref()
+            .zip(shrink_ready.as_ref())
+            .map(|(buf, flag)| (0u64, buf.0.as_ref(), Arc::clone(flag)));
+        let miss_done = self.has_misses().then(|| Arc::new(AtomicU8::new(0)));
+
+        let plan = MetalCovPrologue {
+            arena: arena_mtl,
+            draws: draws_mtl,
+            compaction,
+            scratch,
+            batches: &metal_batches,
+            draw_args: bytemuck::cast_slice(&self.draw_args),
+            draw_count_copies: &draw_count_copies,
+            header_readback,
+            done_flag: miss_done.clone(),
+            args_tiles: ARGS_TILES as usize,
+            args_complex_edges: ARGS_COMPLEX_EDGES as usize,
+            args_complex_pix: ARGS_COMPLEX_PIX as usize,
+            args_partial: u64::from(ARGS_PARTIAL),
+            args_normal: u64::from(ARGS_NORMAL),
+        };
+
+        let result = fast.encode_gpu_cov_prologue(encoder, &plan, timestamps);
+        if matches!(result, super::FastEncode::Skipped) {
+            if let Some(buf) = shrink_buf {
+                self.header_rb_pool = Some(buf);
+            }
+            return super::FastEncode::Skipped;
+        }
+
+        self.encoded = true;
+        self.work_dirty_prefix_bytes = dirty_prefix;
+        self.draws_synced = Some((self.arena.generation, self.draw_args.clone(), bases));
+        if let Some(done) = miss_done {
+            self.last_miss_done = Some(done);
+        }
+        if let (Some((bucket, key)), Some(header_buf), Some(ready)) =
+            (shrink_target, shrink_buf, shrink_ready)
+        {
+            self.pending_shrink = Some(PendingArenaShrink {
+                key,
+                bucket,
+                arena_gen: self.arena.generation,
+                header_buf,
+                ready,
+            });
+        }
+        result
     }
 
     /// Record the frame's coverage prologue on the encoder — a pending
@@ -1586,6 +3042,9 @@ impl GpuCoverage {
             return;
         }
         self.encoded = true;
+        if !self.has_misses() && self.compaction.is_none() && self.draws_already_synced() {
+            return;
+        }
         let arena = self.arena.buffer().expect("coverage arena sized").clone();
         if let Some(compaction) = &self.compaction {
             if compaction.source == arena {
@@ -1628,8 +3087,15 @@ impl GpuCoverage {
         queue.write_buffer(&draws_buffer, 0, bytemuck::cast_slice(&self.draw_args));
         // Each phase's instance count is the block's count word,
         // finalized once `finalize_headers` ran.
+        let mut bases = Vec::with_capacity(self.draws.len());
         for (index, draw) in self.draws.iter().enumerate() {
-            let count_word = u64::from(self.entries[&draw.key].base) * 4;
+            let base = self
+                .entries
+                .get_in_bucket(draw.bucket, &draw.key)
+                .expect("drawn entry exists")
+                .base;
+            bases.push(base);
+            let count_word = u64::from(base) * 4;
             let record = index as u64 * u64::from(ARGS_WORDS) * 4;
             for offset in [4, u64::from(ARGS_PARTIAL) + 4, u64::from(ARGS_NORMAL) + 4] {
                 encoder.copy_buffer_to_buffer(
@@ -1641,8 +3107,13 @@ impl GpuCoverage {
                 );
             }
         }
+        self.draws_synced = Some((self.arena.generation, self.draw_args.clone(), bases));
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "grows and caches the nine GPU coverage scratch buffers and Metal handles together"
+    )]
     fn size_buffers(&mut self, device: &wgpu::Device, sizes: [u64; 7]) -> Result<(), RenderError> {
         // Batching holds every scratch buffer to the binding limit, the
         // device's hard bound. A buffer retained from an earlier frame is
@@ -1660,19 +3131,21 @@ impl GpuCoverage {
         // keep them untouched without touching `buffers_gen` or `cached_binds`.
         if let Some(prev) = self.buffers.as_ref()
             && prev.params.size() >= PARAMS_BLOCKS * u64::from(PARAMS_STRIDE)
-            && prev.coverage.size() >= sizes[0]
+            && prev.coverage.as_ref().is_some_and(|b| b.size() >= sizes[0])
             && prev.elements.size() >= sizes[1]
             && prev.strokes.size() >= sizes[2]
             && prev.paths.size() >= sizes[3]
             && prev.segments.size() >= sizes[4]
             && prev.args.size() >= DISPATCH_ARGS_WORDS * 4
-            && prev.work.size() >= sizes[6]
+            && prev.work.as_ref().is_some_and(|b| b.size() >= sizes[6])
         {
             self.generation_bytes = scratch_bytes(sizes, None, limit);
             return Ok(());
         }
         let previous = self.buffers.as_ref();
-        let prev_work_size = previous.map(|b| b.work.size());
+        let prev_work_size = previous
+            .and_then(|b| b.work.as_ref())
+            .map(wgpu::Buffer::size);
         // Tests read the buffers back; the runtime never does.
         let storage = wgpu::BufferUsages::STORAGE
             | wgpu::BufferUsages::COPY_DST
@@ -1681,68 +3154,184 @@ impl GpuCoverage {
             } else {
                 wgpu::BufferUsages::empty()
             };
-        let work = grown_buffer(
-            device,
-            previous.map(|b| &b.work),
-            "cov work",
-            (sizes[6], limit),
-            storage,
-        );
-        if prev_work_size != Some(work.size()) {
-            self.work_dirty_prefix_bytes = 0;
-        }
-        self.buffers = Some(Buffers {
-            params: sized_buffer(
+        #[cfg(target_vendor = "apple")]
+        {
+            let prev_mtl = previous.and_then(|b| b.mtl.as_ref());
+            let (work, work_mtl) = grown_metal_buffer(
+                device,
+                previous.and_then(|b| b.work.as_ref()),
+                prev_mtl.and_then(|m| m.work.as_ref()),
+                "cov work",
+                (sizes[6], limit),
+                storage,
+            );
+            if prev_work_size != Some(work.size()) {
+                self.work_dirty_prefix_bytes = 0;
+            }
+            let (params, params_mtl) = sized_metal_buffer(
                 device,
                 previous.map(|b| &b.params),
+                prev_mtl.map(|m| &m.params),
                 "cov params",
                 PARAMS_BLOCKS * u64::from(PARAMS_STRIDE),
                 wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            ),
-            elements: grown_buffer(
+            );
+            let (elements, elements_mtl) = grown_metal_buffer(
                 device,
                 previous.map(|b| &b.elements),
+                prev_mtl.map(|m| &m.elements),
                 "cov elements",
                 (sizes[1], limit),
                 storage,
-            ),
-            paths: grown_buffer(
+            );
+            let (paths, paths_mtl) = grown_metal_buffer(
                 device,
                 previous.map(|b| &b.paths),
+                prev_mtl.map(|m| &m.paths),
                 "cov paths",
                 (sizes[3], limit),
                 storage,
-            ),
-            segments: grown_buffer(
+            );
+            let (segments, segments_mtl) = grown_metal_buffer(
                 device,
                 previous.map(|b| &b.segments),
+                prev_mtl.map(|m| &m.segments),
                 "cov segments",
                 (sizes[4], limit),
                 storage,
-            ),
-            coverage: grown_buffer(
+            );
+            let (coverage, coverage_mtl) = grown_metal_buffer(
                 device,
-                previous.map(|b| &b.coverage),
+                previous.and_then(|b| b.coverage.as_ref()),
+                prev_mtl.and_then(|m| m.coverage.as_ref()),
                 "cov scratch",
                 (sizes[0], limit),
                 storage,
-            ),
-            strokes: grown_buffer(
+            );
+            let (strokes, strokes_mtl) = grown_metal_buffer(
                 device,
                 previous.map(|b| &b.strokes),
+                prev_mtl.map(|m| &m.strokes),
                 "cov strokes",
                 (sizes[2], limit),
                 storage,
-            ),
-            args: sized_buffer(
+            );
+            let (args, args_mtl) = sized_metal_buffer(
                 device,
                 previous.map(|b| &b.args),
+                prev_mtl.map(|m| &m.args),
                 "cov args",
                 DISPATCH_ARGS_WORDS * 4,
                 storage | wgpu::BufferUsages::INDIRECT,
-            ),
-            work,
-        });
+            );
+            let mtl = match (
+                params_mtl,
+                elements_mtl,
+                paths_mtl,
+                segments_mtl,
+                coverage_mtl,
+                strokes_mtl,
+                args_mtl,
+                work_mtl,
+            ) {
+                (
+                    Some(params),
+                    Some(elements),
+                    Some(paths),
+                    Some(segments),
+                    Some(coverage),
+                    Some(strokes),
+                    Some(args),
+                    Some(work),
+                ) => Some(MetalBuffers {
+                    params,
+                    elements,
+                    paths,
+                    segments,
+                    coverage: Some(coverage),
+                    strokes,
+                    args,
+                    work: Some(work),
+                }),
+                _ => None,
+            };
+            self.buffers = Some(Buffers {
+                params,
+                elements,
+                paths,
+                segments,
+                coverage: Some(coverage),
+                strokes,
+                args,
+                work: Some(work),
+                mtl,
+            });
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            let work = grown_buffer(
+                device,
+                previous.and_then(|b| b.work.as_ref()),
+                "cov work",
+                (sizes[6], limit),
+                storage,
+            );
+            if prev_work_size != Some(work.size()) {
+                self.work_dirty_prefix_bytes = 0;
+            }
+            self.buffers = Some(Buffers {
+                params: sized_buffer(
+                    device,
+                    previous.map(|b| &b.params),
+                    "cov params",
+                    PARAMS_BLOCKS * u64::from(PARAMS_STRIDE),
+                    wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                ),
+                elements: grown_buffer(
+                    device,
+                    previous.map(|b| &b.elements),
+                    "cov elements",
+                    (sizes[1], limit),
+                    storage,
+                ),
+                paths: grown_buffer(
+                    device,
+                    previous.map(|b| &b.paths),
+                    "cov paths",
+                    (sizes[3], limit),
+                    storage,
+                ),
+                segments: grown_buffer(
+                    device,
+                    previous.map(|b| &b.segments),
+                    "cov segments",
+                    (sizes[4], limit),
+                    storage,
+                ),
+                coverage: Some(grown_buffer(
+                    device,
+                    previous.and_then(|b| b.coverage.as_ref()),
+                    "cov scratch",
+                    (sizes[0], limit),
+                    storage,
+                )),
+                strokes: grown_buffer(
+                    device,
+                    previous.map(|b| &b.strokes),
+                    "cov strokes",
+                    (sizes[2], limit),
+                    storage,
+                ),
+                args: sized_buffer(
+                    device,
+                    previous.map(|b| &b.args),
+                    "cov args",
+                    DISPATCH_ARGS_WORDS * 4,
+                    storage | wgpu::BufferUsages::INDIRECT,
+                ),
+                work: Some(work),
+            });
+        }
         self.buffers_gen += 1;
         self.cached_binds = None;
         // What a fresh allocation of this working set takes once it is
@@ -1768,7 +3357,6 @@ impl GpuCoverage {
         delivery: crate::render::shaders::ShaderDelivery,
         timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
     ) {
-        self.ensure_pipes(device, delivery, batch);
         let plan = BatchPlan::new(batch);
         let BatchPlan {
             params,
@@ -1776,6 +3364,7 @@ impl GpuCoverage {
             uses_bins,
             ..
         } = plan;
+        self.ensure_pipes(device, delivery, batch, uses_bins);
         let strip_total = params[2];
         let path_count = params[3];
         let tile_total = params[4];
@@ -1938,10 +3527,15 @@ impl GpuCoverage {
         // prefix of `work` (and any previous batch's larger prefix); `col_count`,
         // `col_delta`, and `complex_area` self-clean to 0 in `emit_tiles` and
         // `finalize_complex_cols`.
+        let buffers_work = buffers.work.as_ref().expect("coverage work buffer sized");
+        let buffers_coverage = buffers
+            .coverage
+            .as_ref()
+            .expect("coverage scratch buffer sized");
         let clear_bytes = work_clear_bytes
             .max(self.work_dirty_prefix_bytes)
-            .min(buffers.work.size());
-        encoder.clear_buffer(&buffers.work, 0, Some(clear_bytes));
+            .min(buffers_work.size());
+        encoder.clear_buffer(buffers_work, 0, Some(clear_bytes));
         self.work_dirty_prefix_bytes = work_clear_bytes;
 
         let arena = self.arena.buffer().expect("coverage arena sized");
@@ -1991,7 +3585,7 @@ impl GpuCoverage {
                 },
                 wgpu::BindGroupEntry {
                     binding: 4,
-                    resource: buffers.coverage.as_entire_binding(),
+                    resource: buffers_coverage.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 5,
@@ -1999,7 +3593,7 @@ impl GpuCoverage {
                 },
                 wgpu::BindGroupEntry {
                     binding: 6,
-                    resource: buffers.work.as_entire_binding(),
+                    resource: buffers_work.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 7,
@@ -2035,7 +3629,7 @@ impl GpuCoverage {
             };
             pass.set_bind_group(0, bind, &[0]);
             if batch.element_total > 0 {
-                pass.set_pipeline(&pipes.flatten);
+                pass.set_pipeline(pipes.flatten.as_ref().expect("flatten pipeline prepared"));
                 dispatch(&mut pass, params[0]);
             }
             if stroke_total > dash_total {
@@ -2070,7 +3664,7 @@ impl GpuCoverage {
             }
             if uses_bins {
                 if batch.element_total > 0 || stroke_total > dash_total {
-                    pass.set_pipeline(&pipes.bin);
+                    pass.set_pipeline(&pipes.bins.as_ref().expect("bin pipelines prepared").bin);
                     dispatch(&mut pass, batch.seg_total.div_ceil(8));
                 }
                 if dash_total > 0 {
@@ -2079,13 +3673,18 @@ impl GpuCoverage {
                     pass.dispatch_workgroups_indirect(&buffers.args, ARGS_DASH);
                 }
             } else if batch.seg_total > 0 {
-                pass.set_pipeline(&pipes.emit_fragments_direct);
+                pass.set_pipeline(
+                    pipes
+                        .emit_fragments_direct
+                        .as_ref()
+                        .expect("direct fragment pipeline prepared"),
+                );
                 dispatch(&mut pass, batch.seg_total);
             }
             #[cfg(test)]
             if let Some((dst, len)) = self.stroke_snapshot.clone() {
                 drop(pass);
-                encoder.copy_buffer_to_buffer(&buffers.coverage, 0, &dst, 0, len);
+                encoder.copy_buffer_to_buffer(buffers_coverage, 0, &dst, 0, len);
                 pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("gpu coverage (post-snapshot)"),
                     timestamp_writes: None,
@@ -2093,16 +3692,18 @@ impl GpuCoverage {
                 pass.set_bind_group(0, bind, &[0]);
             }
             if uses_bins {
+                let bin_pipes = pipes.bins.as_ref().expect("bin pipelines prepared");
                 pass.set_bind_group(0, args_bind, &[0]);
-                pass.set_pipeline(&pipes.prepare_dispatch);
+                pass.set_pipeline(&bin_pipes.prepare_dispatch);
                 pass.dispatch_workgroups(1, 1, 1);
                 pass.set_bind_group(0, bind, &[0]);
-                pass.set_pipeline(&pipes.fragment_bins);
+                pass.set_pipeline(&bin_pipes.fragment_bins);
                 pass.dispatch_workgroups_indirect(&buffers.args, 0);
             }
             if strip_total > 0 {
                 pass.set_pipeline(&pipes.prefix_strips);
-                dispatch(&mut pass, strip_total);
+                let groups = strip_total.div_ceil(32);
+                pass.dispatch_workgroups(groups.min(256), groups.div_ceil(256), 1);
             }
             if tile_total > 0 {
                 pass.set_bind_group(0, args_bind, &[0]);
@@ -2133,9 +3734,14 @@ impl GpuCoverage {
         device: &wgpu::Device,
         delivery: crate::render::shaders::ShaderDelivery,
         batch: Batch,
+        uses_bins: bool,
     ) {
+        let need_direct = !uses_bins && batch.seg_total > 0;
         if self.pipes.as_ref().is_some_and(|pipes| {
-            (batch.stroke_total == 0 || pipes.strokes.is_some())
+            (batch.element_total == 0 || pipes.flatten.is_some())
+                && (!need_direct || pipes.emit_fragments_direct.is_some())
+                && (!uses_bins || pipes.bins.is_some())
+                && (batch.stroke_total == 0 || pipes.strokes.is_some())
                 && (batch.dash_total == 0 || pipes.dashes.is_some())
         }) {
             return;
@@ -2162,7 +3768,7 @@ impl GpuCoverage {
             bind_group_layouts: &[Some(args_layout)],
             immediate_size: 0,
         });
-        let programs = delivery.coverage_programs(device);
+        let programs = delivery.coverage_programs_for(device, batch.dash_total > 0);
         let make = |entry| {
             let program = programs
                 .iter()
@@ -2182,21 +3788,34 @@ impl GpuCoverage {
             })
         };
         let pipes = self.pipes.get_or_insert_with(|| Pipes {
-            prepare_dispatch: make("prepare_dispatch"),
             prepare_tiles: make("prepare_tiles"),
             prepare_complex: make("prepare_complex"),
-            flatten: make("flatten"),
-            emit_fragments_direct: make("emit_fragments_direct"),
-            bin: make("bin"),
-            fragment_bins: make("fragment_bins"),
             prefix_strips: make("prefix_strips"),
             tile_solve_and_emit: make("tile_solve_and_emit"),
             integrate_complex_edges: make("integrate_complex_edges"),
             finalize_complex_pixels: make("finalize_complex_pixels"),
             finalize_headers: make("finalize_headers"),
+            flatten: None,
+            emit_fragments_direct: None,
+            bins: None,
             strokes: None,
             dashes: None,
         });
+        if batch.element_total > 0 {
+            pipes.flatten.get_or_insert_with(|| make("flatten"));
+        }
+        if need_direct {
+            pipes
+                .emit_fragments_direct
+                .get_or_insert_with(|| make("emit_fragments_direct"));
+        }
+        if uses_bins {
+            pipes.bins.get_or_insert_with(|| BinPipes {
+                prepare_dispatch: make("prepare_dispatch"),
+                bin: make("bin"),
+                fragment_bins: make("fragment_bins"),
+            });
+        }
         if batch.stroke_total > 0 {
             pipes.strokes.get_or_insert_with(|| StrokePipes {
                 stroke_emit: make("stroke_emit"),
@@ -2349,7 +3968,7 @@ impl BatchPlan {
             list_base,
             ..
         } = scratch;
-        let active_tile_cap = tile_total.min(fragments);
+        let active_tile_cap = batch.totals.active_tiles;
         let nodes_base =
             u32::try_from(batch.totals.stroke_end_words()).expect("nodes base fits u32");
         let tail_base = nodes_base + fragments * NODE_WORDS;
@@ -2509,6 +4128,7 @@ struct FrameTotals {
     fragments: u32,
     strips: u32,
     tiles: u32,
+    active_tiles: u32,
     bins: u32,
     dash_total: u32,
     stage_total: u32,
@@ -2535,11 +4155,7 @@ impl FrameTotals {
     /// every field.
     #[inline]
     const fn coverage_words(self) -> u64 {
-        let active_tile_cap = if self.tiles < self.fragments {
-            self.tiles as u64
-        } else {
-            self.fragments as u64
-        };
+        let active_tile_cap = self.active_tiles as u64;
         let cx_pix_cap = self.fragments as u64 / 3;
         let bin_words = if self.uses_bins {
             self.bins as u64 * 3
@@ -2563,7 +4179,7 @@ pub fn block_bytes(bound: &GpuBound) -> u64 {
     let to64 = |n: usize| u64::try_from(n).expect("bound fits u64");
     let arena_words = (u64::from(BLOCK_HEADER_WORDS)
         + to64(bound.instance_cap) * u64::from(GEOMETRY_WORDS)
-        + to64(bound.texels.div_ceil(4) + bound.cell_cap))
+        + to64(bound.texels.div_ceil(4)))
     .next_multiple_of(u64::from(GEOMETRY_WORDS));
     arena_words * 4
 }
@@ -2581,9 +4197,9 @@ fn path_rows(
     bound: &GpuBound,
     before: FrameTotals,
 ) -> Result<(BufferBounds, FrameTotals), RenderError> {
-    if bound.grid_w > MAX_TOKEN_WIDTH {
+    if bound.grid_w > MAX_TOKEN_WIDTH || bound.grid_h > MAX_TOKEN_HEIGHT {
         return Err(RenderError::Unsupported(
-            "GPU coverage width exceeds token range",
+            "GPU coverage dimensions exceed token range",
         ));
     }
     let key_range = || RenderError::Unsupported("GPU coverage key range exceeds u32");
@@ -2615,6 +4231,9 @@ fn path_rows(
             ))?,
         strips: before.strips + u32::try_from(strips).map_err(|_| key_range())?,
         tiles: before.tiles + u32::try_from(tiles).map_err(|_| key_range())?,
+        active_tiles: before.active_tiles
+            + u32::try_from(tiles.min(bound.fragments).min(bound.active_tiles))
+                .map_err(|_| key_range())?,
         bins: u32::try_from(bound.bins)
             .ok()
             .and_then(|bins| before.bins.checked_add(bins))
@@ -2746,6 +4365,43 @@ fn record_in_place(
 /// at least twofold over it, within `limit`, so a working set creeping up
 /// frame by frame reallocates a logarithmic number of times rather than
 /// once per frame (water-rs/waterui#4174).
+#[cfg(target_vendor = "apple")]
+fn grown_metal_buffer(
+    device: &wgpu::Device,
+    previous: Option<&wgpu::Buffer>,
+    previous_mtl: Option<&RawMtlBuffer>,
+    label: &'static str,
+    (size, limit): (u64, u64),
+    usage: wgpu::BufferUsages,
+) -> (wgpu::Buffer, Option<RawMtlBuffer>) {
+    let grown = grown_size(previous.map(wgpu::Buffer::size), size, limit);
+    let keep = previous.is_some_and(|b| b.size() == grown);
+    sized_metal_buffer(
+        device,
+        previous.filter(|_| keep),
+        previous_mtl.filter(|_| keep),
+        label,
+        grown,
+        usage,
+    )
+}
+
+#[cfg(target_vendor = "apple")]
+fn sized_metal_buffer(
+    device: &wgpu::Device,
+    previous: Option<&wgpu::Buffer>,
+    previous_mtl: Option<&RawMtlBuffer>,
+    label: &'static str,
+    size: u64,
+    usage: wgpu::BufferUsages,
+) -> (wgpu::Buffer, Option<RawMtlBuffer>) {
+    if let (Some(buffer), Some(mtl)) = (previous.filter(|b| b.size() >= size), previous_mtl) {
+        return (buffer.clone(), Some(mtl.clone()));
+    }
+    create_metal_private_buffer(device, label, size, usage)
+}
+
+#[cfg(not(target_vendor = "apple"))]
 fn grown_buffer(
     device: &wgpu::Device,
     previous: Option<&wgpu::Buffer>,
@@ -2763,10 +4419,10 @@ fn grown_buffer(
     )
 }
 
-/// Above this threshold, generation scratch buffers grow by 1.25× (matching
-/// arena compaction headroom) rather than doubling, so a small increase in a
-/// large path's fragment bound does not reserve tens of megabytes of slack.
-const SCRATCH_GENTLE_GROWTH_BYTES: u64 = 4 << 20;
+/// Above this threshold, generation scratch buffers grow by 1.125× rather
+/// than doubling, so a small increase in a large path's fragment or tile bound
+/// does not reserve megabytes of slack.
+const SCRATCH_GENTLE_GROWTH_BYTES: u64 = 512 << 10;
 
 /// The size of the scratch buffer [`grown_buffer`] holds for `size` bytes
 /// over a `previous` buffer of that size: the previous one while it is
@@ -2777,7 +4433,7 @@ fn grown_size(previous: Option<u64>, size: u64, limit: u64) -> u64 {
         Some(previous) if previous >= size => previous,
         Some(previous) => {
             let target = if previous >= SCRATCH_GENTLE_GROWTH_BYTES {
-                (previous + previous / 4).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT)
+                (previous + previous / 8).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT)
             } else {
                 previous * 2
             };
@@ -2800,6 +4456,7 @@ fn scratch_bytes(sizes: [u64; 7], resident: Option<[u64; 7]>, limit: u64) -> u64
         + PARAMS_BLOCKS * u64::from(PARAMS_STRIDE)
 }
 
+#[cfg(not(target_vendor = "apple"))]
 fn sized_buffer(
     device: &wgpu::Device,
     previous: Option<&wgpu::Buffer>,
@@ -2841,25 +4498,30 @@ mod tests {
             return;
         };
         let mut coverage = uncapped(&device);
-        let mut batch = Batch::default();
-        coverage.ensure_pipes(&device, delivery, batch);
+        let mut batch = Batch {
+            element_total: 1,
+            ..Batch::default()
+        };
+        coverage.ensure_pipes(&device, delivery, batch, false);
         let pipes = coverage.pipes.as_ref().unwrap();
         let fill = pipes.flatten.clone();
+        assert!(fill.is_some());
         assert!(pipes.strokes.is_none());
         assert!(pipes.dashes.is_none());
 
         batch.stroke_total = 1;
-        coverage.ensure_pipes(&device, delivery, batch);
+        coverage.ensure_pipes(&device, delivery, batch, false);
         let pipes = coverage.pipes.as_ref().unwrap();
         let stroke = pipes.strokes.as_ref().unwrap().stroke_emit.clone();
         assert_eq!(pipes.flatten, fill);
         assert!(pipes.dashes.is_none());
 
         batch.dash_total = 1;
-        coverage.ensure_pipes(&device, delivery, batch);
+        coverage.ensure_pipes(&device, delivery, batch, true);
         let pipes = coverage.pipes.as_ref().unwrap();
         assert_eq!(pipes.flatten, fill);
         assert_eq!(pipes.strokes.as_ref().unwrap().stroke_emit, stroke);
+        assert!(pipes.bins.is_some());
         assert!(pipes.dashes.is_some());
     }
 
@@ -3080,10 +4742,11 @@ mod tests {
                 true,
             )
             .expect("fits the device's own limits");
-        // A device whose binding limit sits below the largest single
-        // buffer's bound of this draw, far under the 256 MiB cap.
+        // A device whose binding limit sits below the combined arena block
+        // bound of this draw (which row-slicing cannot shrink), far under the
+        // 256 MiB cap.
         let small = wgpu::Limits {
-            max_storage_buffer_binding_size: probe.batch.bound.largest() / 2,
+            max_storage_buffer_binding_size: probe.batch.bound.arena / 2,
             ..wgpu::Limits::default()
         };
         let mut frame = GpuCoverage::with_limits(&small, None, u64::MAX);
@@ -3506,10 +5169,10 @@ mod tests {
             buffers.elements.clone(),
             buffers.paths.clone(),
             buffers.segments.clone(),
-            buffers.coverage.clone(),
+            buffers.coverage.as_ref().expect("coverage").clone(),
             buffers.strokes.clone(),
             buffers.args.clone(),
-            buffers.work.clone(),
+            buffers.work.as_ref().expect("work").clone(),
         ]
     }
 
@@ -3567,8 +5230,15 @@ mod tests {
             Some(start + interval),
             "the deadline is an idle interval after the generating frame"
         );
-        // The same work at new placements misses again: nothing allocates.
-        let second = [moved(small, 11)];
+        // The same content at a shifted subpixel placement misses again,
+        // superseding its prior arena block: nothing allocates.
+        let second = [GpuDraw::new(
+            10,
+            0,
+            Affine::translate((0.25, 0.0)),
+            small.path.clone(),
+            (1024, 768),
+        )];
         coverage_frame(&mut frame, gpu, &[&second[0]], start + step);
         assert_eq!(scratch(&frame), retained, "an equal frame reuses scratch");
         assert_eq!(frame.bytes(), bytes, "and holds no more");
@@ -3643,7 +5313,14 @@ mod tests {
         probe.ensure(device).expect("slice buffers fit");
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         probe.record_prologue(device, queue, &mut encoder, delivery, None);
-        let work = probe.buffers.as_ref().expect("scratch sized").work.clone();
+        let work = probe
+            .buffers
+            .as_ref()
+            .expect("scratch sized")
+            .work
+            .as_ref()
+            .expect("work sized")
+            .clone();
         let used = read_back(device, queue, &[(&work, 0, 8)], encoder);
         let (bins, fragments) = (used[0][0] as usize, used[0][1] as usize);
         assert!(
@@ -3702,10 +5379,10 @@ mod tests {
             &buffers.elements,
             &buffers.paths,
             &buffers.segments,
-            &buffers.coverage,
+            buffers.coverage.as_ref().expect("coverage sized"),
             &buffers.strokes,
             &buffers.args,
-            &buffers.work,
+            buffers.work.as_ref().expect("work sized"),
         ] {
             assert!(buffer.size() <= limit, "scratch is {} bytes", buffer.size());
         }
@@ -3733,7 +5410,12 @@ mod tests {
                 let entry = &frame.entries[&draw.key];
                 assert!(block[0] > 0, "the road emits");
                 assert!(block[0] <= entry.geometry_slots, "within the block's slots");
-                decode_block(block, entry.texel_base - entry.base, draw.shift)
+                decode_block(
+                    block,
+                    entry.texel_base - entry.base,
+                    entry.origin,
+                    draw.shift,
+                )
             })
             .collect();
         frame.submitted();
@@ -3753,6 +5435,7 @@ mod tests {
     fn decode_block(
         block: &[u32],
         texel_base: u32,
+        origin: [f32; 2],
         shift: [i32; 2],
     ) -> cherenkov_oracle::image::F32Image {
         const SIZE: (usize, usize) = (1024, 768);
@@ -3763,24 +5446,28 @@ mod tests {
             .iter()
             .take(block[0] as usize)
         {
-            let [x0, y0, x1, y1] = [0, 1, 2, 3].map(|i| f32::from_bits(record[i]) as usize);
-            let (offset, interior) = (record[4], record[5]);
-            let (start, end) = ((interior & 0xffff) as usize, (interior >> 16) as usize);
-            let stored = x1 - x0 - (end - start);
+            let [w0, w1, offset] = *record;
+            let x0 = (w0 & 0xffff).cast_signed() + origin[0] as i32;
+            let x1 = (w0 >> 16).cast_signed() + origin[0] as i32;
+            let y0 = (w1 & 0xffff).cast_signed() + origin[1] as i32;
+            let sh = (((w1 >> 16) & 3) + 1).cast_signed();
+            let y1 = y0 + sh;
+            let (start, end) = (((w1 >> 18) & 31) as usize, ((w1 >> 23) & 31) as usize);
+            let stored = (x1 - x0) as usize - (end - start);
             for y in y0..y1 {
                 for x in x0..x1 {
-                    let column = x - x0;
+                    let column = (x - x0) as usize;
                     let value = if offset == u32::MAX || (start..end).contains(&column) {
                         1.0
                     } else {
                         let packed = column - if column >= end { end - start } else { 0 };
-                        let pixel = (y - y0) * stored + packed;
+                        let pixel = (y - y0) as usize * stored + packed;
                         let word = block[(texel_base + offset) as usize + pixel / 4];
                         f32::from(((word >> ((pixel % 4) * 8)) & 255) as u8) / 255.0
                     };
                     let (px, py) = (
-                        usize::try_from(i64::try_from(x).unwrap() + i64::from(shift[0])).unwrap(),
-                        usize::try_from(i64::try_from(y).unwrap() + i64::from(shift[1])).unwrap(),
+                        usize::try_from(i64::from(x) + i64::from(shift[0])).unwrap(),
+                        usize::try_from(i64::from(y) + i64::from(shift[1])).unwrap(),
                     );
                     assert!(px < SIZE.0 && py < SIZE.1, "coverage lies on the target");
                     coverage[py * SIZE.0 + px] = value;
@@ -4354,10 +6041,12 @@ mod tests {
                 params: stub("cov params"),
                 elements: stub("cov elements"),
                 paths: stub("cov paths"),
-                coverage: stub("cov scratch"),
+                coverage: Some(stub("cov scratch")),
                 strokes: stub("cov strokes"),
                 args: stub("cov args"),
-                work: stub("cov work"),
+                work: Some(stub("cov work")),
+                #[cfg(target_vendor = "apple")]
+                mtl: None,
             });
             frame.ensure(&device).expect("coverage buffers fit");
             let scratch = frame.batch.stroke_scratch();
@@ -4382,7 +6071,7 @@ mod tests {
             let copies = [
                 (&buffers.segments, 0, buffers.segments.size()),
                 (&snapshot, 0, region_bytes),
-                (&buffers.work, 0, 20),
+                (buffers.work.as_ref().expect("work sized"), 0, 20),
                 (&buffers.paths, 0, path_bytes),
             ];
             let words = read_back(&device, &queue, &copies, encoder);
@@ -4588,14 +6277,17 @@ mod tests {
     #[test]
     fn large_scratch_growth_uses_gentle_headroom() {
         let limit = 256 << 20;
-        // Below 4 MiB: 2x doubling.
-        assert_eq!(grown_size(Some(1 << 20), (1 << 20) + 16, limit), 2 << 20);
-        // At/above 4 MiB: 1.25x headroom instead of doubling, staying 4-byte aligned for storage bindings.
-        assert_eq!(grown_size(Some(40 << 20), (40 << 20) + 16, limit), 50 << 20);
+        // Below 512 KiB: 2x doubling.
+        assert_eq!(
+            grown_size(Some(256 << 10), (256 << 10) + 16, limit),
+            512 << 10
+        );
+        // At/above 512 KiB: 1.125x headroom instead of doubling, staying 4-byte aligned for storage bindings.
+        assert_eq!(grown_size(Some(40 << 20), (40 << 20) + 16, limit), 45 << 20);
         let non_16_aligned = 30_588_600;
         let grown = grown_size(Some(non_16_aligned), non_16_aligned + 16, limit);
         assert_eq!(grown % wgpu::COPY_BUFFER_ALIGNMENT, 0);
-        assert_eq!(grown, 38_235_752);
+        assert_eq!(grown, 34_412_176);
     }
 
     #[test]
@@ -4649,5 +6341,370 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn empty_tile_interior_spans_cover_nonzero_and_evenodd() {
+        let Some((device, queue, delivery)) = delivery_device() else {
+            return;
+        };
+        // Two concentric rectangles on a 128x128 surface spanning multiple 16x4
+        // tiles horizontally and vertically:
+        // - Outer [4.5, 4.5]..[100.5, 61.5] exercises full 4-row empty tiles,
+        //   a partial bottom strip (`sh < 4`), and mixed-row empty tiles where
+        //   only a subset of rows in a 4-row strip are inside.
+        // - Inner [20.5, 16.5]..[84.5, 48.5] wound in the same direction raises
+        //   interior winding to 2 across empty tiles (`NonZero` = 1, `EvenOdd` = 0).
+        let mut elements = Vec::new();
+        for &(x0, y0, x1, y1) in &[(4.5, 4.5, 100.5, 61.5), (20.5, 16.5, 84.5, 48.5)] {
+            elements.extend([
+                PathEl::MoveTo(Point::new(x0, y0)),
+                PathEl::LineTo(Point::new(x1, y0)),
+                PathEl::LineTo(Point::new(x1, y1)),
+                PathEl::LineTo(Point::new(x0, y1)),
+                PathEl::ClosePath,
+            ]);
+        }
+        let path = crate::render::path::prepare_gpu(&elements, Affine::IDENTITY, (128.0, 128.0));
+        for rule in [0u32, 1u32] {
+            let draw = GpuDraw::new(
+                902 + u64::from(rule),
+                rule,
+                Affine::IDENTITY,
+                path.clone(),
+                (128, 128),
+            );
+            let mut frame = uncapped(&device);
+            frame.begin_frame(Instant::now());
+            frame.draw(&draw, true).expect("rect fits");
+            let limit = frame.limit.bytes;
+            let (images, _) =
+                coverage_blocks(&mut frame, (&device, &queue, delivery), &[draw], limit);
+            let image = &images[0];
+            let sample = |x: usize, y: usize| image.pixels[y * image.width as usize + x][0];
+            // Outer-only empty tiles (winding == 1): covered under both rules.
+            for (x, y) in [(52, 8), (52, 12), (52, 52), (52, 58)] {
+                assert_eq!(
+                    sample(x, y),
+                    1.0,
+                    "rule={rule}: outer empty-tile interior ({x},{y}) must be covered"
+                );
+            }
+            // Inner doubly-wound empty tiles (winding == 2): 1.0 for NonZero, 0.0 for EvenOdd.
+            let expected_inner = if rule == 0 { 1.0 } else { 0.0 };
+            for (x, y) in [(36, 24), (52, 32), (68, 40)] {
+                assert_eq!(
+                    sample(x, y),
+                    expected_inner,
+                    "rule={rule}: inner empty-tile interior ({x},{y}) mismatch"
+                );
+            }
+            // Outside the outer rectangle: uncovered under both rules.
+            assert_eq!(sample(2, 2), 0.0, "rule={rule}: outside must be empty");
+            assert_eq!(
+                sample(52, 63),
+                0.0,
+                "rule={rule}: below bottom must be empty"
+            );
+        }
+    }
+
+    #[test]
+    fn subpixel_transform_drift_reuses_resident_coverage() {
+        let Some(device) = device() else {
+            return;
+        };
+        let square = |edge: f64, raster: Affine, surface: (f64, f64)| {
+            crate::render::path::prepare_gpu(
+                &[
+                    PathEl::MoveTo(Point::new(0.0, 0.0)),
+                    PathEl::LineTo(Point::new(edge, 0.0)),
+                    PathEl::LineTo(Point::new(edge, edge)),
+                    PathEl::LineTo(Point::new(0.0, edge)),
+                    PathEl::ClosePath,
+                ],
+                raster,
+                surface,
+            )
+        };
+        let drift_step = 1.0 / 1_048_576.0;
+        let drift_about = |cx: f64, cy: f64, frame: u32| {
+            let s = (f64::from(frame) + 1.0).mul_add(drift_step, 1.0);
+            Affine::translate((cx, cy)) * Affine::scale(s) * Affine::translate((-cx, -cy))
+        };
+
+        // Both unclipped (within surface) and clipped (extending past surface)
+        // entries reuse their resident block across 150 frames of 2^-20 drift.
+        for &(clipped, edge, base_raster, surface) in &[
+            (
+                false,
+                360.0,
+                Affine::scale(5.0) * Affine::translate((10.0, 10.0)),
+                (2752_u32, 2064_u32),
+            ),
+            (
+                true,
+                768.0,
+                Affine::translate((-20.0, -20.0)) * Affine::scale(2.75),
+                (2064_u32, 2064_u32),
+            ),
+        ] {
+            let mut cov = GpuCoverage::with_limits(&device.limits(), None, 128 << 20);
+            let surf_f = (f64::from(surface.0), f64::from(surface.1));
+            let p0 = square(edge, base_raster, surf_f);
+            assert_eq!(p0.bound.clipped, clipped);
+            let d0 = GpuDraw::new(77, 0, base_raster, p0, surface);
+            cov.begin_frame(Instant::now());
+            cov.settle(true);
+            cov.draw(&d0, true).expect("frame 0");
+            assert_eq!(cov.generated(), 1);
+            assert!(cov.has_misses());
+            cov.ensure(&device).expect("ensure");
+            cov.encoded = true;
+            cov.submitted();
+
+            let (cx, cy) = (surf_f.0 * 0.5, surf_f.1 * 0.5);
+            for f in [0_u32, 30, 149] {
+                let r = drift_about(cx, cy, f) * base_raster;
+                let p = square(edge, r, surf_f);
+                let d = GpuDraw::new(77, 0, r, p, surface);
+                cov.begin_frame(Instant::now());
+                cov.touch_draw(&d);
+                cov.settle(true);
+                cov.draw(&d, true).expect("drifted frame");
+                assert_eq!(
+                    cov.generated(),
+                    0,
+                    "clipped={clipped} frame={f}: sub-0.20px drift must reuse resident entry"
+                );
+                assert!(!cov.has_misses());
+            }
+
+            // A different fill rule for the same content must never alias.
+            let p_eo = square(edge, base_raster, surf_f);
+            let d_eo = GpuDraw::new(77, 1, base_raster, p_eo, surface);
+            cov.begin_frame(Instant::now());
+            cov.touch_draw(&d_eo);
+            cov.settle(true);
+            cov.draw(&d_eo, true).expect("evenodd miss");
+            assert_eq!(cov.generated(), 1, "different fill rule must miss");
+            cov.ensure(&device).expect("ensure");
+            cov.encoded = true;
+            cov.submitted();
+
+            // A perceptible scale jump (> 0.20 px at corners) must miss.
+            let r_big = Affine::scale(1.01) * base_raster;
+            let p_big = square(edge, r_big, surf_f);
+            let d_big = GpuDraw::new(77, 0, r_big, p_big, surface);
+            cov.begin_frame(Instant::now());
+            cov.touch_draw(&d_big);
+            cov.settle(true);
+            cov.draw(&d_big, true).expect("large scale miss");
+            assert_eq!(cov.generated(), 1, "perceptible scale jump must miss");
+        }
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn hit_streak_releases_large_idle_scratch_preserving_single_replay() {
+        let Some((device, queue, delivery)) = delivery_device() else {
+            return;
+        };
+        let surface = (2048u32, 2048u32);
+        let mut els = Vec::new();
+        for i in 0..400 {
+            let x = f64::from(i % 20).mul_add(96.0, 16.0);
+            let y = f64::from(i / 20).mul_add(96.0, 16.0);
+            els.push(PathEl::MoveTo(Point::new(x, y)));
+            els.push(PathEl::LineTo(Point::new(x + 64.0, y)));
+            els.push(PathEl::LineTo(Point::new(x + 64.0, y + 64.0)));
+            els.push(PathEl::LineTo(Point::new(x, y + 64.0)));
+            els.push(PathEl::ClosePath);
+        }
+        let path = crate::render::path::prepare_gpu(
+            &els,
+            Affine::IDENTITY,
+            (f64::from(surface.0), f64::from(surface.1)),
+        );
+        let draw = GpuDraw::new(42, 0, Affine::IDENTITY, path, surface);
+        let mut cov = GpuCoverage::new(
+            &device,
+            None,
+            64 << 20,
+            super::super::PipelineCache::default(),
+        );
+        let t0 = Instant::now();
+        let interval = Duration::from_secs(1);
+
+        cov.begin_frame(t0);
+        cov.touch_draw(&draw);
+        cov.settle(true);
+        cov.draw(&draw, true).expect("miss");
+        let mut anchor = Instance::new(0);
+        cov.write_draw(0, 0, &mut anchor);
+        cov.ensure(&device).expect("ensure");
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        cov.record_prologue(&device, &queue, &mut enc, delivery, None);
+        queue.submit([enc.finish()]);
+        cov.submitted();
+        assert!(
+            cov.generation_resident_bytes() >= IDLE_SCRATCH_THRESHOLD,
+            "test path should allocate >= 512 KiB scratch"
+        );
+        let arena_bytes = cov.arena().expect("arena").size();
+
+        for hit in 1..IDLE_HIT_FRAMES {
+            cov.begin_frame(t0 + Duration::from_millis(8 * u64::from(hit)));
+            cov.touch_draw(&draw);
+            cov.settle(true);
+            cov.draw(&draw, true).expect("hit");
+            assert_eq!(cov.generated(), 0);
+            cov.submitted();
+            assert!(
+                cov.buffers.is_some(),
+                "hit {hit} must retain scratch before IDLE_HIT_FRAMES"
+            );
+            assert_eq!(cov.idle_deadline(interval), Some(t0 + interval));
+        }
+
+        cov.begin_frame(t0 + Duration::from_millis(8 * u64::from(IDLE_HIT_FRAMES)));
+        cov.touch_draw(&draw);
+        cov.settle(true);
+        cov.draw(&draw, true).expect("hit");
+        assert_eq!(cov.generated(), 0);
+        cov.submitted();
+        assert!(
+            cov.buffers
+                .as_ref()
+                .is_none_or(|b| b.coverage.is_none() && b.work.is_none()),
+            "hit streak must release large idle scratch (coverage + work)"
+        );
+        assert!(
+            cov.generation_resident_bytes() < IDLE_SCRATCH_THRESHOLD,
+            "retained tiny scratch must stay below IDLE_SCRATCH_THRESHOLD"
+        );
+        assert_eq!(cov.arena().expect("arena stays").size(), arena_bytes);
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies direct Metal prologue output parity with wgpu and async arena shrink end to end"
+    )]
+    fn direct_metal_prologue_matches_wgpu_and_shrinks_single_entry_arena() {
+        let Some((device, queue, delivery)) = delivery_device() else {
+            return;
+        };
+        let Some(mut fast) = super::super::metal_fast::MetalFastPass::new(&device, false) else {
+            return;
+        };
+        let surface = (2048u32, 2048u32);
+        let mut els = Vec::new();
+        for i in 0..80 {
+            let off = f64::from(i).mul_add(24.0, -60.0);
+            els.push(PathEl::MoveTo(Point::new(off, -40.0)));
+            els.push(PathEl::LineTo(Point::new(off + 12.0, -40.0)));
+            els.push(PathEl::LineTo(Point::new(off + 1900.0, 2100.0)));
+            els.push(PathEl::LineTo(Point::new(off + 1888.0, 2100.0)));
+            els.push(PathEl::ClosePath);
+        }
+        let path = crate::render::path::prepare_gpu(
+            &els,
+            Affine::IDENTITY,
+            (f64::from(surface.0), f64::from(surface.1)),
+        );
+        assert!(path.bound.clipped, "expected clipped path");
+        let draw = GpuDraw::new(99, 0, Affine::IDENTITY, path, surface);
+
+        let run_header = |use_metal: bool, fast: &mut super::super::metal_fast::MetalFastPass| {
+            let mut cov = GpuCoverage::new(
+                &device,
+                None,
+                64 << 20,
+                super::super::PipelineCache::default(),
+            );
+            cov.begin_frame(Instant::now());
+            cov.touch_draw(&draw);
+            cov.settle(true);
+            cov.draw(&draw, true).expect("miss");
+            let mut anchor = Instance::new(0);
+            cov.write_draw(0, 0, &mut anchor);
+            cov.ensure(&device).expect("ensure");
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            if use_metal {
+                assert!(!matches!(
+                    cov.record_prologue_metal(fast, &mut enc, false),
+                    super::super::FastEncode::Skipped
+                ));
+            } else {
+                cov.record_prologue(&device, &queue, &mut enc, delivery, None);
+            }
+            queue.submit([enc.finish()]);
+            cov.submitted();
+            let _ = device.poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            });
+            let rb = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("hdr rb"),
+                size: 16,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut cpy = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            cpy.copy_buffer_to_buffer(cov.arena().expect("arena"), 0, &rb, 0, 12);
+            queue.submit([cpy.finish()]);
+            rb.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+            let _ = device.poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            });
+            let mapped = rb.slice(..).get_mapped_range().expect("map header");
+            let hdr: [u32; 3] = [
+                u32::from_le_bytes(mapped[0..4].try_into().unwrap()),
+                u32::from_le_bytes(mapped[4..8].try_into().unwrap()),
+                u32::from_le_bytes(mapped[8..12].try_into().unwrap()),
+            ];
+            drop(mapped);
+            rb.unmap();
+            (cov, hdr)
+        };
+
+        let (_, wgpu_hdr) = run_header(false, &mut fast);
+        let (mut metal_cov, metal_hdr) = run_header(true, &mut fast);
+        assert_eq!(
+            metal_hdr, wgpu_hdr,
+            "direct Metal SIMD prologue must emit exact same header counts as wgpu"
+        );
+        let initial_arena_bytes = metal_cov.arena().expect("arena").size();
+        assert!(
+            initial_arena_bytes >= ASYNC_SHRINK_MIN_SAVED_BYTES,
+            "test path should start with >= 512 KiB arena"
+        );
+
+        metal_cov.begin_frame(Instant::now());
+        metal_cov.touch_draw(&draw);
+        metal_cov.settle(true);
+        metal_cov.draw(&draw, true).expect("hit");
+        let mut anchor = Instance::new(0);
+        metal_cov.write_draw(0, 0, &mut anchor);
+        metal_cov.ensure(&device).expect("ensure shrink");
+        let shrunk_arena_bytes = metal_cov.arena().expect("shrunk arena").size();
+        assert!(
+            shrunk_arena_bytes + ASYNC_SHRINK_MIN_SAVED_BYTES <= initial_arena_bytes,
+            "async shrink should reclaim >= 512 KiB (initial={initial_arena_bytes}, shrunk={shrunk_arena_bytes})"
+        );
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        assert!(!matches!(
+            metal_cov.record_prologue_metal(&mut fast, &mut enc, false),
+            super::super::FastEncode::Skipped
+        ));
+        queue.submit([enc.finish()]);
+        metal_cov.submitted();
+        let _ = device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
     }
 }

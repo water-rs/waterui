@@ -9,6 +9,8 @@ use executor_core::{spawn, spawn_local};
 use objc2::runtime::ProtocolObject;
 #[cfg(feature = "gpu_surface")]
 use objc2_metal::MTLDevice;
+#[cfg(all(feature = "gpu_surface", any(preview_entry, test)))]
+use std::cell::OnceCell;
 #[cfg(feature = "gpu_surface")]
 use std::cell::RefCell;
 #[cfg(feature = "gpu_surface")]
@@ -84,13 +86,71 @@ pub fn install_owners(env: &mut Environment, mtm: objc2::MainThreadMarker) {
     env.insert(cocoa_ui::capture::CapturePass::new(mtm));
 }
 
+/// Deferred GPU runtime initializer stored in `env` for preview runs.
+///
+/// Previews of pure-native views never pay for `wgpu` instance/adapter/device
+/// creation; the first GPU consumer that calls [`runtime`] initializes and
+/// caches the shared [`GpuRuntime`] in place.
+#[cfg(all(feature = "gpu_surface", any(preview_entry, test)))]
+struct LazyGpuRuntime {
+    runtime: OnceCell<Option<GpuRuntime>>,
+}
+
+#[cfg(all(feature = "gpu_surface", any(preview_entry, test)))]
+impl LazyGpuRuntime {
+    const fn new() -> Self {
+        Self {
+            runtime: OnceCell::new(),
+        }
+    }
+
+    fn get(&self) -> Option<GpuRuntime> {
+        self.runtime
+            .get_or_init(|| match pollster::block_on(GpuRuntime::new()) {
+                Ok(runtime) => Some(runtime),
+                Err(error) => {
+                    tracing::error!(
+                        "GPU runtime creation failed: {error}; no GPU services installed"
+                    );
+                    None
+                }
+            })
+            .clone()
+    }
+
+    #[cfg(test)]
+    fn is_initialized(&self) -> bool {
+        self.runtime.get().is_some()
+    }
+}
+
+/// Installs the CPU-only shared owners eagerly and defers [`GpuRuntime::new`]
+/// until the first consumer asks for [`runtime`].
+///
+/// # Panics
+///
+/// When a presentation anchor was already installed on `env`.
+#[cfg(all(feature = "gpu_surface", preview_entry))]
+pub fn install_lazy(env: &mut Environment, mtm: objc2::MainThreadMarker) {
+    install_owners(env, mtm);
+    env.insert(LazyGpuRuntime::new());
+}
+
 /// The environment's GPU runtime — `None` when the device refused to create
-/// one ([`prepare`] logged it and launched the app without GPU services), in
-/// which case every GPU-backed view mounts through [`unavailable_leaf`].
+/// one ([`prepare`] or [`install_lazy`] logged it and continued without GPU
+/// services), in which case every GPU-backed view mounts through
+/// [`unavailable_leaf`].
 #[cfg(feature = "gpu_surface")]
 #[must_use]
 pub fn runtime(env: &Environment) -> Option<GpuRuntime> {
-    env.get::<GpuRuntime>().cloned()
+    if let Some(runtime) = env.get::<GpuRuntime>() {
+        return Some(runtime.clone());
+    }
+    #[cfg(any(preview_entry, test))]
+    if let Some(lazy) = env.get::<LazyGpuRuntime>() {
+        return lazy.get();
+    }
+    None
 }
 
 /// The leaf a GPU-backed view mounts as when the process has no GPU runtime:
@@ -232,8 +292,8 @@ impl FilterPipelines {
     }
 }
 
-/// The environment's shared filter pipeline cache owner — `None` exactly
-/// when [`runtime`] is, since [`prepare`] installs it beside the runtime.
+/// The environment's shared filter pipeline cache owner — `None` when
+/// neither [`prepare`] nor [`install_lazy`] installed the shared owners.
 #[cfg(feature = "gpu_surface")]
 #[must_use]
 pub fn filter_pipelines(env: &Environment) -> Option<Rc<FilterPipelines>> {
@@ -243,10 +303,43 @@ pub fn filter_pipelines(env: &Environment) -> Option<Rc<FilterPipelines>> {
 /// The capture pass every display-driven view capture under `env` queues
 /// into, so one run-loop turn's captures commit once.
 ///
-/// `None` exactly when [`runtime`] is, since [`prepare`] installs the pass
-/// beside the runtime.
+/// `None` when neither [`prepare`] nor [`install_lazy`] installed the shared
+/// owners.
 #[cfg(feature = "gpu_surface")]
 #[must_use]
 pub fn capture_pass(env: &Environment) -> Option<cocoa_ui::capture::CapturePass> {
     env.get::<cocoa_ui::capture::CapturePass>().cloned()
+}
+
+#[cfg(all(test, feature = "gpu_surface"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lazy_runtime_stays_uninitialized_until_requested_and_shares_across_overlays() {
+        let mut env = Environment::new();
+        env.insert(LazyGpuRuntime::new());
+        let extended = env.extending(42_u32);
+
+        assert!(
+            !env.get::<LazyGpuRuntime>()
+                .expect("lazy runtime installed")
+                .is_initialized(),
+            "installing the lazy runtime must not initialize wgpu eagerly"
+        );
+
+        let first = runtime(&extended).expect("test hardware provides a Metal GPU runtime");
+        assert!(
+            env.get::<LazyGpuRuntime>()
+                .expect("lazy runtime installed")
+                .is_initialized(),
+            "first runtime lookup through an overlaid env initializes the shared cell"
+        );
+        let second = runtime(&env).expect("subsequent lookup reuses the initialized runtime");
+        assert_eq!(
+            first.context().generation(),
+            second.context().generation(),
+            "subsequent lookups reuse the cached runtime instance"
+        );
+    }
 }

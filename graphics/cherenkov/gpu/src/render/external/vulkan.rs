@@ -714,8 +714,8 @@ pub struct Native {
     /// The renderer's single `set0` descriptor set, allocated once and
     /// rewritten in place when the buffer/view identities change.
     pub set0_set: vk::DescriptorSet,
-    /// Buffer/view handles `set0_set` was last written for.
-    pub set0_key: Option<(u64, u64, u64, u64)>,
+    /// Buffer/view generations and handles `set0_set` was last written for.
+    pub set0_key: Option<(u64, u64, u64, u64, u64, u64)>,
     /// Dummy `texture_2d<f32>` sampled view for bindings the active shader
     /// path declares but does not use.
     /// The 1x1 `R8Unorm` view unused sampled bindings point at.
@@ -1486,12 +1486,16 @@ impl Native {
     /// On a poisoned descriptor-pool mutex.
     pub fn set0_set(
         &mut self,
+        buf_gen: u64,
+        atlas_gen: u64,
         globals: vk::Buffer,
         instances: vk::Buffer,
         stops: vk::Buffer,
         atlas: vk::ImageView,
     ) -> Result<vk::DescriptorSet, NativeError> {
         let key = (
+            buf_gen,
+            atlas_gen,
             globals.as_raw(),
             instances.as_raw(),
             stops.as_raw(),

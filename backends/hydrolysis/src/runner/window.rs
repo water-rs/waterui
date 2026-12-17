@@ -108,6 +108,19 @@ pub trait WindowRoot<E: crate::text::TextEngine> {
         built: &mut dyn FnMut(),
     );
 
+    /// Builds the window's content, calls `built`, then constructs the initial
+    /// retained render tree without running layout or scene emission yet.
+    #[cfg(all(target_arch = "wasm32", feature = "web"))]
+    fn build_initial_tree(
+        &self,
+        renderer: &mut HydrolysisRenderer<E>,
+        env: &Environment,
+        bounds: kurbo::Rect,
+        transform: kurbo::Affine,
+        hit_transform: kurbo::Affine,
+        built: &mut dyn FnMut(),
+    ) -> crate::renderer::InitialWindowTree<E>;
+
     /// Builds the window's tree into `core` for its semantics only.
     #[cfg(hydrolysis_cherenkov)]
     fn capture_semantics(&self, core: &mut SemanticCore<E>, env: &Environment);
@@ -126,6 +139,21 @@ impl<E: crate::text::TextEngine, C: ViewBuilder> WindowRoot<E> for C {
         let content = self.build();
         built();
         renderer.capture_window_tree(content, env, bounds, transform, hit_transform);
+    }
+
+    #[cfg(all(target_arch = "wasm32", feature = "web"))]
+    fn build_initial_tree(
+        &self,
+        renderer: &mut HydrolysisRenderer<E>,
+        env: &Environment,
+        bounds: kurbo::Rect,
+        transform: kurbo::Affine,
+        hit_transform: kurbo::Affine,
+        built: &mut dyn FnMut(),
+    ) -> crate::renderer::InitialWindowTree<E> {
+        let content = self.build();
+        built();
+        renderer.build_initial_window_tree(content, env, bounds, transform, hit_transform)
     }
 
     #[cfg(hydrolysis_cherenkov)]
@@ -299,8 +327,6 @@ pub(super) struct RuntimeWindow<P: PlatformWindow, E: crate::text::TextEngine> {
     pub(super) presented_frames: u64,
     pub(super) pointer_position: Option<(f32, f32)>,
     pub(super) render_diagnostics: RenderDiagnostics,
-    #[cfg(hydrolysis_android_gpu_painter)]
-    pub(super) pending_render_diagnostic: Option<(RenderPhaseSample, Instant)>,
     /// Last display refresh rate (Hz) observed from the platform, used to detect changes
     /// and re-derive the diagnostics frame budget. `None` until first observed.
     pub(super) refresh_rate_hz: Option<f64>,
@@ -377,8 +403,6 @@ impl<P: PlatformWindow, E: crate::text::TextEngine> RuntimeWindow<P, E> {
             presented_frames: 0,
             pointer_position: None,
             render_diagnostics: RenderDiagnostics::new(render_diagnostics_config),
-            #[cfg(hydrolysis_android_gpu_painter)]
-            pending_render_diagnostic: None,
             refresh_rate_hz: None,
             applied_size_limits: None,
             _declaration_watches: declaration_watches,
@@ -396,16 +420,44 @@ impl<P: PlatformWindow, E: crate::text::TextEngine> RuntimeWindow<P, E> {
     /// Writes a platform-driven window state transition (miniaturize, zoom,
     /// fullscreen) back into `Window::state` without echoing it to the
     /// declared-window state watcher.
-    #[cfg(any(hydrolysis_appkit, hydrolysis_win32))]
+    #[cfg(hydrolysis_win32)]
     pub(super) fn write_window_state_from_platform(
         &self,
         target: waterui_backend_core::window::WindowState,
     ) {
-        if self.window.state().snapshot() == target {
+        PlatformStateWriter {
+            state: self.window.state().clone(),
+            suppress_state_echo: Rc::clone(&self.suppress_state_echo),
+        }
+        .write(target);
+    }
+
+    /// Captures a writer for platform-driven window state transitions so the
+    /// caller can release its `RefCell` borrow before mutating `Window::state`.
+    #[cfg(hydrolysis_appkit)]
+    pub(super) fn platform_state_writer(&self) -> PlatformStateWriter {
+        PlatformStateWriter {
+            state: self.window.state().clone(),
+            suppress_state_echo: Rc::clone(&self.suppress_state_echo),
+        }
+    }
+}
+
+/// Writes a platform-driven window state transition outside a controller borrow.
+#[cfg(any(hydrolysis_appkit, hydrolysis_win32))]
+pub(super) struct PlatformStateWriter {
+    state: nami::Binding<waterui_backend_core::window::WindowState>,
+    suppress_state_echo: Rc<Cell<bool>>,
+}
+
+#[cfg(any(hydrolysis_appkit, hydrolysis_win32))]
+impl PlatformStateWriter {
+    pub(super) fn write(self, target: waterui_backend_core::window::WindowState) {
+        if self.state.snapshot() == target {
             return;
         }
         self.suppress_state_echo.set(true);
-        self.window.state().set(target);
+        self.state.set(target);
         self.suppress_state_echo.set(false);
     }
 }
@@ -828,7 +880,7 @@ pub(super) fn run_frame_transaction<H: FrameHost>(
         }
         deadline
     };
-    render_and_publish_frame(
+    let flushed = render_and_publish_frame(
         host,
         #[cfg(all(target_os = "android", hydrolysis_hwui, feature = "frame-profile"))]
         now,
@@ -866,6 +918,12 @@ pub(super) fn run_frame_transaction<H: FrameHost>(
         && !host.rendering_ended()
         && !frame_in_flight;
     host.finished(wants_next_frame || frame_in_flight);
+    // A rendered frame commits fresh scene deadlines (and may retire old
+    // ones), so refresh the renderer wake deadline from post-render state
+    // before folding the engine's own `Next::At`.
+    if flushed && !hidden {
+        deadline = host.parts().0.renderer.next_wake_deadline();
+    }
     // A deadline already elapsed wakes the frame once: its tick then
     // runs at or after the deadline, which is when the recognizer that
     // armed it clears itself.
@@ -892,7 +950,7 @@ fn render_and_publish_frame<H: FrameHost>(
     host: &mut H,
     #[cfg(all(target_os = "android", hydrolysis_hwui, feature = "frame-profile"))] now: Instant,
     should_close: bool,
-) {
+) -> bool {
     let mut flushed = false;
     #[cfg(all(target_os = "android", hydrolysis_hwui, feature = "frame-profile"))]
     let mut render_started = now;
@@ -950,6 +1008,7 @@ fn render_and_publish_frame<H: FrameHost>(
             "hwui stages"
         );
     }
+    flushed
 }
 
 /// Whether a frame transaction may report the pump's "first frame presented;
@@ -1826,13 +1885,18 @@ pub(super) fn apply_window_background<P: PaintedWindow, E: crate::text::TextEngi
     env: &Environment,
 ) -> peniko::Color {
     let background = SurfaceBackground::of(&runtime.window, env);
-    runtime.platform.set_transparent(background.transparent());
+    let transparent = background.transparent();
+    let clear_color = background.clear(env);
+    runtime.platform.set_transparent(transparent);
+    runtime
+        .platform
+        .set_background_color(transparent, clear_color);
     runtime.platform.set_blur_behind(background.behind_level());
     runtime.renderer.set_window_backdrop(background.backdrop());
-    background.clear(env)
+    clear_color
 }
 
-#[cfg(hydrolysis_desktop_host)]
+#[cfg(any(hydrolysis_linux, hydrolysis_win32, all(test, hydrolysis_desktop_host)))]
 pub fn window_requires_transparency<C, T>(window: &WindowParts<C, T>, env: &Environment) -> bool {
     SurfaceBackground::of(window, env).transparent()
 }
@@ -2076,7 +2140,8 @@ pub(super) fn pump_window_scene<P: PlatformWindow, E: crate::text::TextEngine>(
     } else if (runtime.renderer.animations_active()
         || runtime
             .renderer
-            .scene_frames_requested(crate::animation::PerpetualAnimation::Counts))
+            .scene_frames_requested(crate::animation::PerpetualAnimation::Counts)
+        || runtime.renderer.has_due_scene_frames())
         && !runtime.mode.is_pending()
     {
         schedule_animation_update(runtime, true);
@@ -2085,6 +2150,166 @@ pub(super) fn pump_window_scene<P: PlatformWindow, E: crate::text::TextEngine>(
     }
     phases.rebuild = pump_started_at.elapsed();
     ScenePumpOutcome { built, phases }
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "web"))]
+struct WebInitialSceneBuild<'a, P: PlatformWindow> {
+    runtime: &'a mut RuntimeWindow<P, crate::text::ParleyEngine>,
+    env: &'a Environment,
+    bounds: kurbo::Rect,
+    root_transform: kurbo::Affine,
+    drain_local_tasks: &'a mut dyn FnMut() -> bool,
+    phases: FramePhases,
+    staged: Option<crate::renderer::InitialWindowTree<crate::text::ParleyEngine>>,
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "web"))]
+#[inline(never)]
+fn web_initial_stage_build<P: PlatformWindow>(state: &mut WebInitialSceneBuild<'_, P>) {
+    state.runtime.renderer.reset_scene();
+    state.runtime.renderer.begin_rebuild_frame();
+    let build_content_started_at = Instant::now();
+    let mut scene_dispatch_started_at = build_content_started_at;
+    let staged = state.runtime.window.content().build_initial_tree(
+        &mut state.runtime.renderer,
+        state.env,
+        state.bounds,
+        state.root_transform,
+        kurbo::Affine::IDENTITY,
+        &mut || {
+            state.phases.build_content += build_content_started_at.elapsed();
+            let _ = (state.drain_local_tasks)();
+            scene_dispatch_started_at = Instant::now();
+        },
+    );
+    state.phases.scene_dispatch += scene_dispatch_started_at.elapsed();
+    state.staged = Some(staged);
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "web"))]
+#[inline(never)]
+fn web_initial_stage_layout<P: PlatformWindow>(state: &mut WebInitialSceneBuild<'_, P>) {
+    let layout_started_at = Instant::now();
+    let staged = state
+        .staged
+        .as_mut()
+        .expect("hydrolysis web runner: initial tree must be built before layout");
+    state
+        .runtime
+        .renderer
+        .layout_initial_window_tree(staged, state.env);
+    state.phases.scene_dispatch += layout_started_at.elapsed();
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "web"))]
+#[inline(never)]
+fn web_initial_stage_flush<P: PlatformWindow>(state: &mut WebInitialSceneBuild<'_, P>) {
+    let flush_started_at = Instant::now();
+    let staged = state
+        .staged
+        .take()
+        .expect("hydrolysis web runner: initial tree must be laid out before flush");
+    state
+        .runtime
+        .renderer
+        .flush_initial_window_tree(staged, state.env);
+    state.phases.scene_dispatch += flush_started_at.elapsed();
+    let scene_finish_started_at = Instant::now();
+    state.runtime.renderer.finish_rebuild_frame();
+    state
+        .runtime
+        .renderer
+        .sync_active_interactions_after_layout(state.runtime.pointer_position);
+    state.phases.scene_finish += scene_finish_started_at.elapsed();
+}
+
+/// Runs the one-time initial window scene build on the browser runner across
+/// three separate macrotasks (`build`, `layout`, `flush`) so cold WASM
+/// compilation, initial text shaping/layout, and scene recording stay well
+/// under the browser's 50 ms long-task threshold.
+#[cfg(all(target_arch = "wasm32", feature = "web"))]
+#[expect(
+    clippy::future_not_send,
+    reason = "the future runs on the browser main thread via spawn_local; wasm32 is single-threaded so !Send state never crosses a thread"
+)]
+async fn pump_initial_window_scene_web<P: PlatformWindow>(
+    runtime: &mut RuntimeWindow<P, crate::text::ParleyEngine>,
+    env: &Environment,
+    drain_local_tasks: &mut dyn FnMut() -> bool,
+) -> ScenePumpOutcome {
+    let scale_factor = runtime.platform.scale_factor();
+    let (width, height) = runtime.platform.content_size();
+    let bounds = create_bounds(width, height, scale_factor);
+    let root_transform = kurbo::Affine::scale(scale_factor);
+
+    let pump_started_at = Instant::now();
+    let animations_active = runtime.renderer.advance_animations();
+    schedule_animation_update(runtime, animations_active);
+    runtime.renderer.drain_producer_wakes();
+    if runtime.renderer.has_structure_marks() {
+        runtime.request_refresh();
+    }
+
+    let mut state = WebInitialSceneBuild {
+        runtime,
+        env,
+        bounds,
+        root_transform,
+        drain_local_tasks,
+        phases: FramePhases::default(),
+        staged: None,
+    };
+    let stages: [fn(&mut WebInitialSceneBuild<'_, P>); 3] = [
+        web_initial_stage_build,
+        web_initial_stage_layout,
+        web_initial_stage_flush,
+    ];
+    for stage in stages {
+        stage(&mut state);
+        crate::runner::yield_browser_macrotask().await;
+    }
+
+    let mut phases = state.phases;
+    let runtime = state.runtime;
+    runtime.clear_frame_mode();
+    let mut refresh_after_build = false;
+    if let Some((x, y)) = runtime.pointer_position
+        && runtime.renderer.sync_pointer_hover_state(x, y, env)
+    {
+        if runtime.renderer.has_structure_marks() {
+            refresh_after_build = true;
+        } else {
+            runtime.renderer.request_redraw();
+        }
+    }
+    if runtime.renderer.has_structure_marks() {
+        refresh_after_build = true;
+    }
+    if refresh_after_build {
+        refresh_window_scene(runtime, env, &mut phases);
+    }
+    runtime.renderer.frame_registries();
+    runtime.renderer.record_platform_views();
+    if runtime.renderer.has_structure_marks() {
+        runtime.request_refresh();
+        runtime.request_redraw();
+        runtime.renderer.frame_work_counters_mut().host_wakeups += 1;
+    } else if (runtime.renderer.animations_active()
+        || runtime
+            .renderer
+            .scene_frames_requested(crate::animation::PerpetualAnimation::Counts)
+        || runtime.renderer.has_due_scene_frames())
+        && !runtime.mode.is_pending()
+    {
+        schedule_animation_update(runtime, true);
+        runtime.request_redraw();
+        runtime.renderer.frame_work_counters_mut().host_wakeups += 1;
+    }
+    phases.rebuild = pump_started_at.elapsed();
+    ScenePumpOutcome {
+        built: true,
+        phases,
+    }
 }
 
 /// What one scene pump did: whether the retained tree was built for the first
@@ -2167,18 +2392,7 @@ pub struct SurfaceRenderResult {
 
 #[cfg(hydrolysis_cherenkov)]
 impl SurfaceRenderResult {
-    #[cfg(hydrolysis_android_gpu_painter)]
-    pub(crate) const fn engine_submitted(render: Duration) -> Self {
-        Self {
-            presented: false,
-            acquire: Duration::ZERO,
-            render,
-            present: Duration::ZERO,
-            snapshot: None,
-        }
-    }
-
-    #[cfg(any(hydrolysis_software_surface, hydrolysis_android_cpu_painter))]
+    #[cfg(any(hydrolysis_software_surface, hydrolysis_android_cherenkov))]
     pub(crate) const fn window_presented(
         acquire: Duration,
         render: Duration,
@@ -2508,9 +2722,19 @@ impl PaintedFrame for crate::platform::BrowserSurface {
         }
         let (target, root, primary_canvas, color_space, window_slot) =
             self.render_targets(display_scale, crate::renderer::working_color(clear_color));
-        renderer
-            .render_dom_frame(&target, root, primary_canvas, color_space, window_slot)
-            .await?;
+        // Box the DOM frame future behind a trait object so `wasm-opt` cannot
+        // merge `render_dom_frame` and `BrowserRunner::frame` into one giant
+        // state-machine function that stalls cold V8 Liftoff compilation.
+        let render_fut: std::pin::Pin<
+            Box<dyn Future<Output = Result<(), crate::renderer::FrameError>> + '_>,
+        > = Box::pin(renderer.render_dom_frame(
+            &target,
+            root,
+            primary_canvas,
+            color_space,
+            window_slot,
+        ));
+        render_fut.await?;
         self.device_loss().note_frame_presented();
         Ok(SurfaceRenderResult {
             presented: true,
@@ -2766,6 +2990,24 @@ crate::engine::cfg_async_fn! {
         // The background applies before the pump: the flush mounts the
         // root over a within-window material backdrop.
         let clear_color = apply_window_background(runtime, env);
+        #[cfg(all(target_arch = "wasm32", feature = "web"))]
+        let pump_outcome = if !runtime.renderer.has_render_tree()
+            && matches!(runtime.mode, FrameMode::Refresh | FrameMode::Animate)
+        {
+            // Keep the one-time initial scene build behind a `dyn Future`
+            // boundary so `wasm-opt` does not merge startup stages into the
+            // steady-state frame poll state machine.
+            let initial_fut: std::pin::Pin<Box<dyn Future<Output = ScenePumpOutcome> + '_>> =
+                Box::pin(pump_initial_window_scene_web(
+                    runtime,
+                    env,
+                    drain_local_tasks,
+                ));
+            initial_fut.await
+        } else {
+            pump_window_scene(runtime, env, drain_local_tasks)
+        };
+        #[cfg(not(all(target_arch = "wasm32", feature = "web")))]
         let pump_outcome = pump_window_scene(runtime, env, drain_local_tasks);
         let rebuild_phases = pump_outcome.phases;
         rebuilt |= pump_outcome.built;
@@ -2897,45 +3139,18 @@ crate::engine::cfg_async_fn! {
         if diagnostics_enabled {
             let window_title = runtime.window.title().snapshot();
             let sample = RenderPhaseSample {
-                    rebuild: rebuild_phases.rebuild,
-                    build_content: rebuild_phases.build_content,
-                    scene_dispatch: rebuild_phases.scene_dispatch,
-                    scene_finish: rebuild_phases.scene_finish,
-                    acquire: acquire_duration,
-                    render: render_duration,
-                    present: present_duration,
-                    total: elapsed_or_zero(frame_started_at),
-                    rebuild_iterations: u32::from(pump_outcome.built),
-                    filtered_layers: mount_stats.filtered,
-                    rebuilt: pump_outcome.built,
-                };
-            #[cfg(hydrolysis_android_gpu_painter)]
-            if rendered.presented {
-                runtime.render_diagnostics.record_frame(window_title.as_str(), sample);
-            } else {
-                let now = Instant::now();
-                let sample = if let Some((mut preparation, started)) = runtime.pending_render_diagnostic.take() {
-                    // Surface preparation and the following submission are one
-                    // presented frame. Keep the wait between their CPU phases.
-                    let elapsed = now.duration_since(started);
-                    preparation.render += elapsed.saturating_sub(sample.total) + sample.render;
-                    preparation.total += elapsed;
-                    preparation.rebuild += sample.rebuild;
-                    preparation.build_content += sample.build_content;
-                    preparation.scene_dispatch += sample.scene_dispatch;
-                    preparation.scene_finish += sample.scene_finish;
-                    preparation.acquire += sample.acquire;
-                    preparation.present += sample.present;
-                    preparation.rebuild_iterations += sample.rebuild_iterations;
-                    preparation.filtered_layers = sample.filtered_layers;
-                    preparation.rebuilt |= sample.rebuilt;
-                    preparation
-                } else {
-                    sample
-                };
-                runtime.pending_render_diagnostic = Some((sample, now));
-            }
-            #[cfg(not(hydrolysis_android_gpu_painter))]
+                rebuild: rebuild_phases.rebuild,
+                build_content: rebuild_phases.build_content,
+                scene_dispatch: rebuild_phases.scene_dispatch,
+                scene_finish: rebuild_phases.scene_finish,
+                acquire: acquire_duration,
+                render: render_duration,
+                present: present_duration,
+                total: elapsed_or_zero(frame_started_at),
+                rebuild_iterations: u32::from(pump_outcome.built),
+                filtered_layers: mount_stats.filtered,
+                rebuilt: pump_outcome.built,
+            };
             runtime.render_diagnostics.record_frame(window_title.as_str(), sample);
         }
     }
@@ -3234,6 +3449,9 @@ where
                     button,
                     &input_env(runtime, env),
                 );
+                if runtime.renderer.take_window_drag_requested() {
+                    runtime.platform.start_window_drag();
+                }
                 tracing::trace!(
                     target: "waterui::hydrolysis::input",
                     event = "pointer_down",

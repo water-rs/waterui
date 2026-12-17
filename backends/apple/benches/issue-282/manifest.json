@@ -27,7 +27,14 @@
       },
       "cli": {
         "repo": "https://github.com/water-rs/cli.git",
-        "sha": "3927ddc56039512777db22f0d4fd8b2f3f71a1d0"
+        "sha": "2b458b28c9d05799e50c4f3211b0a230e47398bd",
+        "note": "Exact parent of 3927ddc5 (2026-09-28T13:05:35Z, 96s before apple-backend@c7908d7e); 3927ddc5 (#219) added WuiRootContext.terminatesAfterLastWindowClosed which does not exist in apple-backend@c7908d7e.",
+        "preview_patch": {
+          "file": "src/preview/launcher.rs",
+          "before": "        framework: Some(requirements.framework.clone()),",
+          "after": "        framework: waterui_path.is_none().then(|| requirements.framework.clone()),",
+          "note": "Archived water-rs/cli commit edeac458 passed both waterui_path and framework to Project::create, failing water preview on local waterui_path projects."
+        }
       },
       "provenance": "waterui/cli SHAs are the exact commits the apple-backend Nightly E2E prepare job resolved for run 36561768882 (2026-09-29, head_sha=c7908d7e) — the certified pairing CI used, not a timestamp guess.",
       "create_extra_args": [
@@ -261,6 +268,7 @@
     "owned_delete_globs": [
       "{project}/target",
       "{project}/apple",
+      "{project}/backends/apple/DerivedData",
       "{project}/DerivedData",
       "{project}/.water",
       "{project}/preview*.png",

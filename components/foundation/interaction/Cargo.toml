@@ -8,7 +8,7 @@ license.workspace = true
 readme = "../../../README.md"
 repository.workspace = true
 description = "Interaction, gesture, event, and keyboard semantics for WaterUI"
-keywords = ["interaction", "gesture", "event", "keyboard", "ui", "waterui"]
+keywords = ["interaction", "gesture", "event", "keyboard", "waterui"]
 categories = ["gui"]
 
 [dependencies]

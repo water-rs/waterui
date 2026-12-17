@@ -892,6 +892,8 @@ enum LiveKind {
     Path,
     /// `masks`, keyed by the live key itself.
     Mask,
+    /// `shadow_masks`, keyed by the full `ShadowMaskKey`.
+    ShadowMask(ShadowMaskKey),
 }
 
 /// The cache entry a migrated cell belongs to, for rebuilding origins
@@ -904,6 +906,38 @@ enum CellOwner {
     Path(u64, usize),
     /// `masks`, by key.
     Mask(u64),
+    /// `shadow_masks`, by full key.
+    ShadowMask(ShadowMaskKey),
+}
+
+/// Scale-invariant 1-quadrant rounded-box Gaussian shadow mask key, in units
+/// of `sigma` quantized to `1 / 256` sigma.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ShadowMaskKey {
+    /// Reduced half-width `Ex = Hx - Fx` in `1 / 256` sigma units.
+    pub ex: u32,
+    /// Reduced half-height `Ey = Hy - Fy` in `1 / 256` sigma units.
+    pub ey: u32,
+    /// Uniform circular corner radius `R = r / sigma` in `1 / 256` sigma units.
+    pub radius: u32,
+}
+
+/// Cached 1-quadrant `sqrt(cov)` R8 shadow mask placement inside the atlas.
+#[derive(Clone, Copy, Debug)]
+pub struct ShadowMaskEntry {
+    /// Atlas texel origin X.
+    pub x: u16,
+    /// Atlas texel origin Y.
+    pub y: u16,
+    /// Tile width in texels.
+    pub w: u16,
+    /// Tile height in texels.
+    pub h: u16,
+}
+
+struct CachedShadowMask {
+    entry: ShadowMaskEntry,
+    slot: u32,
 }
 
 /// A preflighted cell migration: the owner whose record the new
@@ -1001,6 +1035,25 @@ pub struct InlineAtlasCopy {
     pub h: u32,
 }
 
+/// Vulkan layout and initialization state of the atlas texture or 1×1
+/// placeholder.
+#[cfg(all(unix, not(target_vendor = "apple")))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VulkanAtlasState {
+    /// No backing atlas texture yet; the 1×1 placeholder is uninitialized.
+    PlaceholderUninitialized,
+    /// No backing atlas texture yet; the 1×1 placeholder is in `RESOURCE`.
+    PlaceholderReady,
+    /// Backing atlas texture was freshly allocated and needs a clear +
+    /// `RESOURCE` transition.
+    TextureNeedsClear,
+    /// Backing atlas texture is initialized, but a `COPY_DST` write left it
+    /// needing a `RESOURCE` transition.
+    TextureNeedsReadTransition,
+    /// Backing atlas texture is initialized and in `SHADER_READ_ONLY_OPTIMAL`.
+    TextureReady,
+}
+
 /// The `R8Unorm` coverage atlas.
 pub struct Atlas {
     /// The atlas texture — `None` until the first committed cell writes
@@ -1068,6 +1121,8 @@ pub struct Atlas {
     slot_dead: Vec<Range<usize>>,
     /// Rasterized path-clip masks, keyed by content hash.
     masks: rustc_hash::FxHashMap<u64, MaskCell>,
+    /// Scale-invariant 1-quadrant `sqrt(cov)` rounded-box shadow masks.
+    shadow_masks: rustc_hash::FxHashMap<ShadowMaskKey, CachedShadowMask>,
     /// Path-clip masks too large for the atlas, on their own textures,
     /// keyed by content hash.
     mask_textures: rustc_hash::FxHashMap<u64, MaskTexture>,
@@ -1092,6 +1147,7 @@ pub struct Atlas {
     dedupe_glyphs: rustc_hash::FxHashSet<GlyphKey>,
     dedupe_paths: rustc_hash::FxHashSet<u64>,
     dedupe_masks: rustc_hash::FxHashSet<u64>,
+    dedupe_shadow_masks: rustc_hash::FxHashSet<ShadowMaskKey>,
     plan_cells: Vec<(u32, u32)>,
     plan_all: Vec<(u32, u32)>,
     /// Reusable dry-run layout for `fits_strict` and `plan`, avoiding per-commit
@@ -1113,9 +1169,10 @@ pub struct Atlas {
     /// instances tail for zero-allocation single-command-buffer atlas upload.
     #[cfg(all(unix, not(target_vendor = "apple")))]
     inline_copies: Vec<InlineAtlasCopy>,
-    /// Atlas texture `generation` already initialized through `wgpu` (so its
-    /// Vulkan image layout is `SHADER_READ_ONLY_OPTIMAL`, never `UNDEFINED`).
-    texture_initialized_gen: u64,
+    /// Vulkan initialization/layout state of the active atlas texture or
+    /// placeholder.
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    vulkan_state: VulkanAtlasState,
     /// Reusable deduplicated shelf-slot buffer for [`Self::place_path`].
     place_slots: Vec<u32>,
     /// Reusable key drain buffer for [`Self::evict_one`] so recycled shelf slots
@@ -1134,6 +1191,38 @@ pub struct Atlas {
     /// Commit counter used to pace shrink probes on paged atlases (`pages > 1`)
     /// so steady-state frames still take the strict fast path.
     shrink_cooldown: u8,
+}
+
+#[cfg(all(unix, not(target_vendor = "apple")))]
+fn clear_atlas_view(encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
+    let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("glyph atlas init"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+}
+
+#[cfg(all(unix, not(target_vendor = "apple")))]
+fn transition_atlas_read(encoder: &mut wgpu::CommandEncoder, texture: &wgpu::Texture) {
+    encoder.transition_resources(
+        std::iter::empty(),
+        std::iter::once(wgpu::TextureTransition {
+            texture,
+            selector: None,
+            state: wgpu::TextureUses::RESOURCE,
+        }),
+    );
 }
 
 impl Atlas {
@@ -1155,8 +1244,12 @@ impl Atlas {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::R8Unorm,
+            #[cfg(all(unix, not(target_vendor = "apple")))]
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            #[cfg(not(all(unix, not(target_vendor = "apple"))))]
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = placeholder.create_view(&wgpu::TextureViewDescriptor::default());
         crate::diag::create(device, "glyph atlas placeholder", 1);
@@ -1194,6 +1287,7 @@ impl Atlas {
             slot_holes: Vec::new(),
             slot_dead: Vec::new(),
             masks: rustc_hash::FxHashMap::default(),
+            shadow_masks: rustc_hash::FxHashMap::default(),
             mask_textures: rustc_hash::FxHashMap::default(),
             texture_limit,
             mask_texture_bytes: 0,
@@ -1204,6 +1298,7 @@ impl Atlas {
             dedupe_glyphs: rustc_hash::FxHashSet::default(),
             dedupe_paths: rustc_hash::FxHashSet::default(),
             dedupe_masks: rustc_hash::FxHashSet::default(),
+            dedupe_shadow_masks: rustc_hash::FxHashSet::default(),
             plan_cells: Vec::new(),
             probe_layout: Layout::new_probe(1),
             bucket_counts: Vec::new(),
@@ -1214,7 +1309,8 @@ impl Atlas {
             pending_upload: None,
             #[cfg(all(unix, not(target_vendor = "apple")))]
             inline_copies: Vec::new(),
-            texture_initialized_gen: 0,
+            #[cfg(all(unix, not(target_vendor = "apple")))]
+            vulkan_state: VulkanAtlasState::PlaceholderUninitialized,
             place_slots: Vec::new(),
             evict_keys: Vec::new(),
             plan_all: Vec::new(),
@@ -1248,11 +1344,20 @@ impl Atlas {
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::R8Unorm,
             // COPY_SRC: `relocate` copies live cells texture-to-texture
-            // instead of re-rasterizing them (#3302).
+            // instead of re-rasterizing them (#3302). On Vulkan,
+            // RENDER_ATTACHMENT lets a zero-pipeline clear pass initialize the
+            // texture for Frame-0 `vulkan_fast` sampling and inline uploads.
+            #[cfg(all(unix, not(target_vendor = "apple")))]
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            #[cfg(not(all(unix, not(target_vendor = "apple"))))]
             usage: wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_DST
                 | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         (texture, view)
@@ -1278,6 +1383,10 @@ impl Atlas {
             return;
         }
         let (texture, view) = Self::allocate(device, self.size, self.pages);
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        {
+            self.vulkan_state = VulkanAtlasState::TextureNeedsClear;
+        }
         self.texture = Some(texture);
         self.view = view;
         self.layout.reserve_shelves(INITIAL_SHELF_CAPACITY);
@@ -1478,6 +1587,7 @@ impl Atlas {
         self.slot_holes.clear();
         self.slot_dead.clear();
         self.masks.clear();
+        self.shadow_masks.clear();
         self.layout.clear(self.pages as usize);
         self.shelf_rows.clear();
         self.slot_keys.clear();
@@ -1501,6 +1611,11 @@ impl Atlas {
     /// A cached path-clip mask.
     pub fn mask(&self, key: u64) -> Option<&MaskCell> {
         self.masks.get(&key)
+    }
+
+    /// A cached 1-quadrant shadow mask entry.
+    pub fn shadow_mask(&self, key: &ShadowMaskKey) -> Option<ShadowMaskEntry> {
+        self.shadow_masks.get(key).map(|cached| cached.entry)
     }
 
     /// Caches a path-clip mask.
@@ -1536,17 +1651,35 @@ impl Atlas {
         }
     }
 
-    /// Marks the current atlas texture generation as transitioned into
-    /// `SHADER_READ_ONLY_OPTIMAL` by a `wgpu` pass.
+    /// Marks the currently active atlas texture (or placeholder) as initialized
+    /// and in `SHADER_READ_ONLY_OPTIMAL`.
+    #[cfg(all(unix, not(target_vendor = "apple")))]
     pub const fn mark_texture_initialized(&mut self) {
-        self.texture_initialized_gen = self.generation;
+        self.vulkan_state = if self.texture.is_some() {
+            VulkanAtlasState::TextureReady
+        } else {
+            VulkanAtlasState::PlaceholderReady
+        };
     }
 
-    /// Whether the current atlas texture generation is in
+    /// Whether the currently bound atlas texture (or placeholder) is in
     /// `SHADER_READ_ONLY_OPTIMAL` and safe to sample/transition directly.
     #[cfg(all(unix, not(target_vendor = "apple")))]
     pub const fn is_texture_initialized(&self) -> bool {
-        self.texture_initialized_gen == self.generation
+        matches!(
+            self.vulkan_state,
+            VulkanAtlasState::PlaceholderReady | VulkanAtlasState::TextureReady
+        )
+    }
+
+    /// Whether the active atlas binding needs a one-time clear pass before
+    /// transitioning to `SHADER_READ_ONLY_OPTIMAL`.
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    pub const fn needs_clear_init(&self) -> bool {
+        matches!(
+            self.vulkan_state,
+            VulkanAtlasState::PlaceholderUninitialized | VulkanAtlasState::TextureNeedsClear
+        )
     }
 
     /// Uploads one commit batch: a single `write_texture` when all dirty
@@ -1644,7 +1777,7 @@ impl Atlas {
         }
         #[cfg(all(unix, not(target_vendor = "apple")))]
         let staged_inline = if !self.upload_runs.is_empty()
-            && self.texture_initialized_gen == self.generation
+            && self.vulkan_state == VulkanAtlasState::TextureReady
             && let Some((direct, used_inst_bytes)) = direct_tail
         {
             const ROW_ALIGN: u32 = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
@@ -1705,27 +1838,56 @@ impl Atlas {
         };
         #[cfg(not(all(unix, not(target_vendor = "apple"))))]
         let staged_inline = false;
-        if !staged_inline {
-            match self.upload_runs.len() {
-                0 => {}
-                1..=8 => {
-                    for run_idx in 0..self.upload_runs.len() {
-                        let (x0, run_y, run_w, run_h, start, end) = self.upload_runs[run_idx];
-                        self.upload_run(
-                            device,
-                            queue,
-                            &cells,
-                            start..end,
-                            (x0, run_y, run_w, run_h),
-                        );
-                    }
-                    self.texture_initialized_gen = u64::MAX;
+        if !staged_inline && !self.upload_runs.is_empty() {
+            #[cfg(all(unix, not(target_vendor = "apple")))]
+            let vulkan_single_submit = self.vulkan_state == VulkanAtlasState::TextureNeedsClear
+                || self.upload_runs.len() > 8;
+            #[cfg(not(all(unix, not(target_vendor = "apple"))))]
+            let vulkan_single_submit = false;
+            if vulkan_single_submit {
+                #[cfg(all(unix, not(target_vendor = "apple")))]
+                {
+                    let clear_first = self.vulkan_state == VulkanAtlasState::TextureNeedsClear;
+                    let cb = self.upload_runs_staged(device, &cells, clear_first);
+                    queue.submit([cb]);
+                    // Recycle the single wgpu CommandEncoder immediately so
+                    // Frame 0's render encoder reuses the same VkCommandPool
+                    // instead of allocating another ~1 MiB pool permanently.
+                    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+                    self.vulkan_state = VulkanAtlasState::TextureReady;
                 }
-                _ => {
-                    self.pending_upload = Some(self.upload_runs_staged(device, &cells));
-                    self.texture_initialized_gen = u64::MAX;
+            } else {
+                match self.upload_runs.len() {
+                    0 => {}
+                    1..=8 => {
+                        for run_idx in 0..self.upload_runs.len() {
+                            let (x0, run_y, run_w, run_h, start, end) = self.upload_runs[run_idx];
+                            self.upload_run(
+                                device,
+                                queue,
+                                &cells,
+                                start..end,
+                                (x0, run_y, run_w, run_h),
+                            );
+                        }
+                        #[cfg(all(unix, not(target_vendor = "apple")))]
+                        {
+                            self.vulkan_state = VulkanAtlasState::TextureNeedsReadTransition;
+                        }
+                    }
+                    _ => {
+                        self.pending_upload = Some(self.upload_runs_staged(device, &cells, false));
+                        #[cfg(all(unix, not(target_vendor = "apple")))]
+                        {
+                            self.vulkan_state = VulkanAtlasState::TextureNeedsReadTransition;
+                        }
+                    }
                 }
             }
+        }
+        for &shelf_idx in &self.upload_shelves {
+            let row = &mut self.layout.shelves[shelf_idx];
+            row.base = row.x;
         }
         cells.clear();
         cells
@@ -1750,7 +1912,23 @@ impl Atlas {
     /// staging buffer and records one `copy_buffer_to_texture` pass, replacing
     /// dozens to hundreds of individual `queue.write_texture` staging buffer
     /// allocations with a single GPU buffer creation.
-    fn upload_runs_staged(&self, device: &wgpu::Device, cells: &CellWrites) -> wgpu::CommandBuffer {
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "view stays mapped across the nested upload loops and drops at scope exit before staging.unmap()"
+    )]
+    fn upload_runs_staged(
+        &self,
+        device: &wgpu::Device,
+        cells: &CellWrites,
+        #[cfg_attr(
+            not(all(unix, not(target_vendor = "apple"))),
+            expect(
+                unused_variables,
+                reason = "only Vulkan clears and transitions the atlas here"
+            )
+        )]
+        clear_first: bool,
+    ) -> wgpu::CommandBuffer {
         const ROW_ALIGN: u32 = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let mut total_bytes = 0u64;
         for &(_, _, run_w, run_h, _, _) in &self.upload_runs {
@@ -1798,6 +1976,10 @@ impl Atlas {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("glyph atlas upload"),
         });
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        if clear_first {
+            clear_atlas_view(&mut encoder, &self.view);
+        }
         let mut offset = 0u64;
         for &(x0, run_y, run_w, run_h, _, _) in &self.upload_runs {
             let stride = run_w.next_multiple_of(ROW_ALIGN);
@@ -1834,6 +2016,8 @@ impl Atlas {
             );
             offset += u64::from(stride) * u64::from(run_h);
         }
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        transition_atlas_read(&mut encoder, texture);
         encoder.finish()
     }
 
@@ -2163,8 +2347,13 @@ impl Atlas {
         self.shelf_touched(mask.slot) || self.dedupe_masks.contains(&key)
     }
 
+    /// Whether the shadow mask survives a repack: touched shelf or pending key.
+    fn shadow_mask_survives(&self, key: &ShadowMaskKey, cached: &CachedShadowMask) -> bool {
+        self.shelf_touched(cached.slot) || self.dedupe_shadow_masks.contains(key)
+    }
+
     /// Every surviving cached cell in placement order — glyphs, paths,
-    /// masks — yielding `(owner, old texel origin, w, h)`. Entries
+    /// masks, shadow masks — yielding `(owner, old texel origin, w, h)`. Entries
     /// owning no pixels appear nowhere here but stay valid entries.
     #[expect(
         clippy::cast_possible_truncation,
@@ -2204,6 +2393,16 @@ impl Atlas {
                 );
             }
         }
+        for (key, cached) in &self.shadow_masks {
+            if self.shadow_mask_survives(key, cached) {
+                f(
+                    CellOwner::ShadowMask(*key),
+                    (u32::from(cached.entry.x), u32::from(cached.entry.y)),
+                    u32::from(cached.entry.w),
+                    u32::from(cached.entry.h),
+                );
+            }
+        }
     }
 
     /// Whether every pending cell places as-is, with no eviction —
@@ -2229,6 +2428,7 @@ impl Atlas {
         self.dedupe_glyphs.clear();
         self.dedupe_paths.clear();
         self.dedupe_masks.clear();
+        self.dedupe_shadow_masks.clear();
         self.plan_cells.clear();
         for raster in rasters {
             match raster {
@@ -2253,6 +2453,12 @@ impl Atlas {
                 PendingRaster::Mask { key, w, h, .. } => {
                     let new_key = self.dedupe_masks.insert(*key);
                     if !self.masks.contains_key(key) && new_key {
+                        self.plan_cells.push((*w, *h));
+                    }
+                }
+                PendingRaster::ShadowMask { key, w, h, .. } => {
+                    let new_key = self.dedupe_shadow_masks.insert(*key);
+                    if !self.shadow_masks.contains_key(key) && new_key && *w > 0 {
                         self.plan_cells.push((*w, *h));
                     }
                 }
@@ -2345,6 +2551,7 @@ impl Atlas {
             format: wgpu::TextureFormat::R8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         crate::diag::create(device, "clip mask", u64::from(w) * u64::from(h));
         queue.write_texture(
@@ -2688,6 +2895,60 @@ impl Atlas {
         Some(())
     }
 
+    /// Places a 1-quadrant `sqrt(cov)` shadow mask into the atlas, returning
+    /// its texel origin and shelf slot (or the existing placement on a hit).
+    pub fn place_shadow_mask(
+        &mut self,
+        key: ShadowMaskKey,
+        w: u32,
+        h: u32,
+        texels: Vec<u8>,
+        writes: &mut CellWrites,
+    ) -> Option<((u32, u32), Option<u32>)> {
+        if let Some(cached) = self.shadow_masks.get(&key) {
+            let origin = (u32::from(cached.entry.x), u32::from(cached.entry.y));
+            let slot = cached.slot;
+            self.touch(slot);
+            return Some((origin, Some(slot)));
+        }
+        let (cx, cy, slot) = self.alloc(w, h)?;
+        let slot_u32 = u32::try_from(slot).expect("shelf count fits u32");
+        let entry = ShadowMaskEntry {
+            x: u16::try_from(cx).expect("atlas origin fits u16"),
+            y: u16::try_from(cy).expect("atlas origin fits u16"),
+            w: u16::try_from(w).expect("shadow mask width fits u16"),
+            h: u16::try_from(h).expect("shadow mask height fits u16"),
+        };
+        let hk = shadow_mask_live_hash(&key);
+        self.live.insert(
+            hk,
+            LiveEntry {
+                kind: LiveKind::ShadowMask(key),
+            },
+        );
+        self.slot_keys[slot].insert(hk);
+        self.cpu_bytes += u64::from(w) * u64::from(h) + LIVE_ENTRY_BYTES;
+        self.shadow_masks.insert(
+            key,
+            CachedShadowMask {
+                entry,
+                slot: slot_u32,
+            },
+        );
+        let len = texels.len();
+        let arena = writes.push_arena(texels);
+        writes.push(CellWrite {
+            shelf: slot,
+            x: cx,
+            y: cy,
+            w,
+            h,
+            arena,
+            texels: 0..len,
+        });
+        Some(((cx, cy), Some(slot_u32)))
+    }
+
     /// Reserves `slots` in the `emit_slots` arena — a dead range
     /// first, the tail otherwise (#119).
     fn alloc_emit_slots(&mut self, slots: &[u32]) -> Range<usize> {
@@ -2807,6 +3068,8 @@ impl Atlas {
                 let old_bytes = self.gpu_bytes();
                 let old_texture = self.texture.take().expect("checked is_some above");
                 let (texture, view) = Self::allocate(device, size, pages);
+                #[cfg(all(unix, not(target_vendor = "apple")))]
+                clear_atlas_view(encoder, &view);
                 encoder.copy_texture_to_texture(
                     wgpu::TexelCopyTextureInfo {
                         texture: &old_texture,
@@ -2826,6 +3089,11 @@ impl Atlas {
                         depth_or_array_layers: 1,
                     },
                 );
+                #[cfg(all(unix, not(target_vendor = "apple")))]
+                {
+                    transition_atlas_read(encoder, &texture);
+                    self.vulkan_state = VulkanAtlasState::TextureReady;
+                }
                 self.pages = pages;
                 self.texture = Some(texture);
                 self.view = view;
@@ -2856,113 +3124,213 @@ impl Atlas {
                 });
             }
         }
-        // Continuing the old counter keeps every migrated band's
-        // epoch above any stale `(slot, epoch)` reference, so old
-        // references can never alias the new layout (#3302).
-        let mut layout = Layout::new(pages as usize, self.layout.next_epoch);
-        // Preflight: place every surviving cached cell into the new
-        // layout, in `live_cells`'s probe order so the accepted plan
-        // and these placements agree. A failure leaves `self`
-        // untouched.
-        let mut moves: Vec<CellMove> = Vec::new();
-        let mut fits = true;
-        self.each_surviving_cell(|owner, src, w, h| {
-            if !fits {
-                return;
-            }
-            let Some((x, y, slot)) = alloc_on(&mut layout, size, tick, w, h) else {
-                fits = false;
-                return;
-            };
-            moves.push(CellMove {
-                owner,
-                src,
-                dst: (x, y),
-                dst_slot: u32::try_from(slot).expect("shelf count fits u32"),
-                w,
-                h,
-            });
-        });
-        if !fits {
-            return None;
-        }
-        debug_assert!(
-            self.texture.is_some() || moves.is_empty(),
-            "cached cells imply committed uploads and thus atlas storage"
-        );
-        let old_bytes = self.gpu_bytes();
-        self.size = size;
-        self.pages = pages;
-        let mut copied = false;
-        if let Some(old_texture) = self.texture.take() {
-            let (texture, view) = Self::allocate(device, size, pages);
-            // Coalesce horizontally adjacent moves on the same source and
-            // destination rows to cut Metal/Vulkan per-cell blit overhead.
-            let mut mi = 0;
-            while mi < moves.len() {
-                let first = &moves[mi];
-                let mut run_w = first.w;
-                let mut mj = mi + 1;
-                while mj < moves.len() {
-                    let next = &moves[mj];
-                    if next.src.1 == first.src.1
-                        && next.dst.1 == first.dst.1
-                        && next.h == first.h
-                        && next.src.0 == first.src.0 + run_w
-                        && next.dst.0 == first.dst.0 + run_w
-                    {
-                        run_w += next.w;
-                        mj += 1;
-                    } else {
-                        break;
+        // Whole-shelf compaction fast path for pure page-shrinks when no
+        // pending cells need placement: copy surviving shelves intact in
+        // vertically coalesced band blits instead of issuing one texture blit
+        // per glyph/path cell.
+        let (layout, moves, copied) = if size == self.size
+            && pages < self.pages
+            && self.texture.is_some()
+            && self.plan_cells.is_empty()
+            && self.dedupe_glyphs.is_empty()
+            && self.dedupe_paths.is_empty()
+            && self.dedupe_masks.is_empty()
+            && let Some(compacted) = self.try_compact_shelves(size, pages, tick)
+        {
+            let (layout, shelf_blits, moves) = compacted;
+            let old_bytes = self.gpu_bytes();
+            self.size = size;
+            self.pages = pages;
+            let mut copied = false;
+            if let Some(old_texture) = self.texture.take() {
+                let (texture, view) = Self::allocate(device, size, pages);
+                #[cfg(all(unix, not(target_vendor = "apple")))]
+                clear_atlas_view(encoder, &view);
+                let mut bi = 0;
+                let mut copied_texels = 0u64;
+                while bi < shelf_blits.len() {
+                    let [src_y, dst_y, mut run_w, mut run_h] = shelf_blits[bi];
+                    let mut bj = bi + 1;
+                    while bj < shelf_blits.len() {
+                        let [ns, nd, nw, nh] = shelf_blits[bj];
+                        if ns == src_y + run_h && nd == dst_y + run_h {
+                            run_w = run_w.max(nw);
+                            run_h += nh;
+                            bj += 1;
+                        } else {
+                            break;
+                        }
                     }
+                    encoder.copy_texture_to_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &old_texture,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d {
+                                x: 0,
+                                y: src_y,
+                                z: 0,
+                            },
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &texture,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d {
+                                x: 0,
+                                y: dst_y,
+                                z: 0,
+                            },
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::Extent3d {
+                            width: run_w,
+                            height: run_h,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                    copied_texels += u64::from(run_w) * u64::from(run_h);
+                    copied = true;
+                    bi = bj;
                 }
-                encoder.copy_texture_to_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &old_texture,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d {
-                            x: first.src.0,
-                            y: first.src.1,
-                            z: 0,
-                        },
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &texture,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d {
-                            x: first.dst.0,
-                            y: first.dst.1,
-                            z: 0,
-                        },
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::Extent3d {
-                        width: run_w,
-                        height: first.h,
-                        depth_or_array_layers: 1,
-                    },
+                #[cfg(all(unix, not(target_vendor = "apple")))]
+                {
+                    transition_atlas_read(encoder, &texture);
+                    self.vulkan_state = VulkanAtlasState::TextureReady;
+                }
+                self.texture = Some(texture);
+                self.view = view;
+                self.generation = self
+                    .generation
+                    .checked_add(1)
+                    .expect("atlas generation overflow");
+                crate::diag::grow(
+                    device,
+                    "glyph atlas",
+                    crate::diag::Class::Atlas,
+                    old_bytes,
+                    self.gpu_bytes(),
+                    copied_texels,
+                    true,
                 );
-                copied = true;
-                mi = mj;
             }
-            self.texture = Some(texture);
-            self.view = view;
-            self.generation = self
-                .generation
-                .checked_add(1)
-                .expect("atlas generation overflow");
-            crate::diag::grow(
-                device,
-                "glyph atlas",
-                crate::diag::Class::Atlas,
-                old_bytes,
-                self.gpu_bytes(),
-                moves.iter().map(|m| u64::from(m.w) * u64::from(m.h)).sum(),
-                true,
+            (layout, moves, copied)
+        } else {
+            // Continuing the old counter keeps every migrated band's
+            // epoch above any stale `(slot, epoch)` reference, so old
+            // references can never alias the new layout (#3302).
+            let mut layout = Layout::new(pages as usize, self.layout.next_epoch);
+            // Preflight: place every surviving cached cell into the new
+            // layout, in `live_cells`'s probe order so the accepted plan
+            // and these placements agree. A failure leaves `self`
+            // untouched.
+            let mut moves: Vec<CellMove> = Vec::new();
+            let mut fits = true;
+            self.each_surviving_cell(|owner, src, w, h| {
+                if !fits {
+                    return;
+                }
+                let Some((x, y, slot)) = alloc_on(&mut layout, size, tick, w, h) else {
+                    fits = false;
+                    return;
+                };
+                moves.push(CellMove {
+                    owner,
+                    src,
+                    dst: (x, y),
+                    dst_slot: u32::try_from(slot).expect("shelf count fits u32"),
+                    w,
+                    h,
+                });
+            });
+            if !fits {
+                return None;
+            }
+            debug_assert!(
+                self.texture.is_some() || moves.is_empty(),
+                "cached cells imply committed uploads and thus atlas storage"
             );
-        }
+            let old_bytes = self.gpu_bytes();
+            self.size = size;
+            self.pages = pages;
+            let mut copied = false;
+            if let Some(old_texture) = self.texture.take() {
+                let (texture, view) = Self::allocate(device, size, pages);
+                #[cfg(all(unix, not(target_vendor = "apple")))]
+                clear_atlas_view(encoder, &view);
+                // Coalesce horizontally adjacent moves on the same source and
+                // destination rows to cut Metal/Vulkan per-cell blit overhead.
+                let mut mi = 0;
+                while mi < moves.len() {
+                    let first = &moves[mi];
+                    let mut run_w = first.w;
+                    let mut mj = mi + 1;
+                    while mj < moves.len() {
+                        let next = &moves[mj];
+                        if next.src.1 == first.src.1
+                            && next.dst.1 == first.dst.1
+                            && next.h == first.h
+                            && next.src.0 == first.src.0 + run_w
+                            && next.dst.0 == first.dst.0 + run_w
+                        {
+                            run_w += next.w;
+                            mj += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    encoder.copy_texture_to_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &old_texture,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d {
+                                x: first.src.0,
+                                y: first.src.1,
+                                z: 0,
+                            },
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &texture,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d {
+                                x: first.dst.0,
+                                y: first.dst.1,
+                                z: 0,
+                            },
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::Extent3d {
+                            width: run_w,
+                            height: first.h,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                    copied = true;
+                    mi = mj;
+                }
+                #[cfg(all(unix, not(target_vendor = "apple")))]
+                {
+                    transition_atlas_read(encoder, &texture);
+                    self.vulkan_state = VulkanAtlasState::TextureReady;
+                }
+                self.texture = Some(texture);
+                self.view = view;
+                self.generation = self
+                    .generation
+                    .checked_add(1)
+                    .expect("atlas generation overflow");
+                crate::diag::grow(
+                    device,
+                    "glyph atlas",
+                    crate::diag::Class::Atlas,
+                    old_bytes,
+                    self.gpu_bytes(),
+                    moves.iter().map(|m| u64::from(m.w) * u64::from(m.h)).sum(),
+                    true,
+                );
+            }
+            (layout, moves, copied)
+        };
         let old = std::mem::replace(&mut self.layout, layout);
         // `size`/`pages` moved above; rebuild the row index against the
         // new layout's live bands.
@@ -2983,6 +3351,7 @@ impl Atlas {
         let dedupe_glyphs = std::mem::take(&mut self.dedupe_glyphs);
         let dedupe_paths = std::mem::take(&mut self.dedupe_paths);
         let dedupe_masks = std::mem::take(&mut self.dedupe_masks);
+        let dedupe_shadow_masks = std::mem::take(&mut self.dedupe_shadow_masks);
         // Dropped entries' bytes, paired like `evict_one`'s record with
         // whether their band served the previous commit.
         let mut dropped: Vec<(u64, bool)> = Vec::new();
@@ -3022,6 +3391,16 @@ impl Atlas {
             ));
             false
         });
+        self.shadow_masks.retain(|key, cached| {
+            if touched_in(&old, tick, cached.slot) || dedupe_shadow_masks.contains(key) {
+                return true;
+            }
+            dropped.push((
+                u64::from(cached.entry.w) * u64::from(cached.entry.h) + LIVE_ENTRY_BYTES,
+                served(cached.slot),
+            ));
+            false
+        });
         for m in &moves {
             match m.owner {
                 CellOwner::Glyph(key) => {
@@ -3040,6 +3419,15 @@ impl Atlas {
                     let mask = self.masks.get_mut(&key).expect("surviving mask");
                     mask.atlas = [m.dst.0 as f32, m.dst.1 as f32];
                     mask.slot = m.dst_slot;
+                }
+                CellOwner::ShadowMask(key) => {
+                    let cached = self
+                        .shadow_masks
+                        .get_mut(&key)
+                        .expect("surviving shadow mask");
+                    cached.entry.x = m.dst.0 as u16;
+                    cached.entry.y = m.dst.1 as u16;
+                    cached.slot = m.dst_slot;
                 }
             }
         }
@@ -3098,9 +3486,22 @@ impl Atlas {
             );
             self.cpu_bytes += (mask.size[0] * mask.size[1]) as u64 + LIVE_ENTRY_BYTES;
         }
+        for (key, cached) in &self.shadow_masks {
+            let hk = shadow_mask_live_hash(key);
+            self.slot_keys[usize::try_from(cached.slot).expect("shelf index")].insert(hk);
+            self.live.insert(
+                hk,
+                LiveEntry {
+                    kind: LiveKind::ShadowMask(*key),
+                },
+            );
+            self.cpu_bytes +=
+                u64::from(cached.entry.w) * u64::from(cached.entry.h) + LIVE_ENTRY_BYTES;
+        }
         self.dedupe_glyphs = dedupe_glyphs;
         self.dedupe_paths = dedupe_paths;
         self.dedupe_masks = dedupe_masks;
+        self.dedupe_shadow_masks = dedupe_shadow_masks;
         self.evicted.extend(dropped);
         Some(Relocation {
             cells: moves
@@ -3119,6 +3520,128 @@ impl Atlas {
             identity: false,
             copied,
         })
+    }
+
+    /// Compacts surviving shelves intact onto `pages` pages of edge `size`,
+    /// preserving each cell's horizontal position so the GPU copies whole
+    /// vertically coalesced shelf bands instead of individual cells. Returns
+    /// `None` if the surviving shelves do not fit without per-cell repacking.
+    fn try_compact_shelves(
+        &self,
+        size: u32,
+        pages: u32,
+        tick: u64,
+    ) -> Option<(Layout, Vec<[u32; 4]>, Vec<CellMove>)> {
+        let mut live_shelves: Vec<(usize, u32, u32, u32, u32)> = self
+            .layout
+            .shelves
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.live && s.last_used == tick && s.x > 0)
+            .map(|(slot, s)| (slot, s.y, s.h, s.x, s.hits))
+            .collect();
+        live_shelves.sort_unstable_by_key(|&(_, y, _, _, _)| y);
+
+        let mut layout = Layout::new(pages as usize, self.layout.next_epoch);
+        let mut slot_remap: Vec<Option<[u32; 3]>> = vec![None; self.layout.shelves.len()];
+        let mut shelf_blits = Vec::with_capacity(live_shelves.len());
+        for (old_slot, old_y, h, x, hits) in live_shelves {
+            let page = (0..pages as usize).find(|&p| layout.tops[p] + h <= size)?;
+            let base = u32::try_from(page).expect("pages fit u32") * size;
+            let dst_y = base + layout.tops[page];
+            layout.tops[page] += h;
+            let epoch = layout.next_epoch;
+            layout.next_epoch += 1;
+            let new_slot = layout.alloc_slot(Shelf {
+                y: dst_y,
+                h,
+                x,
+                base: x,
+                last_used: tick,
+                hits,
+                live: true,
+                epoch,
+                open_prev: OPEN_NONE,
+                open_next: OPEN_NONE,
+                open_bucket: NO_BUCKET,
+            });
+            let new_slot_u32 = u32::try_from(new_slot).expect("shelf count fits u32");
+            if layout.track_evict {
+                let entry = Reverse((tick, epoch, new_slot_u32));
+                if hits > 0 {
+                    layout.prot_heap.push(entry);
+                } else {
+                    layout.prob_heap.push(entry);
+                }
+            }
+            layout.link_open(new_slot, size);
+            slot_remap[old_slot] = Some([new_slot_u32, old_y, dst_y]);
+            shelf_blits.push([old_y, dst_y, x, h]);
+        }
+
+        let moves = self.collect_compacted_moves(&slot_remap)?;
+        Some((layout, shelf_blits, moves))
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "cell rects and mask sizes are small positive floats"
+    )]
+    fn collect_compacted_moves(&self, slot_remap: &[Option<[u32; 3]>]) -> Option<Vec<CellMove>> {
+        let mut moves = Vec::new();
+        for (key, cached) in &self.map {
+            let Some(old_slot) = cached.shelf else {
+                continue;
+            };
+            if !self.shelf_touched(old_slot) {
+                continue;
+            }
+            let [dst_slot, old_y, dst_y] = slot_remap[usize::try_from(old_slot).expect("slot")]?;
+            let src = (u32::from(cached.entry.x), u32::from(cached.entry.y));
+            moves.push(CellMove {
+                owner: CellOwner::Glyph(*key),
+                src,
+                dst: (src.0, dst_y + (src.1 - old_y)),
+                dst_slot,
+                w: u32::from(cached.entry.w),
+                h: u32::from(cached.entry.h),
+            });
+        }
+        for (&key, emit) in &self.paths {
+            if !emit.cells.iter().all(|c| self.shelf_touched(c.slot)) {
+                continue;
+            }
+            for (i, cell) in emit.cells.iter().enumerate() {
+                let [dst_slot, old_y, dst_y] =
+                    slot_remap[usize::try_from(cell.slot).expect("slot")]?;
+                let src = (u32::from(cell.x), u32::from(cell.y));
+                moves.push(CellMove {
+                    owner: CellOwner::Path(key, i),
+                    src,
+                    dst: (src.0, dst_y + (src.1 - old_y)),
+                    dst_slot,
+                    w: (cell.rect[2] - cell.rect[0]).round().max(0.0) as u32,
+                    h: (cell.rect[3] - cell.rect[1]).round().max(0.0) as u32,
+                });
+            }
+        }
+        for (&key, mask) in &self.masks {
+            if !self.shelf_touched(mask.slot) {
+                continue;
+            }
+            let [dst_slot, old_y, dst_y] = slot_remap[usize::try_from(mask.slot).expect("slot")]?;
+            let src = (mask.atlas[0] as u32, mask.atlas[1] as u32);
+            moves.push(CellMove {
+                owner: CellOwner::Mask(key),
+                src,
+                dst: (src.0, dst_y + (src.1 - old_y)),
+                dst_slot,
+                w: mask.size[0].ceil().max(0.0) as u32,
+                h: mask.size[1].ceil().max(0.0) as u32,
+            });
+        }
+        Some(moves)
     }
 
     /// Whether `slot` currently holds a live band at `epoch` — the
@@ -3147,6 +3670,17 @@ impl Atlas {
     /// shelf `touches` hit during lowering as live this commit so it is
     /// never a victim, and freezes each live shelf's `x` as `base` for
     /// [`Self::upload_committed`]'s region diffing.
+    /// Fast-path commit start when the frame places no atlas rasters and needs
+    /// no eviction or shrink check.
+    pub fn begin_empty_commit(&mut self) {
+        if !self.slot_dead.is_empty() {
+            self.slot_holes.append(&mut self.slot_dead);
+        }
+        self.tick += 1;
+        self.evicting = false;
+        self.evicted.clear();
+    }
+
     pub fn begin_commit(&mut self, touches: &[u32]) {
         self.slot_holes.append(&mut self.slot_dead);
         self.tick += 1;
@@ -3350,6 +3884,12 @@ impl Atlas {
                         {
                             bytes += (mask.size[0] * mask.size[1]) as u64 + LIVE_ENTRY_BYTES;
                         }
+                    }
+                }
+                LiveKind::ShadowMask(key) => {
+                    if let Some(cached) = self.shadow_masks.remove(&key) {
+                        bytes += u64::from(cached.entry.w) * u64::from(cached.entry.h)
+                            + LIVE_ENTRY_BYTES;
                     }
                 }
             }
@@ -3650,6 +4190,169 @@ pub fn live_hash(key: &GlyphKey) -> u64 {
     rustc_hash::FxBuildHasher.hash_one(key)
 }
 
+/// Domain-separated `live`/`slot_keys` hash of a [`ShadowMaskKey`].
+fn shadow_mask_live_hash(key: &ShadowMaskKey) -> u64 {
+    const TAG: u64 = 0x5348_4144_4f57_4d4b;
+    rustc_hash::FxBuildHasher.hash_one((TAG, key))
+}
+
+/// Support radius (in units of `sigma`) of cached 1-quadrant shadow masks.
+/// At `4.5 * sigma`, Gaussian tail coverage is `<= 3.4e-6`, so `sqrt(cov) * 255`
+/// rounds to `0` at the outer boundary even for HDR shadow colors.
+pub const SHADOW_MASK_SUPPORT_SIGMAS: f32 = 4.5;
+
+/// Quantization granularity (subdivisions per `sigma`) of [`ShadowMaskKey`].
+pub const SHADOW_MASK_KEY_SCALE: f32 = 256.0;
+
+/// Minimum `r / sigma` routed through the 1-quadrant atlas mask cache; smaller
+/// ratios (including sharp rects `r = 0` and large-`sigma` blurs where analytic
+/// `shadow()` needs at most 2- or 4-point quadrature) stay on the lean analytic
+/// shadow shader without allocating atlas storage.
+pub const SHADOW_MASK_MIN_R_OVER_SIGMA: f32 = 1.0;
+
+/// Maximum `r / sigma` routed through the 1-quadrant atlas mask cache; larger
+/// corner radii fall back to the analytic shader path.
+pub const SHADOW_MASK_MAX_R_OVER_SIGMA: f32 = 24.0;
+
+/// Abramowitz & Stegun 7.1.26 `erf` approximation (max error `1.5e-7`),
+/// matching `shader.wgsl`.
+#[inline]
+fn erf_f64(value: f64) -> f64 {
+    let sign = if value < 0.0 { -1.0 } else { 1.0 };
+    let ax = value.abs();
+    let t = 1.0 / 0.327_591_1_f64.mul_add(ax, 1.0);
+    let poly = t * 1.061_405_429_f64
+        .mul_add(t, -1.453_152_027)
+        .mul_add(t, 1.421_413_741)
+        .mul_add(t, -0.284_496_736)
+        .mul_add(t, 0.254_829_592);
+    sign * (-(-ax * ax).exp()).mul_add(poly, 1.0)
+}
+
+/// Computes `(width, height, texels_per_sigma)` for a [`ShadowMaskKey`].
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "shadow mask dimensions are bounded by MAX_TILE (128)"
+)]
+pub fn shadow_mask_dims(key: ShadowMaskKey) -> (u32, u32, f32) {
+    const T_BASE: f32 = 6.0;
+    const MAX_TILE: u32 = 128;
+    let inv_q = 1.0 / SHADOW_MASK_KEY_SCALE;
+    let ex = key.ex as f32 * inv_q;
+    let ey = key.ey as f32 * inv_q;
+    let ext_x = ex + SHADOW_MASK_SUPPORT_SIGMAS;
+    let ext_y = ey + SHADOW_MASK_SUPPORT_SIGMAS;
+    let max_ext = ext_x.max(ext_y).max(1e-6);
+    let texels_per_sigma = T_BASE.min((MAX_TILE - 1) as f32 / max_ext);
+    let fx = ext_x * texels_per_sigma;
+    let fy = ext_y * texels_per_sigma;
+    let ix = fx as u32;
+    let iy = fy as u32;
+    let w = (ix + u32::from(fx > ix as f32) + 1).clamp(2, MAX_TILE);
+    let h = (iy + u32::from(fy > iy as f32) + 1).clamp(2, MAX_TILE);
+    (w, h, texels_per_sigma)
+}
+
+/// Rasterizes a scale-invariant 1-quadrant `sqrt(cov)` R8 rounded-box Gaussian
+/// shadow mask for `key` (in units of `sigma = 1.0`).
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "shadow mask dimensions are <= 128 and encoded R8 texels fit u8"
+)]
+pub fn rasterize_shadow_mask(key: ShadowMaskKey) -> (u32, u32, Vec<u8>) {
+    let (w, h, texels_per_sigma) = shadow_mask_dims(key);
+    let inv_q = 1.0 / f64::from(SHADOW_MASK_KEY_SCALE);
+    let ex = f64::from(key.ex) * inv_q;
+    let ey = f64::from(key.ey) * inv_q;
+    let radius = (f64::from(key.radius) * inv_q).min(ex.min(ey));
+    let band = (ey - radius).max(0.0);
+    let inv_t = 1.0 / f64::from(texels_per_sigma);
+    let k = std::f64::consts::FRAC_1_SQRT_2;
+    let k_inv_sqrt_pi = k / std::f64::consts::PI.sqrt();
+
+    let w_us = w as usize;
+    let h_us = h as usize;
+    let mut xs = Vec::with_capacity(w_us);
+    let mut row_straight = Vec::with_capacity(w_us);
+    for col in 0..w_us {
+        let px = col as f64 * inv_t;
+        xs.push(px);
+        row_straight.push(0.5 * (erf_f64((ex - px) * k) - erf_f64((-ex - px) * k)));
+    }
+
+    let mut col_straight = Vec::with_capacity(h_us);
+    for row in 0..h_us {
+        let py = row as f64 * inv_t;
+        let val = if band > 0.0 {
+            0.5 * (erf_f64((band - py) * k) - erf_f64((-band - py) * k))
+        } else {
+            0.0
+        };
+        col_straight.push(val);
+    }
+
+    // Smooth angle substitution `y = band + r * cos(t)` eliminates the
+    // `sqrt(r^2 - dy^2)` endpoint singularity at `y = ey`.
+    let mut corner_nodes: Vec<(f64, f64, Vec<f64>)> = Vec::new();
+    if radius > 0.0 {
+        let steps = ((radius * 6.0).ceil() as usize).clamp(16, 128);
+        let dt = std::f64::consts::FRAC_PI_2 / steps as f64;
+        corner_nodes.reserve(steps);
+        for step in 0..steps {
+            let theta = (step as f64 + 0.5) * dt;
+            let (sin_t, cos_t) = theta.sin_cos();
+            let y_node = radius.mul_add(cos_t, band);
+            let half_x = radius.mul_add(-(1.0 - sin_t), ex);
+            let weight = radius * sin_t * dt * k_inv_sqrt_pi;
+            let mut row_cov = Vec::with_capacity(w_us);
+            for &px in &xs {
+                row_cov.push(0.5 * (erf_f64((half_x - px) * k) - erf_f64((-half_x - px) * k)));
+            }
+            corner_nodes.push((y_node, weight, row_cov));
+        }
+    }
+
+    let mut texels = vec![0u8; w_us * h_us];
+    let mut acc_row = vec![0.0_f64; w_us];
+    for row in 0..h_us {
+        let py = row as f64 * inv_t;
+        let straight_y = col_straight[row];
+        for col in 0..w_us {
+            acc_row[col] = row_straight[col] * straight_y;
+        }
+        for (y_node, weight, row_cov) in &corner_nodes {
+            let dp = (*y_node - py) * k;
+            let dn = (-*y_node - py) * k;
+            let gp = if dp.abs() < 5.0 {
+                (-dp * dp).exp()
+            } else {
+                0.0
+            };
+            let gn = if dn.abs() < 5.0 {
+                (-dn * dn).exp()
+            } else {
+                0.0
+            };
+            let wy = (gp + gn) * *weight;
+            if wy > 1e-9 {
+                for col in 0..w_us {
+                    acc_row[col] = wy.mul_add(row_cov[col], acc_row[col]);
+                }
+            }
+        }
+        let dst = &mut texels[row * w_us..(row + 1) * w_us];
+        for col in 0..w_us {
+            let encoded = (acc_row[col].clamp(0.0, 1.0).sqrt() * 255.0).round() as u8;
+            dst[col] = encoded;
+        }
+    }
+    (w, h, texels)
+}
+
 /// An [`OutlinePen`] collecting a glyph outline into a `kurbo::BezPath`.
 struct PathPen {
     path: kurbo::BezPath,
@@ -3820,7 +4523,9 @@ impl PendingRaster {
     /// count for diagnostics.
     pub fn cell_count(&self) -> usize {
         match self {
-            Self::Glyph { w, .. } | Self::Mask { w, .. } => usize::from(*w > 0),
+            Self::Glyph { w, .. } | Self::Mask { w, .. } | Self::ShadowMask { w, .. } => {
+                usize::from(*w > 0)
+            }
             Self::Path { cells, .. } => cells.len(),
             Self::MaskTexture { .. }
             | Self::GlyphOutline { .. }
@@ -3887,6 +4592,17 @@ pub enum PendingRaster {
         /// Cell height.
         h: u32,
         /// `w` × `h` coverage texels.
+        texels: Vec<u8>,
+    },
+    /// A scale-invariant 1-quadrant `sqrt(cov)` rounded-box shadow mask.
+    ShadowMask {
+        /// Quantized dimensionless shape key.
+        key: ShadowMaskKey,
+        /// Tile width in texels.
+        w: u32,
+        /// Tile height in texels.
+        h: u32,
+        /// `w` × `h` `sqrt(cov)` R8 texels.
         texels: Vec<u8>,
     },
     /// A path-clip mask too large for the atlas, stored on its own
@@ -4671,24 +5387,76 @@ pub fn run_bounds(font: &FontData, run: &cherenkov::GlyphRun) -> Result<kurbo::R
     Ok(bounds.unwrap_or(kurbo::Rect::ZERO))
 }
 
+/// Minimum effective device-pixel glyph size that uses a single `(0, 0)` atlas
+/// cell with continuous hardware bilinear subpixel shifting instead of 4×4
+/// discrete subpixel-binned rasterizations. Keeps small/medium UI text (`<= 30px`)
+/// razor-sharp on the 4×4 discrete subpixel grid while eliminating synchronized
+/// subpixel-bin re-rasterization waves and atlas repacks on larger body/display
+/// runs (`>= 31px`).
+pub const BILINEAR_GLYPH_MIN_PX: f64 = 31.0;
+
+/// Minimum effective device-pixel glyph size that uses proportional geometric
+/// strike quantization (`2^(k/32)`) with GPU quad scaling `actual / cached`
+/// instead of fixed `1/64 px` quantization.
+const PROPORTIONAL_STRIKE_MIN_PX: f64 = 48.0;
+
+/// Proportional strike quantization density for large bilinear glyphs
+/// (`>= PROPORTIONAL_STRIKE_MIN_PX`): 32 steps per octave (`2^(1/32) ≈ 2.19%`),
+/// floored so `cached_size <= actual_size` (`inv_scale <= 1.0`).
+const BILINEAR_SCALE_STEPS_PER_OCTAVE: f64 = 32.0;
+
+/// Whether a glyph run at `(size, transform)` uses continuous hardware bilinear
+/// subpixel shifting instead of 4×4 discrete subpixel bins.
+#[inline]
+pub fn use_bilinear_glyph(size: f32, transform: Affine) -> bool {
+    let [sx, ky, kx, sy, _, _] = transform.as_coeffs();
+    let max_scale = if ky == 0.0 && kx == 0.0 {
+        sx.abs().max(sy.abs())
+    } else {
+        sx.hypot(ky).max(kx.hypot(sy))
+    };
+    f64::from(size) * max_scale >= BILINEAR_GLYPH_MIN_PX
+}
+
 /// Canonicalizes a glyph run's `(size, transform)` into a cache key's
-/// `(size_bits, matrix)` pair. Pure positive uniform scale (display DPR scale,
-/// uniform zoom) folds into `size_bits` at the existing 1/64th-pixel strike
-/// granularity with an identity 2×2, so `12pt @ 2×` shares one strike with
-/// `24pt @ 1×`.
+/// `(size_bits, matrix)` pair, the cached effective size, and the GPU quad
+/// scale factor `actual_size / cached_size` (`1.0` when exact).
+///
+/// Pure positive uniform scale (display DPR scale, uniform zoom) folds into
+/// `size_bits` with an identity 2×2, so `12pt @ 2×` shares one strike with
+/// `24pt @ 1×`. Glyphs below `PROPORTIONAL_STRIKE_MIN_PX` keep 1/64th-pixel
+/// granularity; large bilinear glyphs (`>= PROPORTIONAL_STRIKE_MIN_PX`) use
+/// proportional geometric buckets (`2^(k/32)`) floored to `<= actual_size` so
+/// small scale drift and smooth zoom reuse strikes without synchronized
+/// full-sheet re-rasterization while the GPU scales the quad by
+/// `actual_size / cached_size`.
 #[inline]
 #[expect(clippy::cast_possible_truncation)]
 #[expect(clippy::cast_sign_loss)]
-fn canonical_glyph_scale(size: f32, transform: Affine) -> (u32, [u32; 4], Option<f64>) {
+fn canonical_glyph_scale(size: f32, transform: Affine) -> (u32, [u32; 4], Option<f64>, f64) {
     let [a, b, c, d, ..] = transform.as_coeffs();
     if a.to_bits() == d.to_bits() && b == 0.0 && c == 0.0 && a > 0.0 && a.is_finite() {
-        let scaled = (f64::from(size) * a * 64.0).round();
+        let effective = f64::from(size) * a;
+        let (scaled, proportional) = if effective >= PROPORTIONAL_STRIKE_MIN_PX {
+            let step = (effective.log2() * BILINEAR_SCALE_STEPS_PER_OCTAVE).floor();
+            let quantized = (step / BILINEAR_SCALE_STEPS_PER_OCTAVE).exp2();
+            ((quantized * 64.0).floor(), true)
+        } else {
+            ((effective * 64.0).round(), false)
+        };
         if scaled >= 0.0 && scaled <= f64::from(u32::MAX) {
             let size_bits = scaled as u32;
+            let cached_size = f64::from(size_bits) / 64.0;
+            let quad_scale = if proportional && cached_size > 0.0 && effective > cached_size {
+                effective / cached_size
+            } else {
+                1.0
+            };
             return (
                 size_bits,
                 [1.0f32.to_bits(), 0, 0, 1.0f32.to_bits()],
-                Some(f64::from(size_bits) / 64.0),
+                Some(cached_size),
+                quad_scale,
             );
         }
     }
@@ -4701,6 +5469,7 @@ fn canonical_glyph_scale(size: f32, transform: Affine) -> (u32, [u32; 4], Option
             (d as f32).to_bits(),
         ],
         None,
+        1.0,
     )
 }
 
@@ -4708,7 +5477,7 @@ fn canonical_glyph_scale(size: f32, transform: Affine) -> (u32, [u32; 4], Option
 #[inline]
 fn glyph_outline_transform(size: f32, transform: Affine, units_per_em: u16) -> Affine {
     let upem = f64::from(units_per_em);
-    if let (_, _, Some(effective_size)) = canonical_glyph_scale(size, transform) {
+    if let (_, _, Some(effective_size), _) = canonical_glyph_scale(size, transform) {
         let scale = effective_size / upem;
         Affine::scale_non_uniform(scale, -scale)
     } else {
@@ -4718,13 +5487,9 @@ fn glyph_outline_transform(size: f32, transform: Affine, units_per_em: u16) -> A
     }
 }
 
-/// The cache key for a glyph at a quantized device position.
-pub fn glyph_key(
-    run: &cherenkov::GlyphRun,
-    glyph: u32,
-    subpixel: (f32, f32),
-    transform: Affine,
-) -> GlyphKey {
+/// The base cache key (`glyph = 0`, `subpixel = (0, 0)`) and GPU quad scale
+/// factor `actual_size / cached_size` for a glyph run.
+pub fn glyph_key_and_scale(run: &cherenkov::GlyphRun, transform: Affine) -> (GlyphKey, f64) {
     let coords_hash = if run.coords.is_empty() {
         0
     } else {
@@ -4732,15 +5497,29 @@ pub fn glyph_key(
         run.coords.hash(&mut hasher);
         hasher.finish()
     };
-    let (size_bits, matrix, _) = canonical_glyph_scale(run.size, transform);
-    GlyphKey {
-        font: run.font.raw(),
-        glyph,
-        size_bits,
-        subpixel: u64::from(subpixel.0.to_bits()) | (u64::from(subpixel.1.to_bits()) << 32),
-        matrix,
-        coords_hash,
-    }
+    let (size_bits, matrix, _, quad_scale) = canonical_glyph_scale(run.size, transform);
+    (
+        GlyphKey {
+            font: run.font.raw(),
+            glyph: 0,
+            size_bits,
+            subpixel: 0,
+            matrix,
+            coords_hash,
+        },
+        quad_scale,
+    )
+}
+
+/// The cache key for a glyph at a quantized device position.
+pub fn glyph_key(
+    run: &cherenkov::GlyphRun,
+    glyph: u32,
+    subpixel: (f32, f32),
+    transform: Affine,
+) -> GlyphKey {
+    let (base, _) = glyph_key_and_scale(run, transform);
+    base.at(glyph, subpixel)
 }
 
 /// The atlas's map lookup.
@@ -4841,6 +5620,49 @@ mod tests {
             glyph_key(&base_run(28.0), 42, (0.0, 0.0), Affine::IDENTITY),
             "non-uniform scale preserves its exact 2x2 matrix",
         );
+    }
+
+    #[test]
+    fn proportional_strike_quantization_reuses_large_bilinear_strikes() {
+        let base_run = |size: f32| cherenkov::GlyphRun {
+            font: cherenkov::FontId::new(7),
+            size,
+            coords: Vec::new().into(),
+            glyphs: Vec::new().into(),
+            style: cherenkov::GlyphStyle::Fill,
+        };
+        // Large bilinear strikes (>= PROPORTIONAL_STRIKE_MIN_PX) share a strike across
+        // small scale drift (e.g. 90px and 258px under 2^-20/frame content drift) and
+        // emit quad_scale = actual_size / cached_size >= 1.0.
+        for &(size, scale) in &[(30.0_f32, 3.0_f64), (48.0, 3.0), (30.0, 8.6)] {
+            let run = base_run(size);
+            let (k0, s0) = glyph_key_and_scale(&run, Affine::scale(scale));
+            assert!(
+                (1.0..=1.023).contains(&s0),
+                "quad_scale {s0} stays within one 1/32-octave step >= 1.0"
+            );
+            let drift_150 = scale * 150.0_f64.mul_add(f64::from(2.0f32.powi(-20)), 1.0);
+            let (k150, s150) = glyph_key_and_scale(&run, Affine::scale(drift_150));
+            assert_eq!(
+                k0, k150,
+                "150 frames of 2^-20 content_drift at {size}*{scale} must stay on one strike"
+            );
+            assert!(
+                s150 > s0,
+                "quad_scale tracks actual_size continuously ({s0} -> {s150})"
+            );
+        }
+        // Power-of-two large sizes land on exact bucket boundaries with quad_scale == 1.0.
+        let (k64, s64) = glyph_key_and_scale(&base_run(64.0), Affine::IDENTITY);
+        assert_eq!(s64, 1.0);
+        let (k64_2x, s64_2x) = glyph_key_and_scale(&base_run(32.0), Affine::scale(2.0));
+        assert_eq!(k64, k64_2x);
+        assert_eq!(s64_2x, 1.0);
+        // Medium bilinear sizes (< PROPORTIONAL_STRIKE_MIN_PX) keep exact 1/64-px strikes.
+        let (_, s34) = glyph_key_and_scale(&base_run(34.0), Affine::IDENTITY);
+        assert_eq!(s34, 1.0);
+        assert!(use_bilinear_glyph(34.0, Affine::IDENTITY));
+        assert!(!use_bilinear_glyph(30.0, Affine::IDENTITY));
     }
 
     /// An adapter plus device, or `None` where no GPU exists.
@@ -5359,10 +6181,11 @@ mod tests {
         use cherenkov::Draw as _;
         use cherenkov::testing::LayerOp;
 
-        let (mut renderer, _info) = match crate::render::init(crate::GpuConfig::default()) {
+        let (prepared, _info) = match crate::render::init(crate::GpuConfig::default()) {
             Ok(pair) => pair,
             Err(e) => panic!("the replay-pin commit needs a GPU adapter: {e}"),
         };
+        let mut renderer = crate::render::GpuRenderer::adopt(prepared);
         let device = renderer.device.clone();
         let queue = renderer.queue.clone();
         renderer.atlas.size = 64;
@@ -6032,5 +6855,106 @@ mod tests {
         let after = atlas.mask(42).expect("mask survives page append");
         assert_eq!(after.atlas, before_atlas);
         assert_eq!(after.rect, before_rect);
+    }
+
+    #[test]
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "atlas texel origins are nonnegative integer coordinates"
+    )]
+    fn page_shrink_compacts_surviving_shelves_intact() {
+        let Some((device, _queue)) = device_and_queue() else {
+            return;
+        };
+        let mut atlas = Atlas::new(&device, 16 * 1024 * 1024);
+        atlas.ensure_storage(&device);
+        let old_size = atlas.size;
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        assert!(atlas.relocate(&device, &mut encoder, old_size, 2).is_some());
+        assert_eq!(atlas.pages, 2);
+
+        let mut writes = CellWrites::default();
+        let make_mask = |w: f32, h: f32| MaskCell {
+            device: [0.0, 0.0],
+            atlas: [0.0, 0.0],
+            size: [w, h],
+            rect: [0.0, 0.0, w, h],
+            slot: 0,
+        };
+        atlas.begin_commit(&[]);
+        assert!(
+            atlas
+                .place_mask(
+                    1,
+                    make_mask(20.0, 16.0),
+                    20,
+                    16,
+                    vec![1; 20 * 16],
+                    &mut writes
+                )
+                .is_some()
+        );
+        assert!(
+            atlas
+                .place_mask(
+                    2,
+                    make_mask(24.0, 24.0),
+                    24,
+                    24,
+                    vec![2; 24 * 24],
+                    &mut writes
+                )
+                .is_some()
+        );
+        assert!(
+            atlas
+                .place_mask(
+                    3,
+                    make_mask(18.0, 24.0),
+                    18,
+                    24,
+                    vec![3; 18 * 24],
+                    &mut writes
+                )
+                .is_some()
+        );
+        let keep2 = atlas.mask(2).expect("mask 2");
+        let keep3 = atlas.mask(3).expect("mask 3");
+        let keep_slot = keep2.slot;
+        assert_eq!(keep3.slot, keep_slot, "same height class shares one shelf");
+        let before2 = keep2.atlas;
+        let before3 = keep3.atlas;
+
+        // Touch only the second shelf so the first shelf drops during page shrink.
+        atlas.begin_commit(&[keep_slot]);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        let relocation = atlas
+            .relocate(&device, &mut encoder, old_size, 1)
+            .expect("page shrink relocate");
+        assert!(!relocation.is_identity());
+        assert!(relocation.has_copies());
+        assert_eq!(atlas.pages, 1);
+        assert!(atlas.mask(1).is_none(), "cold shelf must drop on shrink");
+        let after2 = atlas.mask(2).expect("mask 2 survives");
+        let after3 = atlas.mask(3).expect("mask 3 survives");
+        // Whole-shelf compaction keeps each surviving cell's x position intact.
+        assert_eq!(after2.atlas[0], before2[0]);
+        assert_eq!(after3.atlas[0], before3[0]);
+        assert_eq!(after2.atlas[1], after3.atlas[1]);
+        let loc2 = relocation
+            .cell(before2[0] as u32, before2[1] as u32)
+            .expect("relocation maps mask 2");
+        assert_eq!(
+            (loc2.x, loc2.y),
+            (after2.atlas[0] as u32, after2.atlas[1] as u32)
+        );
+        let loc3 = relocation
+            .cell(before3[0] as u32, before3[1] as u32)
+            .expect("relocation maps mask 3");
+        assert_eq!(
+            (loc3.x, loc3.y),
+            (after3.atlas[0] as u32, after3.atlas[1] as u32)
+        );
     }
 }

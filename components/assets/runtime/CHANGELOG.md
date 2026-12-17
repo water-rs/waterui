@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0](https://github.com/water-rs/waterui/compare/assets-v0.5.1...assets-v0.6.0) - 2026-12-12
+
+### Added
+
+- *(canvas)* [**breaking**] add ImageSource::decode and remove facade image_decode
+- *(assets)* [**breaking**] accept asset handles directly in photo, video, and include_web!
+- scope native resource resolution to application environments
+- *(waterui)* [**breaking**] keep media in the facade default and make video opt-in
+- *(waterui)* [**breaking**] take media and video out of the facade default
+
+### Fixed
+
+- *(nightly)* fix cherenkov-bench teardown, Apple native/parity, chromium app state, and Windows test fixtures
+- *(core)* [**breaking**] give handler extraction a failure path
+- *(hydrolysis)* load an application's own fonts on Android
+
+### Other
+
+- inherit workspace rust-version across all members
+- restore binding(impl Into<T>), Binding::container, and typed constructors
+- *(reactive)* [**breaking**] adopt nami Binding::new, typed binding(), and writable equal_to
+- *(core)* [**breaking**] move capture, resources, and bootstrap out of waterui-core
+- *(core)* [**breaking**] read the stretch axis from realized nodes
+- rustfmt the gated media and ffi code
+
 ## [0.5.0](https://github.com/water-rs/waterui/compare/assets-v0.1.2...assets-v0.5.0) - 2026-09-20
 
 ### Fixed

@@ -104,7 +104,9 @@ use super::host::{AndroidSession, MetricsSnapshot, UiThreadServices};
 /// 35 passes the initial `Settings.Global.ANIMATOR_DURATION_SCALE == 0` flag
 /// through `nativeCreateSession` and adds `nativeSetReduceMotion` to push
 /// live system setting changes.
-pub const JNI_SCHEMA: jint = 36;
+/// 37 removes `nativeCompleteFrame` and `onNativeFrameCompleted`: GPU frames
+/// render and present inline on the UI thread inside `nativeOnFrame`.
+pub const JNI_SCHEMA: jint = 37;
 
 /// A failure crossing the JNI boundary as an exception.
 #[derive(Debug)]
@@ -713,22 +715,6 @@ fn monotonic_nanos_to_instant(nanos: i64) -> Result<crate::time::Instant, JniErr
             ))
         })
     }
-}
-
-/// Applies a render-thread completion without waiting for another vsync.
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_waterui_hydrolysis_NativeBridge_nativeCompleteFrame<'local>(
-    mut env: EnvUnowned<'local>,
-    _class: JClass<'local>,
-    session_ptr: jlong,
-) {
-    guard(&mut env, |_env| {
-        #[cfg(hydrolysis_android_gpu_painter)]
-        session!(session_ptr).complete_gpu_frame();
-        #[cfg(any(hydrolysis_hwui, hydrolysis_android_cpu_painter))]
-        let _ = session_ptr;
-        Ok(())
-    });
 }
 
 /// The Choreographer callback. Returns a bitmask: `1` = the engine wants

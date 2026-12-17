@@ -66,7 +66,7 @@ use crate::{
     drag_drop::{Draggable, DropDestination, IntoDragPayload, Transferable},
     filter::Opacity,
     gesture::{GestureObserver, GestureType, LongPressGesture, TapGesture},
-    interaction::Hittable,
+    interaction::{Hittable, WindowDragRegion},
     metadata::secure::{DynamicRange, DynamicRangeMetadata, Secure},
     theme,
 };
@@ -1916,6 +1916,16 @@ pub trait ViewExt: View + Sized {
     /// ```
     fn hittable(self, enabled: impl IntoSignal<bool>) -> Metadata<Hittable, Self> {
         Metadata::new(self, Hittable::new(enabled))
+    }
+
+    /// Marks this view's bounds as an interactive window-drag region.
+    ///
+    /// Dragging with the primary pointer button on an unclaimed point inside
+    /// this view moves the host window using the platform's native window-drag
+    /// mechanism while interactive descendants (buttons, tabs, text fields,
+    /// gesture observers) continue receiving input normally.
+    fn window_drag_region(self) -> Metadata<WindowDragRegion, Self> {
+        Metadata::new(self, WindowDragRegion)
     }
 
     /// Controls whether static [`Text`](waterui_text::Text) views in this

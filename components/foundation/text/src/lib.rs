@@ -28,7 +28,9 @@ pub mod text;
 pub use code::{Code, CodeConfig, CodeLanguage, OnCopied, code};
 #[cfg(feature = "font-collection")]
 pub use collection::{
-    FontBytes, FontCollection, FontFace, FontProvider, ShapedGlyph, ShapedRun, ShapedText,
+    FontBytes, FontCollection, FontFace, FontFamilyName, FontFeature, FontProvider, FontSlant,
+    FontSynthesis, FontTag, FontVariation, GenericFontFamily, ShapeRequest, ShapedCluster,
+    ShapedClusterGlyph, ShapedGlyph, ShapedLineMetrics, ShapedRun, ShapedText,
 };
 pub use font::DefaultFont;
 pub use styled::{StyledStr, TapSpan};

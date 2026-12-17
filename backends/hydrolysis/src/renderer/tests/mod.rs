@@ -204,9 +204,9 @@ use crate::theme::{
     InteractionMotion, Knob, Label, LinearProgressLook, ListLook, ListSpec, MenuLayout, MenuLook,
     MenuPickerLook, MenuSpec, ModalInteraction, Motion, NavigationBarLook, NavigationSpec,
     PickerSpec, PressFeedback, ProgressControl, ProgressSpec, RadioGroupLook, ScrollIndicatorLook,
-    SliderLayout, SliderLook, SliderSpec, StateLayer, StepperLook, StepperSpec, Surface,
-    TabItemGeometry, TabItemLayout, TableLook, TabsLook, TabsSpec, TextCaretMotion, TextFieldLook,
-    TextFieldSpec, ToggleSpec, ValueIndicator,
+    SliderDrag, SliderLayout, SliderLook, SliderSpec, StateLayer, StepperLook, StepperSpec,
+    Surface, TabItemGeometry, TabItemLayout, TableLook, TabsLook, TabsSpec, TextCaretMotion,
+    TextFieldLook, TextFieldSpec, ToggleSpec, ValueIndicator,
 };
 use crate::theme::{CheckboxLook, SwitchDrag, SwitchLook};
 use cherenkov_record::{
@@ -3392,7 +3392,7 @@ pub struct MinimalTestTheme {
     /// Every frame the slider's track part records on.
     slider_track_draws: Rc<RefCell<Vec<Rect>>>,
     /// The drag mapping the slider look answers; `Absolute` when unset.
-    slider_drag: Option<DragMapping>,
+    slider_drag: Option<SliderDrag>,
     /// Whether the slider look draws no label, so reserves no band for one.
     slider_without_label: bool,
     /// The slider look the theme hands out for a spec and environment;
@@ -3972,7 +3972,8 @@ impl WidgetTheme for MinimalTestTheme {
         SliderLook::new(
             layout,
             knob,
-            self.slider_drag.unwrap_or(DragMapping::Absolute),
+            self.slider_drag
+                .unwrap_or_else(|| SliderDrag::uniform(DragMapping::Absolute)),
             Motion::uniform(Animation::linear(Duration::from_millis(15))),
         )
         .part(Custom::<f64, _>::new((), move |_draw, frame, ()| {
@@ -5455,4 +5456,59 @@ fn snackbar_position_anchors_bottom_and_top_in_viewport() {
         top.y0 >= 0.0 && top.y1 < 150.0,
         "TopCenter snackbar must anchor near the top of the 600px viewport, got {top:?}"
     );
+}
+
+#[test]
+#[cfg(hydrolysis_recorded_leaf)]
+fn scene_frames_deadline_feeds_next_wake_deadline_and_marks_owner_when_due() {
+    use waterui_graphics::backend::NextFrame;
+
+    let mut renderer = test_renderer();
+    let t0 = Instant::now();
+    let deadline = t0 + Duration::from_millis(500);
+    let later_deadline = t0 + Duration::from_millis(650);
+    let owner = Rc::clone(renderer.root_cell());
+
+    // Clear initial root marks so we can observe the deadline marking PAINT.
+    owner.clear_marks();
+    renderer.set_frame_instant(t0);
+    renderer
+        .core
+        .scene_frames
+        .file(&owner, NextFrame::At(deadline));
+
+    assert_eq!(renderer.next_wake_deadline(), Some(deadline));
+    assert!(
+        !renderer.scene_frames_requested(crate::animation::PerpetualAnimation::Counts),
+        "a future scene deadline must not request continuous frames"
+    );
+    assert!(
+        !renderer.has_finite_semantic_work(),
+        "a scheduled scene deadline must not block settle"
+    );
+
+    // Before the deadline: no animation tick, owner stays clean, deadline stays armed.
+    renderer.set_frame_instant(t0 + Duration::from_millis(200));
+    assert!(!renderer.advance_animations());
+    assert!(!owner.own().contains(Dirty::PAINT));
+    assert_eq!(renderer.next_wake_deadline(), Some(deadline));
+
+    // Re-filing for the same owner replaces the previous deadline; Idle clears it.
+    renderer
+        .core
+        .scene_frames
+        .file(&owner, NextFrame::At(later_deadline));
+    assert_eq!(renderer.next_wake_deadline(), Some(later_deadline));
+    renderer.core.scene_frames.file(&owner, NextFrame::Idle);
+    assert_eq!(renderer.next_wake_deadline(), None);
+
+    // Re-arming and advancing to the deadline marks the owner PAINT and drains it.
+    renderer
+        .core
+        .scene_frames
+        .file(&owner, NextFrame::At(deadline));
+    renderer.set_frame_instant(deadline);
+    assert!(renderer.advance_animations());
+    assert!(owner.own().contains(Dirty::PAINT));
+    assert_eq!(renderer.next_wake_deadline(), None);
 }

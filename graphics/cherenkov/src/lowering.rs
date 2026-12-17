@@ -72,6 +72,12 @@ pub trait Operation {
     fn end_mut(&mut self) -> Option<&mut u32>;
     /// Whether replacing this operation preserves the command/pass structure.
     fn same_structure(&self, other: &Self) -> bool;
+    /// If this operation opens a retained picture scope whose body was compiled
+    /// in picture-local coordinates for `picture`, updates its ambient
+    /// placement transform to `ambient` in place and returns `true`.
+    fn update_picture_transform(&mut self, _picture: &crate::Picture, _ambient: Affine) -> bool {
+        false
+    }
 }
 
 /// The backend-specific part of content lowering. Layer state is deliberately
@@ -211,6 +217,30 @@ impl<T: Operation> Lowered<T> {
         let mut patches = Vec::new();
         for range in dirty.ranges() {
             let range = range.start as usize..range.end as usize;
+            if range.clone().all(|idx| {
+                matches!(&list.commands()[idx], Command::Picture { .. })
+                    && self.spans[idx].ops.start < self.spans[idx].ops.end
+            }) {
+                let mut fast_ok = true;
+                let patch_mark = patches.len();
+                for idx in range.clone() {
+                    let Command::Picture { picture, transform } = &list.commands()[idx] else {
+                        unreachable!("checked Command::Picture above");
+                    };
+                    let lo = self.spans[idx].ops.start as usize;
+                    let inner = self.spans[idx].ambient * *transform;
+                    if self.ops[lo].update_picture_transform(picture, inner) {
+                        patches.push(lo..lo + 1);
+                    } else {
+                        fast_ok = false;
+                        break;
+                    }
+                }
+                if fast_ok {
+                    continue;
+                }
+                patches.truncate(patch_mark);
+            }
             let mut ops = Vec::new();
             let mut spans = Vec::with_capacity(range.len());
             walk(
@@ -351,7 +381,8 @@ fn walk<C: Compiler>(
                 let emitted = opener.is_some();
                 pictures |= emitted;
                 ops.extend(opener);
-                append_with(picture.display_list(), inner, compiler, text, ops)?;
+                let body_ambient = if emitted { Affine::IDENTITY } else { inner };
+                append_with(picture.display_list(), body_ambient, compiler, text, ops)?;
                 if emitted {
                     let close = u32::try_from(ops.len()).expect("op index fits u32");
                     *ops[start as usize]
@@ -3268,5 +3299,155 @@ mod content_tests {
             content.dirty.is_empty(),
             "the dropped updates dirty nothing"
         );
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum PictureTestOp {
+        BeginPicture { local: Affine, end: u32 },
+        Draw { ambient: Affine, rect: Rect },
+        End,
+    }
+
+    impl Operation for PictureTestOp {
+        fn end_mut(&mut self) -> Option<&mut u32> {
+            match self {
+                Self::BeginPicture { end, .. } => Some(end),
+                Self::Draw { .. } | Self::End => None,
+            }
+        }
+
+        fn same_structure(&self, other: &Self) -> bool {
+            matches!(
+                (self, other),
+                (Self::BeginPicture { .. }, Self::BeginPicture { .. })
+                    | (Self::Draw { .. }, Self::Draw { .. })
+                    | (Self::End, Self::End)
+            )
+        }
+
+        fn update_picture_transform(&mut self, _: &crate::Picture, local: Affine) -> bool {
+            match self {
+                Self::BeginPicture { local: stored, .. } => {
+                    *stored = local;
+                    true
+                }
+                Self::Draw { .. } | Self::End => false,
+            }
+        }
+    }
+
+    struct PictureTestCompiler {
+        draws: usize,
+    }
+
+    impl Compiler for PictureTestCompiler {
+        type Op = PictureTestOp;
+        type Error = ();
+
+        fn draw(
+            &mut self,
+            command: &Command,
+            ambient: Affine,
+            ops: &mut Vec<Self::Op>,
+        ) -> Result<(), ()> {
+            let Command::Fill {
+                shape: ShapeData::Rect(rect),
+                ..
+            } = command
+            else {
+                panic!("unexpected command {command:?}");
+            };
+            self.draws += 1;
+            ops.push(PictureTestOp::Draw {
+                ambient,
+                rect: *rect,
+            });
+            Ok(())
+        }
+
+        fn clip(&mut self, _: &ShapeData, _: Affine) -> Result<Self::Op, ()> {
+            unreachable!("no clips")
+        }
+
+        fn group(&mut self, _: &Group, _: bool) -> Result<Option<Self::Op>, ()> {
+            unreachable!("no groups")
+        }
+
+        fn picture(&mut self, _: &crate::Picture, local: Affine) -> Result<Option<Self::Op>, ()> {
+            Ok(Some(PictureTestOp::BeginPicture { local, end: 0 }))
+        }
+
+        fn end(&mut self) -> Self::Op {
+            PictureTestOp::End
+        }
+    }
+
+    #[test]
+    fn picture_transform_slot_update_patches_opener_in_place_without_recompiling_body() {
+        use crate::{Draw as _, Fixed, Operand, SlotUpdate, WorkingColor};
+
+        let tile = crate::Picture::record(|c| {
+            c.fill(Rect::new(0., 0., 16., 16.), WorkingColor::WHITE);
+            c.fill(Rect::new(4., 4., 12., 12.), WorkingColor::WHITE);
+        });
+        let initial = Affine::translate((10., 20.));
+        let moved = Affine::translate((13., 25.));
+        let list = crate::Picture::record(|c| {
+            c.picture(&tile, Fixed(initial));
+        });
+        let mut content = Content::<PictureTestOp, ()>::new(list);
+        let mut compiler = PictureTestCompiler { draws: 0 };
+        let layouts = TextLayouts::default();
+
+        content
+            .prepare(&mut compiler, &layouts)
+            .expect("initial prepare");
+        assert_eq!(compiler.draws, 2, "initial compile lowers tile body once");
+        let (ops, emissions) = content.prepared();
+        assert_eq!(
+            ops,
+            [
+                PictureTestOp::BeginPicture {
+                    local: initial,
+                    end: 3
+                },
+                PictureTestOp::Draw {
+                    ambient: Affine::IDENTITY,
+                    rect: Rect::new(0., 0., 16., 16.),
+                },
+                PictureTestOp::Draw {
+                    ambient: Affine::IDENTITY,
+                    rect: Rect::new(4., 4., 12., 12.),
+                },
+                PictureTestOp::End,
+            ]
+        );
+        for emission in emissions.iter_mut() {
+            emission.valid = true;
+        }
+
+        content.update(vec![SlotUpdate {
+            command: 0,
+            value: Operand::Transform(moved),
+        }]);
+        content
+            .prepare(&mut compiler, &layouts)
+            .expect("patched prepare");
+        assert_eq!(
+            compiler.draws, 2,
+            "transform-only picture slot update must not recompile inner ops"
+        );
+        let (ops, emissions) = content.prepared();
+        assert_eq!(
+            ops[0],
+            PictureTestOp::BeginPicture {
+                local: moved,
+                end: 3
+            }
+        );
+        assert!(!emissions[0].valid, "opener realization invalidated");
+        assert!(emissions[1].valid, "inner draw 1 preserved");
+        assert!(emissions[2].valid, "inner draw 2 preserved");
+        assert!(emissions[3].valid, "closer preserved");
     }
 }

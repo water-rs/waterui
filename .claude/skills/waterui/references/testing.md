@@ -48,10 +48,17 @@ water preview demo --backend hydrolysis --theme material3 --frame 390x844
 water preview demo --platform ios
 water preview demo --platform android --device <serial-or-avd>
 water preview --expr 'vstack((text("Hi").title(), button("Go").action(|| {})))'
-water preview demo --scenario steps.toml --output-dir frames/   # Hydrolysis interaction/timeline capture
+water preview demo --scenario steps.toml --output-dir frames/   # interaction/timeline capture
+water preview --all --output-dir gallery/                       # render every #[preview] (light+dark), report.json, index.html
+water preview --all --output-dir gallery/ --reference apple     # compare against a reference backend with FLIP heatmaps
 water preview test demo --code 'app.query().label("Go").tap();'  # semantic assertions on a preview
 water preview test --all                                         # every #[preview] in the crate
 ```
+
+`--all` builds the preview binary once and renders every discovered `#[preview]` in both
+light and dark appearance into `<suite>/<case>/<appearance>.png`, writing `report.json`
+(including `CatalogCoverageReport` when catalog metadata is present) and `index.html`.
+It works on apps, component libraries without `pub fn app`, and Hydrolysis style packages.
 
 `--content-timeout <seconds>` is how long the capture waits for content its views still
 owe (a decoding image, a `Suspense` future) before failing with their names. `--offline`
@@ -67,9 +74,8 @@ device or simulator with `water run --platform ios`.
 
 CLI and MCP previews honor `[platforms.<platform>] backend = "..."` in `Water.toml`.
 An explicit backend that contradicts the declaration fails before building.
-Linux previews need a `hydrolysis` declaration or, when undeclared, `--backend hydrolysis`;
-the platform default `gtk4` has no preview renderer. See
-[platforms and backends](project.md#platforms-and-backends).
+A backend without a preview renderer (such as `gtk4` or `winui`) fails before building
+instead of falling back. See [platforms and backends](project.md#platforms-and-backends).
 
 `--expr` compiles the expression into generated preview code with `waterui::prelude::*`
 in scope, so it is a real compile, not a string interpreter. On non-Windows hosts the preview

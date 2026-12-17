@@ -36,6 +36,41 @@ use core::num::NonZeroU32;
 
 use waterui_core::Str;
 
+/// Whether a surface input handler consumed an event.
+///
+/// Returning [`SurfaceInputHandling::Handled`] tells the host backend not to
+/// run its default shortcut or menu dispatch for the event (for example,
+/// `AppKit`'s `performKeyEquivalent:` on macOS, so `Cmd+W` reaches a remote
+/// desktop or terminal surface instead of closing the local window).
+/// Returning `()` converts to [`SurfaceInputHandling::Ignored`], keeping
+/// standard platform menu shortcuts active by default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed answer: a surface input handler either consumed the event or did not"
+)]
+pub enum SurfaceInputHandling {
+    /// The surface consumed the event; skip default platform shortcut/menu dispatch.
+    Handled,
+    /// The surface did not claim exclusive handling; allow default platform dispatch.
+    #[default]
+    Ignored,
+}
+
+impl SurfaceInputHandling {
+    /// Whether the handler consumed the event.
+    #[must_use]
+    pub const fn is_handled(self) -> bool {
+        matches!(self, Self::Handled)
+    }
+}
+
+impl From<()> for SurfaceInputHandling {
+    fn from((): ()) -> Self {
+        Self::Ignored
+    }
+}
+
 /// A pointer button, in the W3C UI Events button vocabulary.
 ///
 /// Platform buttons with no W3C meaning (extra mouse buttons past forward) are

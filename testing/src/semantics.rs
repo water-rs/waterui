@@ -6,9 +6,10 @@ use accesskit::{
     Rect as AccessibilityRect, Role as AccessibilityRole, Toggled as AccessibilityToggled,
     TreeUpdate as AccessibilityTreeUpdate,
 };
-use hydrolysis::AccessibilityContentTypes;
-use waterui::component::input::ContentType;
-use waterui::component::toggle::ToggleStyle;
+use waterui_controls::input::ContentType;
+use waterui_controls::toggle::ToggleStyle;
+
+use crate::driver::AccessibilityContentTypes;
 
 use crate::selector::{ScopeRelation, Selector};
 

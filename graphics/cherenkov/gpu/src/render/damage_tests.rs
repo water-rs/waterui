@@ -49,7 +49,7 @@ fn frame(items: &[(usize, f32)]) -> Frame {
         has_opaque_interior: true,
         has_analytic_path: false,
         vertex_flags: 0,
-        hoisted_shadow_count: 0,
+        hoisted_waves: Vec::new(),
     });
     frame
 }
@@ -447,7 +447,13 @@ fn compact_glyph_signature_matches_instance_signature() {
     inst.uv = [f32::from(entry_x), f32::from(entry_y), 0.0, 0.0];
     inst.meta = [KIND_GLYPH, PAINT_SOLID, 0, 0];
     assert_eq!(
-        compact_glyph_signature(bounds, color, entry_x, entry_y),
+        compact_glyph_signature(bounds, [0.0, 0.0], color, entry_x, entry_y),
+        instance_signature(&inst, &[])
+    );
+    let sub = [0.375_f32, 0.625_f32];
+    inst.shape.half = sub;
+    assert_eq!(
+        compact_glyph_signature(bounds, sub, color, entry_x, entry_y),
         instance_signature(&inst, &[])
     );
 }

@@ -24,22 +24,22 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
 use std::rc::Rc;
-#[cfg(all(waterui_feature = "effects", hydrolysis_gpu_painter))]
+#[cfg(all(waterui_feature = "effects", hydrolysis_cherenkov))]
 use std::sync::Arc;
-#[cfg(all(waterui_feature = "effects", hydrolysis_gpu_painter))]
+#[cfg(all(waterui_feature = "effects", hydrolysis_cherenkov))]
 use std::sync::atomic::{AtomicBool, Ordering};
 
-#[cfg(all(waterui_feature = "effects", hydrolysis_gpu_painter))]
+#[cfg(all(waterui_feature = "effects", hydrolysis_cherenkov))]
 use nami::SignalExt as _;
 use waterui_core::contract_violation;
-#[cfg(all(waterui_feature = "effects", hydrolysis_gpu_painter))]
+#[cfg(all(waterui_feature = "effects", hydrolysis_cherenkov))]
 use waterui_core::layout::{Point as CorePoint, Rect as CoreRect};
-#[cfg(all(waterui_feature = "effects", hydrolysis_gpu_painter))]
+#[cfg(all(waterui_feature = "effects", hydrolysis_cherenkov))]
 use waterui_graphics::backend::FilteredView;
 use waterui_graphics::backend::{AnyEffect, ParamGuards};
 #[cfg(feature = "navigation")]
 use waterui_structural_transition::{AnyTransition, Transition};
-#[cfg(all(waterui_feature = "effects", hydrolysis_gpu_painter))]
+#[cfg(all(waterui_feature = "effects", hydrolysis_cherenkov))]
 use waterui_structural_transition::{EmptyBodySlot, EmptyBodyVisitor, TransitionFrame};
 use waterui_structural_transition::{
     Ghost, GhostSlot, TransitionGeometry, TransitionPhase, TransitionProperties, TransitionSpec,
@@ -152,33 +152,33 @@ pub fn adopt_by_dynamic<E: crate::text::TextEngine>(
 
 /// Validates a transition whose resolved form needs pixel capture.
 ///
-/// When Hydrolysis is built with GPU effects (`effects` + `hydrolysis_gpu_painter`),
+/// When Hydrolysis is built with Cherenkov effects (`effects` + `hydrolysis_cherenkov`),
 /// pixel-capture transitions run through the window-level transition overlay.
-#[cfg(all(waterui_feature = "effects", hydrolysis_gpu_painter))]
+#[cfg(all(waterui_feature = "effects", hydrolysis_cherenkov))]
 pub const fn checked_transition(state: TransitionState) -> TransitionState {
     state
 }
 
 /// Validates a transition whose resolved form needs pixel capture.
 ///
-/// Without GPU effects, a capture-requiring transition reports a contract
+/// Without Cherenkov effects, a capture-requiring transition reports a contract
 /// violation and runs without its capture overlay.
-#[cfg(not(all(waterui_feature = "effects", hydrolysis_gpu_painter)))]
+#[cfg(not(all(waterui_feature = "effects", hydrolysis_cherenkov)))]
 pub fn checked_transition(state: TransitionState) -> TransitionState {
     report_capture_transition(state.captures_content());
     state
 }
 
-/// The capture report for sites or builds that cannot host a GPU capture overlay.
+/// The capture report for sites or builds that cannot host a capture overlay.
 #[cfg(any(
     feature = "navigation",
-    not(all(waterui_feature = "effects", hydrolysis_gpu_painter))
+    not(all(waterui_feature = "effects", hydrolysis_cherenkov))
 ))]
 fn report_capture_transition(captures_content: bool) {
     if captures_content {
         contract_violation!(
             "Hydrolysis: pixel-capture transitions (a `Transition` whose `captures_content` \
-             is true, such as disintegrate or dissolve) require the GPU effects pipeline \
+             is true, such as disintegrate or dissolve) require the effects pipeline \
              and clock-driven transitions; use a property transition (opacity, scale, move, \
              blur, rotation) or declare a property `reduced()` form and enable Reduce Motion"
         );
@@ -186,7 +186,7 @@ fn report_capture_transition(captures_content: bool) {
 }
 
 /// One filtered stage in a pixel-capture transition's window overlay.
-#[cfg(all(waterui_feature = "effects", hydrolysis_gpu_painter))]
+#[cfg(all(waterui_feature = "effects", hydrolysis_cherenkov))]
 struct PixelStage<E: TextEngine> {
     core: NodeCore<E>,
     runtime: Rc<RefCell<FilteredRuntime>>,
@@ -194,9 +194,9 @@ struct PixelStage<E: TextEngine> {
 
 /// The window-level overlay state of one `captures_content` transition instance:
 /// its reactive [`TransitionFrame`] binding, its peeled [`FilteredView`] stages,
-/// and — for removals — the atomic flag signaling that the single GPU capture
+/// and — for removals — the atomic flag signaling that the single input capture
 /// has been frozen.
-#[cfg(all(waterui_feature = "effects", hydrolysis_gpu_painter))]
+#[cfg(all(waterui_feature = "effects", hydrolysis_cherenkov))]
 struct TransitionPixel<E: TextEngine> {
     frame: nami::Binding<TransitionFrame>,
     stages: Vec<PixelStage<E>>,
@@ -205,13 +205,13 @@ struct TransitionPixel<E: TextEngine> {
     invalid: bool,
 }
 
-#[cfg(all(waterui_feature = "effects", hydrolysis_gpu_painter))]
+#[cfg(all(waterui_feature = "effects", hydrolysis_cherenkov))]
 #[derive(Default)]
 struct TransitionEffects {
     effects: Vec<(AnyEffect, ParamGuards)>,
 }
 
-#[cfg(all(waterui_feature = "effects", hydrolysis_gpu_painter))]
+#[cfg(all(waterui_feature = "effects", hydrolysis_cherenkov))]
 impl EmptyBodyVisitor for TransitionEffects {
     fn native(
         &mut self,
@@ -233,7 +233,7 @@ impl EmptyBodyVisitor for TransitionEffects {
 
 /// Peels the chain `state` forms over `()` into `(effect, guards)` pairs in
 /// outermost-first order for a `captures_content` transition.
-#[cfg(all(waterui_feature = "effects", hydrolysis_gpu_painter))]
+#[cfg(all(waterui_feature = "effects", hydrolysis_cherenkov))]
 fn effects_from_transition(
     state: &TransitionState,
     frame: nami::Computed<TransitionFrame>,
@@ -321,13 +321,13 @@ pub struct TransitionBlur<E: TextEngine> {
 /// blur filter host.
 pub struct TransitionRuntime<E: crate::text::TextEngine> {
     clock: TransitionClock,
-    #[cfg(all(waterui_feature = "effects", hydrolysis_gpu_painter))]
+    #[cfg(all(waterui_feature = "effects", hydrolysis_cherenkov))]
     phase: TransitionPhase,
     /// Identity of this instance's paint scope: unique among every live
     /// instance, so two sites recording into one program never share a key.
     marker: Rc<()>,
     blur: RefCell<Option<TransitionBlur<E>>>,
-    #[cfg(all(waterui_feature = "effects", hydrolysis_gpu_painter))]
+    #[cfg(all(waterui_feature = "effects", hydrolysis_cherenkov))]
     pixel: RefCell<Option<TransitionPixel<E>>>,
 }
 
@@ -342,11 +342,11 @@ impl<E: crate::text::TextEngine> TransitionRuntime<E> {
         let _ = phase;
         Self {
             clock: TransitionClock::new(now),
-            #[cfg(all(waterui_feature = "effects", hydrolysis_gpu_painter))]
+            #[cfg(all(waterui_feature = "effects", hydrolysis_cherenkov))]
             phase,
             marker: Rc::new(()),
             blur: RefCell::new(None),
-            #[cfg(all(waterui_feature = "effects", hydrolysis_gpu_painter))]
+            #[cfg(all(waterui_feature = "effects", hydrolysis_cherenkov))]
             pixel: RefCell::new(None),
         }
     }
@@ -442,14 +442,14 @@ impl<E: crate::text::TextEngine> ScrubbedRemoval<E> {
             hit,
             runtime: &self.runtime,
             owner,
-            #[cfg(all(waterui_feature = "effects", hydrolysis_gpu_painter))]
+            #[cfg(all(waterui_feature = "effects", hydrolysis_cherenkov))]
             pixel: None,
         }
     }
 }
 
 /// Borrowed state needed to initialize and drive a pixel-capture transition.
-#[cfg(all(waterui_feature = "effects", hydrolysis_gpu_painter))]
+#[cfg(all(waterui_feature = "effects", hydrolysis_cherenkov))]
 #[derive(Clone, Copy)]
 pub struct PixelCapture<'a> {
     state: &'a TransitionState,
@@ -464,7 +464,7 @@ pub struct TransitionPaint<'a, E: crate::text::TextEngine> {
     pub hit: bool,
     pub runtime: &'a TransitionRuntime<E>,
     pub owner: &'a Rc<NodeCell<E>>,
-    #[cfg(all(waterui_feature = "effects", hydrolysis_gpu_painter))]
+    #[cfg(all(waterui_feature = "effects", hydrolysis_cherenkov))]
     pixel: Option<PixelCapture<'a>>,
 }
 
@@ -483,7 +483,7 @@ impl<'a, E: crate::text::TextEngine> TransitionPaint<'a, E> {
             hit,
             runtime,
             owner,
-            #[cfg(all(waterui_feature = "effects", hydrolysis_gpu_painter))]
+            #[cfg(all(waterui_feature = "effects", hydrolysis_cherenkov))]
             pixel: state
                 .captures_content()
                 .then_some(PixelCapture { state, direction }),
@@ -515,7 +515,7 @@ pub fn flush_transitioned<E: crate::text::TextEngine>(
     paint: &TransitionPaint<'_, E>,
     flush: impl FnOnce(&mut HydrolysisRenderer<E>, RenderContext),
 ) {
-    #[cfg(all(waterui_feature = "effects", hydrolysis_gpu_painter))]
+    #[cfg(all(waterui_feature = "effects", hydrolysis_cherenkov))]
     if let Some(pixel) = paint.pixel {
         flush_pixel_transition(renderer, child_ctx, paint, pixel, flush);
         return;
@@ -551,7 +551,7 @@ pub fn flush_transitioned<E: crate::text::TextEngine>(
     renderer.close_scope();
 }
 
-#[cfg(all(waterui_feature = "effects", hydrolysis_gpu_painter))]
+#[cfg(all(waterui_feature = "effects", hydrolysis_cherenkov))]
 fn same_transition_frame(a: TransitionFrame, b: TransitionFrame) -> bool {
     let sa = a.source();
     let sb = b.source();
@@ -569,9 +569,9 @@ fn same_transition_frame(a: TransitionFrame, b: TransitionFrame) -> bool {
 /// pixel-transition overlay (`presentation_hosts.pixel_transitions`).
 ///
 /// Insertion captures live content on every frame; removal captures the
-/// outgoing subtree once into a private GPU texture and reuses that frozen
-/// snapshot until the transition completes.
-#[cfg(all(waterui_feature = "effects", hydrolysis_gpu_painter))]
+/// outgoing subtree once and reuses that frozen snapshot until the transition
+/// completes.
+#[cfg(all(waterui_feature = "effects", hydrolysis_cherenkov))]
 #[expect(
     clippy::cast_possible_truncation,
     reason = "TransitionFrame carries f32 logical geometry and scale"
@@ -678,7 +678,7 @@ fn flush_pixel_transition<E: TextEngine>(
     renderer.pixel_transition_overlays.push(outer_core);
 }
 
-#[cfg(all(waterui_feature = "effects", hydrolysis_gpu_painter))]
+#[cfg(all(waterui_feature = "effects", hydrolysis_cherenkov))]
 #[expect(
     clippy::too_many_arguments,
     reason = "recursive stage recording forwards the single slot context and one-shot flush closure"

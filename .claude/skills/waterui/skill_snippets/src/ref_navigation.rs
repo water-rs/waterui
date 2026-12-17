@@ -424,6 +424,41 @@ pub fn navigation_toolbar_prose() {
 }
 
 // ---------------------------------------------------------------------------
+// navigation.md § "### Styling, icons, fullscreen hiding, and backend
+// differences" — rust block (fullscreen toolbar visibility)
+// ---------------------------------------------------------------------------
+#[allow(unknown_lints, qualified_waterui_path)]
+pub fn navigation_block_toolbar_fullscreen(
+    window_state: Binding<waterui::window::WindowState>,
+) -> impl View {
+    fn workspace_body() -> impl View {
+        text("workspace")
+    }
+    fn open_settings() {}
+
+    use waterui::window::WindowState;
+
+    fn workspace(window_state: Binding<WindowState>) -> impl View {
+        let show_bar = window_state
+            .map(|state| state != WindowState::Fullscreen)
+            .computed();
+
+        workspace_body()
+            .navigation_title("Workspace")
+            .navigation_bar_visibility(show_bar)
+            .navigation_toolbar(
+                NavigationToolbar::default().item(NavigationToolbarItem::action(
+                    NavigationToolbarPlacement::PrimaryAction,
+                    label("Settings").icon(mdi::cog()),
+                    open_settings,
+                )),
+            )
+    }
+
+    workspace(window_state)
+}
+
+// ---------------------------------------------------------------------------
 // navigation.md § "## Transitions" — rust block 9/16
 // Method-fragment listing applied to a navigation destination receiver.
 // ---------------------------------------------------------------------------
@@ -538,18 +573,32 @@ pub fn navigation_split_prose() -> impl View {
     clippy::redundant_closure,
     reason = "the snippet is transcribed verbatim from the skill; rewriting it to satisfy the lint would defeat this crate's purpose"
 )]
+#[allow(unknown_lints, qualified_waterui_path)]
 pub fn navigation_block_12(env: Environment) -> App<impl Windows> {
     fn scene() -> impl View {
         text("scene")
     }
-    fn window_toolbar(_status: &Binding<Str>) -> impl View + use<> {
-        hstack((button("Refresh").action(|| {}), Divider))
-    }
+    fn compose() {}
+    fn open_settings() {}
     let status = Binding::container(Str::from("ready"));
 
     use waterui::window::{Window, WindowStyle};
 
     let _: Option<WindowStyle> = None;
+
+    fn window_toolbar(status: &Binding<Str>) -> impl View + use<> {
+        let status = status.clone();
+        hstack((
+            button(label("Compose").icon(mdi::pencil()))
+                .borderless()
+                .action(compose),
+            button(label("Settings").icon(mdi::cog()))
+                .borderless()
+                .action(open_settings),
+            text!("{status}").caption(),
+        ))
+        .spacing(8.0)
+    }
 
     App::new(env).window(
         Window::new("WaterUI Menu Examples", move || scene()).toolbar(window_toolbar(&status)),

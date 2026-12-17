@@ -854,13 +854,24 @@ fn main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
 
     #[test]
     fn new_rejects_type_error_with_validation_error() {
-        let err = ShaderPaintView::new(
+        // naga 31 catches return-type mismatches in the WGSL frontend (`Parse`),
+        // while duplicate entry-point IO locations parse and fail in `Validator`.
+        let parse_err = ShaderPaintView::new(
             "@fragment\nfn main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {\n    return uv;\n}\n",
         )
-        .expect_err("mismatched return type must fail validation");
+        .expect_err("mismatched return type must be rejected");
         assert!(
-            matches!(err, ShaderError::Validation(_)),
-            "expected ShaderError::Validation, got {err:?}"
+            matches!(parse_err, ShaderError::Parse(_)),
+            "expected ShaderError::Parse for WGSL return-type mismatch, got {parse_err:?}"
+        );
+
+        let validation_err = ShaderPaintView::new(
+            "@fragment\nfn main(@location(0) uv: vec2<f32>, @location(0) dup: vec2<f32>) -> @location(0) vec4<f32> {\n    return vec4<f32>(uv + dup, 0.0, 1.0);\n}\n",
+        )
+        .expect_err("duplicate @location(0) must fail validation");
+        assert!(
+            matches!(validation_err, ShaderError::Validation(_)),
+            "expected ShaderError::Validation, got {validation_err:?}"
         );
     }
 

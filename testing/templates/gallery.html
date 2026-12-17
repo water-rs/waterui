@@ -27,6 +27,18 @@
       {% if let Some(worst_block) = report.summary.worst_block_flip_mean %}
       <span class="pill">Max Block FLIP: {{ "{:.4}"|format(worst_block) }}</span>
       {% endif %}
+      {% if let Some(cov) = report.coverage %}
+      <span class="pill pass">Catalog: {{ cov.summary.rendered }}/{{ cov.summary.total }} rendered</span>
+      {% if cov.summary.failed > 0 %}
+      <span class="pill fail">Catalog Failed: {{ cov.summary.failed }}</span>
+      {% endif %}
+      {% if cov.summary.no_case > 0 %}
+      <span class="pill warn">No Case: {{ cov.summary.no_case }}</span>
+      {% endif %}
+      {% if cov.summary.feature_disabled > 0 %}
+      <span class="pill">Feature Disabled: {{ cov.summary.feature_disabled }}</span>
+      {% endif %}
+      {% endif %}
     </div>
     <div class="controls">
       <label class="control-group">
@@ -66,6 +78,39 @@
   </header>
 
   <main class="main">
+    {% if let Some(cov) = report.coverage %}
+    <section class="coverage-section">
+      <h2 class="suite-title">
+        <span>Catalog Coverage</span>
+        <span class="pill">{{ cov.summary.rendered }}/{{ cov.summary.total }} rendered</span>
+      </h2>
+      <div class="coverage-table-wrap">
+        <table class="coverage-table">
+          <thead>
+            <tr>
+              <th>Component</th>
+              <th>Kind</th>
+              <th>Status</th>
+              <th>Cases</th>
+              <th>Details</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for entry in cov.entries %}
+            <tr>
+              <td><code>{{ entry.component }}</code></td>
+              <td>{{ entry.kind }}</td>
+              <td><span class="badge {{ entry.status.css_class() }}">{{ entry.status.label() }}</span></td>
+              <td>{% if entry.cases.is_empty() %}&mdash;{% else %}{{ entry.cases.join(", ") }}{% endif %}</td>
+              <td>{% if entry.failures.is_empty() %}&mdash;{% else %}{{ entry.failures.join("; ") }}{% endif %}</td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </section>
+    {% endif %}
+
     {% for suite in report.suites %}
     <section class="suite-section" data-suite="{{ suite.name }}">
       <h2 class="suite-title">
@@ -105,7 +150,11 @@
                   <span>{% if let Some(label) = stage.candidate_label %}{{ label }}{% else %}Rendered{% endif %}</span>
                 </figcaption>
                 <div class="image-frame">
+                  {% if !stage.image_path.is_empty() %}
                   <img src="{{ stage.image_path }}" alt="{{ suite.name }} / {{ case.name }} / {{ stage.name }}" loading="lazy">
+                  {% else %}
+                  <div class="image-missing">No frame captured</div>
+                  {% endif %}
                 </div>
               </figure>
 

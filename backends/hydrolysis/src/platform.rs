@@ -233,6 +233,13 @@ pub fn required_media_features(adapter: &wgpu::Adapter) -> Result<wgpu::Features
             | wgpu::Features::PASSTHROUGH_SHADERS
             | wgpu::Features::SHADER_F16
             | wgpu::Features::INDIRECT_FIRST_INSTANCE);
+    let adapter_info = adapter.get_info();
+    if adapter_info.device_type == wgpu::DeviceType::IntegratedGpu
+        && adapter_info.backend == wgpu::Backend::Vulkan
+        && adapter_features.contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS)
+    {
+        required |= wgpu::Features::MAPPABLE_PRIMARY_BUFFERS;
+    }
     if adapter_features.contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM) {
         required |= wgpu::Features::TEXTURE_FORMAT_16BIT_NORM;
     }
@@ -273,6 +280,21 @@ pub enum GpuUnavailable {
     #[cfg(target_arch = "wasm32")]
     #[error("This browser does not provide WebGPU or WebGL2, which this app needs to render.")]
     NoWebGpu(#[source] wgpu::RequestAdapterError),
+    /// The browser's WebGPU adapter is its fallback implementation.
+    ///
+    /// Chrome's `SwiftShader` fallback accepts a canvas configuration and then
+    /// destroys the device when the first canvas frame is presented because
+    /// the browser cannot allocate the swapchain's shared-image backing. It is
+    /// therefore not a usable presentation adapter; the web host uses its
+    /// WebGL2 path.
+    #[cfg(target_arch = "wasm32")]
+    #[error(
+        "the browser's WebGPU adapter '{adapter}' is a fallback adapter, which cannot present a canvas"
+    )]
+    FallbackWebGpu {
+        /// The adapter's name.
+        adapter: String,
+    },
     /// The adapter lacks features the platform's GPU backend requires.
     #[error(
         "the GPU adapter '{adapter}' lacks {missing:?}, which the Apple GPU backend requires \
@@ -1825,20 +1847,9 @@ pub trait EnginePresented: PresentationSurface {
     );
 }
 
-#[cfg(hydrolysis_android_gpu_painter)]
-pub struct PendingAndroidWindow {
-    pub task: executor_core::async_task::AsyncTask<
-        Result<crate::engine::AndroidCherenkovSurface, crate::renderer::FrameError>,
-    >,
-    pub display_scale: f64,
-    pub base_color: cherenkov_record::WorkingColor,
-}
-
 /// Android's engine-presented window, owned by its `SurfaceView` attachment.
 #[cfg(hydrolysis_android_gpu_painter)]
 pub struct EngineAndroidTarget<'a> {
-    pub(crate) pending: &'a mut Option<PendingAndroidWindow>,
-    pub(crate) executor: &'a crate::runner::host_executor::AndroidExecutor,
     pub window: &'a ndk::native_window::NativeWindow,
     pub window_slot: &'a mut Option<
         crate::renderer::CherenkovWindow<
@@ -2055,6 +2066,12 @@ pub trait PlatformWindow: 'static {
     fn sync_text_input_state(&mut self, state: Option<TextInputState>);
     /// Sets the cursor image the window displays.
     fn set_cursor_style(&mut self, style: CursorStyle);
+    /// Initiates a native interactive window move from the current primary
+    /// pointer press inside a `.window_drag_region()` view.
+    ///
+    /// Targets without draggable desktop windows (mobile, web, offscreen) keep
+    /// this default no-op.
+    fn start_window_drag(&mut self) {}
 }
 
 /// A Cherenkov painter's presentation attachment: a [`PlatformWindow`] whose
@@ -2095,6 +2112,14 @@ pub trait PaintedWindow: PlatformWindow {
     /// with no compositor blur keeps this default no-op.
     fn set_blur_behind(&mut self, level: Option<crate::renderer::material::BehindWindowLevel>) {
         let _ = level;
+    }
+
+    /// Syncs the native window's backing colour with the resolved surface
+    /// background (`transparent` and encoded sRGB `clear_color`). Targets
+    /// whose host window carries no separate backing colour keep this default
+    /// no-op.
+    fn set_background_color(&mut self, transparent: bool, clear_color: peniko::Color) {
+        let _ = (transparent, clear_color);
     }
 
     /// Whether the host matches chrome of its own to the colour the
@@ -2372,6 +2397,7 @@ impl OffscreenGpuContext {
                 label: Some("hydrolysis-offscreen-device"),
                 required_features,
                 required_limits,
+                default_queue: wgpu::QueueDescriptor::default(),
                 memory_hints: cherenkov_gpu::interop::memory_hints(adapter.get_info().backend),
                 experimental_features: wgpu::ExperimentalFeatures::default(),
                 trace: wgpu::Trace::default(),
@@ -3118,6 +3144,7 @@ impl OffscreenSurface {
                         | wgpu::TextureUsages::STORAGE_BINDING
                         | wgpu::TextureUsages::RENDER_ATTACHMENT,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 })
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -4093,6 +4120,9 @@ where
 #[cfg(all(target_arch = "wasm32", feature = "web"))]
 pub mod web_impl;
 
+#[cfg(any(all(target_arch = "wasm32", feature = "web"), test))]
+pub mod web_pointer;
+
 #[cfg(all(target_arch = "wasm32", feature = "web"))]
 pub mod web_appearance;
 
@@ -4235,6 +4265,7 @@ impl EngineGpuContext {
                 label: Some("hydrolysis-engine-device"),
                 required_features,
                 required_limits,
+                default_queue: wgpu::QueueDescriptor::default(),
                 memory_hints: cherenkov_gpu::interop::memory_hints(adapter.get_info().backend),
                 experimental_features: wgpu::ExperimentalFeatures::default(),
                 trace: wgpu::Trace::default(),

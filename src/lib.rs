@@ -74,7 +74,7 @@ pub mod prelude {
     pub use super::video;
     #[cfg(feature = "webview")]
     pub use super::webview;
-    pub use super::window::{Window, WindowState};
+    pub use super::window::{TitlebarSeparator, Window, WindowState, WindowTitleVisibility};
     pub use super::{
         Angle, AnimationExt, AnyView, Binding, Color, Computed, Dismiss, Identifiable, OneOf2,
         OneOf3, OneOf4, OneOf5, OneOf6, OneOf7, OneOf8, Project, Signal, SignalExt, State, Str,
@@ -132,7 +132,7 @@ pub mod prelude {
         ForEachExt, List, ListContent, ListMinRowHeight, ListStyle, Row, Section, detail_row,
     };
     #[cfg(feature = "menu")]
-    pub use super::component::menu::{Command, CommandExt, Menu, MenuItem};
+    pub use super::component::menu::{Command, CommandExt, Menu, MenuItem, StandardMenu};
     #[cfg(feature = "table")]
     pub use super::component::table::{
         SortDirection, SortableTableColumn, Table, TableColumn, TableSort, col, table,

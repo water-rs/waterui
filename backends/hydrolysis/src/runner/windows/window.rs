@@ -32,7 +32,7 @@ use windows::Win32::UI::Input::Pointer::{GetPointerInfo, POINTER_INFO};
 use windows::Win32::UI::WindowsAndMessaging::{
     CW_USEDEFAULT, CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
     FLASHW_ALL, FLASHW_TIMERNOFG, FLASHWINFO, FlashWindowEx, GWL_EXSTYLE, GWL_STYLE, GWLP_USERDATA,
-    GetClientRect, GetMenu, GetWindowLongPtrW, GetWindowRect, HICON, HTCLIENT, ICON_BIG,
+    GetClientRect, GetMenu, GetWindowLongPtrW, GetWindowRect, HICON, HTCAPTION, HTCLIENT, ICON_BIG,
     ICON_SMALL, ICONINFO, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_NO, IDC_SIZEALL,
     IDC_SIZENS, IDC_SIZEWE, IDC_WAIT, IsIconic, IsWindowVisible, LoadCursorW, MINMAXINFO,
     PostMessageW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
@@ -42,11 +42,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_GETDPISCALEDSIZE, WM_GETMINMAXINFO, WM_GETOBJECT, WM_IME_CHAR, WM_IME_COMPOSITION,
     WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_INPUTLANGCHANGE, WM_KEYDOWN, WM_KEYUP,
     WM_KILLFOCUS, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE,
-    WM_NCDESTROY, WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERENTER, WM_POINTERHWHEEL,
-    WM_POINTERLEAVE, WM_POINTERUP, WM_POINTERUPDATE, WM_POINTERWHEEL, WM_QUERYENDSESSION,
-    WM_RBUTTONDOWN, WM_SETCURSOR, WM_SETFOCUS, WM_SETICON, WM_SETTINGCHANGE, WM_SHOWWINDOW,
-    WM_SIZE, WM_SIZING, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WS_EX_NOACTIVATE,
-    WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERENTER,
+    WM_POINTERHWHEEL, WM_POINTERLEAVE, WM_POINTERUP, WM_POINTERUPDATE, WM_POINTERWHEEL,
+    WM_QUERYENDSESSION, WM_RBUTTONDOWN, WM_SETCURSOR, WM_SETFOCUS, WM_SETICON, WM_SETTINGCHANGE,
+    WM_SHOWWINDOW, WM_SIZE, WM_SIZING, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
+    WS_EX_NOACTIVATE, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU,
+    WS_THICKFRAME,
 };
 use windows::core::{PCWSTR, w};
 
@@ -1502,6 +1503,21 @@ impl PlatformWindow for Win32HostWindow {
             let cursor = name.and_then(|name| LoadCursorW(None, name).ok());
             *self.shared.cursor.borrow_mut() = cursor;
             SetCursor(cursor);
+        }
+    }
+
+    fn start_window_drag(&mut self) {
+        // SAFETY: `self.hwnd` is a live top-level Win32 window owned by this host.
+        // Releasing pointer capture before sending `WM_NCLBUTTONDOWN` with `HTCAPTION`
+        // hands the active press to the native window move loop.
+        unsafe {
+            let _ = ReleaseCapture();
+            let _ = SendMessageW(
+                self.hwnd,
+                WM_NCLBUTTONDOWN,
+                Some(WPARAM(HTCAPTION as usize)),
+                Some(LPARAM(0)),
+            );
         }
     }
 }

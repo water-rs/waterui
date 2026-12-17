@@ -317,18 +317,19 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
             .min()
     }
 
-    /// The next instant the runner must wake without an event: the earlier
-    /// of [`Self::next_gesture_deadline`] and the focused caret's next blink
-    /// frame.
+    /// The next instant the runner must wake without an event: the earliest
+    /// of [`Self::next_gesture_deadline`], the focused caret's next blink
+    /// frame, and any mounted scene leaf's scheduled deadline.
     pub fn next_wake_deadline(&self) -> Option<Instant> {
         let caret_deadline = self
             .text_editing
             .has_focus()
             .then_some(self.text_editing.text_caret_next_frame_at)
             .flatten();
-        self.next_gesture_deadline()
+        let scene_deadline = self.scene_frames.next_deadline();
+        [self.next_gesture_deadline(), caret_deadline, scene_deadline]
             .into_iter()
-            .chain(caret_deadline)
+            .flatten()
             .min()
     }
 

@@ -25,7 +25,10 @@ use crate::names;
 use crate::render::GpuImage;
 use crate::render::filter::{FilterKey, Registry};
 
-use crate::render::glyph::{self, Atlas, FontData, MaskCell, PathEmit, PendingRaster, glyph_key};
+use crate::render::glyph::{
+    self, Atlas, FontData, MaskCell, PathEmit, PendingRaster, glyph_key, glyph_key_and_scale,
+    use_bilinear_glyph,
+};
 use crate::render::gpu_cov::CoverageLimit;
 use crate::render::instance::{
     BLEND_CODE_SHIFT, CompactGlyph, EFFECT_CONTENT, ELLIPSE_TIER16_MIN_AREA,
@@ -66,6 +69,9 @@ pub enum Source {
     Backdrop { group: u64, region: u32 },
     /// A projective layer's local image with its mips (#84).
     Projected(LocalKey),
+    /// A rendered `WORKING_FORMAT` GPU producer's current ring texture,
+    /// composited directly without copying through an isolation scratch target.
+    Producer(ProducerId),
 }
 
 /// The blend pipeline a draw range uses.
@@ -95,9 +101,10 @@ pub enum PipelineKind {
         /// Write the fragment result unblended.
         replace: bool,
     },
-    /// The projective composite (#84): source-over, or `replace` for a
-    /// blended composite that reads the backdrop copy itself.
-    Projective { replace: bool },
+    /// The projective composite (#84): source-over, `replace` for a
+    /// blended composite that reads the backdrop copy itself, or the
+    /// register-light isotropic 2D-affine fast path (`affine && !replace`).
+    Projective { replace: bool, affine: bool },
 }
 
 /// The specialised fragment pipeline a range draws with.
@@ -138,6 +145,8 @@ pub enum ShaderVariant {
     Glyph,
     /// An unclipped source-over span sampling a rendered layer in its stored space.
     Composite,
+    /// Unclipped, unmasked plain short-gradient fills and spans (`<= GRADIENT_LINEAR_STOPS`).
+    Gradient,
 }
 
 /// A texture identity scoped to its resource owner.
@@ -234,13 +243,29 @@ pub struct Pass {
     /// Bitmask of 8-vertex strip needs in coverage order: bit 0 = outset hull
     /// (`vs_partial_analytic`), bit 1 = >4-vertex opaque polygon (`vs_opaque`).
     pub vertex_flags: u8,
-    /// When nonzero, all `ShaderVariant::Shadow` ranges in this coverage-order
-    /// pass are pairwise disjoint from every earlier `ShaderVariant::Simple`
-    /// range, so upload emits all `hoisted_shadow_count` shadow instances first
-    /// followed by all simple instances and `encode_surface` draws the partial
-    /// phase in 2 dispatches (pure Shadow + pure Simple) instead of switching
-    /// per card.
-    pub hoisted_shadow_count: u32,
+    /// When non-empty, the pass's interleaved `ShaderVariant::Shadow` and
+    /// `ShaderVariant::Simple` ranges partition into greedy disjoint waves:
+    /// within each wave, every `Shadow` range is disjoint from every earlier
+    /// `Simple` range in that wave, so upload emits the wave's `Shadow`
+    /// instances first followed by its `Simple` instances, and `encode_surface`
+    /// draws the wave's partial phase in at most 2 dispatches.
+    pub hoisted_waves: Vec<HoistedWave>,
+}
+
+/// One wave of hoisted `ShaderVariant::Shadow` + `ShaderVariant::Simple` ranges
+/// within a coverage-order pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HoistedWave {
+    /// Start index into `Pass::ranges`.
+    pub range_start: u32,
+    /// Exclusive end index into `Pass::ranges`.
+    pub range_end: u32,
+    /// First instance index in this wave (`ranges[range_start].instances.start`).
+    pub inst_start: u32,
+    /// Total `ShaderVariant::Shadow` instances emitted at the start of this wave.
+    pub shadow_count: u32,
+    /// Total `ShaderVariant::Simple` instances emitted immediately after `shadow_count`.
+    pub simple_count: u32,
 }
 
 pub const PASS_OUTSET_HULL: u8 = 1;
@@ -252,6 +277,9 @@ const OPEN_HAS_GPU_PATH: u8 = 8;
 /// Pass contains a `KIND_FILL` with rounded corners or a non-axis-aligned
 /// transform, requiring full `shape_coverage` / `corner_coverage`.
 pub const PASS_GENERAL_SHAPE: u8 = 16;
+/// Internal `OpenPass` flag: the open pass's attachment extent is strictly
+/// bounded by `[0, width] × [0, height]` so off-viewport leaves can be culled.
+const OPEN_CULLABLE: u8 = 32;
 
 /// A backdrop capture's copy source, on a [`Target::Backdrop`] pass.
 #[derive(Clone, Copy, Debug)]
@@ -309,8 +337,13 @@ pub struct InstanceBuf {
     vec: Vec<Instance>,
     direct: bool,
     direct_read: std::cell::Cell<bool>,
+    /// Minimum slot count that caused an attached direct GPU buffer to overflow
+    /// during this frame (0 if no direct overflow occurred).
+    direct_overflow_need: usize,
     capture_first: bool,
     captured_first: Option<Instance>,
+    captured_first_sig: Option<std::num::NonZeroU64>,
+    captured_first_kind: u32,
 }
 
 // SAFETY: `ptr` points either to `vec`'s owned allocation or to an exclusively
@@ -329,8 +362,11 @@ impl Default for InstanceBuf {
             vec: Vec::new(),
             direct: false,
             direct_read: std::cell::Cell::new(false),
+            direct_overflow_need: 0,
             capture_first: false,
             captured_first: None,
+            captured_first_sig: None,
+            captured_first_kind: 0,
         }
     }
 }
@@ -350,8 +386,11 @@ impl InstanceBuf {
             vec,
             direct: false,
             direct_read: std::cell::Cell::new(false),
+            direct_overflow_need: 0,
             capture_first: false,
             captured_first: None,
+            captured_first_sig: None,
+            captured_first_kind: 0,
         }
     }
 
@@ -380,16 +419,20 @@ impl InstanceBuf {
         self.real_cap = cap;
         self.direct = true;
         self.direct_read.set(false);
+        self.direct_overflow_need = 0;
         self.capture_first = false;
         self.captured_first = None;
+        self.captured_first_sig = None;
     }
 
     /// Detaches any active direct GPU slot pointer.
     pub fn detach_direct(&mut self) {
         self.direct = false;
         self.len = 0;
+        self.direct_overflow_need = 0;
         self.capture_first = false;
         self.captured_first = None;
+        self.captured_first_sig = None;
         self.vec.clear();
         self.sync_vec_ptr();
     }
@@ -402,6 +445,7 @@ impl InstanceBuf {
         if self.direct {
             self.capture_first = true;
             self.captured_first = None;
+            self.captured_first_sig = None;
             self.cap = 0;
         }
     }
@@ -418,22 +462,59 @@ impl InstanceBuf {
     pub const fn record_first_if_armed(&mut self, value: &Instance) {
         if self.capture_first {
             self.captured_first = Some(*value);
+            self.captured_first_kind = value.meta[0];
             self.capture_first = false;
             self.cap = self.real_cap;
         }
     }
 
-    /// Returns the captured first [`Instance`] of the command that just lowered
+    /// Records the precomputed damage signature and `meta[0]` kind of a
+    /// command's first emitted [`Instance`] without copying all 176 bytes.
+    #[inline]
+    pub const fn record_first_sig_if_armed(
+        &mut self,
+        sig: Option<std::num::NonZeroU64>,
+        kind: u32,
+    ) {
+        if self.capture_first {
+            self.captured_first_sig = sig;
+            self.captured_first_kind = kind;
+            self.capture_first = false;
+            self.cap = self.real_cap;
+        }
+    }
+
+    /// Returns the captured damage signature of the command that just lowered
     /// (only populated when writing directly into a GPU slot).
     #[inline]
-    pub const fn take_captured_first(&mut self) -> Option<&Instance> {
+    pub fn take_captured_first_sig(&mut self, stops: &[Stop]) -> Option<std::num::NonZeroU64> {
         if self.direct {
             self.capture_first = false;
             self.cap = self.real_cap;
-            self.captured_first.as_ref()
+            if let Some(sig) = self.captured_first_sig.take() {
+                return Some(sig);
+            }
+            self.captured_first
+                .as_ref()
+                .filter(|inst| inst.meta[3] & (FLAG_HAS_CLIP << 24) == 0)
+                .map(|inst| super::damage::instance_signature(inst, stops))
         } else {
             None
         }
+    }
+
+    /// Returns the `meta[0]` kind of the instance at `first_instance` if any
+    /// were emitted since `first_instance`, using the CPU-cached first kind
+    /// when direct-attached to avoid reading back from uncached GPU memory.
+    #[inline]
+    pub fn peek_first_kind(&self, first_instance: usize) -> Option<u32> {
+        if first_instance >= self.len {
+            return None;
+        }
+        if self.direct && (self.captured_first_sig.is_some() || self.captured_first.is_some()) {
+            return Some(self.captured_first_kind);
+        }
+        Some(self[first_instance].meta[0])
     }
 
     /// Whether emitted instances currently live directly in the attached GPU
@@ -465,12 +546,27 @@ impl InstanceBuf {
         self.vec.capacity()
     }
 
+    /// Remaining writable slots in the active buffer (direct GPU slot or CPU
+    /// `Vec`) before a [`Self::reserve`] call must grow/materialize.
+    #[inline]
+    pub const fn remaining_capacity(&self) -> usize {
+        self.real_cap - self.len
+    }
+
+    /// Minimum slot count required when an attached direct GPU slot overflowed
+    /// during this frame (`0` if the frame stayed direct or was never attached).
+    #[inline]
+    pub const fn direct_overflow_need(&self) -> usize {
+        self.direct_overflow_need
+    }
+
     /// Clears the logical length while keeping any attached direct slot ready
     /// for this frame's emission.
     #[inline]
     pub fn clear(&mut self) {
         self.len = 0;
         self.direct_read.set(false);
+        self.direct_overflow_need = 0;
     }
 
     #[inline]
@@ -486,10 +582,12 @@ impl InstanceBuf {
         const {
             assert!(!std::mem::needs_drop::<Instance>());
         }
+        let need = self.len.saturating_add(additional);
         if self.direct {
             let len = self.len;
+            self.direct_overflow_need = self.direct_overflow_need.max(need);
             self.vec.clear();
-            self.vec.reserve(len.saturating_add(additional));
+            self.vec.reserve(need);
             if len > 0 {
                 // SAFETY: `ptr[..len]` was initialized before materializing.
                 let slice = unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), len) };
@@ -497,6 +595,9 @@ impl InstanceBuf {
             }
             self.direct = false;
         } else {
+            if self.direct_overflow_need > 0 {
+                self.direct_overflow_need = self.direct_overflow_need.max(need);
+            }
             // SAFETY: `ptr[..len]` is `self.vec`'s own buffer and initialized.
             unsafe {
                 self.vec.set_len(self.len);
@@ -508,15 +609,16 @@ impl InstanceBuf {
 
     #[cold]
     #[inline(never)]
-    fn push_slow(&mut self, value: Instance) {
+    fn push_slow(&mut self, value: &Instance) {
         if self.capture_first {
-            self.captured_first = Some(value);
+            self.captured_first = Some(*value);
+            self.captured_first_kind = value.meta[0];
             self.capture_first = false;
             self.cap = self.real_cap;
             if self.len < self.cap {
                 // SAFETY: `len < cap <= real_cap`.
                 unsafe {
-                    self.ptr.as_ptr().add(self.len).write(value);
+                    std::ptr::copy_nonoverlapping(value, self.ptr.as_ptr().add(self.len), 1);
                 }
                 self.len += 1;
                 return;
@@ -525,7 +627,7 @@ impl InstanceBuf {
         self.grow(1);
         // SAFETY: `grow(1)` ensured `len < real_cap`.
         unsafe {
-            self.ptr.as_ptr().add(self.len).write(value);
+            std::ptr::copy_nonoverlapping(value, self.ptr.as_ptr().add(self.len), 1);
         }
         self.len += 1;
     }
@@ -534,6 +636,16 @@ impl InstanceBuf {
     pub fn reserve(&mut self, additional: usize) {
         if self.real_cap - self.len < additional {
             self.grow(additional);
+        }
+    }
+
+    /// Pre-reserves heap capacity when writing into the CPU `Vec` fallback,
+    /// without forcing an attached fixed-size direct GPU slot to overflow and
+    /// read back from write-combined memory on an unculled estimate.
+    #[inline]
+    pub fn reserve_hint(&mut self, additional: usize) {
+        if !self.direct {
+            self.reserve(additional);
         }
     }
 
@@ -547,7 +659,7 @@ impl InstanceBuf {
             self.len += 1;
             return;
         }
-        self.push_slow(value);
+        self.push_slow(&value);
     }
 
     #[inline]
@@ -560,7 +672,7 @@ impl InstanceBuf {
             self.len += 1;
             return;
         }
-        self.push_slow(*value);
+        self.push_slow(value);
     }
 
     /// Raw pointer to the first uninitialized spare slot at `self.len()`.
@@ -604,6 +716,15 @@ impl InstanceBuf {
         self.reserve(lower);
         for item in iter {
             self.push(item);
+        }
+    }
+
+    #[inline]
+    pub const fn capture_first_from(&mut self, first: &Instance) {
+        if self.capture_first {
+            self.captured_first = Some(*first);
+            self.capture_first = false;
+            self.cap = self.real_cap;
         }
     }
 
@@ -675,6 +796,19 @@ impl InstanceBuf {
             let slot = self.ptr.as_ptr().add(index);
             std::ptr::addr_of_mut!((*slot).uv[2]).write(origin[0]);
             std::ptr::addr_of_mut!((*slot).uv[3]).write(origin[1]);
+        }
+    }
+
+    /// Write-only patch of an already-emitted instance's `meta[3]` without
+    /// reading back from write-combined direct GPU storage.
+    #[inline]
+    pub fn patch_meta3(&mut self, index: usize, value: u32) {
+        assert!(index < self.len, "instance index out of bounds");
+        // SAFETY: `index < self.len <= self.real_cap` and `&mut self` grants
+        // exclusive write access to `meta[3]` without reading back.
+        unsafe {
+            let slot = self.ptr.as_ptr().add(index);
+            std::ptr::addr_of_mut!((*slot).meta[3]).write(value);
         }
     }
 
@@ -752,8 +886,11 @@ impl From<Vec<Instance>> for InstanceBuf {
             vec,
             direct: false,
             direct_read: std::cell::Cell::new(false),
+            direct_overflow_need: 0,
             capture_first: false,
             captured_first: None,
+            captured_first_sig: None,
+            captured_first_kind: 0,
         }
     }
 }
@@ -1003,6 +1140,21 @@ impl CompactGlyphBuf {
     }
 }
 
+/// CPU-cached snapshot of an opaque ellipse promoted to a 16- or 32-gon
+/// interior tier, avoiding readback from direct write-combined GPU storage when
+/// the coverage-order pass closes.
+#[derive(Clone, Copy)]
+struct TierPromotion {
+    src_index: u32,
+    tier: u32,
+    orig_meta3: u32,
+    affine: [f32; 8],
+    bounds: [f32; 4],
+    shape: Shape,
+    color: [f32; 4],
+    params: [f32; 4],
+}
+
 /// A lowered frame.
 #[derive(Default)]
 pub struct Frame {
@@ -1014,7 +1166,7 @@ pub struct Frame {
     pub instances: InstanceBuf,
     /// Compact 32-byte glyph data for single-pass pure-glyph frames.
     pub compact_glyphs: CompactGlyphBuf,
-    /// Number of unclipped solid-paint non-bilinear outline glyphs emitted into
+    /// Number of unclipped solid-paint unscaled outline glyphs emitted into
     /// `instances` on a frame where `compact_glyphs` was not yet active. Equal
     /// to `instances.len()` iff every draw in the frame was eligible for
     /// `CompactGlyph`.
@@ -1050,13 +1202,14 @@ pub struct Frame {
     /// group's level count `n`: the pass at the index reduces its region
     /// into `n − 1` pyramid levels, one globals slot each.
     pub reduces: Vec<(usize, u32)>,
-    /// `index | tier << 30` of live painter-order instances whose opaque
+    /// CPU-cached snapshots of live painter-order instances whose opaque
     /// interior is promoted to a wider polygon, in increasing index.
     /// Appended as [`KIND_POLYGON`] slots when their pass closes in
-    /// coverage order. One buffer for the frame: passes close in
-    /// emission order, so an entry always belongs to the open pass.
-    tier_scratch: Vec<u32>,
-    /// Reusable scratch buffer for `compute_hoisted_shadow_count` so shadow
+    /// coverage order without reading back from `instances`. One buffer for
+    /// the frame: passes close in emission order, so an entry always belongs
+    /// to the open pass.
+    tier_scratch: Vec<TierPromotion>,
+    /// Reusable scratch buffer for `compute_hoisted_waves` so shadow
     /// hoisting never allocates per frame.
     hoist_simple_bboxes: Vec<[f32; 4]>,
     /// Recycled `Pass::ranges` buffers so steady-state frames avoid per-pass
@@ -1096,7 +1249,8 @@ struct OpenPass {
     /// `KIND_POLYLINE`.
     has_analytic_path: bool,
     /// Bitmask of `PASS_OUTSET_HULL`, `PASS_OPAQUE_POLYGON`,
-    /// `OPEN_HAS_OPAQUE_SPAN`, and `OPEN_HAS_GPU_PATH`.
+    /// `OPEN_HAS_OPAQUE_SPAN`, `OPEN_HAS_GPU_PATH`, `PASS_GENERAL_SHAPE`,
+    /// and `OPEN_CULLABLE`.
     vertex_flags: u8,
 }
 
@@ -1144,8 +1298,16 @@ impl Frame {
             let ay = f32::from((g.atlas_xy >> 16) as u16);
             let aw = f32::from((g.atlas_wh & 0xffff) as u16);
             let ah = f32::from((g.atlas_wh >> 16) as u16);
+            let ox = g.pos[0].floor();
+            let oy = g.pos[1].floor();
+            let fx = g.pos[0] - ox;
+            let fy = g.pos[1] - oy;
+            let qw = aw + f32::from(u8::from(fx > 0.0));
+            let qh = ah + f32::from(u8::from(fy > 0.0));
             let mut inst = Instance::new(KIND_GLYPH);
-            inst.bounds = [g.pos[0], g.pos[1], g.pos[0] + aw, g.pos[1] + ah];
+            inst.bounds = [ox, oy, ox + qw, oy + qh];
+            inst.shape.half = [fx, fy];
+            inst.shape.aspect = 1.0;
             inst.color = g.color;
             inst.uv = [ax, ay, 0.0, 0.0];
             inst.params = [0.0, 1.0, 0.0, 0.0];
@@ -1154,6 +1316,84 @@ impl Frame {
         }
         self.compact_glyphs.detach();
         self.compact_glyph_candidates = 0;
+    }
+
+    /// Compacts a pure solid-glyph `instances` list into 32-byte
+    /// [`CompactGlyph`] records ahead of Frame 0 upload so text-only scenes
+    /// route directly to `glyph_fast` without compiling `engine0` on Frame 0.
+    ///
+    /// Returns `true` when compacted; returns `false` leaving `instances`
+    /// intact if any record cannot be represented losslessly as a
+    /// [`CompactGlyph`].
+    #[cfg(not(target_arch = "wasm32"))]
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "exact u16 range and integrality are checked before casting"
+    )]
+    pub fn compact_instances_to_glyphs(&mut self) -> bool {
+        if self.compact_glyphs.is_active() || self.instances.is_empty() {
+            return self.compact_glyphs.is_active();
+        }
+        let slice: &[Instance] = &self.instances;
+        let default_params = [0.0f32, 1.0, 0.0, 0.0].map(f32::to_bits);
+        for inst in slice {
+            if inst.meta != [KIND_GLYPH, PAINT_SOLID, 0, 0]
+                || inst.params.map(f32::to_bits) != default_params
+                || inst.uv[2] != 0.0
+                || inst.uv[3] != 0.0
+                || inst.shape.aspect.to_bits() != 1.0_f32.to_bits()
+            {
+                return false;
+            }
+            let [fx, fy] = inst.shape.half;
+            let x0 = inst.bounds[0];
+            let y0 = inst.bounds[1];
+            if !(0.0..1.0).contains(&fx)
+                || !(0.0..1.0).contains(&fy)
+                || x0.floor().to_bits() != x0.to_bits()
+                || y0.floor().to_bits() != y0.to_bits()
+                || (x0 + fx).floor().to_bits() != x0.to_bits()
+                || (y0 + fy).floor().to_bits() != y0.to_bits()
+                || ((x0 + fx) - x0).to_bits() != fx.to_bits()
+                || ((y0 + fy) - y0).to_bits() != fy.to_bits()
+            {
+                return false;
+            }
+            let ax = inst.uv[0];
+            let ay = inst.uv[1];
+            let aw = (inst.bounds[2] - x0) - f32::from(u8::from(fx > 0.0));
+            let ah = (inst.bounds[3] - y0) - f32::from(u8::from(fy > 0.0));
+            if !(0.0..=f32::from(u16::MAX)).contains(&ax)
+                || !(0.0..=f32::from(u16::MAX)).contains(&ay)
+                || !(0.0..=f32::from(u16::MAX)).contains(&aw)
+                || !(0.0..=f32::from(u16::MAX)).contains(&ah)
+                || f32::from(ax as u16).to_bits() != ax.to_bits()
+                || f32::from(ay as u16).to_bits() != ay.to_bits()
+                || f32::from(aw as u16).to_bits() != aw.to_bits()
+                || f32::from(ah as u16).to_bits() != ah.to_bits()
+            {
+                return false;
+            }
+        }
+        self.compact_glyphs.activate_vec(slice.len());
+        for inst in slice {
+            let [fx, fy] = inst.shape.half;
+            let x0 = inst.bounds[0];
+            let y0 = inst.bounds[1];
+            let ax = u32::from(inst.uv[0] as u16);
+            let ay = u32::from(inst.uv[1] as u16);
+            let aw = u32::from(((inst.bounds[2] - x0) - f32::from(u8::from(fx > 0.0))) as u16);
+            let ah = u32::from(((inst.bounds[3] - y0) - f32::from(u8::from(fy > 0.0))) as u16);
+            self.compact_glyphs.push(CompactGlyph {
+                pos: [x0 + fx, y0 + fy],
+                atlas_xy: ax | (ay << 16),
+                atlas_wh: aw | (ah << 16),
+                color: inst.color,
+            });
+        }
+        self.instances.clear();
+        true
     }
 
     /// Captures the frame's emission state.
@@ -1192,7 +1432,7 @@ impl Frame {
         let keep = self
             .tier_scratch
             .iter()
-            .position(|&entry| (entry & 0x3fff_ffff) as usize >= snap.instances)
+            .position(|entry| entry.src_index as usize >= snap.instances)
             .unwrap_or(self.tier_scratch.len());
         self.tier_scratch.truncate(keep);
     }
@@ -1663,6 +1903,12 @@ fn variant_of(inst: &Instance, stops: &[Stop]) -> ShaderVariant {
     if is_gradient(inst) && inst.meta[3] & 0xffff > GRADIENT_LINEAR_STOPS {
         return ShaderVariant::LongGradient;
     }
+    if is_gradient(inst)
+        && (flags & (FLAG_HAS_CLIP | FLAG_HAS_MASK | FLAG_HAS_INNER)) == 0
+        && matches!(inst.meta[0], KIND_FILL | KIND_SPAN)
+    {
+        return ShaderVariant::Gradient;
+    }
     if (flags & (FLAG_HAS_CLIP | FLAG_HAS_MASK | FLAG_HAS_INNER)) != 0
         || inst.meta[1] != PAINT_SOLID
         || matches!(inst.meta[0], KIND_STROKE_OFFSET | KIND_STROKE_DIST)
@@ -1692,7 +1938,7 @@ fn variant_of(inst: &Instance, stops: &[Stop]) -> ShaderVariant {
         }
         return ShaderVariant::Full;
     }
-    if inst.meta[0] == KIND_SHADOW {
+    if inst.meta[0] == KIND_SHADOW && inst.params[0] > 0.0 {
         return ShaderVariant::Shadow;
     }
     ShaderVariant::Simple
@@ -1716,7 +1962,7 @@ const fn is_gradient(inst: &Instance) -> bool {
 fn variant_after(open: ShaderVariant, inst: &Instance, stops: &[Stop]) -> ShaderVariant {
     let variant = variant_of(inst, stops);
     if matches!(open, ShaderVariant::LongGradient)
-        && matches!(variant, ShaderVariant::Full)
+        && matches!(variant, ShaderVariant::Full | ShaderVariant::Gradient)
         && is_gradient(inst)
     {
         return ShaderVariant::LongGradient;
@@ -1822,6 +2068,10 @@ pub struct ContentData {
     replaced_this_frame: bool,
     transform_streak: u8,
     last_transform: Option<Affine>,
+    /// Last `(revision, transform)` emitted through streaming or compact-glyph
+    /// lowering without content replacement, so partial damage retains matching
+    /// command signatures on unchanged frames.
+    stream_revision: Option<(u64, Affine)>,
 }
 
 impl ContentData {
@@ -1837,6 +2087,7 @@ impl ContentData {
             replaced_this_frame: true,
             transform_streak: 0,
             last_transform: None,
+            stream_revision: None,
         }
     }
 
@@ -1850,6 +2101,7 @@ impl ContentData {
 
     pub(crate) fn flush_stream(&mut self) {
         self.stream_verified = None;
+        self.stream_revision = None;
         if let Some(pic) = self.stream.take() {
             let _ = self.retained.replace(pic);
         }
@@ -1861,6 +2113,7 @@ impl ContentData {
             let previous = self.stream.replace(list).expect("checked above");
             if changed {
                 self.stream_verified = None;
+                self.stream_revision = None;
                 self.replaced_this_frame = true;
                 self.reset_storage();
             }
@@ -1874,6 +2127,7 @@ impl ContentData {
             self.stream = Some(list);
             self.stream_verified = None;
             if changed {
+                self.stream_revision = None;
                 self.replaced_this_frame = true;
                 self.reset_storage();
             }
@@ -1881,6 +2135,7 @@ impl ContentData {
         }
         let (previous, changed) = self.retained.replace(list);
         if changed {
+            self.stream_revision = None;
             self.replaced_this_frame = true;
             self.reset_storage();
         }
@@ -1892,6 +2147,7 @@ impl ContentData {
     pub fn edit(&mut self, edit: cherenkov::Edit) {
         self.flush_stream();
         self.retained.edit(edit);
+        self.stream_revision = None;
         self.reset_storage();
     }
 
@@ -1960,6 +2216,7 @@ impl ContentData {
             replaced_this_frame: false,
             transform_streak: 0,
             last_transform: None,
+            stream_revision: None,
         }
     }
 
@@ -1969,6 +2226,7 @@ impl ContentData {
             // A patch can retire realizations — and their geometry
             // digests — without `ops` reporting a changed leaf.
             self.storage.geometry.flag_reconcile();
+            self.stream_revision = None;
         }
         self.retained.update(updates);
         self.range = None;
@@ -1977,6 +2235,7 @@ impl ContentData {
     pub fn invalidate(&mut self) {
         self.flush_stream();
         self.retained.invalidate();
+        self.stream_revision = None;
         self.range = None;
         self.storage = EmissionStorage::default();
     }
@@ -1985,6 +2244,7 @@ impl ContentData {
     /// Compiled operations and prepared geometry do not depend on that target.
     pub fn discard_emissions(&mut self) {
         self.retained.trim();
+        self.stream_revision = None;
         self.storage = EmissionStorage {
             gpu_paths: std::mem::take(&mut self.storage.gpu_paths),
             picture_domains: std::mem::take(&mut self.storage.picture_domains),
@@ -2015,6 +2275,7 @@ impl ContentData {
             self.flush_stream();
         }
         if self.retained.invalidate_image(id) {
+            self.stream_revision = None;
             self.range = None;
             self.storage = EmissionStorage::default();
         }
@@ -2022,6 +2283,7 @@ impl ContentData {
 
     pub fn trim(&mut self) {
         self.retained.trim();
+        self.stream_revision = None;
         self.range = None;
         self.storage = EmissionStorage::default();
     }
@@ -2121,6 +2383,7 @@ struct StreamGlyphCache<'a> {
     base_key: glyph::GlyphKey,
     strike: Option<&'a glyph::StrikeCache>,
     bilinear: bool,
+    quad_scale: f64,
 }
 
 struct StreamGlyphCacheTable<'a> {
@@ -2168,13 +2431,66 @@ impl<'a> StreamGlyphCacheTable<'a> {
     }
 }
 
+/// Proportional scale-bucket density for [`PreparedGpu`] reuse: 512 steps per
+/// octave (`2^(1/512) ≈ 0.135%`), covering >1,400 consecutive `2^-20` drift
+/// frames while keeping ceiling-scale drift within a couple of pixels on
+/// high-resolution surfaces so tile-bitset arena bounds remain sound.
+const PREPARED_SCALE_STEPS_PER_OCTAVE: f64 = 512.0;
+
+/// Quantizes `scale` up to the next `1/512`-octave ceiling (`>= scale`).
+/// Exact powers of two stay exact (`ratio == 1.0`).
+#[inline]
+fn prepared_scale_ceiling(scale: f64) -> f64 {
+    if !scale.is_finite() || scale <= 0.0 {
+        return scale;
+    }
+    let step = (scale.log2() * PREPARED_SCALE_STEPS_PER_OCTAVE).ceil();
+    (step / PREPARED_SCALE_STEPS_PER_OCTAVE).exp2().max(scale)
+}
+
 struct PreparedGpu {
     content: u64,
-    linear: [u64; 4],
+    prep_linear: [f64; 4],
+    prep_scale: f64,
     /// The outline's local bounding box, which a shader paint's frame
-    /// reads. `None` for a compute stroke, which has no outline on the CPU.
+    /// reads. `None` when prepared for a non-shader paint.
     local_bounds: Option<Rect>,
     path: path::GpuPath,
+}
+
+impl PreparedGpu {
+    /// Returns `Some(alpha)` in `(0.95, 1.0]` when `linear` is a positive
+    /// scalar multiple `alpha * self.prep_linear` so the cached local-space
+    /// elements/strokes and conservative R2 bounds remain sound for `linear`.
+    #[inline]
+    fn scale_match(
+        &self,
+        content: u64,
+        linear: [f64; 4],
+        scale: f64,
+        needs_bounds: bool,
+    ) -> Option<f64> {
+        if self.content != content || (needs_bounds && self.local_bounds.is_none()) {
+            return None;
+        }
+        if linear.map(f64::to_bits) == self.prep_linear.map(f64::to_bits) {
+            return Some(1.0);
+        }
+        if !(self.prep_scale > 0.0 && scale > 0.0) {
+            return None;
+        }
+        let alpha = scale / self.prep_scale;
+        if !(0.95..=1.0).contains(&alpha) {
+            return None;
+        }
+        let eps = 1e-11 * self.prep_scale;
+        for i in 0..4 {
+            if alpha.mul_add(-self.prep_linear[i], linear[i]).abs() > eps {
+                return None;
+            }
+        }
+        Some(alpha)
+    }
 }
 
 /// A retained geometry entry's identity: the draw's semantic content
@@ -3104,22 +3420,6 @@ enum GlyphVisibility {
     OriginBounds([f64; 4]),
 }
 
-/// Minimum effective device-pixel glyph size that uses a single `(0, 0)` atlas
-/// cell with continuous hardware bilinear subpixel shifting instead of 4×4
-/// discrete subpixel-binned rasterizations.
-const BILINEAR_GLYPH_MIN_PX: f64 = 48.0;
-
-#[inline]
-fn use_bilinear_glyph(size: f32, transform: Affine) -> bool {
-    let [sx, ky, kx, sy, _, _] = transform.as_coeffs();
-    let max_scale = if ky == 0.0 && kx == 0.0 {
-        sx.abs().max(sy.abs())
-    } else {
-        sx.hypot(ky).max(kx.hypot(sy))
-    };
-    f64::from(size) * max_scale >= BILINEAR_GLYPH_MIN_PX
-}
-
 #[inline]
 #[expect(
     clippy::cast_possible_truncation,
@@ -3141,6 +3441,31 @@ fn split_bilinear_origin(v: f64) -> (f64, f32) {
         let f = ((q - i * 256.0) as i64 & 255) as u8;
         (i, f32::from(f) * (1.0 / 256.0))
     }
+}
+
+/// Computes the device-space quad bounds `[x0, y0, x1, y1]` and fractional
+/// bilinear subpixel origin `[fx, fy]` for a glyph scaled from its cached
+/// strike by `quad_scale = actual_size / cached_size >= 1.0`.
+#[inline]
+#[expect(
+    clippy::suboptimal_flops,
+    reason = "avoid libm fma on baseline x86-64 in per-glyph quad emission"
+)]
+fn scaled_bilinear_quad(
+    ox: f64,
+    oy: f64,
+    entry: glyph::Entry,
+    quad_scale: f64,
+) -> ([f32; 4], [f32; 2]) {
+    let (ix, fx) = split_bilinear_origin(ox + f64::from(entry.left) * quad_scale);
+    let (iy, fy) = split_bilinear_origin(oy + f64::from(entry.top) * quad_scale);
+    let pad = 0.5 * quad_scale - 0.5;
+    let x1 = (ix + f64::from(fx) + f64::from(entry.w) * quad_scale + pad).ceil();
+    let y1 = (iy + f64::from(fy) + f64::from(entry.h) * quad_scale + pad).ceil();
+    (
+        [f32_f64(ix), f32_f64(iy), f32_f64(x1), f32_f64(y1)],
+        [fx, fy],
+    )
 }
 
 /// Producer bindings by layer.
@@ -3353,6 +3678,66 @@ struct MemberEntry {
 /// Reusable state for anchor planning and capture emission, owned by the
 /// surface and lent to each lowering so its capacity carries across
 /// frames.
+/// Single-entry lowering cache for repeated identical rounded-rect drop shadows.
+#[derive(Clone, Copy)]
+struct CachedShadowMaskHit {
+    flat_half: [f32; 2],
+    scale: f32,
+    max_uv: [f32; 2],
+    uv: [f32; 2],
+    pending: Option<u32>,
+}
+
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+struct StreamedMeta {
+    layer: LayerId,
+    cmd_range: Range<usize>,
+    inst_range: Range<usize>,
+    tier_range: Range<usize>,
+    color_range: super::present::ColorRange,
+    vertex_flags: u8,
+    has_analytic_path: bool,
+    has_opaque_interior: bool,
+    opaque_area: f32,
+    transform: Affine,
+    stream_rev: u64,
+    was_replaced: bool,
+}
+
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+enum StreamChunkEntry {
+    Streamed(StreamedMeta),
+    Fallback(LayerId),
+}
+
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+#[derive(Default)]
+struct StreamWorkerChunk {
+    instances: InstanceBuf,
+    commands: Vec<super::damage::Command>,
+    tier_scratch: Vec<TierPromotion>,
+    entries: Vec<StreamChunkEntry>,
+    acc: Option<ParallelLayerAcc>,
+}
+
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+impl StreamWorkerChunk {
+    fn clear(&mut self) {
+        self.instances.clear();
+        self.commands.clear();
+        self.tier_scratch.clear();
+        self.entries.clear();
+        self.acc = None;
+    }
+
+    const fn heap_bytes(&self) -> u64 {
+        (self.instances.capacity() * size_of::<Instance>()
+            + self.commands.capacity() * size_of::<super::damage::Command>()
+            + self.tier_scratch.capacity() * size_of::<TierPromotion>()
+            + self.entries.capacity() * size_of::<StreamChunkEntry>()) as u64
+    }
+}
+
 #[derive(Default)]
 pub(super) struct AnchorScratch {
     /// The layers the surface's groups anchor at.
@@ -3370,6 +3755,10 @@ pub(super) struct AnchorScratch {
     /// Glyph keys admitted during the current lowering, before atlas commit,
     /// so repeated misses within the same frame reuse one pending raster.
     pending_glyphs: FxHashMap<glyph::GlyphKey, u32>,
+    /// Shadow mask keys admitted during the current lowering, before atlas commit.
+    pending_shadow_masks: FxHashMap<glyph::ShadowMaskKey, u32>,
+    /// Single-entry lookup cache for repeated identical shadow geometries within one frame.
+    last_shadow_mask: Option<([u32; 4], Option<CachedShadowMaskHit>)>,
     /// Reusable device-space segment buffer for long analytic polylines so
     /// validation and emission run in a single transform/sqrt pass.
     polyline_segs: Vec<PolylineSeg>,
@@ -3377,6 +3766,10 @@ pub(super) struct AnchorScratch {
     /// CPU path emission in [`prepare_geometry_batch`].
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
     emit_workers: Vec<EmitWorker>,
+    /// Reusable per-worker chunk buffers for parallel sibling streaming in
+    /// [`Lowering::try_stream_children_parallel`].
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    stream_chunks: Vec<StreamWorkerChunk>,
 }
 
 impl AnchorScratch {
@@ -3387,6 +3780,8 @@ impl AnchorScratch {
         self.links.clear();
         self.hidden.clear();
         self.pending_glyphs.clear();
+        self.pending_shadow_masks.clear();
+        self.last_shadow_mask = None;
         self.polyline_segs.clear();
     }
 
@@ -3404,7 +3799,13 @@ impl AnchorScratch {
             .iter()
             .map(EmitWorker::heap_bytes)
             .sum::<u64>()
-            + (self.emit_workers.capacity() * size_of::<EmitWorker>()) as u64;
+            + (self.emit_workers.capacity() * size_of::<EmitWorker>()) as u64
+            + self
+                .stream_chunks
+                .iter()
+                .map(StreamWorkerChunk::heap_bytes)
+                .sum::<u64>()
+            + (self.stream_chunks.capacity() * size_of::<StreamWorkerChunk>()) as u64;
         #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
         let emit_worker_bytes = 0u64;
         (self.refs.capacity() * size_of::<LayerId>()
@@ -3412,6 +3813,7 @@ impl AnchorScratch {
             + self.members.capacity() * size_of::<(u64, Option<LayerId>, usize)>()
             + self.links.capacity() * size_of::<(LayerId, u64)>()
             + self.pending_glyphs.capacity() * size_of::<(glyph::GlyphKey, u32)>()
+            + self.pending_shadow_masks.capacity() * size_of::<(glyph::ShadowMaskKey, u32)>()
             + self.polyline_segs.capacity() * size_of::<PolylineSeg>()) as u64
             + self.hidden.heap_bytes()
             + emit_worker_bytes
@@ -3522,6 +3924,8 @@ pub struct PictureInputs<'a> {
     pub realize: Vec<super::projective::Realize>,
     /// Picture images this walk composes.
     pub composed: Vec<LocalKey>,
+    /// O(1) membership index mirroring [`Self::composed`].
+    pub(super) composed_set: FxHashSet<LocalKey>,
 }
 
 /// The lowering walk state for one surface frame.
@@ -3534,7 +3938,7 @@ pub struct Lowering<'a> {
     /// picture-free walks carry no picture state.
     pub pictures: Option<PictureInputs<'a>>,
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-    pub(super) preparation: Option<&'a rayon::ThreadPool>,
+    pub(super) preparation: Option<&'a super::PreparationPool>,
     frame: &'a mut Frame,
     anchor_scratch: &'a mut AnchorScratch,
     /// Path emission buffers, owned by the surface so their capacity
@@ -4227,6 +4631,55 @@ impl<'a> Lowering<'a> {
         Ok(())
     }
 
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    #[cold]
+    #[inline(never)]
+    fn prepare_stream_parallel(
+        &self,
+        caches: &mut FxHashMap<LayerId, ContentData>,
+        fonts_gen: u64,
+    ) {
+        let mut unverified_cmds = 0_usize;
+        for content in caches.values() {
+            if content.stream_verified != Some(fonts_gen)
+                && let Some(pic) = content.stream.as_ref()
+            {
+                unverified_cmds += pic.display_list().len();
+            }
+        }
+        if unverified_cmds >= 4096
+            && let Some(pool) = self.preparation.and_then(super::PreparationPool::get)
+        {
+            use rayon::prelude::*;
+            let targets: Vec<LayerId> = caches
+                .iter()
+                .filter_map(|(&id, content)| {
+                    (content.stream_verified != Some(fonts_gen) && content.stream.is_some())
+                        .then_some(id)
+                })
+                .collect();
+            let verified: Vec<bool> = pool.install(|| {
+                targets
+                    .par_iter()
+                    .map(|id| {
+                        let cmds = caches[id]
+                            .stream
+                            .as_ref()
+                            .expect("filtered to Some")
+                            .display_list()
+                            .commands();
+                        can_stream_no_glyphs(cmds)
+                    })
+                    .collect()
+            });
+            for (id, ok) in targets.into_iter().zip(verified) {
+                if ok && let Some(content) = caches.get_mut(&id) {
+                    content.stream_verified = Some(fonts_gen);
+                }
+            }
+        }
+    }
+
     /// Prepares every layer's retained content once for the frame's walks.
     ///
     /// # Errors
@@ -4240,6 +4693,10 @@ impl<'a> Lowering<'a> {
     ) -> Result<bool, RenderError> {
         let mut pictures = false;
         let auto_route = self.coverage_route == path::CoverageRoute::Automatic;
+        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+        if auto_route && caches.len() >= 4 && self.preparation.is_some() {
+            self.prepare_stream_parallel(caches, fonts_gen);
+        }
         for content in caches.values_mut() {
             if let Some(pic) = content.stream.as_ref() {
                 let list = pic.display_list();
@@ -4642,7 +5099,16 @@ impl<'a> Lowering<'a> {
             has_opaque_interior: false,
             opaque_area: 0.0,
             has_analytic_path: false,
-            vertex_flags: 0,
+            vertex_flags: if matches!(target, Target::Part(_))
+                || (matches!(target, Target::Scratch(_))
+                    && self.local.is_none()
+                    && self.depth == self.isolations.len()
+                    && self.isolations.iter().all(|iso| iso.filter.is_none()))
+            {
+                OPEN_CULLABLE
+            } else {
+                0
+            },
         });
         // Any replaced pass ended without its entries; drop them.
         self.frame.tier_scratch.clear();
@@ -4683,35 +5149,30 @@ impl<'a> Lowering<'a> {
                 let mut entries = std::mem::take(&mut self.frame.tier_scratch);
                 let cut = entries
                     .iter()
-                    .position(|&entry| (entry & 0x3fff_ffff) >= end_index)
+                    .position(|entry| entry.src_index >= end_index)
                     .unwrap_or(entries.len());
                 if cut != 0 && use_coverage_order {
                     for tier in 0u32..2 {
                         let start = instance_index(self.frame.instances.len());
-                        for &entry in &entries[..cut] {
-                            if entry >> 30 != tier + 1 {
+                        for entry in &entries[..cut] {
+                            if entry.tier != tier + 1 {
                                 continue;
                             }
-                            let src_index = (entry & 0x3fff_ffff) as usize;
-                            let index = self.frame.instances.len();
-                            self.frame.instances.push(Instance::new(KIND_POLYGON));
-                            let (head, tail) = self.frame.instances.split_at_mut(index);
-                            let (src, dst) = (&mut head[src_index], &mut tail[0]);
-                            dst.affine = src.affine;
-                            dst.bounds = src.bounds;
-                            dst.shape = src.shape;
-                            dst.color = src.color;
-                            dst.params = src.params;
-                            dst.meta = [
-                                KIND_POLYGON,
-                                PAINT_SOLID,
-                                u32::try_from(src_index).unwrap_or(u32::MAX),
-                                tier + 1,
-                            ];
+                            let mut dst = Instance::new(KIND_POLYGON);
+                            dst.affine = entry.affine;
+                            dst.bounds = entry.bounds;
+                            dst.shape = entry.shape;
+                            dst.color = entry.color;
+                            dst.params = entry.params;
+                            dst.meta = [KIND_POLYGON, PAINT_SOLID, entry.src_index, tier + 1];
+                            self.frame.instances.push_ref(&dst);
                             // The polygon covers the octagon this fill would
                             // have drawn; the low bits tell vs_opaque to
-                            // skip it.
-                            src.meta[3] |= tier + 1;
+                            // skip it (write-only patch avoids GPU readback).
+                            self.frame.instances.patch_meta3(
+                                entry.src_index as usize,
+                                entry.orig_meta3 | (tier + 1),
+                            );
                         }
                         tier_ranges[usize::try_from(tier).unwrap_or(usize::MAX)] =
                             start..instance_index(self.frame.instances.len());
@@ -4746,17 +5207,21 @@ impl<'a> Lowering<'a> {
                     .reduces
                     .push((self.frame.passes.len(), capture.levels));
             }
-            let hoisted_shadow_count = if use_coverage_order
+            let hoisted_waves = if use_coverage_order
                 && open.ranges.len() >= 4
                 && matches!(open.target, Target::Part(_))
+                && open
+                    .ranges
+                    .iter()
+                    .any(|r| r.variant == ShaderVariant::Shadow)
             {
-                compute_hoisted_shadow_count(
+                compute_hoisted_waves(
                     &open.ranges,
                     &self.frame.instances,
                     &mut self.frame.hoist_simple_bboxes,
                 )
             } else {
-                0
+                Vec::new()
             };
             self.frame.passes.push(Pass {
                 color_range: open.color_range,
@@ -4771,7 +5236,7 @@ impl<'a> Lowering<'a> {
                 has_opaque_interior: use_coverage_order,
                 has_analytic_path: open.has_analytic_path,
                 vertex_flags: open.vertex_flags,
-                hoisted_shadow_count,
+                hoisted_waves,
             });
         }
     }
@@ -4957,10 +5422,36 @@ impl<'a> Lowering<'a> {
                 }
                 if inst.shape.exponent == 2.0 && inst.shape.radii == [inst.shape.half[0]; 4] {
                     open.vertex_flags |= PASS_OUTSET_HULL | PASS_OPAQUE_POLYGON;
+                } else if (open.vertex_flags & PASS_OPAQUE_POLYGON) == 0
+                    && inst.meta[1] == PAINT_SOLID
+                    && inst.color[3] * inst.params[1] == 1.0
+                    && ((inst.shape.radii[0].to_bits()
+                        | inst.shape.radii[1].to_bits()
+                        | inst.shape.radii[2].to_bits()
+                        | inst.shape.radii[3].to_bits())
+                        & 0x7fff_ffff)
+                        != 0
+                {
+                    open.vertex_flags |= PASS_OPAQUE_POLYGON;
                 }
             }
             Self::accumulate_opaque(open, inst, kind);
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_tier_promotion(&mut self, inst: &Instance, tier: u32) {
+        self.frame.tier_scratch.push(TierPromotion {
+            src_index: instance_index(self.frame.instances.len()),
+            tier,
+            orig_meta3: inst.meta[3],
+            affine: inst.affine,
+            bounds: inst.bounds,
+            shape: inst.shape,
+            color: inst.color,
+            params: inst.params,
+        });
     }
 
     /// Emits `inst` into the current draw range, segmenting on its
@@ -5008,15 +5499,31 @@ impl<'a> Lowering<'a> {
                 if kind == KIND_FILL {
                     if inst.shape.exponent == 2.0 && inst.shape.radii == [inst.shape.half[0]; 4] {
                         open.vertex_flags |= PASS_OUTSET_HULL | PASS_OPAQUE_POLYGON;
+                    } else if (open.vertex_flags & PASS_OPAQUE_POLYGON) == 0
+                        && inst.meta[1] == PAINT_SOLID
+                        && inst.color[3] * inst.params[1] == 1.0
+                        && ((inst.shape.radii[0].to_bits()
+                            | inst.shape.radii[1].to_bits()
+                            | inst.shape.radii[2].to_bits()
+                            | inst.shape.radii[3].to_bits())
+                            & 0x7fff_ffff)
+                            != 0
+                    {
+                        open.vertex_flags |= PASS_OPAQUE_POLYGON;
                     }
                     let tier = interior_tier(inst);
                     if tier != 0 {
-                        self.frame
-                            .tier_scratch
-                            .push(instance_index(self.frame.instances.len()) | (tier << 30));
+                        self.push_tier_promotion(inst, tier);
                     }
                 }
             }
+        }
+        if self.frame.instances.is_capturing_first() {
+            let sig = (inst.meta[3] & (FLAG_HAS_CLIP << 24) == 0)
+                .then(|| super::damage::instance_signature(inst, &self.frame.stops));
+            self.frame
+                .instances
+                .record_first_sig_if_armed(sig, inst.meta[0]);
         }
         self.frame.instances.push_ref(inst);
         if let Some(pending) = self.mask_pending {
@@ -5155,6 +5662,16 @@ impl<'a> Lowering<'a> {
             saved_target,
             saved_scratches,
         });
+        if let Some(open) = &mut self.frame.open {
+            if self.local.is_none()
+                && self.depth == self.isolations.len()
+                && self.isolations.iter().all(|iso| iso.filter.is_none())
+            {
+                open.vertex_flags |= OPEN_CULLABLE;
+            } else {
+                open.vertex_flags &= !OPEN_CULLABLE;
+            }
+        }
     }
 
     /// Closes the innermost open isolation: finishes its scratch segment,
@@ -5548,7 +6065,7 @@ impl<'a> Lowering<'a> {
                 has_opaque_interior: open.has_opaque_interior,
                 has_analytic_path: open.has_analytic_path,
                 vertex_flags: open.vertex_flags,
-                hoisted_shadow_count: 0,
+                hoisted_waves: Vec::new(),
             });
         }
         self.begin_pass(outer_target, None);
@@ -6334,7 +6851,8 @@ impl<'a> Lowering<'a> {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "the layer walk's fixed context, not real complexity"
+        clippy::too_many_lines,
+        reason = "the layer walk's fixed context and isolation branches"
     )]
     fn layer_body(
         &mut self,
@@ -6378,6 +6896,17 @@ impl<'a> Lowering<'a> {
                 filter,
             ),
             None if isolates && node.filter.is_none() && !blend.is_destructive() => {
+                if self.try_direct_producer_composite(
+                    id,
+                    node,
+                    caches,
+                    glyphs,
+                    clip,
+                    content_space,
+                    (opacity, blend, declared_space),
+                ) {
+                    return Ok(());
+                }
                 // The layer clip applies inside the scratch only; the composite
                 // runs under the clip in force outside the layer. A member's
                 // sample is its canvas's bottom-most content: the layer's
@@ -6479,6 +7008,108 @@ impl<'a> Lowering<'a> {
                 )
             }
         }
+    }
+
+    /// Fast path for a pixel-aligned leaf `GpuContent` binding: its ring
+    /// buffer is already a `WORKING_FORMAT` linear texture of the exact layer
+    /// size, so compositing it directly skips both allocating an isolation
+    /// scratch target and copying into it.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors layer_body's fixed walk context"
+    )]
+    fn try_direct_producer_composite(
+        &mut self,
+        id: LayerId,
+        node: &cherenkov::LayerNode,
+        caches: &FxHashMap<LayerId, ContentData>,
+        glyphs: &GlyphContext<'_>,
+        clip: Option<&ShapeData>,
+        content_space: Affine,
+        (opacity, blend, declared_space): (
+            f32,
+            cherenkov::BlendMode,
+            Option<cherenkov::BlendSpace>,
+        ),
+    ) -> bool {
+        if !self.isolations.is_empty()
+            || clip.is_some()
+            || node.backdrop.is_some()
+            || node.blends_within()
+            || !node.children.is_empty()
+            || self.promoted.contains(&id)
+            || caches.contains_key(&id)
+            || self.resolve_space(declared_space) != cherenkov::BlendSpace::Linear
+        {
+            return false;
+        }
+        let Some(binding) = glyphs.content.get(&id) else {
+            return false;
+        };
+        if !binding.direct || binding.size.0 == 0 || binding.size.1 == 0 {
+            return false;
+        }
+        let [sx, ky, kx, sy, tx, ty] = content_space.as_coeffs();
+        let w = f64::from(binding.size.0);
+        let h = f64::from(binding.size.1);
+        let rx = tx.round();
+        let ry = ty.round();
+        if (sx - 1.0).abs() * w > 1e-3
+            || ky.abs() * w > 1e-3
+            || kx.abs() * h > 1e-3
+            || (sy - 1.0).abs() * h > 1e-3
+            || (tx - rx).abs() > 1e-3
+            || (ty - ry).abs() > 1e-3
+            || rx < 0.0
+            || ry < 0.0
+            || rx + w > f64::from(self.width)
+            || ry + h > f64::from(self.height)
+        {
+            return false;
+        }
+        let pid = binding.producer();
+        self.frame.content.push((pid, binding.size));
+        self.frame.external.push(pid);
+        if self.frame.compact_glyphs.is_active() {
+            self.frame.materialize_compact_glyphs();
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "checked non-negative integer origin within surface bounds"
+        )]
+        let region = [rx as u32, ry as u32, binding.size.0, binding.size.1];
+        let needs_backdrop_copy = blend != cherenkov::BlendMode::Normal
+            || cherenkov::BlendSpace::Linear != self.current_space();
+        if needs_backdrop_copy {
+            let target = self.current_target();
+            let reuse_empty_clear = self.frame.open.as_ref().is_some_and(|open| {
+                open.target == target
+                    && open.ranges.is_empty()
+                    && open.clear.is_some()
+                    && open.backdrop_copy.is_none()
+            }) && !self.frame.passes.iter().any(|p| p.target == target);
+            if !reuse_empty_clear {
+                self.begin_pass(target, None);
+            }
+            if let Some(open) = &mut self.frame.open {
+                open.backdrop_copy = Some(region);
+            }
+        }
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "region origin fits surface bounds"
+        )]
+        let origin = [region[0] as f32, region[1] as f32];
+        self.emit_composite(
+            Source::Producer(pid),
+            origin,
+            opacity,
+            region,
+            blend,
+            cherenkov::BlendSpace::Linear,
+        );
+        true
     }
 
     /// Isolates a layer carrying a content effect shader, renders its items
@@ -7014,16 +7645,58 @@ impl<'a> Lowering<'a> {
         inst.bounds = [x0 as f32, y0 as f32, x1 as f32, y1 as f32];
         inst.meta[1] = PAINT_PROJECTIVE;
         inst.params[1] = opacity;
-        // The homography's evaluation origin and the backdrop's texel
-        // origin.
-        let grad_stop = push_grad_stop(
-            &mut self.frame.stops,
-            [x0 as f32, y0 as f32, 0.0, 0.0],
-            [0.0; 4],
-        );
-        inst.set_grad_stop(grad_stop);
-        inst.meta[2] = self.frame.stops.len() as u32;
-        self.frame.stops.extend(placement.record());
+        let records = placement.record();
+        let affine_fast = code == 0
+            && ((inst.meta[3] >> 24) & (FLAG_HAS_CLIP | FLAG_HAS_MASK)) == 0
+            && records[2].pad[0] != 0.0;
+        if affine_fast {
+            let inv_z = records[2].pad[1];
+            let mut r0 = [
+                records[0].color[0] * inv_z,
+                records[0].color[1] * inv_z,
+                records[0].color[2] * inv_z,
+            ];
+            let mut r1 = [
+                records[1].color[0] * inv_z,
+                records[1].color[1] * inv_z,
+                records[1].color[2] * inv_z,
+            ];
+            if placement.tile.is_none() {
+                let gx = x0 as f32;
+                let gy = y0 as f32;
+                r0[2] -= r0[0].mul_add(gx, r0[1] * gy);
+                r1[2] -= r1[0].mul_add(gx, r1[1] * gy);
+            }
+            inst.meta[2] = u32::MAX;
+            inst.affine = [
+                r0[0],
+                r0[1],
+                r0[2],
+                r1[0],
+                r1[1],
+                r1[2],
+                records[2].offset,
+                0.0,
+            ];
+            inst.color = [
+                records[0].offset,
+                records[0].pad[0],
+                records[0].pad[1],
+                records[0].pad[2],
+            ];
+            inst.uv = [records[1].offset, records[1].pad[0], 0.0, 0.0];
+        } else {
+            // The homography's evaluation origin and the backdrop's texel
+            // origin.
+            let grad_stop = push_grad_stop(
+                &mut self.frame.stops,
+                [x0 as f32, y0 as f32, 0.0, 0.0],
+                [0.0; 4],
+            );
+            inst.set_grad_stop(grad_stop);
+            inst.meta[2] = self.frame.stops.len() as u32;
+            self.frame.stops.extend(records);
+        }
         if placement.tile.is_some() {
             inst.meta[3] |= FLAG_PICTURE_TILE << 24;
         }
@@ -7033,7 +7706,10 @@ impl<'a> Lowering<'a> {
         if source_space == cherenkov::BlendSpace::SrgbEncoded {
             inst.meta[3] |= FLAG_TEX_SRGB << 24;
         }
-        self.set_pipeline(PipelineKind::Projective { replace: code != 0 });
+        self.set_pipeline(PipelineKind::Projective {
+            replace: code != 0,
+            affine: affine_fast,
+        });
         self.set_source(Some(Source::Projected(placement.key)));
         self.push_instance(&inst);
         self.set_source(None);
@@ -7074,6 +7750,7 @@ impl<'a> Lowering<'a> {
                 let saved_replaced = content.replaced_this_frame;
                 let saved_streak = content.replace_streak;
                 let saved_last_transform = content.last_transform;
+                let saved_stream_revision = content.stream_revision;
                 let prev_commands = self.frame.commands.len();
                 let prev_sources = self.frame.command_sources.len();
                 let prev_instances = self.frame.instance_len();
@@ -7100,6 +7777,10 @@ impl<'a> Lowering<'a> {
                 let prev_paths = self.paths;
                 let prev_has_volatile = self.has_volatile_glyphs;
                 let prev_run_misses = self.run_misses;
+                let stream_rev = match content.stream_revision {
+                    Some((rev, tf)) if !content.replaced_this_frame && tf == self.transform => rev,
+                    _ => self.frame.revision,
+                };
                 if std::mem::take(&mut content.replaced_this_frame) {
                     content.replace_streak = content.replace_streak.saturating_add(1);
                 } else {
@@ -7107,8 +7788,13 @@ impl<'a> Lowering<'a> {
                 }
                 content.last_transform = Some(self.transform);
                 self.stream_needs_retained = false;
-                let range =
-                    self.stream_commands(id, pic.display_list(), &mut content.storage, glyphs)?;
+                let range = self.stream_commands(
+                    id,
+                    pic.display_list(),
+                    &mut content.storage,
+                    glyphs,
+                    stream_rev,
+                )?;
                 if self.stream_needs_retained {
                     self.stream_needs_retained = false;
                     self.frame.commands.truncate(prev_commands);
@@ -7146,8 +7832,15 @@ impl<'a> Lowering<'a> {
                         open.maybe_coverage = maybe_cov;
                     }
                     for raster in &self.pending[prev_pending..] {
-                        if let glyph::PendingRaster::Glyph { key, .. } = raster {
-                            self.anchor_scratch.pending_glyphs.remove(key);
+                        match raster {
+                            glyph::PendingRaster::Glyph { key, .. } => {
+                                self.anchor_scratch.pending_glyphs.remove(key);
+                            }
+                            glyph::PendingRaster::ShadowMask { key, .. } => {
+                                self.anchor_scratch.pending_shadow_masks.remove(key);
+                                self.anchor_scratch.last_shadow_mask = None;
+                            }
+                            _ => {}
                         }
                     }
                     self.pending.truncate(prev_pending);
@@ -7161,6 +7854,7 @@ impl<'a> Lowering<'a> {
                     content.replaced_this_frame = saved_replaced;
                     content.replace_streak = saved_streak;
                     content.last_transform = saved_last_transform;
+                    content.stream_revision = saved_stream_revision;
                     content.stream_rejected = true;
                     content.flush_stream();
                     let empty_text = cherenkov::TextLayouts::default();
@@ -7173,6 +7867,7 @@ impl<'a> Lowering<'a> {
                         &empty_text,
                     )?;
                 } else {
+                    content.stream_revision = Some((stream_rev, self.transform));
                     content.range = Some(range);
                     self.layers_composed += 1;
                     streamed = true;
@@ -7213,6 +7908,7 @@ impl<'a> Lowering<'a> {
                     self.layer_volatile = saved_volatile;
                     result?
                 } else {
+                    content.replaced_this_frame = false;
                     self.ops(
                         source,
                         ops,
@@ -7268,6 +7964,12 @@ impl<'a> Lowering<'a> {
                     self.set_image(None);
                 }
             }
+        }
+        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+        if node.children.len() >= 4
+            && self.try_stream_children_parallel(&node.children, tree, caches, glyphs)?
+        {
+            return Ok(());
         }
         for child in &node.children {
             self.layer(*child, tree, caches, glyphs)?;
@@ -7422,7 +8124,7 @@ impl<'a> Lowering<'a> {
         storage: &mut EmissionStorage,
         glyphs: &GlyphContext<'_>,
     ) -> Result<(), RenderError> {
-        let Some(pool) = self.preparation else {
+        let Some(preparation) = self.preparation else {
             return Ok(());
         };
         if self.coverage_route == path::CoverageRoute::Gpu {
@@ -7507,6 +8209,9 @@ impl<'a> Lowering<'a> {
         if jobs.len() < 8 && total_complexity < 512 {
             return Ok(());
         }
+        let Some(pool) = preparation.get() else {
+            return Ok(());
+        };
         let surface = (f64::from(self.width), f64::from(self.height));
         let workers = &mut self.anchor_scratch.emit_workers;
         match pool.install(|| prepare_geometry_batch(jobs, surface, workers))? {
@@ -7702,7 +8407,11 @@ impl<'a> Lowering<'a> {
             &outlines,
             &cells,
             #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-            self.preparation,
+            if outlines.len() >= 16 || cells.len() >= 64 {
+                self.preparation.and_then(super::PreparationPool::get)
+            } else {
+                None
+            },
         )?;
         self.admit_glyph_batch(batch);
         Ok(())
@@ -7778,7 +8487,11 @@ impl<'a> Lowering<'a> {
             &outlines,
             &cells,
             #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-            self.preparation,
+            if outlines.len() >= 16 || cells.len() >= 64 {
+                self.preparation.and_then(super::PreparationPool::get)
+            } else {
+                None
+            },
         )?;
         self.admit_glyph_batch(batch);
         Ok(())
@@ -7841,7 +8554,7 @@ impl<'a> Lowering<'a> {
                         let Some(font) = glyphs.fonts.get(&font_raw) else {
                             continue;
                         };
-                        let base_key = glyph_key(run, 0, (0.0, 0.0), cur_transform);
+                        let (base_key, quad_scale) = glyph_key_and_scale(run, cur_transform);
                         let strike = glyphs.atlas.strike(&base_key);
                         let bilinear = use_bilinear_glyph(run.size, cur_transform);
                         if run.coords.is_empty() {
@@ -7852,6 +8565,7 @@ impl<'a> Lowering<'a> {
                                 base_key,
                                 strike,
                                 bilinear,
+                                quad_scale,
                             });
                         }
                         (font, base_key, strike, bilinear)
@@ -7975,7 +8689,11 @@ impl<'a> Lowering<'a> {
             &outlines,
             &cells,
             #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-            self.preparation,
+            if outlines.len() >= 16 || cells.len() >= 64 {
+                self.preparation.and_then(super::PreparationPool::get)
+            } else {
+                None
+            },
         )?;
         self.admit_glyph_batch(batch);
         Ok(())
@@ -8186,15 +8904,42 @@ impl<'a> Lowering<'a> {
 
     /// Active visible rectangle in device space: the target viewport
     /// intersected with any active axis-aligned clip rectangle.
-    /// Whether the currently open pass targets a surface part directly (as
-    /// opposed to an offscreen scratch/filter/projected target whose filter
-    /// apron may read outside `[0, width] × [0, height]`).
+    /// Whether the currently open pass targets a surface part directly, or an
+    /// unprojected, filter-free isolation scratch whose extent is bounded by
+    /// `[0, width] × [0, height]` (unlike a filtered, silhouette,
+    /// content-shader, or projected scratch whose apron or local coordinates
+    /// may extend past the viewport).
     #[inline]
     fn is_surface_pass(&self) -> bool {
         self.frame
             .open
             .as_ref()
+            .is_some_and(|o| (o.vertex_flags & OPEN_CULLABLE) != 0)
+    }
+
+    /// Whether the currently open pass targets a surface part directly.
+    #[inline]
+    fn is_part_pass(&self) -> bool {
+        self.frame
+            .open
+            .as_ref()
             .is_some_and(|o| matches!(o.target, Target::Part(_)))
+    }
+
+    #[inline]
+    fn is_outside_visible(&self, r: Rect) -> bool {
+        let (x0, y0, x1, y1) = self.clip.and_then(|c| c.aligned_rect).map_or_else(
+            || (0.0, 0.0, f64::from(self.width), f64::from(self.height)),
+            |cr| {
+                (
+                    cr.x0.max(0.0),
+                    cr.y0.max(0.0),
+                    cr.x1.min(f64::from(self.width)),
+                    cr.y1.min(f64::from(self.height)),
+                )
+            },
+        );
+        r.x1 <= x0 || r.x0 >= x1 || r.y1 <= y0 || r.y0 >= y1
     }
 
     fn visible_rect(&self) -> Rect {
@@ -8315,11 +9060,12 @@ impl<'a> Lowering<'a> {
             let range = super::content_range::of_op(op, glyphs.images);
             open.color_range = open.color_range.max(range);
         }
-        let cover = if matches!(op, Op::Shadow { .. }) {
-            self.shadow_cover(op, next)
-        } else {
-            None
-        };
+        let mut cover =
+            if matches!(op, Op::Shadow { .. }) && (!self.layer_volatile || cache.data.is_some()) {
+                self.shadow_cover(op, next)
+            } else {
+                None
+            };
         let hit = cache.valid
             && cache.data.as_mut().is_some_and(|e| {
                 e.transform == self.transform
@@ -8388,7 +9134,7 @@ impl<'a> Lowering<'a> {
                     return Ok(false);
                 }
             } else if self.layer_volatile
-                && self.is_surface_pass()
+                && self.is_part_pass()
                 && let Op::Shadow {
                     local,
                     ambient,
@@ -8424,7 +9170,7 @@ impl<'a> Lowering<'a> {
                     return Ok(false);
                 }
             } else if self.layer_volatile
-                && self.is_surface_pass()
+                && self.is_part_pass()
                 && let Op::Shaped {
                     local,
                     ambient,
@@ -8450,7 +9196,7 @@ impl<'a> Lowering<'a> {
                     return Ok(false);
                 }
             } else if self.layer_volatile
-                && self.is_surface_pass()
+                && self.is_part_pass()
                 && let Op::Convex {
                     local,
                     vertices,
@@ -8490,7 +9236,11 @@ impl<'a> Lowering<'a> {
                     return Ok(false);
                 }
             }
+            if matches!(op, Op::Shadow { .. }) && self.layer_volatile && cache.data.is_none() {
+                cover = self.shadow_cover(op, next);
+            }
             self.command_bounds = super::damage::UNSET_BOUNDS;
+            self.frame.instances.arm_command_first();
             self.realize_leaf(indexed, cover, cache, storage, glyphs, source)?;
             (true, self.frame.revision)
         } else {
@@ -8517,6 +9267,9 @@ impl<'a> Lowering<'a> {
             // GPU leaves retain like CPU leaves (water-rs/waterui#3081): the
             // anchor instance and its coverage draw record live on the
             // emission; the coverage entry itself survives by placement key.
+            if matches!(op, Op::Shadow { .. }) && self.layer_volatile && cache.data.is_none() {
+                cover = self.shadow_cover(op, next);
+            }
             self.command_bounds = super::damage::UNSET_BOUNDS;
             self.frame.instances.arm_command_first();
             if needs_clip {
@@ -8542,9 +9295,7 @@ impl<'a> Lowering<'a> {
         let first_sig = self
             .frame
             .instances
-            .take_captured_first()
-            .filter(|inst| inst.meta[3] & (FLAG_HAS_CLIP << 24) == 0)
-            .map(|inst| super::damage::instance_signature(inst, &self.frame.stops));
+            .take_captured_first_sig(&self.frame.stops);
         self.frame.commands.push(super::damage::Command {
             instances_end: self.frame.instances.len(),
             revision,
@@ -8644,6 +9395,75 @@ impl<'a> Lowering<'a> {
             .saturating_add(super::gpu_cov::block_bytes(&draw.path.bound));
     }
 
+    fn prepare_automatic_gpu(
+        outline: OutlineRef<'_>,
+        paint: &ResolvedPaint,
+        content: u64,
+        prep_linear: [f64; 4],
+        prep_scale: f64,
+        tolerance: f64,
+        surface: (f64, f64),
+    ) -> Result<PreparedGpu, RenderError> {
+        let linear_affine = Affine::new([
+            prep_linear[0],
+            prep_linear[1],
+            prep_linear[2],
+            prep_linear[3],
+            0.0,
+            0.0,
+        ]);
+        // On high-resolution surfaces (>= 2M pixels), build the row-slicing
+        // profile so `GpuCoverage::draw_miss` can slice large misses into
+        // bounded scratch bands instead of baking tens of MiB into peak memory.
+        let need_profile = surface.0 * surface.1 >= 2_000_000.0;
+        match outline {
+            OutlineRef::Stroke { shape, stroke } if !matches!(paint, ResolvedPaint::Shader(_)) => {
+                Ok(PreparedGpu {
+                    content,
+                    prep_linear,
+                    prep_scale,
+                    local_bounds: None,
+                    path: if need_profile {
+                        path::stroke::prepare(shape, stroke, linear_affine, tolerance, surface)?
+                    } else {
+                        path::stroke::prepare_automatic(
+                            shape,
+                            stroke,
+                            linear_affine,
+                            tolerance,
+                            surface,
+                        )?
+                    },
+                })
+            }
+            OutlineRef::Fill { elements, .. } => Ok(PreparedGpu {
+                content,
+                prep_linear,
+                prep_scale,
+                local_bounds: matches!(paint, ResolvedPaint::Shader(_)).then(|| outline.bounds()),
+                path: if need_profile {
+                    path::prepare_gpu(elements, linear_affine, surface)
+                } else {
+                    path::prepare_gpu_automatic(elements, linear_affine, surface)
+                },
+            }),
+            OutlineRef::Stroke { .. } => {
+                let local_path = outline.build(tolerance);
+                Ok(PreparedGpu {
+                    content,
+                    prep_linear,
+                    prep_scale,
+                    local_bounds: Some(kurbo::Shape::bounding_box(&local_path)),
+                    path: if need_profile {
+                        path::prepare_gpu(local_path.elements(), linear_affine, surface)
+                    } else {
+                        path::prepare_gpu_automatic(local_path.elements(), linear_affine, surface)
+                    },
+                })
+            }
+        }
+    }
+
     /// Select and emit frame-local coverage before CPU realization retention.
     #[expect(
         clippy::cast_possible_truncation,
@@ -8674,54 +9494,47 @@ impl<'a> Lowering<'a> {
         if !outline.gpu_candidate(*complexity, raster) {
             return Ok(false);
         }
-        let tolerance = path::FLATTEN / raster.spectral_norm().max(1e-12);
         let content = outline.gpu_content();
         let [a, b, c, d, tx, ty] = raster.as_coeffs();
         let linear = [a, b, c, d];
-        let linear_bits = linear.map(f64::to_bits);
-        if cached
+        let scale = raster.spectral_norm();
+        let needs_bounds = matches!(paint, ResolvedPaint::Shader(_));
+        let alpha = if let Some(alpha) = cached
             .get(&index)
-            .is_none_or(|entry| entry.content != content || entry.linear != linear_bits)
+            .and_then(|entry| entry.scale_match(content, linear, scale, needs_bounds))
         {
+            alpha
+        } else {
             if !self.path_visible(outline.bounds(), raster) {
                 return Ok(true);
             }
-            let surface = (f64::from(self.width), f64::from(self.height));
-            let linear_affine = Affine::new([linear[0], linear[1], linear[2], linear[3], 0.0, 0.0]);
-            let prepared = match outline {
-                OutlineRef::Stroke { shape, stroke }
-                    if !matches!(paint, ResolvedPaint::Shader(_)) =>
-                {
-                    PreparedGpu {
-                        content,
-                        linear: linear_bits,
-                        local_bounds: None,
-                        path: path::stroke::prepare(
-                            shape,
-                            stroke,
-                            linear_affine,
-                            tolerance,
-                            surface,
-                        )?,
-                    }
-                }
-                _ => {
-                    let local_path = outline.build(tolerance);
-                    PreparedGpu {
-                        content,
-                        linear: linear_bits,
-                        local_bounds: Some(kurbo::Shape::bounding_box(&local_path)),
-                        path: path::prepare_gpu(local_path.elements(), linear_affine, surface),
-                    }
-                }
+            let prep_scale = prepared_scale_ceiling(scale);
+            let (prep_linear, alpha) = if scale > 0.0 && prep_scale > scale {
+                let ratio = prep_scale / scale;
+                (linear.map(|v| v * ratio), scale / prep_scale)
+            } else {
+                (linear, 1.0)
             };
+            let tolerance = path::FLATTEN / prep_scale.max(1e-12);
+            let surface = (f64::from(self.width), f64::from(self.height));
+            let prepared = Self::prepare_automatic_gpu(
+                outline,
+                paint,
+                content,
+                prep_linear,
+                prep_scale,
+                tolerance,
+                surface,
+            )?;
             cached.insert(index, prepared);
-        }
+            alpha
+        };
         let geometry = &cached.get(&index).expect("prepared GPU geometry").path;
         if geometry.bound.segments < path::GPU_ROUTE_MIN_ELEMENTS {
             return Ok(false);
         }
-        let prepared = geometry.placed(
+        let prepared = geometry.placed_scaled(
+            alpha,
             Vec2::new(tx, ty),
             (f64::from(self.width), f64::from(self.height)),
         );
@@ -8739,7 +9552,7 @@ impl<'a> Lowering<'a> {
                         .get(&index)
                         .expect("prepared GPU geometry")
                         .local_bounds
-                        .expect("a shader-painted stroke keeps its kurbo outline"),
+                        .expect("a shader-painted GPU path keeps its local bounds"),
                     raster,
                 )?,
             ),
@@ -8852,31 +9665,38 @@ impl<'a> Lowering<'a> {
         };
         self.transform = transform;
         let geometry = realized?;
-        let emitted = &self.frame.instances[first_instance..];
         if self.layer_volatile {
             let pure_analytic = matches!(
                 op,
                 Op::Shaped { .. } | Op::Shadow { .. } | Op::Convex { .. }
             ) || (emitted_path && first_pending == self.pending.len())
                 || (matches!(op, Op::Polyline { .. })
-                    && emitted
-                        .first()
-                        .is_none_or(|inst| matches!(inst.meta[0], KIND_CONVEX | KIND_POLYLINE)));
-            let volatile_glyph = matches!(op, Op::Glyphs { .. });
-            if (pure_analytic || volatile_glyph)
+                    && self
+                        .frame
+                        .instances
+                        .peek_first_kind(first_instance)
+                        .is_none_or(|kind| matches!(kind, KIND_CONVEX | KIND_POLYLINE)));
+            let volatile_atlas = matches!(op, Op::Glyphs { .. } | Op::Path { .. });
+            if (pure_analytic || volatile_atlas)
                 && geometry.is_none()
-                && first_epatch == self.emission_patches.len()
-                && first_pending == self.pending.len()
+                && (!emitted_path || first_pending == self.pending.len())
                 && first_stop == self.frame.stops.len()
                 && self.frame.open.as_ref().is_none_or(|o| o.image.is_none())
             {
-                if volatile_glyph && !emitted.is_empty() {
+                // This leaf is not retained (`cache.data = None`), so drop any
+                // retained-emission patches recorded for it while keeping
+                // `cell_patches` and `pending` intact for this frame.
+                self.emission_patches.truncate(first_epatch);
+                if (volatile_atlas || matches!(op, Op::Shadow { .. }))
+                    && self.frame.instances.len() > first_instance
+                {
                     self.has_volatile_glyphs = true;
                 }
                 cache.data = None;
                 return Ok(());
             }
         }
+        let emitted = &self.frame.instances[first_instance..];
         let stop_base = u32::try_from(first_stop).expect("stop count fits u32");
         let instance_base = u32::try_from(first_instance).expect("instance count fits u32");
         let retained_instance = storage.instances.len();
@@ -9097,6 +9917,10 @@ impl<'a> Lowering<'a> {
         clippy::float_cmp,
         reason = "exact unit-opacity test avoids libm fmaf on non-FMA targets"
     )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "write-only direct-upload retained emission replay with optional first-instance signature capture"
+    )]
     fn compose(
         &mut self,
         emission: &Emission,
@@ -9135,27 +9959,71 @@ impl<'a> Lowering<'a> {
             } else {
                 self.record_instance_kind(&template);
                 let first = self.frame.instances.len();
-                check_instance_bound(first + retained.len());
-                self.frame
-                    .instances
-                    .resize(first + retained.len(), template);
+                let count = retained.len();
+                check_instance_bound(first + count);
+                let want_first = self.frame.instances.is_capturing_first();
+                self.frame.instances.reserve(count);
+                let dst_ptr = self.frame.instances.spare_ptr();
                 let mut has_interior = false;
-                for (inst, source) in self.frame.instances[first..].iter_mut().zip(retained) {
+                let mut first_sig: Option<std::num::NonZeroU64> = None;
+                let mut first_kind = 0_u32;
+                for (idx, source) in retained.iter().enumerate() {
                     let kind = source.kind();
-                    inst.bounds = source.bounds;
-                    inst.uv[..2].copy_from_slice(&source.uv);
-                    inst.meta[0] = kind;
-                    if source.glyph_sub != [0, 0] {
-                        inst.shape.half = source.sub_offset();
-                    }
                     if matches!(kind, KIND_SPAN | KIND_REGION) {
                         has_interior = true;
                     }
-                    inst.meta[2] = source.first_stop + if kind == KIND_REGION { 0 } else { offset };
+                    let meta2 = source.first_stop + if kind == KIND_REGION { 0 } else { offset };
                     debug_assert!(
                         kind == stored_template.kind || matches!(kind, KIND_SPAN | KIND_REGION),
                         "a retained leaf has one boundary geometry and optional interior spans or regions"
                     );
+                    if want_first && idx == 0 {
+                        let mut first_inst = template;
+                        first_inst.bounds = source.bounds;
+                        first_inst.uv[..2].copy_from_slice(&source.uv);
+                        first_inst.meta[0] = kind;
+                        if source.glyph_sub != [0, 0] {
+                            first_inst.shape.half = source.sub_offset();
+                        }
+                        first_inst.meta[2] = meta2;
+                        first_kind = kind;
+                        if first_inst.meta[3] & (FLAG_HAS_CLIP << 24) == 0 {
+                            first_sig = Some(super::damage::instance_signature(
+                                &first_inst,
+                                &self.frame.stops,
+                            ));
+                        }
+                        // SAFETY: `reserve(count)` guaranteed `idx < spare capacity`.
+                        unsafe {
+                            dst_ptr.add(idx).write(first_inst);
+                        }
+                    } else {
+                        // SAFETY: `reserve(count)` guaranteed `idx < spare capacity`;
+                        // write `template` directly and overwrite only per-piece fields
+                        // without reading back from write-combined GPU memory.
+                        unsafe {
+                            let slot = dst_ptr.add(idx);
+                            std::ptr::copy_nonoverlapping(&raw const template, slot, 1);
+                            std::ptr::addr_of_mut!((*slot).bounds).write(source.bounds);
+                            std::ptr::addr_of_mut!((*slot).uv[0]).write(source.uv[0]);
+                            std::ptr::addr_of_mut!((*slot).uv[1]).write(source.uv[1]);
+                            std::ptr::addr_of_mut!((*slot).meta[0]).write(kind);
+                            if source.glyph_sub != [0, 0] {
+                                std::ptr::addr_of_mut!((*slot).shape.half)
+                                    .write(source.sub_offset());
+                            }
+                            std::ptr::addr_of_mut!((*slot).meta[2]).write(meta2);
+                        }
+                    }
+                }
+                // SAFETY: `dst_ptr[..count]` was initialized in-bounds above.
+                unsafe {
+                    self.frame.instances.set_len(first + count);
+                }
+                if want_first && count > 0 {
+                    self.frame
+                        .instances
+                        .record_first_sig_if_armed(first_sig, first_kind);
                 }
                 if has_interior
                     && let Some(open) = &mut self.frame.open
@@ -9369,8 +10237,7 @@ impl<'a> Lowering<'a> {
                 let b = bounds.inflate(margin, margin);
                 let to_device = self.transform * *local;
                 let device_b = Self::device_bbox_fast(to_device, b);
-                if self.is_surface_pass() && device_b.intersect(self.visible_rect()).is_zero_area()
-                {
+                if self.is_surface_pass() && self.is_outside_visible(device_b) {
                     return Ok(None);
                 }
                 if self.clip.is_none() {
@@ -9381,13 +10248,9 @@ impl<'a> Lowering<'a> {
                         f32_f64(device_b.y1),
                     ];
                 }
-                let mut inst = self.base(KIND_SHADOW, affine(to_device), self.clip);
-                inst.bounds = [f32_f64(b.x0), f32_f64(b.y0), f32_f64(b.x1), f32_f64(b.y1)];
-                inst.shape = *shape;
-                inst.params[0] = f32_f64(*sigma_eff);
-                inst.color = *color;
-                inst.meta[1] = PAINT_SOLID;
-                self.push_shadow_quads(inst, b, cover);
+                self.emit_shadow(
+                    to_device, *shape, b, *sigma_eff, *color, cover, glyphs, false,
+                );
             }
             Op::Convex {
                 local,
@@ -9691,9 +10554,17 @@ impl<'a> Lowering<'a> {
         source: &cherenkov::DisplayList,
         storage: &mut EmissionStorage,
         glyphs: &GlyphContext<'_>,
+        command_revision: u64,
     ) -> Result<super::present::ColorRange, RenderError> {
         if self.frame.compact_glyphs.is_active()
-            && let Some(range) = self.try_stream_commands_compact(layer, source, glyphs, true)?
+            && let Some(range) = self.try_stream_commands_compact(
+                layer,
+                source,
+                glyphs,
+                true,
+                None,
+                command_revision,
+            )?
         {
             return Ok(range);
         }
@@ -9706,7 +10577,27 @@ impl<'a> Lowering<'a> {
             None
         };
         self.set_image(None);
-        self.frame.instances.reserve(commands.len());
+        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+        if commands.len() >= 4096
+            && self.clip.is_none()
+            && self.mask_pending.is_none()
+            && self.opens.is_empty()
+            && storage.stream_polylines.is_empty()
+            && let Some(range) = self.try_stream_commands_parallel(
+                layer,
+                commands,
+                command_revision,
+                saved_clip
+                    .and_then(|clip| clip.mask)
+                    .map(|_| glyphs.live_stamp),
+            )
+        {
+            if saved_clip.is_some() {
+                self.clip = saved_clip;
+            }
+            return Ok(range);
+        }
+        self.frame.instances.reserve_hint(commands.len());
         self.frame.commands.reserve(commands.len());
         let mut layer_range = super::present::ColorRange::Standard;
         let mut transform_stack = [Affine::IDENTITY; 8];
@@ -10253,9 +11144,7 @@ impl<'a> Lowering<'a> {
                                 let local = Affine::translate(shadow.offset) * boxed.extra;
                                 let to_device = self.transform * local;
                                 let device_b = Self::device_bbox_fast(to_device, inflated);
-                                if !(self.is_surface_pass()
-                                    && device_b.intersect(self.visible_rect()).is_zero_area())
-                                {
+                                if vis.is_none_or(|v| !device_b.intersect(v).is_zero_area()) {
                                     if self.clip.is_none() {
                                         self.command_bounds = [
                                             f32_f64(device_b.x0),
@@ -10305,19 +11194,16 @@ impl<'a> Lowering<'a> {
                                         }
                                         _ => None,
                                     };
-                                    let mut inst =
-                                        self.base(KIND_SHADOW, affine(to_device), self.clip);
-                                    inst.bounds = [
-                                        f32_f64(inflated.x0),
-                                        f32_f64(inflated.y0),
-                                        f32_f64(inflated.x1),
-                                        f32_f64(inflated.y1),
-                                    ];
-                                    inst.shape = shadow_shape;
-                                    inst.params[0] = f32_f64(sigma_eff);
-                                    inst.color = color_rgba;
-                                    inst.meta[1] = PAINT_SOLID;
-                                    self.push_shadow_quads(inst, inflated, cover);
+                                    self.emit_shadow(
+                                        to_device,
+                                        shadow_shape,
+                                        inflated,
+                                        sigma_eff,
+                                        color_rgba,
+                                        cover,
+                                        glyphs,
+                                        true,
+                                    );
                                 }
                             }
                             Ok(())
@@ -10369,12 +11255,10 @@ impl<'a> Lowering<'a> {
             let first_sig = self
                 .frame
                 .instances
-                .take_captured_first()
-                .filter(|inst| inst.meta[3] & (FLAG_HAS_CLIP << 24) == 0)
-                .map(|inst| super::damage::instance_signature(inst, &self.frame.stops));
+                .take_captured_first_sig(&self.frame.stops);
             self.frame.commands.push(super::damage::Command {
                 instances_end: self.frame.instances.len(),
-                revision: self.frame.revision,
+                revision: command_revision,
                 bounds: self.command_bounds,
                 first_sig,
             });
@@ -10415,18 +11299,30 @@ impl<'a> Lowering<'a> {
         content: &mut ContentData,
         glyphs: &GlyphContext<'_>,
     ) -> Result<bool, RenderError> {
+        let fallback_rev = match content.stream_revision {
+            Some((rev, tf)) if !content.replaced_this_frame && tf == self.transform => rev,
+            _ => self.frame.revision,
+        };
         let (ops_len, range) = {
-            let (ops, _, source) = content.retained.prepared_source();
+            let (ops, emissions, source) = content.retained.prepared_source();
             (
                 ops.len(),
-                self.try_stream_commands_compact(id, source, glyphs, false)?,
+                self.try_stream_commands_compact(
+                    id,
+                    source,
+                    glyphs,
+                    false,
+                    Some(emissions),
+                    fallback_rev,
+                )?,
             )
         };
         let Some(range) = range else {
             return Ok(false);
         };
+        let replaced = std::mem::take(&mut content.replaced_this_frame);
         if ops_len > 1 {
-            if std::mem::take(&mut content.replaced_this_frame) {
+            if replaced {
                 content.replace_streak = content.replace_streak.saturating_add(1);
             } else {
                 content.replace_streak = 0;
@@ -10440,6 +11336,7 @@ impl<'a> Lowering<'a> {
                 content.last_transform = Some(self.transform);
             }
         }
+        content.stream_revision = Some((fallback_rev, self.transform));
         content.range = Some(range);
         self.layers_composed += 1;
         Ok(true)
@@ -10456,6 +11353,8 @@ impl<'a> Lowering<'a> {
         source: &cherenkov::DisplayList,
         glyphs: &GlyphContext<'_>,
         allow_stream_needs_retained: bool,
+        revisions: Option<&[Realization<Emission>]>,
+        fallback_revision: u64,
     ) -> Result<Option<super::present::ColorRange>, RenderError> {
         let commands = source.commands();
         let saved_clip = if self.clip.is_some() && self.clip_covers_viewport() {
@@ -10498,11 +11397,13 @@ impl<'a> Lowering<'a> {
             )
         });
         let saved_transform = self.transform;
+        let size_bits = [self.width, self.height].map(f32::to_bits);
         self.frame.commands.reserve(commands.len());
         let mut layer_range = super::present::ColorRange::Standard;
         let mut transform_stack = [Affine::IDENTITY; 8];
         let mut transform_depth = 0_usize;
         let mut glyph_cache = StreamGlyphCacheTable::new();
+        let mut glyph_cmd_idx = 0_usize;
         let mut err = None;
         let mut fallback = false;
         for (i, cmd) in commands.iter().enumerate() {
@@ -10534,6 +11435,9 @@ impl<'a> Lowering<'a> {
                         fallback = true;
                         break;
                     }
+                    if run.glyphs.is_empty() {
+                        continue;
+                    }
                     let c = color.components;
                     let r = super::content_range::working(c, 1.0);
                     layer_range = layer_range.max(r);
@@ -10544,40 +11448,47 @@ impl<'a> Lowering<'a> {
                     }
                     self.command_bounds = super::damage::UNSET_BOUNDS;
                     self.frame.compact_glyphs.arm_command_first();
-                    if !run.glyphs.is_empty() {
-                        let before = self.frame.compact_glyphs.len();
-                        let resolved = ResolvedPaint::Solid(c);
-                        let res = self.glyph_run_inner(
-                            run,
-                            &resolved,
-                            glyphs,
-                            Some((&commands[i..], &transform_stack[..transform_depth])),
-                            Some(&mut glyph_cache),
-                        );
-                        if let Err(e) = res {
-                            err = Some(e);
+                    let before = self.frame.compact_glyphs.len();
+                    let resolved = ResolvedPaint::Solid(c);
+                    let res = self.glyph_run_inner(
+                        run,
+                        &resolved,
+                        glyphs,
+                        Some((&commands[i..], &transform_stack[..transform_depth])),
+                        Some(&mut glyph_cache),
+                    );
+                    if let Err(e) = res {
+                        err = Some(e);
+                        break;
+                    }
+                    if self.stream_needs_retained {
+                        if allow_stream_needs_retained {
                             break;
                         }
-                        if self.stream_needs_retained {
-                            if allow_stream_needs_retained {
-                                break;
-                            }
-                            self.stream_needs_retained = false;
-                            fallback = true;
-                            break;
-                        }
-                        if !self.frame.compact_glyphs.is_active() {
-                            fallback = true;
-                            break;
-                        }
-                        if self.frame.compact_glyphs.len() > before {
-                            self.has_volatile_glyphs = true;
-                        }
+                        self.stream_needs_retained = false;
+                        fallback = true;
+                        break;
+                    }
+                    if !self.frame.compact_glyphs.is_active() {
+                        fallback = true;
+                        break;
+                    }
+                    if self.frame.compact_glyphs.len() > before {
+                        self.has_volatile_glyphs = true;
                     }
                     let first_sig = self.frame.compact_glyphs.take_captured_first_sig();
+                    let revision = revisions
+                        .and_then(|ems| ems.get(glyph_cmd_idx))
+                        .filter(|r| r.valid)
+                        .and_then(|r| r.data.as_ref())
+                        .filter(|e| {
+                            e.transform == saved_transform && e.size.map(f32::to_bits) == size_bits
+                        })
+                        .map_or(fallback_revision, |e| e.revision);
+                    glyph_cmd_idx += 1;
                     self.frame.commands.push(super::damage::Command {
                         instances_end: self.frame.compact_glyphs.len(),
-                        revision: self.frame.revision,
+                        revision,
                         bounds: self.command_bounds,
                         first_sig,
                     });
@@ -10606,8 +11517,15 @@ impl<'a> Lowering<'a> {
                 self.frame.instances.truncate(first_instance);
             }
             for raster in &self.pending[prev_pending..] {
-                if let glyph::PendingRaster::Glyph { key, .. } = raster {
-                    self.anchor_scratch.pending_glyphs.remove(key);
+                match raster {
+                    glyph::PendingRaster::Glyph { key, .. } => {
+                        self.anchor_scratch.pending_glyphs.remove(key);
+                    }
+                    glyph::PendingRaster::ShadowMask { key, .. } => {
+                        self.anchor_scratch.pending_shadow_masks.remove(key);
+                        self.anchor_scratch.last_shadow_mask = None;
+                    }
+                    _ => {}
                 }
             }
             self.pending.truncate(prev_pending);
@@ -10841,6 +11759,733 @@ impl<'a> Lowering<'a> {
         inst.uv[1] = f32::from(flags);
         self.push_instance(&inst);
         true
+    }
+
+    /// Lowers large runs of simple flat streaming leaf children in parallel on
+    /// `PreparationPool`, merging results back in exact paint order.
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    #[cold]
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "parallel single-layer streaming coordinates chunking, rayon fan-out, and parallel merge"
+    )]
+    fn try_stream_commands_parallel(
+        &mut self,
+        layer: LayerId,
+        commands: &[cherenkov::Command],
+        command_revision: u64,
+        mask_epoch: Option<u64>,
+    ) -> Option<super::present::ColorRange> {
+        use rayon::prelude::*;
+
+        const MIN_COMMANDS: usize = 4096;
+        const MIN_CHUNK_COMMANDS: usize = 512;
+
+        if commands.len() < MIN_COMMANDS {
+            return None;
+        }
+        let mut initial_transform = self.transform;
+        let mut slice_cmds = commands;
+        while let Some(cherenkov::Command::BeginTransform { transform, end }) = slice_cmds.first()
+            && (*end as usize) + 1 == slice_cmds.len()
+            && matches!(slice_cmds.last(), Some(cherenkov::Command::End))
+        {
+            initial_transform *= *transform;
+            slice_cmds = &slice_cmds[1..slice_cmds.len() - 1];
+        }
+        if slice_cmds.len() < MIN_COMMANDS {
+            return None;
+        }
+        // Quick spot-check so unsupported command streams (e.g. text/rect/clip)
+        // bail in O(1) without dispatching worker tasks.
+        let is_fast_cmd = |cmd: &cherenkov::Command| {
+            matches!(
+                cmd,
+                cherenkov::Command::Fill {
+                    shape: ShapeData::Path { .. } | ShapeData::Ellipse(_),
+                    paint: cherenkov::Paint::Solid(_),
+                } | cherenkov::Command::Stroke {
+                    shape: ShapeData::Line(_) | ShapeData::Path { .. },
+                    paint: cherenkov::Paint::Solid(_),
+                    ..
+                }
+            )
+        };
+        if !is_fast_cmd(&slice_cmds[0]) || !is_fast_cmd(&slice_cmds[slice_cmds.len() >> 1]) {
+            return None;
+        }
+        let pool = self.preparation.and_then(super::PreparationPool::get)?;
+        let open = self.frame.open.as_ref()?;
+        if open.pipeline != PipelineKind::SrcOver
+            || open.image.is_some()
+            || open.mask.is_some()
+            || open.source.is_some()
+        {
+            return None;
+        }
+        let maybe_coverage = open.maybe_coverage;
+        let need_area = (open.vertex_flags & (OPEN_HAS_GPU_PATH | OPEN_HAS_OPAQUE_SPAN)) == 0;
+        if self.frame.compact_glyphs.is_active() {
+            self.frame.materialize_compact_glyphs();
+        }
+        let vis = self.is_surface_pass().then(|| self.visible_rect());
+        let compute_first_sig = self.frame.instances.is_direct();
+
+        // Oversubscribe 4x relative to hardware threads so Rayon work-stealing
+        // balances heterogeneous P+E cores (e.g. Apple M4 4P+6E).
+        let target_chunks = (pool.current_num_threads() * 4)
+            .min(slice_cmds.len() / MIN_CHUNK_COMMANDS)
+            .max(1);
+        let chunk_size = slice_cmds.len().div_ceil(target_chunks);
+        let active_chunks = slice_cmds.len().div_ceil(chunk_size);
+        let mut chunks = std::mem::take(&mut self.anchor_scratch.stream_chunks);
+        if chunks.len() < active_chunks {
+            chunks.resize_with(active_chunks, StreamWorkerChunk::default);
+        }
+        pool.install(|| {
+            chunks[..active_chunks]
+                .par_iter_mut()
+                .zip(slice_cmds.par_chunks(chunk_size))
+                .for_each(|(chunk, slice)| {
+                    chunk.clear();
+                    chunk.instances.reserve(slice.len());
+                    chunk.commands.reserve(slice.len());
+                    chunk.acc = stream_layer_parallel_into(
+                        slice,
+                        initial_transform,
+                        command_revision,
+                        vis,
+                        maybe_coverage,
+                        need_area,
+                        compute_first_sig,
+                        &mut chunk.instances,
+                        &mut chunk.commands,
+                        &mut chunk.tier_scratch,
+                    );
+                });
+        });
+
+        if chunks[..active_chunks].iter().any(|c| c.acc.is_none()) {
+            self.anchor_scratch.stream_chunks = chunks;
+            return None;
+        }
+
+        let active = &chunks[..active_chunks];
+        let total_insts: usize = active.iter().map(|c| c.instances.len()).sum();
+        let total_cmds: usize = active.iter().map(|c| c.commands.len()).sum();
+        check_instance_bound(self.frame.instances.len() + total_insts);
+        if total_insts > 0 {
+            if let Some(open) = self.frame.open.as_ref()
+                && open.variant != ShaderVariant::Simple
+            {
+                self.end_segment();
+                if let Some(open) = &mut self.frame.open {
+                    open.variant = ShaderVariant::Simple;
+                }
+            }
+            if let Some(first) = active.iter().find_map(|chunk| chunk.instances.first()) {
+                self.frame.instances.capture_first_from(first);
+            }
+        }
+        let base_inst = self.frame.instances.len();
+        let base_cmd = self.frame.commands.len();
+        self.frame.instances.reserve(total_insts);
+        self.frame.commands.reserve(total_cmds);
+        let mut inst_spare = &mut self.frame.instances.spare_capacity_mut()[..total_insts];
+        let mut cmd_spare = &mut self.frame.commands.spare_capacity_mut()[..total_cmds];
+        let mut merge_jobs = Vec::with_capacity(active_chunks);
+        let mut inst_cursor = base_inst;
+        for chunk in active {
+            let (dst_inst, rest_inst) = inst_spare.split_at_mut(chunk.instances.len());
+            inst_spare = rest_inst;
+            let (dst_cmd, rest_cmd) = cmd_spare.split_at_mut(chunk.commands.len());
+            cmd_spare = rest_cmd;
+            merge_jobs.push((dst_inst, dst_cmd, inst_cursor));
+            inst_cursor += chunk.instances.len();
+        }
+        pool.install(|| {
+            merge_jobs
+                .into_par_iter()
+                .zip(chunks[..active_chunks].par_iter_mut())
+                .for_each(|((dst_inst, dst_cmd, inst_shift), chunk)| {
+                    let src_inst: &[Instance] = &chunk.instances;
+                    if !src_inst.is_empty() {
+                        // SAFETY: `dst_inst.len() == src_inst.len()` and chunks own disjoint slices.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                src_inst.as_ptr(),
+                                dst_inst.as_mut_ptr().cast::<Instance>(),
+                                src_inst.len(),
+                            );
+                        }
+                    }
+                    for (dst, cmd) in dst_cmd.iter_mut().zip(&chunk.commands) {
+                        dst.write(super::damage::Command {
+                            instances_end: cmd.instances_end + inst_shift,
+                            revision: cmd.revision,
+                            bounds: cmd.bounds,
+                            first_sig: cmd.first_sig,
+                        });
+                    }
+                });
+        });
+        // SAFETY: every slot in the reserved tail was initialized above.
+        unsafe {
+            self.frame.instances.set_len(base_inst + total_insts);
+            self.frame.commands.set_len(base_cmd + total_cmds);
+        }
+
+        let mut layer_range = super::present::ColorRange::Standard;
+        let mut run_flags = 0_u8;
+        let mut run_analytic = false;
+        let mut run_opaque = false;
+        let mut run_area = 0.0_f32;
+        let mut chunk_inst_base = base_inst;
+        for chunk in &chunks[..active_chunks] {
+            let acc = chunk
+                .acc
+                .as_ref()
+                .expect("checked every chunk succeeded above");
+            layer_range = layer_range.max(acc.color_range);
+            run_flags |= acc.vertex_flags;
+            run_analytic |= acc.has_analytic_path;
+            run_opaque |= acc.has_opaque_interior;
+            run_area += acc.opaque_area;
+            if maybe_coverage {
+                for promo in &chunk.tier_scratch {
+                    self.frame.tier_scratch.push(TierPromotion {
+                        src_index: instance_index(promo.src_index as usize + chunk_inst_base),
+                        ..*promo
+                    });
+                }
+            }
+            chunk_inst_base += chunk.instances.len();
+        }
+        if let Some(open) = &mut self.frame.open {
+            if open.color_range != super::present::ColorRange::HighDynamicRange {
+                open.color_range = open.color_range.max(layer_range);
+            }
+            open.vertex_flags |= run_flags;
+            open.has_analytic_path |= run_analytic;
+            open.has_opaque_interior |= run_opaque;
+            if (open.vertex_flags & (OPEN_HAS_GPU_PATH | OPEN_HAS_OPAQUE_SPAN)) == 0 {
+                open.opaque_area += run_area;
+            }
+        }
+        self.frame
+            .command_sources
+            .push(super::damage::CommandSource {
+                commands: base_cmd..(base_cmd + total_cmds),
+                instances: base_inst..(base_inst + total_insts),
+                first_op: 0,
+                root: self.root_target,
+                layer,
+                mask_epoch,
+            });
+        self.anchor_scratch.stream_chunks = chunks;
+        Some(layer_range)
+    }
+
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    #[cold]
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_lines,
+        clippy::float_cmp,
+        reason = "parallel sibling streaming coordinates eligibility, rayon fan-out, and ordered merge"
+    )]
+    fn try_stream_children_parallel(
+        &mut self,
+        children: &[LayerId],
+        tree: &SurfaceTree,
+        caches: &mut FxHashMap<LayerId, ContentData>,
+        glyphs: &GlyphContext<'_>,
+    ) -> Result<bool, RenderError> {
+        use rayon::prelude::*;
+
+        const MIN_CHILDREN: usize = 4;
+        const MIN_COMMANDS: usize = 4096;
+
+        enum ChildPlan<'a> {
+            Parallel {
+                layer: LayerId,
+                commands: &'a [cherenkov::Command],
+                transform: Affine,
+                stream_rev: u64,
+                was_replaced: bool,
+            },
+            Serial(LayerId),
+        }
+
+        if children.len() < MIN_CHILDREN
+            || self.preparation.is_none()
+            || self.mask_pending.is_some()
+            || !self.anchor_scratch.links.is_empty()
+            || !self.promoted.is_empty()
+            || !self.opens.is_empty()
+            || !glyphs.content.is_empty()
+            || (self.clip.is_some() && !self.clip_covers_viewport())
+        {
+            return Ok(false);
+        }
+        let Some(open) = self.frame.open.as_ref() else {
+            return Ok(false);
+        };
+        if open.pipeline != PipelineKind::SrcOver
+            || open.image.is_some()
+            || open.mask.is_some()
+            || open.source.is_some()
+        {
+            return Ok(false);
+        }
+        let open_space = open.space;
+        let maybe_coverage = open.maybe_coverage;
+        let need_area = (open.vertex_flags & (OPEN_HAS_GPU_PATH | OPEN_HAS_OPAQUE_SPAN)) == 0;
+
+        // Zero-allocation pre-scan so small scenes (`k=1`, callgrind IR) take
+        // the serial path without allocating job vectors or initializing the pool.
+        let mut eligible_count = 0_usize;
+        let mut total_commands = 0_usize;
+        let mut has_non_glyph = !self.frame.compact_glyphs.is_active();
+        for &child in children {
+            if self.anchor_scratch.hidden.skips(child)
+                || self.projects(child, tree)
+                || self.local.is_some_and(|(root, _)| root == child)
+            {
+                continue;
+            }
+            let node = tree.layer(child);
+            if node.clip.is_some()
+                || node.filter.is_some()
+                || node.opacity != 1.0
+                || node.blend != cherenkov::BlendMode::Normal
+                || node.blend_space.is_some_and(|s| s != open_space)
+                || node.blends_within()
+                || node.backdrop.is_some()
+                || !node.children.is_empty()
+            {
+                continue;
+            }
+            if let Some(content) = caches.get(&child)
+                && let Some(pic) = content.stream.as_ref()
+                && content.storage.stream_polylines.is_empty()
+            {
+                eligible_count += 1;
+                let cmds = pic.display_list().commands();
+                total_commands += cmds.len();
+                if !has_non_glyph {
+                    has_non_glyph = cmds.iter().any(|cmd| {
+                        !matches!(
+                            cmd,
+                            cherenkov::Command::Glyphs { .. }
+                                | cherenkov::Command::BeginTransform { .. }
+                                | cherenkov::Command::End
+                        )
+                    });
+                }
+            }
+        }
+        if eligible_count < MIN_CHILDREN || total_commands < MIN_COMMANDS || !has_non_glyph {
+            return Ok(false);
+        }
+        let Some(pool) = self.preparation.and_then(super::PreparationPool::get) else {
+            return Ok(false);
+        };
+        if self.frame.compact_glyphs.is_active() {
+            self.frame.materialize_compact_glyphs();
+        }
+
+        let vis = self.is_surface_pass().then(|| self.visible_rect());
+        let compute_first_sig = self.frame.instances.is_direct();
+        let saved_exact = self.exact_transform;
+        let saved_animating = self.animating;
+        let frame_revision = self.frame.revision;
+        let mut plans = Vec::with_capacity(children.len());
+        for &child in children {
+            if self.anchor_scratch.hidden.skips(child) {
+                continue;
+            }
+            let node = tree.layer(child);
+            let eligible = !self.projects(child, tree)
+                && self.local.is_none_or(|(root, _)| root != child)
+                && node.clip.is_none()
+                && node.filter.is_none()
+                && node.opacity == 1.0
+                && node.blend == cherenkov::BlendMode::Normal
+                && node.blend_space.is_none_or(|s| s == open_space)
+                && !node.blends_within()
+                && node.backdrop.is_none()
+                && node.children.is_empty();
+            if eligible
+                && let Some(content) = caches.get(&child)
+                && let Some(pic) = content.stream.as_ref()
+                && content.storage.stream_polylines.is_empty()
+            {
+                let (_, exact_content_space) = self.placement(child, node, saved_exact);
+                let animating = saved_animating || node.animating();
+                let content_space = if animating {
+                    cherenkov::snap_animating(exact_content_space)
+                } else {
+                    exact_content_space
+                };
+                let stream_rev = match content.stream_revision {
+                    Some((rev, tf)) if !content.replaced_this_frame && tf == content_space => rev,
+                    _ => frame_revision,
+                };
+                plans.push(ChildPlan::Parallel {
+                    layer: child,
+                    commands: pic.display_list().commands(),
+                    transform: content_space,
+                    stream_rev,
+                    was_replaced: content.replaced_this_frame,
+                });
+            } else {
+                plans.push(ChildPlan::Serial(child));
+            }
+        }
+
+        // Oversubscribe 4x relative to hardware threads so Rayon work-stealing
+        // balances heterogeneous P+E cores (e.g. Apple M4 4P+6E).
+        let num_chunks = (pool.current_num_threads() * 4).min(plans.len()).max(1);
+        let chunk_size = plans.len().div_ceil(num_chunks);
+        let active_chunks = plans.len().div_ceil(chunk_size);
+        let mut chunks = std::mem::take(&mut self.anchor_scratch.stream_chunks);
+        if chunks.len() < active_chunks {
+            chunks.resize_with(active_chunks, StreamWorkerChunk::default);
+        }
+        pool.install(|| {
+            chunks[..active_chunks]
+                .par_iter_mut()
+                .zip(plans.par_chunks(chunk_size))
+                .for_each(|(chunk, slice)| {
+                    chunk.clear();
+                    let est_cmds: usize = slice
+                        .iter()
+                        .map(|p| match p {
+                            ChildPlan::Parallel { commands, .. } => commands.len(),
+                            ChildPlan::Serial(_) => 0,
+                        })
+                        .sum();
+                    chunk.instances.reserve(est_cmds);
+                    chunk.commands.reserve(est_cmds);
+                    chunk.entries.reserve(slice.len());
+                    for plan in slice {
+                        match *plan {
+                            ChildPlan::Serial(layer) => {
+                                chunk.entries.push(StreamChunkEntry::Fallback(layer));
+                            }
+                            ChildPlan::Parallel {
+                                layer,
+                                commands,
+                                transform,
+                                stream_rev,
+                                was_replaced,
+                            } => {
+                                let inst_start = chunk.instances.len();
+                                let cmd_start = chunk.commands.len();
+                                let tier_start = chunk.tier_scratch.len();
+                                if let Some(acc) = stream_layer_parallel_into(
+                                    commands,
+                                    transform,
+                                    stream_rev,
+                                    vis,
+                                    maybe_coverage,
+                                    need_area,
+                                    compute_first_sig,
+                                    &mut chunk.instances,
+                                    &mut chunk.commands,
+                                    &mut chunk.tier_scratch,
+                                ) {
+                                    chunk.entries.push(StreamChunkEntry::Streamed(StreamedMeta {
+                                        layer,
+                                        cmd_range: cmd_start..chunk.commands.len(),
+                                        inst_range: inst_start..chunk.instances.len(),
+                                        tier_range: tier_start..chunk.tier_scratch.len(),
+                                        color_range: acc.color_range,
+                                        vertex_flags: acc.vertex_flags,
+                                        has_analytic_path: acc.has_analytic_path,
+                                        has_opaque_interior: acc.has_opaque_interior,
+                                        opaque_area: acc.opaque_area,
+                                        transform,
+                                        stream_rev,
+                                        was_replaced,
+                                    }));
+                                } else {
+                                    chunk.instances.truncate(inst_start);
+                                    chunk.commands.truncate(cmd_start);
+                                    chunk.tier_scratch.truncate(tier_start);
+                                    chunk.entries.push(StreamChunkEntry::Fallback(layer));
+                                }
+                            }
+                        }
+                    }
+                });
+        });
+
+        let active = &chunks[..active_chunks];
+        let total_insts: usize = active.iter().map(|c| c.instances.len()).sum();
+        let total_cmds: usize = active.iter().map(|c| c.commands.len()).sum();
+        check_instance_bound(self.frame.instances.len() + total_insts);
+        self.frame.instances.reserve(total_insts);
+        self.frame.commands.reserve(total_cmds);
+
+        let all_streamed = active.iter().all(|chunk| {
+            chunk
+                .entries
+                .iter()
+                .all(|e| matches!(e, StreamChunkEntry::Streamed(_)))
+        });
+
+        if all_streamed {
+            if total_insts > 0 {
+                if let Some(open) = self.frame.open.as_ref()
+                    && open.variant != ShaderVariant::Simple
+                {
+                    self.end_segment();
+                    if let Some(open) = &mut self.frame.open {
+                        open.variant = ShaderVariant::Simple;
+                    }
+                }
+                if let Some(first) = active.iter().find_map(|chunk| chunk.instances.first()) {
+                    self.frame.instances.capture_first_from(first);
+                }
+            }
+            let base_inst = self.frame.instances.len();
+            let base_cmd = self.frame.commands.len();
+            let mut inst_spare = &mut self.frame.instances.spare_capacity_mut()[..total_insts];
+            let mut cmd_spare = &mut self.frame.commands.spare_capacity_mut()[..total_cmds];
+            let mut merge_jobs = Vec::with_capacity(active_chunks);
+            let mut inst_cursor = base_inst;
+            for chunk in active {
+                let (dst_inst, rest_inst) = inst_spare.split_at_mut(chunk.instances.len());
+                inst_spare = rest_inst;
+                let (dst_cmd, rest_cmd) = cmd_spare.split_at_mut(chunk.commands.len());
+                cmd_spare = rest_cmd;
+                merge_jobs.push((dst_inst, dst_cmd, inst_cursor));
+                inst_cursor += chunk.instances.len();
+            }
+            pool.install(|| {
+                merge_jobs
+                    .into_par_iter()
+                    .zip(chunks[..active_chunks].par_iter_mut())
+                    .for_each(|((dst_inst, dst_cmd, inst_shift), chunk)| {
+                        let src_inst: &[Instance] = &chunk.instances;
+                        if !src_inst.is_empty() {
+                            // SAFETY: `dst_inst.len() == src_inst.len()` and chunks own disjoint slices.
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    src_inst.as_ptr(),
+                                    dst_inst.as_mut_ptr().cast::<Instance>(),
+                                    src_inst.len(),
+                                );
+                            }
+                        }
+                        for (dst, cmd) in dst_cmd.iter_mut().zip(&chunk.commands) {
+                            dst.write(super::damage::Command {
+                                instances_end: cmd.instances_end + inst_shift,
+                                revision: cmd.revision,
+                                bounds: cmd.bounds,
+                                first_sig: cmd.first_sig,
+                            });
+                        }
+                    });
+            });
+            // SAFETY: every element in the reserved tail was initialized by the parallel copy above.
+            unsafe {
+                self.frame.instances.set_len(base_inst + total_insts);
+                self.frame.commands.set_len(base_cmd + total_cmds);
+            }
+
+            let mut run_color = super::present::ColorRange::Standard;
+            let mut run_flags = 0_u8;
+            let mut run_analytic = false;
+            let mut run_opaque = false;
+            let mut run_area = 0.0_f32;
+            let mut chunk_inst_base = base_inst;
+            let mut chunk_cmd_base = base_cmd;
+            for chunk in &chunks[..active_chunks] {
+                if maybe_coverage {
+                    for promo in &chunk.tier_scratch {
+                        self.frame.tier_scratch.push(TierPromotion {
+                            src_index: instance_index(promo.src_index as usize + chunk_inst_base),
+                            ..*promo
+                        });
+                    }
+                }
+                for entry in &chunk.entries {
+                    let StreamChunkEntry::Streamed(meta) = entry else {
+                        unreachable!()
+                    };
+                    run_color = run_color.max(meta.color_range);
+                    run_flags |= meta.vertex_flags;
+                    run_analytic |= meta.has_analytic_path;
+                    run_opaque |= meta.has_opaque_interior;
+                    run_area += meta.opaque_area;
+                    self.frame
+                        .command_sources
+                        .push(super::damage::CommandSource {
+                            commands: (chunk_cmd_base + meta.cmd_range.start)
+                                ..(chunk_cmd_base + meta.cmd_range.end),
+                            instances: (chunk_inst_base + meta.inst_range.start)
+                                ..(chunk_inst_base + meta.inst_range.end),
+                            first_op: 0,
+                            root: self.root_target,
+                            layer: meta.layer,
+                            mask_epoch: None,
+                        });
+                    if let Some(content) = caches.get_mut(&meta.layer) {
+                        content.replaced_this_frame = false;
+                        if meta.was_replaced {
+                            content.replace_streak = content.replace_streak.saturating_add(1);
+                        } else {
+                            content.replace_streak = 0;
+                        }
+                        content.last_transform = Some(meta.transform);
+                        content.stream_revision = Some((meta.stream_rev, meta.transform));
+                        content.range = Some(meta.color_range);
+                    }
+                    self.layers_composed += 1;
+                }
+                chunk_inst_base += chunk.instances.len();
+                chunk_cmd_base += chunk.commands.len();
+            }
+            if let Some(open) = &mut self.frame.open {
+                if open.color_range != super::present::ColorRange::HighDynamicRange {
+                    open.color_range = open.color_range.max(run_color);
+                }
+                open.vertex_flags |= run_flags;
+                open.has_analytic_path |= run_analytic;
+                open.has_opaque_interior |= run_opaque;
+                if (open.vertex_flags & (OPEN_HAS_GPU_PATH | OPEN_HAS_OPAQUE_SPAN)) == 0 {
+                    open.opaque_area += run_area;
+                }
+            }
+        } else {
+            for chunk in &chunks[..active_chunks] {
+                let mut idx = 0;
+                while idx < chunk.entries.len() {
+                    match &chunk.entries[idx] {
+                        StreamChunkEntry::Fallback(layer) => {
+                            self.layer(*layer, tree, caches, glyphs)?;
+                            idx += 1;
+                        }
+                        StreamChunkEntry::Streamed(_) => {
+                            let run_start = idx;
+                            while idx < chunk.entries.len()
+                                && matches!(chunk.entries[idx], StreamChunkEntry::Streamed(_))
+                            {
+                                idx += 1;
+                            }
+                            let StreamChunkEntry::Streamed(first_meta) = &chunk.entries[run_start]
+                            else {
+                                unreachable!()
+                            };
+                            let StreamChunkEntry::Streamed(last_meta) = &chunk.entries[idx - 1]
+                            else {
+                                unreachable!()
+                            };
+                            let local_inst_start = first_meta.inst_range.start;
+                            let local_inst_end = last_meta.inst_range.end;
+                            let local_cmd_start = first_meta.cmd_range.start;
+                            let local_cmd_end = last_meta.cmd_range.end;
+                            let local_tier_start = first_meta.tier_range.start;
+                            let local_tier_end = last_meta.tier_range.end;
+                            let inst_slice = &chunk.instances[local_inst_start..local_inst_end];
+                            if !inst_slice.is_empty()
+                                && let Some(open) = self.frame.open.as_ref()
+                                && open.variant != ShaderVariant::Simple
+                            {
+                                self.end_segment();
+                                if let Some(open) = &mut self.frame.open {
+                                    open.variant = ShaderVariant::Simple;
+                                }
+                            }
+                            let base_inst = self.frame.instances.len();
+                            let base_cmd = self.frame.commands.len();
+                            self.frame.instances.extend_from_slice(inst_slice);
+                            let inst_shift = base_inst - local_inst_start;
+                            for cmd in &chunk.commands[local_cmd_start..local_cmd_end] {
+                                self.frame.commands.push(super::damage::Command {
+                                    instances_end: cmd.instances_end + inst_shift,
+                                    revision: cmd.revision,
+                                    bounds: cmd.bounds,
+                                    first_sig: cmd.first_sig,
+                                });
+                            }
+                            if self.frame.open.as_ref().is_some_and(|o| o.maybe_coverage) {
+                                for promo in &chunk.tier_scratch[local_tier_start..local_tier_end] {
+                                    self.frame.tier_scratch.push(TierPromotion {
+                                        src_index: instance_index(
+                                            promo.src_index as usize + inst_shift,
+                                        ),
+                                        ..*promo
+                                    });
+                                }
+                            }
+                            let mut run_color = super::present::ColorRange::Standard;
+                            let mut run_flags = 0_u8;
+                            let mut run_analytic = false;
+                            let mut run_opaque = false;
+                            let mut run_area = 0.0_f32;
+                            for entry in &chunk.entries[run_start..idx] {
+                                let StreamChunkEntry::Streamed(meta) = entry else {
+                                    unreachable!()
+                                };
+                                run_color = run_color.max(meta.color_range);
+                                run_flags |= meta.vertex_flags;
+                                run_analytic |= meta.has_analytic_path;
+                                run_opaque |= meta.has_opaque_interior;
+                                run_area += meta.opaque_area;
+                                self.frame
+                                    .command_sources
+                                    .push(super::damage::CommandSource {
+                                        commands: (base_cmd
+                                            + (meta.cmd_range.start - local_cmd_start))
+                                            ..(base_cmd + (meta.cmd_range.end - local_cmd_start)),
+                                        instances: (meta.inst_range.start + inst_shift)
+                                            ..(meta.inst_range.end + inst_shift),
+                                        first_op: 0,
+                                        root: self.root_target,
+                                        layer: meta.layer,
+                                        mask_epoch: None,
+                                    });
+                                if let Some(content) = caches.get_mut(&meta.layer) {
+                                    content.replaced_this_frame = false;
+                                    if meta.was_replaced {
+                                        content.replace_streak =
+                                            content.replace_streak.saturating_add(1);
+                                    } else {
+                                        content.replace_streak = 0;
+                                    }
+                                    content.last_transform = Some(meta.transform);
+                                    content.stream_revision =
+                                        Some((meta.stream_rev, meta.transform));
+                                    content.range = Some(meta.color_range);
+                                }
+                                self.layers_composed += 1;
+                            }
+                            if let Some(open) = &mut self.frame.open {
+                                if open.color_range != super::present::ColorRange::HighDynamicRange
+                                {
+                                    open.color_range = open.color_range.max(run_color);
+                                }
+                                open.vertex_flags |= run_flags;
+                                open.has_analytic_path |= run_analytic;
+                                open.has_opaque_interior |= run_opaque;
+                                if (open.vertex_flags & (OPEN_HAS_GPU_PATH | OPEN_HAS_OPAQUE_SPAN))
+                                    == 0
+                                {
+                                    open.opaque_area += run_area;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.anchor_scratch.stream_chunks = chunks;
+        Ok(true)
     }
 
     /// Single-pass `f32` streaming decomposition of an open opaque solid
@@ -11216,7 +12861,7 @@ impl<'a> Lowering<'a> {
 
         #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
         let has_opaque_polygon = if num_segs >= 8192
-            && let Some(pool) = self.preparation
+            && let Some(pool) = self.preparation.and_then(super::PreparationPool::get)
         {
             use rayon::prelude::*;
             const CHUNK_SEGS: usize = 2048;
@@ -11254,7 +12899,7 @@ impl<'a> Lowering<'a> {
             }
             any_poly
         } else {
-            self.frame.instances.reserve(est_total);
+            self.frame.instances.reserve_hint(est_total);
             emit_opaque_convex_polyline_slice(
                 segs,
                 0..num_segs,
@@ -11271,7 +12916,7 @@ impl<'a> Lowering<'a> {
         };
         #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
         let has_opaque_polygon = {
-            self.frame.instances.reserve(est_total);
+            self.frame.instances.reserve_hint(est_total);
             emit_opaque_convex_polyline_slice(
                 segs,
                 0..num_segs,
@@ -12564,7 +14209,7 @@ impl Lowering<'_> {
         }
         let to_device = self.transform * local;
         let device_b = Self::device_bbox_fast(to_device, b);
-        if self.is_surface_pass() && device_b.intersect(self.visible_rect()).is_zero_area() {
+        if self.is_surface_pass() && self.is_outside_visible(device_b) {
             return Ok(());
         }
         if self.clip.is_none() {
@@ -12719,6 +14364,144 @@ impl Lowering<'_> {
         );
     }
 
+    #[inline(never)]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "shadow mask tile dimensions are <= 128 and fit f32 exactly"
+    )]
+    fn resolve_shadow_mask(
+        &mut self,
+        raw: [u32; 4],
+        shape: Shape,
+        sigma_f32: f32,
+        glyphs: &GlyphContext<'_>,
+    ) -> Option<CachedShadowMaskHit> {
+        let hit = shadow_mask_key_and_flat(shape, sigma_f32).and_then(|(key, flat_half)| {
+            let (w, h, texels_per_sigma) = glyph::shadow_mask_dims(key);
+            if !glyphs.atlas.can_ever_fit(w, h) {
+                return None;
+            }
+            let (uv, pending) = if let Some(entry) = glyphs.atlas.shadow_mask(&key) {
+                ([f32::from(entry.x), f32::from(entry.y)], None)
+            } else if let Some(&pending_idx) = self.anchor_scratch.pending_shadow_masks.get(&key) {
+                ([0.0, 0.0], Some(pending_idx))
+            } else {
+                let (rw, rh, texels) = glyph::rasterize_shadow_mask(key);
+                let pending_idx =
+                    u32::try_from(self.pending.len()).expect("pending count fits u32");
+                self.pending.push(glyph::PendingRaster::ShadowMask {
+                    key,
+                    w: rw,
+                    h: rh,
+                    texels,
+                });
+                self.anchor_scratch
+                    .pending_shadow_masks
+                    .insert(key, pending_idx);
+                ([0.0, 0.0], Some(pending_idx))
+            };
+            Some(CachedShadowMaskHit {
+                flat_half,
+                scale: texels_per_sigma / sigma_f32,
+                max_uv: [(w - 1) as f32, (h - 1) as f32],
+                uv,
+                pending,
+            })
+        });
+        self.anchor_scratch.last_shadow_mask = Some((raw, hit));
+        hit
+    }
+
+    #[inline]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared shadow emitter for Op::Shadow and Command::Shadow"
+    )]
+    fn emit_shadow(
+        &mut self,
+        to_device: Affine,
+        shape: Shape,
+        b: Rect,
+        sigma_eff: f64,
+        color: [f32; 4],
+        cover: Option<Cover>,
+        glyphs: &GlyphContext<'_>,
+        is_streaming: bool,
+    ) {
+        if self.clip.is_none() && self.frame.instances.is_direct() {
+            let device_b = Self::device_bbox_fast(to_device, b);
+            self.command_bounds = [
+                f32_f64(device_b.x0),
+                f32_f64(device_b.y0),
+                f32_f64(device_b.x1),
+                f32_f64(device_b.y1),
+            ];
+        }
+        if sigma_eff < 0.25 {
+            let mut inst = self.base(KIND_FILL, affine(to_device), self.clip);
+            inst.bounds = [f32_f64(b.x0), f32_f64(b.y0), f32_f64(b.x1), f32_f64(b.y1)];
+            inst.shape = shape;
+            inst.color = color;
+            inst.meta[1] = PAINT_SOLID;
+            self.push_instance(&inst);
+            return;
+        }
+        let sigma_f32 = f32_f64(sigma_eff);
+        let r0_bits = shape.radii[0].to_bits();
+        if shape.aspect.to_bits() == 1.0_f32.to_bits()
+            && shape.exponent.to_bits() == 2.0_f32.to_bits()
+            && shape.radii[1].to_bits() == r0_bits
+            && shape.radii[2].to_bits() == r0_bits
+            && shape.radii[3].to_bits() == r0_bits
+        {
+            let raw = [
+                shape.half[0].to_bits(),
+                shape.half[1].to_bits(),
+                r0_bits,
+                sigma_f32.to_bits(),
+            ];
+            let cached = match self.anchor_scratch.last_shadow_mask {
+                Some((prev_raw, hit)) if prev_raw == raw => hit,
+                _ => self.resolve_shadow_mask(raw, shape, sigma_f32, glyphs),
+            };
+            if let Some(hit) = cached {
+                if hit.pending.is_none() && (self.layer_volatile || is_streaming) {
+                    self.has_volatile_glyphs = true;
+                }
+                let mut inst = self.base(KIND_SHADOW, affine(to_device), self.clip);
+                inst.bounds = [f32_f64(b.x0), f32_f64(b.y0), f32_f64(b.x1), f32_f64(b.y1)];
+                inst.shape = Shape {
+                    half: hit.flat_half,
+                    aspect: hit.scale,
+                    exponent: 0.0,
+                    radii: [hit.max_uv[0], hit.max_uv[1], 0.0, 0.0],
+                };
+                inst.params[0] = 0.0;
+                inst.color = color;
+                inst.uv[0] = hit.uv[0];
+                inst.uv[1] = hit.uv[1];
+                inst.meta[1] = PAINT_SOLID;
+                let first = self.frame.instances.len();
+                self.push_shadow_quads(&mut inst, b, cover);
+                if let Some(pending_idx) = hit.pending {
+                    for idx in first..self.frame.instances.len() {
+                        let patch = (instance_index(idx), pending_idx, 0);
+                        self.emission_patches.push(patch);
+                        self.cell_patches.push(patch);
+                    }
+                }
+                return;
+            }
+        }
+        let mut inst = self.base(KIND_SHADOW, affine(to_device), self.clip);
+        inst.bounds = [f32_f64(b.x0), f32_f64(b.y0), f32_f64(b.x1), f32_f64(b.y1)];
+        inst.shape = shape;
+        inst.params[0] = sigma_f32;
+        inst.color = color;
+        inst.meta[1] = PAINT_SOLID;
+        self.push_shadow_quads(&mut inst, b, cover);
+    }
+
     /// Pushes `inst` either as one quad or, when the shadow's local
     /// `covered` region hides its interior, as the up-to-eight strips of
     /// `b \ covered`. The interior behind an opaque card is opaque
@@ -12732,12 +14515,12 @@ impl Lowering<'_> {
         clippy::inline_always,
         reason = "the split is exact only at full opacity; keep shadow emission inline in realize_leaf"
     )]
-    fn push_shadow_quads(&mut self, mut inst: Instance, b: Rect, covered: Option<Cover>) {
+    fn push_shadow_quads(&mut self, inst: &mut Instance, b: Rect, covered: Option<Cover>) {
         let c = covered.filter(|_| inst.params[1] == 1.0);
         match c {
             None => {
                 inst.bounds = [f32_f64(b.x0), f32_f64(b.y0), f32_f64(b.x1), f32_f64(b.y1)];
-                self.push_instance(&inst);
+                self.push_instance(inst);
             }
             Some(c) => {
                 for strip in cover_strips(b, c) {
@@ -12747,7 +14530,7 @@ impl Lowering<'_> {
                         f32_f64(strip.x1),
                         f32_f64(strip.y1),
                     ];
-                    self.push_instance(&inst);
+                    self.push_instance(inst);
                 }
             }
         }
@@ -13360,8 +15143,14 @@ impl Lowering<'_> {
         glyphs: &GlyphContext<'_>,
         font: &FontData,
     ) -> Result<(), RenderError> {
-        let base_key = glyph_key(run, 0, (0.0, 0.0), self.transform);
+        let (base_key, quad_scale) = glyph_key_and_scale(run, self.transform);
         let bilinear = use_bilinear_glyph(run.size, self.transform);
+        let scaled = bilinear && quad_scale > 1.0;
+        let inv_scale = if scaled {
+            f32_f64(1.0 / quad_scale).min(1.0)
+        } else {
+            1.0
+        };
         let mut entries = Vec::new();
         let mut bounds = None::<Rect>;
         for (idx, glyph) in run.glyphs.iter().enumerate() {
@@ -13388,13 +15177,25 @@ impl Lowering<'_> {
             if entry.w == 0 || entry.h == 0 {
                 continue;
             }
-            let rect = Rect::from_origin_size(
-                (x + f64::from(entry.left), y + f64::from(entry.top)),
+            let (rect, sub) = if scaled {
+                let ([x0, y0, x1, y1], sub) =
+                    scaled_bilinear_quad(origin.x, origin.y, entry, quad_scale);
                 (
-                    f64::from(entry.w) + f64::from(u8::from(sub[0] > 0.0)),
-                    f64::from(entry.h) + f64::from(u8::from(sub[1] > 0.0)),
-                ),
-            );
+                    Rect::new(f64::from(x0), f64::from(y0), f64::from(x1), f64::from(y1)),
+                    sub,
+                )
+            } else {
+                (
+                    Rect::from_origin_size(
+                        (x + f64::from(entry.left), y + f64::from(entry.top)),
+                        (
+                            f64::from(entry.w) + f64::from(u8::from(sub[0] > 0.0)),
+                            f64::from(entry.h) + f64::from(u8::from(sub[1] > 0.0)),
+                        ),
+                    ),
+                    sub,
+                )
+            };
             bounds = Some(bounds.map_or(rect, |bounds| bounds.union(rect)));
             entries.push((entry, pending, rect, sub));
         }
@@ -13407,6 +15208,7 @@ impl Lowering<'_> {
             self.transform,
         )?;
         let mut inst = self.base(KIND_GLYPH, affine(self.transform), self.clip);
+        inst.shape.aspect = inv_scale;
         self.apply_paint(&mut inst, &data);
         for (entry, pending, rect, sub) in entries {
             inst.bounds = [
@@ -13608,14 +15410,14 @@ impl Lowering<'_> {
         let font_raw = run.font.raw();
         let size_bits = run.size.to_bits();
         let cacheable = run.coords.is_empty();
-        let (font, base_key, strike, bilinear) = if let Some(table) = run_cache {
+        let (font, base_key, strike, bilinear, quad_scale) = if let Some(table) = run_cache {
             if cacheable && let Some(c) = table.get(font_raw, size_bits) {
-                (c.font, c.base_key, c.strike, c.bilinear)
+                (c.font, c.base_key, c.strike, c.bilinear, c.quad_scale)
             } else {
                 let font = glyphs.fonts.get(&font_raw).ok_or_else(|| {
                     RenderError::Font(format!("unregistered font {:?}", run.font))
                 })?;
-                let base_key = glyph_key(run, 0, (0.0, 0.0), self.transform);
+                let (base_key, quad_scale) = glyph_key_and_scale(run, self.transform);
                 let strike = glyphs.atlas.strike(&base_key);
                 let bilinear = use_bilinear_glyph(run.size, self.transform);
                 if cacheable {
@@ -13626,19 +15428,26 @@ impl Lowering<'_> {
                         base_key,
                         strike,
                         bilinear,
+                        quad_scale,
                     });
                 }
-                (font, base_key, strike, bilinear)
+                (font, base_key, strike, bilinear, quad_scale)
             }
         } else {
             let font = glyphs
                 .fonts
                 .get(&font_raw)
                 .ok_or_else(|| RenderError::Font(format!("unregistered font {:?}", run.font)))?;
-            let base_key = glyph_key(run, 0, (0.0, 0.0), self.transform);
+            let (base_key, quad_scale) = glyph_key_and_scale(run, self.transform);
             let strike = glyphs.atlas.strike(&base_key);
             let bilinear = use_bilinear_glyph(run.size, self.transform);
-            (font, base_key, strike, bilinear)
+            (font, base_key, strike, bilinear, quad_scale)
+        };
+        let scaled = bilinear && quad_scale > 1.0;
+        let inv_scale = if scaled {
+            f32_f64(1.0 / quad_scale).min(1.0)
+        } else {
+            1.0
         };
         let visible = self.is_surface_pass().then(|| self.visible_rect());
         let origin_cull = match Self::glyph_run_visibility(font, run, self.transform, visible) {
@@ -13661,7 +15470,8 @@ impl Lowering<'_> {
             let [_, ky, kx, _, _, _] = self.transform.as_coeffs();
             if ky == 0.0
                 && kx == 0.0
-                && !bilinear
+                && !scaled
+                && (!bilinear || (self.width < 65536.0 && self.height < 65536.0))
                 && !font.has_colr
                 && !font.has_bitmap
                 && matches!(run.style, cherenkov::GlyphStyle::Fill)
@@ -13669,16 +15479,29 @@ impl Lowering<'_> {
                 && self.mask_pending.is_none()
                 && let ResolvedPaint::Solid(color) = paint
             {
-                return self.glyph_run_compact(
-                    run,
-                    *color,
-                    font,
-                    base_key,
-                    strike,
-                    origin_cull,
-                    glyphs,
-                    stream_tail,
-                );
+                return if bilinear {
+                    self.glyph_run_compact_bilinear(
+                        run,
+                        *color,
+                        font,
+                        base_key,
+                        strike,
+                        origin_cull,
+                        glyphs,
+                        stream_tail,
+                    )
+                } else {
+                    self.glyph_run_compact(
+                        run,
+                        *color,
+                        font,
+                        base_key,
+                        strike,
+                        origin_cull,
+                        glyphs,
+                        stream_tail,
+                    )
+                };
             }
             self.frame.materialize_compact_glyphs();
         }
@@ -13688,6 +15511,7 @@ impl Lowering<'_> {
             affine(self.transform)
         };
         let mut inst = self.base(KIND_GLYPH, glyph_affine, self.clip);
+        inst.shape.aspect = inv_scale;
         let mut inst_ready = false;
         let mut min_x = f32::INFINITY;
         let mut min_y = f32::INFINITY;
@@ -13719,7 +15543,7 @@ impl Lowering<'_> {
             let want_first = self.frame.instances.is_capturing_first();
             let dst_ptr = self.frame.instances.spare_ptr();
             let mut out_n = 0_usize;
-            let mut first_written = std::mem::MaybeUninit::<Instance>::uninit();
+            let mut first_sig: Option<std::num::NonZeroU64> = None;
             if bilinear {
                 let mut cached_dev_y = 0.0_f64;
                 for (idx, glyph) in run.glyphs.iter().enumerate() {
@@ -13730,9 +15554,11 @@ impl Lowering<'_> {
                     let ox = sx * f64::from(glyph.x) + tx;
                     if glyph.y.to_bits() != last_gy.to_bits() {
                         cached_dev_y = sy * f64::from(glyph.y) + ty;
-                        let (iy, fy) = split_bilinear_origin(cached_dev_y);
-                        cached_int_y = iy;
-                        cached_fy_sub = fy;
+                        if !scaled {
+                            let (iy, fy) = split_bilinear_origin(cached_dev_y);
+                            cached_int_y = iy;
+                            cached_fy_sub = fy;
+                        }
                         last_gy = glyph.y;
                     }
                     if let Some([cx0, cx1, cy0, cy1]) = origin_cull
@@ -13741,7 +15567,6 @@ impl Lowering<'_> {
                         start_idx = idx + 1;
                         continue;
                     }
-                    let (ix, fx) = split_bilinear_origin(ox);
                     let Some(entry) = strike.get(glyph.id, 0).or_else(|| {
                         Self::strike_atlas_fallback(glyphs.atlas, &base_key, glyph.id, 0)
                     }) else {
@@ -13752,20 +15577,32 @@ impl Lowering<'_> {
                     if entry.w == 0 || entry.h == 0 {
                         continue;
                     }
-                    let x0 = f32_f64(ix + f64::from(entry.left));
-                    let y0 = f32_f64(cached_int_y + f64::from(entry.top));
-                    let x1 = x0 + f32::from(entry.w) + f32::from(u8::from(fx > 0.0));
-                    let y1 = y0 + f32::from(entry.h) + f32::from(u8::from(cached_fy_sub > 0.0));
-                    min_x = min_x.min(x0);
-                    min_y = min_y.min(y0);
-                    max_x = max_x.max(x1);
-                    max_y = max_y.max(y1);
-                    inst.bounds = [x0, y0, x1, y1];
-                    inst.shape.half = [fx, cached_fy_sub];
+                    let (bounds, sub) = if scaled {
+                        scaled_bilinear_quad(ox, cached_dev_y, entry, quad_scale)
+                    } else {
+                        let (ix, fx) = split_bilinear_origin(ox);
+                        let x0 = f32_f64(ix + f64::from(entry.left));
+                        let y0 = f32_f64(cached_int_y + f64::from(entry.top));
+                        let x1 = x0 + f32::from(entry.w) + f32::from(u8::from(fx > 0.0));
+                        let y1 = y0 + f32::from(entry.h) + f32::from(u8::from(cached_fy_sub > 0.0));
+                        ([x0, y0, x1, y1], [fx, cached_fy_sub])
+                    };
+                    min_x = min_x.min(bounds[0]);
+                    min_y = min_y.min(bounds[1]);
+                    max_x = max_x.max(bounds[2]);
+                    max_y = max_y.max(bounds[3]);
+                    inst.bounds = bounds;
+                    inst.shape.half = sub;
                     inst.uv[0] = f32::from(entry.x);
                     inst.uv[1] = f32::from(entry.y);
                     if want_first && out_n == 0 {
-                        first_written.write(inst);
+                        first_sig = Some(if scaled {
+                            super::damage::instance_signature(&inst, &self.frame.stops)
+                        } else {
+                            super::damage::compact_glyph_signature(
+                                bounds, sub, *color, entry.x, entry.y,
+                            )
+                        });
                     }
                     // SAFETY: `reserve(run.glyphs.len())` guaranteed `out_n < spare capacity`.
                     unsafe {
@@ -13883,10 +15720,13 @@ impl Lowering<'_> {
                         let b = [x0, y0, x1, y1];
                         let uv_xy = [f32::from(entry.x), f32::from(entry.y), 0.0, 0.0];
                         if want_first && out_n == 0 {
-                            inst.bounds = b;
-                            inst.uv[0] = uv_xy[0];
-                            inst.uv[1] = uv_xy[1];
-                            first_written.write(inst);
+                            first_sig = Some(super::damage::compact_glyph_signature(
+                                b,
+                                [0.0, 0.0],
+                                *color,
+                                entry.x,
+                                entry.y,
+                            ));
                         }
                         #[cfg(target_arch = "aarch64")]
                         // SAFETY: `out_n < run.glyphs.len() <= spare capacity` and `Instance` layout is 11 × 16 bytes.
@@ -14040,10 +15880,14 @@ impl Lowering<'_> {
                                         v_max = vmaxq_f32(v_max, vb);
                                         let uv_xy = [f32::from(e0.x), f32::from(e0.y), 0.0, 0.0];
                                         if want_first && out_n == 0 {
-                                            inst.bounds = b;
-                                            inst.uv[0] = uv_xy[0];
-                                            inst.uv[1] = uv_xy[1];
-                                            first_written.write(inst);
+                                            first_sig =
+                                                Some(super::damage::compact_glyph_signature(
+                                                    b,
+                                                    [0.0, 0.0],
+                                                    *color,
+                                                    e0.x,
+                                                    e0.y,
+                                                ));
                                         }
                                         let dst = dst_ptr.add(out_n).cast::<f32>();
                                         vst1q_f32(dst, v_zero);
@@ -14074,10 +15918,14 @@ impl Lowering<'_> {
                                         v_max = vmaxq_f32(v_max, vb);
                                         let uv_xy = [f32::from(e1.x), f32::from(e1.y), 0.0, 0.0];
                                         if want_first && out_n == 0 {
-                                            inst.bounds = b;
-                                            inst.uv[0] = uv_xy[0];
-                                            inst.uv[1] = uv_xy[1];
-                                            first_written.write(inst);
+                                            first_sig =
+                                                Some(super::damage::compact_glyph_signature(
+                                                    b,
+                                                    [0.0, 0.0],
+                                                    *color,
+                                                    e1.x,
+                                                    e1.y,
+                                                ));
                                         }
                                         let dst = dst_ptr.add(out_n).cast::<f32>();
                                         vst1q_f32(dst, v_zero);
@@ -14165,7 +16013,13 @@ impl Lowering<'_> {
                         inst.uv[0] = f32::from(entry.x);
                         inst.uv[1] = f32::from(entry.y);
                         if want_first && out_n == 0 {
-                            first_written.write(inst);
+                            first_sig = Some(super::damage::compact_glyph_signature(
+                                [x0, y0, x1, y1],
+                                [0.0, 0.0],
+                                *color,
+                                entry.x,
+                                entry.y,
+                            ));
                         }
                         // SAFETY: `reserve(run.glyphs.len())` guaranteed `out_n < spare capacity`.
                         unsafe {
@@ -14181,9 +16035,9 @@ impl Lowering<'_> {
                     self.frame.instances.set_len(first + out_n);
                 }
                 if want_first {
-                    // SAFETY: `out_n > 0` and `want_first` initialized `first_written` at `out_n == 0`.
-                    let first_inst = unsafe { first_written.assume_init_ref() };
-                    self.frame.instances.record_first_if_armed(first_inst);
+                    self.frame
+                        .instances
+                        .record_first_sig_if_armed(first_sig, KIND_GLYPH);
                 }
                 self.set_variant(&inst);
                 self.record_instance_kind(&inst);
@@ -14192,7 +16046,8 @@ impl Lowering<'_> {
             if start_idx == run.glyphs.len() {
                 if inst_ready {
                     self.command_bounds = [min_x, min_y, max_x, max_y];
-                    if !bilinear
+                    if !scaled
+                        && (!bilinear || (self.width < 65536.0 && self.height < 65536.0))
                         && !font.has_colr
                         && !font.has_bitmap
                         && matches!(run.style, cherenkov::GlyphStyle::Fill)
@@ -14208,26 +16063,34 @@ impl Lowering<'_> {
                 return Ok(());
             }
         }
+        let mut cached_dev_y = 0.0_f64;
         for (idx, glyph) in run.glyphs.iter().enumerate().skip(start_idx) {
             if stream_tail.is_some() && glyph.transform.is_some() {
                 self.stream_needs_retained = true;
                 return Ok(());
             }
-            let ((ix, iy), bin, sub) = if bilinear {
+            let ((ix, iy), bin, sub, raw_origin) = if bilinear {
                 if axis_aligned {
-                    let (ix, fx) = split_bilinear_origin(sx * f64::from(glyph.x) + tx);
+                    let ox = sx * f64::from(glyph.x) + tx;
                     if glyph.y.to_bits() != last_gy.to_bits() {
-                        let (iy, fy) = split_bilinear_origin(sy * f64::from(glyph.y) + ty);
+                        cached_dev_y = sy * f64::from(glyph.y) + ty;
+                        let (iy, fy) = split_bilinear_origin(cached_dev_y);
                         cached_int_y = iy;
                         cached_fy_sub = fy;
                         last_gy = glyph.y;
                     }
-                    ((ix, cached_int_y), 0_u8, [fx, cached_fy_sub])
+                    let (ix, fx) = split_bilinear_origin(ox);
+                    (
+                        (ix, cached_int_y),
+                        0_u8,
+                        [fx, cached_fy_sub],
+                        (ox, cached_dev_y),
+                    )
                 } else {
                     let o = self.transform * Point::new(f64::from(glyph.x), f64::from(glyph.y));
                     let (ix, fx) = split_bilinear_origin(o.x);
                     let (iy, fy) = split_bilinear_origin(o.y);
-                    ((ix, iy), 0_u8, [fx, fy])
+                    ((ix, iy), 0_u8, [fx, fy], (o.x, o.y))
                 }
             } else if axis_aligned {
                 let qx = (sx4 * f64::from(glyph.x) + tx4).floor();
@@ -14267,6 +16130,7 @@ impl Lowering<'_> {
                     (ix, cached_int_y),
                     (fx_bin << 2) | cached_fy_bin,
                     [0.0, 0.0],
+                    (0.0, 0.0),
                 )
             } else {
                 let o = self.transform * Point::new(f64::from(glyph.x), f64::from(glyph.y));
@@ -14277,7 +16141,7 @@ impl Lowering<'_> {
                     reason = "quantized subpixel fractions are in {0.0, 0.25, 0.5, 0.75}"
                 )]
                 let bin = (((fx * 4.0) as u8) << 2) | ((fy * 4.0) as u8);
-                (int_pos, bin, [0.0, 0.0])
+                (int_pos, bin, [0.0, 0.0], (0.0, 0.0))
             };
             if let Some([cmin_x, cmax_x, cmin_y, cmax_y]) = origin_cull
                 && (ix < cmin_x || ix > cmax_x || iy < cmin_y || iy > cmax_y)
@@ -14320,15 +16184,20 @@ impl Lowering<'_> {
                 self.record_instance_kind(&inst);
                 inst_ready = true;
             }
-            let x0 = f32_f64(ix + f64::from(entry.left));
-            let y0 = f32_f64(iy + f64::from(entry.top));
-            let x1 = x0 + f32::from(entry.w) + f32::from(u8::from(sub[0] > 0.0));
-            let y1 = y0 + f32::from(entry.h) + f32::from(u8::from(sub[1] > 0.0));
-            min_x = min_x.min(x0);
-            min_y = min_y.min(y0);
-            max_x = max_x.max(x1);
-            max_y = max_y.max(y1);
-            inst.bounds = [x0, y0, x1, y1];
+            let (bounds, sub) = if scaled {
+                scaled_bilinear_quad(raw_origin.0, raw_origin.1, entry, quad_scale)
+            } else {
+                let x0 = f32_f64(ix + f64::from(entry.left));
+                let y0 = f32_f64(iy + f64::from(entry.top));
+                let x1 = x0 + f32::from(entry.w) + f32::from(u8::from(sub[0] > 0.0));
+                let y1 = y0 + f32::from(entry.h) + f32::from(u8::from(sub[1] > 0.0));
+                ([x0, y0, x1, y1], sub)
+            };
+            min_x = min_x.min(bounds[0]);
+            min_y = min_y.min(bounds[1]);
+            max_x = max_x.max(bounds[2]);
+            max_y = max_y.max(bounds[3]);
+            inst.bounds = bounds;
             inst.shape.half = sub;
             inst.uv[0] = f32::from(entry.x);
             inst.uv[1] = f32::from(entry.y);
@@ -14346,7 +16215,8 @@ impl Lowering<'_> {
         let emitted = self.frame.instances.len() - first;
         if emitted > 0
             && axis_aligned
-            && !bilinear
+            && !scaled
+            && (!bilinear || (self.width < 65536.0 && self.height < 65536.0))
             && !font.has_colr
             && !font.has_bitmap
             && matches!(run.style, cherenkov::GlyphStyle::Fill)
@@ -14487,6 +16357,7 @@ impl Lowering<'_> {
                     if want_first && out_n == 0 {
                         first_sig = Some(super::damage::compact_glyph_signature(
                             [x0, y0, x1, y1],
+                            [0.0, 0.0],
                             color,
                             entry.x,
                             entry.y,
@@ -14620,6 +16491,7 @@ impl Lowering<'_> {
                                     if want_first && out_n == 0 {
                                         first_sig = Some(super::damage::compact_glyph_signature(
                                             [x0, y0, x1_i as f32, y1_i as f32],
+                                            [0.0, 0.0],
                                             color,
                                             e0.x,
                                             e0.y,
@@ -14651,6 +16523,7 @@ impl Lowering<'_> {
                                     if want_first && out_n == 0 {
                                         first_sig = Some(super::damage::compact_glyph_signature(
                                             [x0, y0, x1_i as f32, y1_i as f32],
+                                            [0.0, 0.0],
                                             color,
                                             e1.x,
                                             e1.y,
@@ -14741,6 +16614,7 @@ impl Lowering<'_> {
                     if want_first && out_n == 0 {
                         first_sig = Some(super::damage::compact_glyph_signature(
                             [x0, y0, x1, y1],
+                            [0.0, 0.0],
                             color,
                             entry.x,
                             entry.y,
@@ -14862,6 +16736,7 @@ impl Lowering<'_> {
                 self.frame.compact_glyphs.record_first_sig_if_armed(
                     super::damage::compact_glyph_signature(
                         [x0, y0, x1, y1],
+                        [0.0, 0.0],
                         color,
                         entry.x,
                         entry.y,
@@ -14871,6 +16746,397 @@ impl Lowering<'_> {
             let glyph_idx = instance_index(self.frame.compact_glyphs.len());
             self.frame.compact_glyphs.push(CompactGlyph {
                 pos: [x0, y0],
+                atlas_xy: u32::from(entry.x) | (u32::from(entry.y) << 16),
+                atlas_wh: u32::from(entry.w) | (u32::from(entry.h) << 16),
+                color,
+            });
+            any_emitted = true;
+            if let Some(pending) = pending {
+                let patch = (glyph_idx, pending, 0);
+                self.emission_patches.push(patch);
+                self.cell_patches.push(patch);
+            }
+        }
+        if any_emitted {
+            self.command_bounds = [min_x, min_y, max_x, max_y];
+        }
+        Ok(())
+    }
+
+    /// Compact 32-byte solid unscaled bilinear glyph emission directly into
+    /// `self.frame.compact_glyphs`, packing the 1/256-quantized fractional
+    /// subpixel shift into `CompactGlyph::pos` (`[x0 + fx, y0 + fy]`).
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        clippy::suboptimal_flops,
+        reason = "inlined axis-aligned bilinear subpixel emission into 32-byte CompactGlyph slots without libm fma"
+    )]
+    fn glyph_run_compact_bilinear(
+        &mut self,
+        run: &GlyphRun,
+        color: [f32; 4],
+        font: &FontData,
+        base_key: glyph::GlyphKey,
+        strike: Option<&glyph::StrikeCache>,
+        origin_cull: Option<[f64; 4]>,
+        glyphs: &GlyphContext<'_>,
+        stream_tail: Option<(&[cherenkov::Command], &[Affine])>,
+    ) -> Result<(), RenderError> {
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        let first = self.frame.compact_glyphs.len();
+        check_instance_bound(first + run.glyphs.len());
+        self.frame.compact_glyphs.reserve(run.glyphs.len());
+        let [sx, _, _, sy, tx, ty] = self.transform.as_coeffs();
+        let mut last_gy = f32::NAN;
+        let mut cached_dev_y = 0.0_f64;
+        let mut cached_int_y = 0.0_f64;
+        let mut cached_fy_sub = 0.0_f32;
+        let mut cached_fy_pad = 0.0_f32;
+        let mut start_idx = 0_usize;
+        let mut any_emitted = false;
+        let want_first = self.frame.compact_glyphs.is_capturing_first();
+
+        if let Some(strike) = strike {
+            let dst_ptr = self.frame.compact_glyphs.spare_ptr();
+            let mut out_n = 0_usize;
+            let mut first_sig: Option<std::num::NonZeroU64> = None;
+            #[cfg(target_arch = "aarch64")]
+            let mut idx = 0_usize;
+            #[cfg(target_arch = "aarch64")]
+            if origin_cull.is_none() {
+                use std::arch::aarch64::{
+                    vaddq_f64, vcvtq_s64_f64, vdupq_n_f64, vgetq_lane_f64, vgetq_lane_s64,
+                    vld1q_f32, vld1q_f64, vmulq_f64, vrndmq_f64, vst1q_f32,
+                };
+                let mut cached_iy_i64 = 0_i64;
+                let mut cached_fy_pad_i64 = 0_i64;
+                let mut cached_iy_fast = false;
+                if let Some(first_g) = run.glyphs.first() {
+                    cached_dev_y = sy * f64::from(first_g.y) + ty;
+                    let qy = (cached_dev_y * 256.0 + 0.5).floor();
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        clippy::cast_precision_loss,
+                        clippy::cast_sign_loss,
+                        reason = "pixel glyph coordinates fit exact i64/f64 range and (& 255) is 0..=255"
+                    )]
+                    if qy.is_finite() && qy.abs() < 4.5e15 {
+                        let qyi = qy as i64;
+                        cached_iy_i64 = qyi >> 8;
+                        cached_int_y = cached_iy_i64 as f64;
+                        let fy_u8 = (qyi & 255) as u8;
+                        cached_fy_sub = f32::from(fy_u8) * (1.0 / 256.0);
+                        cached_fy_pad = f32::from(u8::from(fy_u8 != 0));
+                        cached_fy_pad_i64 = i64::from(fy_u8 != 0);
+                        cached_iy_fast = true;
+                    } else {
+                        let (iy, fy) = split_bilinear_origin(cached_dev_y);
+                        cached_int_y = iy;
+                        cached_fy_sub = fy;
+                        cached_fy_pad = f32::from(u8::from(fy > 0.0));
+                    }
+                    last_gy = first_g.y;
+                }
+                let last_gy_bits = last_gy.to_bits();
+                if cached_iy_fast && run.glyphs.len() >= 2 {
+                    const {
+                        assert!(std::mem::size_of::<CompactGlyph>() == 32);
+                        assert!(std::mem::offset_of!(CompactGlyph, pos) == 0);
+                        assert!(std::mem::offset_of!(CompactGlyph, atlas_xy) == 8);
+                        assert!(std::mem::offset_of!(CompactGlyph, atlas_wh) == 12);
+                        assert!(std::mem::offset_of!(CompactGlyph, color) == 16);
+                    }
+                    // SAFETY: `aarch64` NEON is always available and `CompactGlyph` is 2 × 16 bytes.
+                    unsafe {
+                        let v_color = vld1q_f32(color.as_ptr());
+                        let sx_v = vdupq_n_f64(sx);
+                        let tx_v = vdupq_n_f64(tx);
+                        let scale256_v = vdupq_n_f64(256.0);
+                        let half_v = vdupq_n_f64(0.5);
+                        let mut left_min = i64::MAX;
+                        let mut top_min = i64::MAX;
+                        let mut right_max = i64::MIN;
+                        let mut bottom_max = i64::MIN;
+                        while idx + 1 < run.glyphs.len() {
+                            let g0 = &run.glyphs[idx];
+                            let g1 = &run.glyphs[idx + 1];
+                            if stream_tail.is_some()
+                                && (g0.transform.is_some() || g1.transform.is_some())
+                            {
+                                self.stream_needs_retained = true;
+                                return Ok(());
+                            }
+                            if g0.y.to_bits() != last_gy_bits || g1.y.to_bits() != last_gy_bits {
+                                break;
+                            }
+                            let gx = [f64::from(g0.x), f64::from(g1.x)];
+                            let ox_v = vaddq_f64(vmulq_f64(sx_v, vld1q_f64(gx.as_ptr())), tx_v);
+                            let qx_v = vrndmq_f64(vaddq_f64(vmulq_f64(ox_v, scale256_v), half_v));
+                            let qx0 = vgetq_lane_f64::<0>(qx_v);
+                            let qx1 = vgetq_lane_f64::<1>(qx_v);
+                            if !(qx0.abs() < 4.5e15 && qx1.abs() < 4.5e15) {
+                                break;
+                            }
+                            let int_v = vcvtq_s64_f64(qx_v);
+                            let iq0 = vgetq_lane_s64::<0>(int_v);
+                            let iq1 = vgetq_lane_s64::<1>(int_v);
+                            let e0 = strike.get(g0.id, 0).or_else(|| {
+                                Self::strike_atlas_fallback(glyphs.atlas, &base_key, g0.id, 0)
+                            });
+                            let e1 = strike.get(g1.id, 0).or_else(|| {
+                                Self::strike_atlas_fallback(glyphs.atlas, &base_key, g1.id, 0)
+                            });
+                            let (Some(e0), Some(e1)) = (e0, e1) else {
+                                break;
+                            };
+                            #[expect(
+                                clippy::cast_precision_loss,
+                                clippy::cast_sign_loss,
+                                reason = "(& 255) is 0..=255 and pixel glyph coordinates fit exact f32 integer range"
+                            )]
+                            if e0.w != 0 && e0.h != 0 {
+                                let fx0_u8 = (iq0 & 255) as u8;
+                                let fx0 = f32::from(fx0_u8) * (1.0 / 256.0);
+                                let x0_i = (iq0 >> 8) + i64::from(e0.left);
+                                let y0_i = cached_iy_i64 + i64::from(e0.top);
+                                let x1_i = x0_i + i64::from(e0.w) + i64::from(fx0_u8 != 0);
+                                let y1_i = y0_i + i64::from(e0.h) + cached_fy_pad_i64;
+                                left_min = left_min.min(x0_i);
+                                top_min = top_min.min(y0_i);
+                                right_max = right_max.max(x1_i);
+                                bottom_max = bottom_max.max(y1_i);
+                                let x0 = x0_i as f32;
+                                let y0 = y0_i as f32;
+                                if want_first && out_n == 0 {
+                                    first_sig = Some(super::damage::compact_glyph_signature(
+                                        [x0, y0, x1_i as f32, y1_i as f32],
+                                        [fx0, cached_fy_sub],
+                                        color,
+                                        e0.x,
+                                        e0.y,
+                                    ));
+                                }
+                                let xy = u32::from(e0.x) | (u32::from(e0.y) << 16);
+                                let wh = u32::from(e0.w) | (u32::from(e0.h) << 16);
+                                let hdr = [
+                                    x0 + fx0,
+                                    y0 + cached_fy_sub,
+                                    f32::from_bits(xy),
+                                    f32::from_bits(wh),
+                                ];
+                                let dst = dst_ptr.add(out_n).cast::<f32>();
+                                vst1q_f32(dst, vld1q_f32(hdr.as_ptr()));
+                                vst1q_f32(dst.add(4), v_color);
+                                out_n += 1;
+                            }
+                            #[expect(
+                                clippy::cast_precision_loss,
+                                clippy::cast_sign_loss,
+                                reason = "(& 255) is 0..=255 and pixel glyph coordinates fit exact f32 integer range"
+                            )]
+                            if e1.w != 0 && e1.h != 0 {
+                                let fx1_u8 = (iq1 & 255) as u8;
+                                let fx1 = f32::from(fx1_u8) * (1.0 / 256.0);
+                                let x0_i = (iq1 >> 8) + i64::from(e1.left);
+                                let y0_i = cached_iy_i64 + i64::from(e1.top);
+                                let x1_i = x0_i + i64::from(e1.w) + i64::from(fx1_u8 != 0);
+                                let y1_i = y0_i + i64::from(e1.h) + cached_fy_pad_i64;
+                                left_min = left_min.min(x0_i);
+                                top_min = top_min.min(y0_i);
+                                right_max = right_max.max(x1_i);
+                                bottom_max = bottom_max.max(y1_i);
+                                let x0 = x0_i as f32;
+                                let y0 = y0_i as f32;
+                                if want_first && out_n == 0 {
+                                    first_sig = Some(super::damage::compact_glyph_signature(
+                                        [x0, y0, x1_i as f32, y1_i as f32],
+                                        [fx1, cached_fy_sub],
+                                        color,
+                                        e1.x,
+                                        e1.y,
+                                    ));
+                                }
+                                let xy = u32::from(e1.x) | (u32::from(e1.y) << 16);
+                                let wh = u32::from(e1.w) | (u32::from(e1.h) << 16);
+                                let hdr = [
+                                    x0 + fx1,
+                                    y0 + cached_fy_sub,
+                                    f32::from_bits(xy),
+                                    f32::from_bits(wh),
+                                ];
+                                let dst = dst_ptr.add(out_n).cast::<f32>();
+                                vst1q_f32(dst, vld1q_f32(hdr.as_ptr()));
+                                vst1q_f32(dst.add(4), v_color);
+                                out_n += 1;
+                            }
+                            idx += 2;
+                            start_idx = idx;
+                        }
+                        #[expect(
+                            clippy::cast_precision_loss,
+                            reason = "pixel glyph bounds fit exact f32 integer range"
+                        )]
+                        if left_min <= right_max {
+                            min_x = min_x.min(left_min as f32);
+                            min_y = min_y.min(top_min as f32);
+                            max_x = max_x.max(right_max as f32);
+                            max_y = max_y.max(bottom_max as f32);
+                        }
+                    }
+                }
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            let idx = 0_usize;
+            for (idx, glyph) in run.glyphs.iter().enumerate().skip(idx) {
+                if stream_tail.is_some() && glyph.transform.is_some() {
+                    self.stream_needs_retained = true;
+                    return Ok(());
+                }
+                let ox = sx * f64::from(glyph.x) + tx;
+                if glyph.y.to_bits() != last_gy.to_bits() {
+                    cached_dev_y = sy * f64::from(glyph.y) + ty;
+                    let (iy, fy) = split_bilinear_origin(cached_dev_y);
+                    cached_int_y = iy;
+                    cached_fy_sub = fy;
+                    cached_fy_pad = f32::from(u8::from(fy > 0.0));
+                    last_gy = glyph.y;
+                }
+                if let Some([cx0, cx1, cy0, cy1]) = origin_cull
+                    && (ox < cx0 || ox > cx1 || cached_dev_y < cy0 || cached_dev_y > cy1)
+                {
+                    start_idx = idx + 1;
+                    continue;
+                }
+                let Some(entry) = strike
+                    .get(glyph.id, 0)
+                    .or_else(|| Self::strike_atlas_fallback(glyphs.atlas, &base_key, glyph.id, 0))
+                else {
+                    start_idx = idx;
+                    break;
+                };
+                start_idx = idx + 1;
+                if entry.w == 0 || entry.h == 0 {
+                    continue;
+                }
+                let (ix, fx) = split_bilinear_origin(ox);
+                let x0 = f32_f64(ix + f64::from(entry.left));
+                let y0 = f32_f64(cached_int_y + f64::from(entry.top));
+                let x1 = x0 + f32::from(entry.w) + f32::from(u8::from(fx > 0.0));
+                let y1 = y0 + f32::from(entry.h) + cached_fy_pad;
+                min_x = min_x.min(x0);
+                min_y = min_y.min(y0);
+                max_x = max_x.max(x1);
+                max_y = max_y.max(y1);
+                if want_first && out_n == 0 {
+                    first_sig = Some(super::damage::compact_glyph_signature(
+                        [x0, y0, x1, y1],
+                        [fx, cached_fy_sub],
+                        color,
+                        entry.x,
+                        entry.y,
+                    ));
+                }
+                let rec = CompactGlyph {
+                    pos: [x0 + fx, y0 + cached_fy_sub],
+                    atlas_xy: u32::from(entry.x) | (u32::from(entry.y) << 16),
+                    atlas_wh: u32::from(entry.w) | (u32::from(entry.h) << 16),
+                    color,
+                };
+                // SAFETY: `reserve(run.glyphs.len())` guaranteed `out_n < spare capacity`.
+                unsafe {
+                    dst_ptr.add(out_n).write(rec);
+                }
+                out_n += 1;
+            }
+            if out_n > 0 {
+                // SAFETY: `dst_ptr[..out_n]` was initialized in-bounds after `reserve`.
+                unsafe {
+                    self.frame.compact_glyphs.set_len(first + out_n);
+                }
+                if let Some(sig) = first_sig {
+                    self.frame.compact_glyphs.record_first_sig_if_armed(sig);
+                }
+                any_emitted = true;
+            }
+            if start_idx == run.glyphs.len() {
+                if any_emitted {
+                    self.command_bounds = [min_x, min_y, max_x, max_y];
+                }
+                return Ok(());
+            }
+        }
+
+        for (idx, glyph) in run.glyphs.iter().enumerate().skip(start_idx) {
+            if stream_tail.is_some() && glyph.transform.is_some() {
+                self.stream_needs_retained = true;
+                return Ok(());
+            }
+            let ox = sx * f64::from(glyph.x) + tx;
+            if glyph.y.to_bits() != last_gy.to_bits() {
+                cached_dev_y = sy * f64::from(glyph.y) + ty;
+                let (iy, fy) = split_bilinear_origin(cached_dev_y);
+                cached_int_y = iy;
+                cached_fy_sub = fy;
+                last_gy = glyph.y;
+            }
+            let (ix, fx) = split_bilinear_origin(ox);
+            let iy = cached_int_y;
+            if let Some([cmin_x, cmax_x, cmin_y, cmax_y]) = origin_cull
+                && (ix < cmin_x || ix > cmax_x || iy < cmin_y || iy > cmax_y)
+            {
+                continue;
+            }
+            let (entry, pending) = if let Some(entry) = strike.and_then(|s| s.get(glyph.id, 0)) {
+                (entry, None)
+            } else {
+                let key = base_key.at(glyph.id, (0.0, 0.0));
+                if let Some(entry) = glyphs.atlas.get(&key) {
+                    (entry, None)
+                } else if let Some(&pending) = self.anchor_scratch.pending_glyphs.get(&key) {
+                    (self.pending_glyph_entry(pending), Some(pending))
+                } else {
+                    self.run_misses |= 2;
+                    if let Some((tail, tstack)) = stream_tail {
+                        self.prepare_stream_glyphs_from(tail, idx, tstack, glyphs)?;
+                        if self.stream_needs_retained {
+                            return Ok(());
+                        }
+                    } else {
+                        self.prepare_run_glyphs(run, font, base_key, idx, origin_cull, glyphs)?;
+                    }
+                    let pending = self.anchor_scratch.pending_glyphs[&key];
+                    (self.pending_glyph_entry(pending), Some(pending))
+                }
+            };
+            if entry.w == 0 || entry.h == 0 {
+                continue;
+            }
+            let x0 = f32_f64(ix + f64::from(entry.left));
+            let y0 = f32_f64(iy + f64::from(entry.top));
+            let x1 = x0 + f32::from(entry.w) + f32::from(u8::from(fx > 0.0));
+            let y1 = y0 + f32::from(entry.h) + f32::from(u8::from(cached_fy_sub > 0.0));
+            min_x = min_x.min(x0);
+            min_y = min_y.min(y0);
+            max_x = max_x.max(x1);
+            max_y = max_y.max(y1);
+            if !any_emitted && self.frame.compact_glyphs.is_capturing_first() {
+                self.frame.compact_glyphs.record_first_sig_if_armed(
+                    super::damage::compact_glyph_signature(
+                        [x0, y0, x1, y1],
+                        [fx, cached_fy_sub],
+                        color,
+                        entry.x,
+                        entry.y,
+                    ),
+                );
+            }
+            let glyph_idx = instance_index(self.frame.compact_glyphs.len());
+            self.frame.compact_glyphs.push(CompactGlyph {
+                pos: [x0 + fx, y0 + cached_fy_sub],
                 atlas_xy: u32::from(entry.x) | (u32::from(entry.y) << 16),
                 atlas_wh: u32::from(entry.w) | (u32::from(entry.h) << 16),
                 color,
@@ -15234,6 +17500,565 @@ struct StreamTransform {
     margin: f64,
 }
 
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+impl StreamTransform {
+    #[inline]
+    fn from_affine(transform: Affine) -> Self {
+        let coeffs = transform.as_coeffs();
+        let [t0, t1, t2, t3, _, _] = coeffs;
+        Self {
+            coeffs,
+            axis_aligned: t1 == 0.0 && t2 == 0.0,
+            det: t0.mul_add(t3, -(t1 * t2)),
+            iso_scale: isotropic_scale(transform),
+            margin: aa_margin(transform),
+        }
+    }
+}
+
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+enum StreamConvex {
+    Unsupported,
+    Culled,
+    Emit(Instance),
+}
+
+/// Single-pass `f32` streaming fast path for unclipped strictly convex
+/// solid-paint `3..=8`-vertex polygons.
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+#[inline]
+#[expect(
+    clippy::too_many_lines,
+    clippy::float_cmp,
+    reason = "single-pass f32 convex polygon streaming fast path with exact unit-opacity check"
+)]
+fn streaming_convex_path_instance(
+    elements: &[PathEl],
+    color: [f32; 4],
+    st: &StreamTransform,
+    vis: Option<Rect>,
+) -> StreamConvex {
+    if !st.det.is_finite() || st.det.abs() <= 1e-12 || elements.len() < 3 || elements.len() > 11 {
+        return StreamConvex::Unsupported;
+    }
+    let mut iter = elements.iter();
+    let Some(&PathEl::MoveTo(first)) = iter.next() else {
+        return StreamConvex::Unsupported;
+    };
+    let [t0, t1, t2, t3, t4, t5] = st.coeffs;
+    let map_pt = |p: Point| -> [f32; 2] {
+        if st.axis_aligned {
+            [f32_f64(t0.mul_add(p.x, t4)), f32_f64(t3.mul_add(p.y, t5))]
+        } else {
+            [
+                f32_f64(t0.mul_add(p.x, t2.mul_add(p.y, t4))),
+                f32_f64(t1.mul_add(p.x, t3.mul_add(p.y, t5))),
+            ]
+        }
+    };
+    let p0 = map_pt(first);
+    if !p0[0].is_finite() || !p0[1].is_finite() {
+        return StreamConvex::Unsupported;
+    }
+    let mut dev = [[0.0_f32; 2]; 8];
+    dev[0] = p0;
+    let mut n = 1_usize;
+    let mut closed = false;
+    let mut min_x = p0[0];
+    let mut min_y = p0[1];
+    let mut max_x = p0[0];
+    let mut max_y = p0[1];
+    for &el in iter {
+        if closed {
+            return StreamConvex::Unsupported;
+        }
+        match el {
+            PathEl::LineTo(p) => {
+                let dp = map_pt(p);
+                if !dp[0].is_finite() || !dp[1].is_finite() {
+                    return StreamConvex::Unsupported;
+                }
+                let prev = dev[n - 1];
+                let dx = dp[0] - prev[0];
+                let dy = dp[1] - prev[1];
+                if dx.mul_add(dx, dy * dy) <= 1e-10 {
+                    continue;
+                }
+                if n >= 2 {
+                    let fx = dp[0] - dev[0][0];
+                    let fy = dp[1] - dev[0][1];
+                    if fx.mul_add(fx, fy * fy) <= 1e-10 {
+                        continue;
+                    }
+                }
+                if n == 8 {
+                    return StreamConvex::Unsupported;
+                }
+                dev[n] = dp;
+                n += 1;
+                min_x = min_x.min(dp[0]);
+                min_y = min_y.min(dp[1]);
+                max_x = max_x.max(dp[0]);
+                max_y = max_y.max(dp[1]);
+            }
+            PathEl::ClosePath => closed = true,
+            PathEl::MoveTo(_) | PathEl::QuadTo(..) | PathEl::CurveTo(..) => {
+                return StreamConvex::Unsupported;
+            }
+        }
+    }
+    if n >= 2 {
+        let fx = dev[n - 1][0] - dev[0][0];
+        let fy = dev[n - 1][1] - dev[0][1];
+        if fx.mul_add(fx, fy * fy) <= 1e-10 {
+            n -= 1;
+        }
+    }
+    if !(3..=8).contains(&n) {
+        return StreamConvex::Unsupported;
+    }
+    let x0 = (min_x - 1.0).floor();
+    let y0 = (min_y - 1.0).floor();
+    let x1 = (max_x + 1.0).ceil();
+    let y1 = (max_y + 1.0).ceil();
+    if let Some(v) = vis
+        && (f64::from(x1) <= v.x0
+            || f64::from(x0) >= v.x1
+            || f64::from(y1) <= v.y0
+            || f64::from(y0) >= v.y1)
+    {
+        return StreamConvex::Culled;
+    }
+    let mut area2 = 0.0_f32;
+    let mut pos_count = 0_usize;
+    let mut neg_count = 0_usize;
+    let mut wraps = 0_u32;
+    let mut e1x = dev[1][0] - dev[0][0];
+    let mut e1y = dev[1][1] - dev[0][1];
+    let mut e1_len2 = e1x.mul_add(e1x, e1y * e1y);
+    let mut prev_upper = e1y > 0.0 || (e1y == 0.0 && e1x > 0.0);
+    for k in 0..n {
+        let a = dev[k];
+        let b_idx = if k + 1 == n { 0 } else { k + 1 };
+        let b = dev[b_idx];
+        let c_idx = if b_idx + 1 == n { 0 } else { b_idx + 1 };
+        let c = dev[c_idx];
+        area2 += a[0].mul_add(b[1], -(b[0] * a[1]));
+        let e2x = c[0] - b[0];
+        let e2y = c[1] - b[1];
+        let e2_len2 = e2x.mul_add(e2x, e2y * e2y);
+        let cross = e1x.mul_add(e2y, -(e1y * e2x));
+        let scale = e1_len2 * e2_len2;
+        if scale <= 1e-12 || cross * cross <= 1e-10 * scale {
+            return StreamConvex::Unsupported;
+        }
+        if cross > 0.0 {
+            pos_count += 1;
+        } else {
+            neg_count += 1;
+        }
+        let next_upper = e2y > 0.0 || (e2y == 0.0 && e2x > 0.0);
+        if next_upper != prev_upper {
+            wraps += 1;
+            prev_upper = next_upper;
+        }
+        e1x = e2x;
+        e1y = e2y;
+        e1_len2 = e2_len2;
+    }
+    if area2.abs() <= 1e-4 || wraps != 2 || (pos_count != n && neg_count != n) {
+        return StreamConvex::Unsupported;
+    }
+    if neg_count == n {
+        dev[..n].reverse();
+    }
+    let mut inst = Instance::new(KIND_CONVEX);
+    inst.bounds = [x0, y0, x1, y1];
+    pack_device_vertices32(&mut inst, &dev[..n]);
+    inst.color = color;
+    inst.meta[1] = PAINT_SOLID;
+    #[expect(clippy::cast_precision_loss, reason = "n is in 3..=8")]
+    {
+        inst.uv[0] = n as f32;
+    }
+    let opaque_solid =
+        color[3] * inst.params[1] == 1.0 && (max_x - min_x) >= 6.0 && (max_y - min_y) >= 6.0;
+    let (inset_ok, outset_ok) = convex_hull_flags32(&dev[..n], opaque_solid);
+    let flags: u16 = u16::from(inset_ok) | (u16::from(outset_ok) << 10);
+    inst.uv[1] = f32::from(flags);
+    StreamConvex::Emit(inst)
+}
+
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+struct ParallelLayerAcc {
+    color_range: super::present::ColorRange,
+    vertex_flags: u8,
+    has_analytic_path: bool,
+    has_opaque_interior: bool,
+    opaque_area: f32,
+}
+
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+#[expect(
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    clippy::float_cmp,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::suboptimal_flops,
+    reason = "self-contained parallel streaming leaf lowerer matching serial stream_commands"
+)]
+fn stream_layer_parallel_into(
+    commands: &[cherenkov::Command],
+    initial_transform: Affine,
+    command_revision: u64,
+    vis: Option<Rect>,
+    maybe_coverage: bool,
+    need_area: bool,
+    compute_first_sig: bool,
+    instances: &mut InstanceBuf,
+    out_commands: &mut Vec<super::damage::Command>,
+    tier_scratch: &mut Vec<TierPromotion>,
+) -> Option<ParallelLayerAcc> {
+    let mut acc = ParallelLayerAcc {
+        color_range: super::present::ColorRange::Standard,
+        vertex_flags: 0,
+        has_analytic_path: false,
+        has_opaque_interior: false,
+        opaque_area: 0.0,
+    };
+    let mut transform = initial_transform;
+    let mut transform_stack = [Affine::IDENTITY; 8];
+    let mut transform_depth = 0_usize;
+    let mut st = StreamTransform::from_affine(transform);
+    let record_fill = |inst: &Instance,
+                       inst_idx: usize,
+                       acc: &mut ParallelLayerAcc,
+                       tier_scratch: &mut Vec<TierPromotion>| {
+        if (acc.vertex_flags & PASS_GENERAL_SHAPE) == 0
+            && ((inst.shape.radii[0].to_bits()
+                | inst.shape.radii[1].to_bits()
+                | inst.shape.radii[2].to_bits()
+                | inst.shape.radii[3].to_bits()
+                | inst.affine[1].to_bits()
+                | inst.affine[2].to_bits())
+                & 0x7fff_ffff)
+                != 0
+        {
+            acc.vertex_flags |= PASS_GENERAL_SHAPE;
+        }
+        if maybe_coverage {
+            if inst.color[3] * inst.params[1] == 1.0 {
+                acc.has_opaque_interior = true;
+                if need_area {
+                    let bw = (inst.bounds[2] - inst.bounds[0]).max(0.0);
+                    let bh = (inst.bounds[3] - inst.bounds[1]).max(0.0);
+                    let det =
+                        (inst.affine[0] * inst.affine[3] - inst.affine[1] * inst.affine[2]).abs();
+                    acc.opaque_area += bw * bh * det;
+                }
+            }
+            if inst.shape.exponent == 2.0 && inst.shape.radii == [inst.shape.half[0]; 4] {
+                acc.vertex_flags |= PASS_OUTSET_HULL | PASS_OPAQUE_POLYGON;
+            }
+            let tier = interior_tier(inst);
+            if tier != 0 {
+                tier_scratch.push(TierPromotion {
+                    src_index: instance_index(inst_idx),
+                    tier,
+                    orig_meta3: inst.meta[3],
+                    affine: inst.affine,
+                    bounds: inst.bounds,
+                    shape: inst.shape,
+                    color: inst.color,
+                    params: inst.params,
+                });
+            }
+        }
+    };
+    let record_convex = |inst: &Instance, acc: &mut ParallelLayerAcc| {
+        acc.has_analytic_path = true;
+        let flags = inst.uv[1] as u32;
+        if inst.uv[0] > 4.0 && (flags & 1024) != 0 {
+            acc.vertex_flags |= PASS_OUTSET_HULL;
+        }
+        if inst.uv[0] > 4.0 && (flags & 1) != 0 {
+            acc.vertex_flags |= PASS_OPAQUE_POLYGON;
+        }
+        if maybe_coverage && inst.color[3] * inst.params[1] == 1.0 && (flags & 1) != 0 {
+            acc.has_opaque_interior = true;
+            if need_area {
+                let bw = (inst.bounds[2] - inst.bounds[0]).max(0.0);
+                let bh = (inst.bounds[3] - inst.bounds[1]).max(0.0);
+                acc.opaque_area += bw * bh;
+            }
+        }
+    };
+
+    for cmd in commands {
+        match cmd {
+            cherenkov::Command::BeginTransform {
+                transform: local, ..
+            } => {
+                if transform_depth >= transform_stack.len() {
+                    return None;
+                }
+                transform_stack[transform_depth] = transform;
+                transform_depth += 1;
+                transform *= *local;
+                st = StreamTransform::from_affine(transform);
+                continue;
+            }
+            cherenkov::Command::End => {
+                if transform_depth == 0 {
+                    return None;
+                }
+                transform_depth -= 1;
+                transform = transform_stack[transform_depth];
+                st = StreamTransform::from_affine(transform);
+                continue;
+            }
+            _ => {}
+        }
+        let cmd_inst_start = instances.len();
+        let mut command_bounds = super::damage::UNSET_BOUNDS;
+        match cmd {
+            cherenkov::Command::Fill {
+                shape,
+                paint: cherenkov::Paint::Solid(color),
+            } => {
+                let c = color.components;
+                acc.color_range = acc.color_range.max(super::content_range::working(c, 1.0));
+                match shape {
+                    ShapeData::Path { elements, .. } => {
+                        match streaming_convex_path_instance(elements, c, &st, vis) {
+                            StreamConvex::Unsupported => return None,
+                            StreamConvex::Culled => {}
+                            StreamConvex::Emit(inst) => {
+                                command_bounds = inst.bounds;
+                                record_convex(&inst, &mut acc);
+                                instances.push_ref(&inst);
+                            }
+                        }
+                    }
+                    ShapeData::Ellipse(ellipse) => {
+                        let (radii, rot) = ellipse.radii_and_rotation();
+                        let (rad_x, rad_y) = (radii.x, radii.y);
+                        if rad_x > 0.0 && rad_y > 0.0 {
+                            let center = ellipse.center();
+                            let (ee, ef) = (center.x, center.y);
+                            let [t0, t1, t2, t3, t4, t5] = st.coeffs;
+                            let (center_x, center_y) = if st.axis_aligned {
+                                (t0.mul_add(ee, t4), t3.mul_add(ef, t5))
+                            } else {
+                                (
+                                    t0.mul_add(ee, t2.mul_add(ef, t4)),
+                                    t1.mul_add(ee, t3.mul_add(ef, t5)),
+                                )
+                            };
+                            let (a0, a1, a2, a3, axis_aligned) = if rot == 0.0 {
+                                (t0, t1, t2, t3, st.axis_aligned)
+                            } else {
+                                let (sin_r, cos_r) = rot.sin_cos();
+                                (
+                                    t0.mul_add(cos_r, t2 * sin_r),
+                                    t1.mul_add(cos_r, t3 * sin_r),
+                                    t2.mul_add(cos_r, -(t0 * sin_r)),
+                                    t3.mul_add(cos_r, -(t1 * sin_r)),
+                                    false,
+                                )
+                            };
+                            let bx = rad_x + st.margin;
+                            let by = rad_y + st.margin;
+                            let (rx, ry) = if axis_aligned {
+                                (a0.abs() * bx, a3.abs() * by)
+                            } else {
+                                (
+                                    a0.abs().mul_add(bx, a2.abs() * by),
+                                    a1.abs().mul_add(bx, a3.abs() * by),
+                                )
+                            };
+                            let dx0 = center_x - rx;
+                            let dy0 = center_y - ry;
+                            let dx1 = center_x + rx;
+                            let dy1 = center_y + ry;
+                            if vis.is_none_or(|v| {
+                                dx1 > v.x0 && dx0 < v.x1 && dy1 > v.y0 && dy0 < v.y1
+                            }) {
+                                command_bounds =
+                                    [f32_f64(dx0), f32_f64(dy0), f32_f64(dx1), f32_f64(dy1)];
+                                let mut inst = Instance::new(KIND_FILL);
+                                inst.affine = [
+                                    f32_f64(a0),
+                                    f32_f64(a1),
+                                    f32_f64(a2),
+                                    f32_f64(a3),
+                                    f32_f64(center_x),
+                                    f32_f64(center_y),
+                                    0.0,
+                                    0.0,
+                                ];
+                                let bxf = f32_f64(bx);
+                                let byf = f32_f64(by);
+                                let af = f32_f64(rad_x);
+                                inst.bounds = [-bxf, -byf, bxf, byf];
+                                inst.shape = Shape {
+                                    half: [af, f32_f64(rad_y)],
+                                    aspect: f32_f64(rad_y / rad_x),
+                                    exponent: 2.0,
+                                    radii: [af; 4],
+                                };
+                                inst.color = c;
+                                inst.meta[1] = PAINT_SOLID;
+                                let idx = instances.len();
+                                record_fill(&inst, idx, &mut acc, tier_scratch);
+                                instances.push_ref(&inst);
+                            }
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            cherenkov::Command::Stroke {
+                shape,
+                stroke,
+                paint: cherenkov::Paint::Solid(color),
+            } => {
+                if cherenkov::lowering::check_dashes(stroke).is_err() {
+                    return None;
+                }
+                let c = color.components;
+                acc.color_range = acc.color_range.max(super::content_range::working(c, 1.0));
+                let hw = stroke.width * 0.5;
+                match shape {
+                    ShapeData::Line(line)
+                        if stroke.dash_pattern.is_empty() && stroke.start_cap == stroke.end_cap =>
+                    {
+                        let span = line.p1 - line.p0;
+                        let len = span.hypot();
+                        if len > 0.0 && hw > 0.0 {
+                            let mid_x = f64::midpoint(line.p0.x, line.p1.x);
+                            let mid_y = f64::midpoint(line.p0.y, line.p1.y);
+                            let inv = len.recip();
+                            let dx = span.x * inv;
+                            let dy = span.y * inv;
+                            let half_x = match stroke.start_cap {
+                                kurbo::Cap::Butt => len * 0.5,
+                                _ => len.mul_add(0.5, hw),
+                            };
+                            let [t0, t1, t2, t3, t4, t5] = st.coeffs;
+                            let (a0, a1, a2, a3, a4, a5) = if st.axis_aligned {
+                                (
+                                    t0 * dx,
+                                    t3 * dy,
+                                    -(t0 * dy),
+                                    t3 * dx,
+                                    t0.mul_add(mid_x, t4),
+                                    t3.mul_add(mid_y, t5),
+                                )
+                            } else {
+                                (
+                                    t0.mul_add(dx, t2 * dy),
+                                    t1.mul_add(dx, t3 * dy),
+                                    t2.mul_add(dx, -(t0 * dy)),
+                                    t3.mul_add(dx, -(t1 * dy)),
+                                    t0.mul_add(mid_x, t2.mul_add(mid_y, t4)),
+                                    t1.mul_add(mid_x, t3.mul_add(mid_y, t5)),
+                                )
+                            };
+                            let bx = half_x + st.margin;
+                            let by = hw + st.margin;
+                            let rx = a0.abs().mul_add(bx, a2.abs() * by);
+                            let ry = a1.abs().mul_add(bx, a3.abs() * by);
+                            let dx0 = a4 - rx;
+                            let dy0 = a5 - ry;
+                            let dx1 = a4 + rx;
+                            let dy1 = a5 + ry;
+                            if vis.is_none_or(|v| {
+                                dx1 > v.x0 && dx0 < v.x1 && dy1 > v.y0 && dy0 < v.y1
+                            }) {
+                                if a1 == 0.0 && a2 == 0.0 && (rx * ry * 4.0) >= 4096.0 {
+                                    return None;
+                                }
+                                command_bounds =
+                                    [f32_f64(dx0), f32_f64(dy0), f32_f64(dx1), f32_f64(dy1)];
+                                let hwf = f32_f64(hw);
+                                let half = [f32_f64(half_x), hwf];
+                                let radii = if stroke.start_cap == kurbo::Cap::Round {
+                                    [hwf; 4]
+                                } else {
+                                    [0.0; 4]
+                                };
+                                let mut inst = Instance::new(KIND_FILL);
+                                inst.affine = [
+                                    f32_f64(a0),
+                                    f32_f64(a1),
+                                    f32_f64(a2),
+                                    f32_f64(a3),
+                                    f32_f64(a4),
+                                    f32_f64(a5),
+                                    0.0,
+                                    0.0,
+                                ];
+                                let bxf = f32_f64(bx);
+                                let byf = f32_f64(by);
+                                inst.bounds = [-bxf, -byf, bxf, byf];
+                                inst.shape = Shape {
+                                    half,
+                                    aspect: 1.0,
+                                    exponent: 2.0,
+                                    radii,
+                                };
+                                inst.color = c;
+                                inst.meta[1] = PAINT_SOLID;
+                                let idx = instances.len();
+                                record_fill(&inst, idx, &mut acc, tier_scratch);
+                                instances.push_ref(&inst);
+                            }
+                        }
+                    }
+                    ShapeData::Path { elements, .. }
+                        if c[3] == 1.0 && elements.len() < STREAM_POLYLINE_CACHE_MIN_ELEMENTS =>
+                    {
+                        let scale = st.iso_scale?;
+                        let mut work_inst = Instance::new(KIND_CONVEX);
+                        work_inst.color = c;
+                        work_inst.meta[1] = PAINT_SOLID;
+                        let bounds = emit_streaming_opaque_polyline_into(
+                            elements,
+                            stroke,
+                            st.coeffs,
+                            st.axis_aligned,
+                            scale,
+                            vis,
+                            &work_inst,
+                            instances,
+                        )?;
+                        if instances.len() > cmd_inst_start {
+                            command_bounds = bounds;
+                            record_convex(&work_inst, &mut acc);
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        }
+        let first_sig = (compute_first_sig && instances.len() > cmd_inst_start)
+            .then(|| super::damage::instance_signature(&instances[cmd_inst_start], &[]));
+        out_commands.push(super::damage::Command {
+            instances_end: instances.len(),
+            revision: command_revision,
+            bounds: command_bounds,
+            first_sig,
+        });
+    }
+    if transform_depth != 0 {
+        return None;
+    }
+    Some(acc)
+}
+
 #[inline]
 fn pack_device_vertices32(inst: &mut Instance, verts: &[[f32; 2]]) {
     let v = |i: usize| -> [f32; 2] { verts.get(i).copied().unwrap_or([0.0, 0.0]) };
@@ -15567,6 +18392,74 @@ enum PolylineJoin {
 /// Whether `commands` is a flat list of solid-paint leaf operations that can
 /// stream directly into instances without building `prepared::Op` or
 /// `Realization<Emission>` tables.
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+fn can_stream_no_glyphs(commands: &[cherenkov::Command]) -> bool {
+    if commands.len() <= 1 {
+        return false;
+    }
+    let mut depth = 0_usize;
+    let mut leaves = 0_usize;
+    for cmd in commands {
+        match cmd {
+            cherenkov::Command::BeginTransform { .. } => {
+                if depth >= 8 {
+                    return false;
+                }
+                depth += 1;
+            }
+            cherenkov::Command::End => {
+                let Some(prev) = depth.checked_sub(1) else {
+                    return false;
+                };
+                depth = prev;
+            }
+            cherenkov::Command::Fill {
+                shape,
+                paint: cherenkov::Paint::Solid(_),
+            } => {
+                if let ShapeData::Path { elements, .. } = shape
+                    && elements.len() > 10
+                {
+                    return false;
+                }
+                leaves += 1;
+            }
+            cherenkov::Command::Stroke {
+                shape,
+                stroke,
+                paint: cherenkov::Paint::Solid(_),
+            } => {
+                if let ShapeData::Path { elements, .. } = shape
+                    && elements.len() > 10
+                    && !(stroke.dash_pattern.is_empty()
+                        && matches!(stroke.join, kurbo::Join::Miter)
+                        && matches!(elements.first(), Some(PathEl::MoveTo(_)))
+                        && !matches!(elements.last(), Some(PathEl::ClosePath)))
+                {
+                    return false;
+                }
+                leaves += 1;
+            }
+            cherenkov::Command::Shadow {
+                shape: ShapeData::Rect(_) | ShapeData::RoundedRect(_) | ShapeData::Circle(_),
+                shadow,
+            } => {
+                if !(shadow.sigma.is_finite()
+                    && shadow.sigma >= 0.0
+                    && shadow.offset.x.is_finite()
+                    && shadow.offset.y.is_finite()
+                    && shadow.spread.is_finite())
+                {
+                    return false;
+                }
+                leaves += 1;
+            }
+            _ => return false,
+        }
+    }
+    depth == 0 && leaves > 0
+}
+
 fn can_stream_directly(commands: &[cherenkov::Command], fonts: &FxHashMap<u64, FontData>) -> bool {
     if commands.len() <= 1 {
         return false;
@@ -16513,7 +19406,7 @@ fn emit_streaming_opaque_polyline_into(
     let mut emitted_start_cap = !start_round;
     let mut emitted_end_cap = !end_round;
     if max_segs >= 4 {
-        instances.reserve(max_segs + (max_segs >> 2) + 4);
+        instances.reserve_hint(max_segs + (max_segs >> 2) + 4);
     }
     let last_el_idx = elements.len() - 1;
     for (el_offset, &el) in elements[1..].iter().enumerate() {
@@ -16873,6 +19766,37 @@ fn build_cached_stream_polyline(
     })
 }
 
+#[inline]
+fn quad_culled(v: &[f32; 8], [cx0, cy0, cx1, cy1]: [f32; 4]) -> bool {
+    (v[0] < cx0 && v[2] < cx0 && v[4] < cx0 && v[6] < cx0)
+        || (v[0] > cx1 && v[2] > cx1 && v[4] > cx1 && v[6] > cx1)
+        || (v[1] < cy0 && v[3] < cy0 && v[5] < cy0 && v[7] < cy0)
+        || (v[1] > cy1 && v[3] > cy1 && v[5] > cy1 && v[7] > cy1)
+}
+
+#[inline]
+fn ob_culled(ob: &[f32; 4], [cx0, cy0, cx1, cy1]: [f32; 4]) -> bool {
+    ob[2] < cx0 || ob[0] > cx1 || ob[3] < cy0 || ob[1] > cy1
+}
+
+#[inline]
+fn count_surviving_cached_pieces(
+    pieces: &[CachedPolylinePiece],
+    positive_bbox: bool,
+    cull: [f32; 4],
+) -> usize {
+    let mut surviving = 0_usize;
+    for p in pieces {
+        let culled = match p.kind {
+            CACHED_ORIENTED_QUAD if p.has_extra == 0 => quad_culled(&p.v, cull),
+            CACHED_BBOX_TRI | CACHED_BBOX_QUAD if positive_bbox => ob_culled(&p.ob, cull),
+            _ => false,
+        };
+        surviving += usize::from(!culled);
+    }
+    surviving
+}
+
 /// Similarity-invariant cached emission for streaming opaque miter polylines.
 #[expect(
     clippy::too_many_arguments,
@@ -16994,16 +19918,57 @@ fn emit_cached_stream_polyline(
     let n_pieces = entry.pieces.len();
     let first = instances.len();
     let want_first = instances.is_capturing_first();
-    instances.reserve(n_pieces);
-    let spare = &mut instances.spare_capacity_mut()[..n_pieces];
+    let recip_x = 1.0 / entry.built_sx;
+    let recip_y = 1.0 / entry.built_sy;
+    let rsf = sf / entry.built_sf;
+    let exact_scale = axis_aligned
+        && m0f.to_bits() == entry.built_sx.to_bits()
+        && m3f.to_bits() == entry.built_sy.to_bits()
+        && sf.to_bits() == entry.built_sf.to_bits();
+    let scaled_axis_aligned =
+        !exact_scale && axis_aligned && (cull_rect.is_none() || (m0f != 0.0 && m3f != 0.0));
+    let shifted_cull = exact_scale
+        .then_some(cull_rect)
+        .flatten()
+        .map(|[cx0, cy0, cx1, cy1]| [cx0 - m4f, cy0 - m5f, cx1 - m4f, cy1 - m5f]);
+    let (rx, ry, positive_scale, scaled_cull) = if scaled_axis_aligned {
+        let rx = m0f * recip_x;
+        let ry = m3f * recip_y;
+        let positive_scale = rx > 0.0 && ry > 0.0;
+        let scaled_cull = cull_rect.map(|[cx0, cy0, cx1, cy1]| {
+            let irx = 1.0 / rx;
+            let iry = 1.0 / ry;
+            let lx0 = (cx0 - m4f) * irx;
+            let lx1 = (cx1 - m4f) * irx;
+            let ly0 = (cy0 - m5f) * iry;
+            let ly1 = (cy1 - m5f) * iry;
+            [lx0.min(lx1), ly0.min(ly1), lx0.max(lx1), ly0.max(ly1)]
+        });
+        (rx, ry, positive_scale, scaled_cull)
+    } else {
+        (0.0, 0.0, false, None)
+    };
+    let reserve_count = if instances.remaining_capacity() < n_pieces {
+        match (shifted_cull, scaled_cull) {
+            (Some(cull), _) => count_surviving_cached_pieces(&entry.pieces, true, cull),
+            (None, Some(cull)) => {
+                count_surviving_cached_pieces(&entry.pieces, positive_scale, cull)
+            }
+            (None, None) => n_pieces,
+        }
+    } else {
+        n_pieces
+    };
+    if reserve_count == 0 {
+        return Some(bounds);
+    }
+    instances.reserve(reserve_count);
+    let spare = &mut instances.spare_capacity_mut()[..reserve_count];
     let mut work = *template;
     let base_inner = template.inner;
     let mut out_n = 0_usize;
     let mut first_written: Option<Instance> = None;
 
-    let recip_x = 1.0 / entry.built_sx;
-    let recip_y = 1.0 / entry.built_sy;
-    let rsf = sf / entry.built_sf;
     let map_local = |x: f32, y: f32| -> [f32; 2] {
         if axis_aligned {
             [x * m0f + m4f, y * m3f + m5f]
@@ -17013,15 +19978,9 @@ fn emit_cached_stream_polyline(
     };
     let map_scaled = |sx: f32, sy: f32| -> [f32; 2] { map_local(sx * recip_x, sy * recip_y) };
 
-    if axis_aligned
-        && m0f.to_bits() == entry.built_sx.to_bits()
-        && m3f.to_bits() == entry.built_sy.to_bits()
-        && sf.to_bits() == entry.built_sf.to_bits()
-    {
+    if exact_scale {
         // Zero-multiply translation fast path: vertices and bounds are already
         // pre-scaled at `(built_sx, built_sy, built_sf)`.
-        let shifted_cull =
-            cull_rect.map(|[cx0, cy0, cx1, cy1]| [cx0 - m4f, cy0 - m5f, cx1 - m4f, cy1 - m5f]);
         #[cfg(target_arch = "aarch64")]
         let simd_done = if shifted_cull.is_none() {
             use std::arch::aarch64::{
@@ -17178,21 +20137,7 @@ fn emit_cached_stream_polyline(
             for p in &entry.pieces {
                 match p.kind {
                     CACHED_ORIENTED_QUAD if p.has_extra == 0 => {
-                        if let Some([scx0, scy0, scx1, scy1]) = shifted_cull
-                            && ((p.v[0] < scx0 && p.v[2] < scx0 && p.v[4] < scx0 && p.v[6] < scx0)
-                                || (p.v[0] > scx1
-                                    && p.v[2] > scx1
-                                    && p.v[4] > scx1
-                                    && p.v[6] > scx1)
-                                || (p.v[1] < scy0
-                                    && p.v[3] < scy0
-                                    && p.v[5] < scy0
-                                    && p.v[7] < scy0)
-                                || (p.v[1] > scy1
-                                    && p.v[3] > scy1
-                                    && p.v[5] > scy1
-                                    && p.v[7] > scy1))
-                        {
+                        if shifted_cull.is_some_and(|cull| quad_culled(&p.v, cull)) {
                             continue;
                         }
                         work.shape = Shape {
@@ -17211,12 +20156,7 @@ fn emit_cached_stream_polyline(
                         out_n += 1;
                     }
                     CACHED_BBOX_TRI => {
-                        if let Some([scx0, scy0, scx1, scy1]) = shifted_cull
-                            && (p.ob[2] < scx0
-                                || p.ob[0] > scx1
-                                || p.ob[3] < scy0
-                                || p.ob[1] > scy1)
-                        {
+                        if shifted_cull.is_some_and(|cull| ob_culled(&p.ob, cull)) {
                             continue;
                         }
                         work.shape = Shape {
@@ -17240,12 +20180,7 @@ fn emit_cached_stream_polyline(
                         out_n += 1;
                     }
                     CACHED_BBOX_QUAD => {
-                        if let Some([scx0, scy0, scx1, scy1]) = shifted_cull
-                            && (p.ob[2] < scx0
-                                || p.ob[0] > scx1
-                                || p.ob[3] < scy0
-                                || p.ob[1] > scy1)
-                        {
+                        if shifted_cull.is_some_and(|cull| ob_culled(&p.ob, cull)) {
                             continue;
                         }
                         work.shape = Shape {
@@ -17290,25 +20225,13 @@ fn emit_cached_stream_polyline(
                 }
             }
         }
-    } else if axis_aligned && (cull_rect.is_none() || (m0f != 0.0 && m3f != 0.0)) {
-        let rx = m0f * recip_x;
-        let ry = m3f * recip_y;
+    } else if scaled_axis_aligned {
         let rsf_lo = 1.5 * rsf - 1.5;
         let rsf_hi = -1.5 * rsf + 1.5;
         let bias_x_lo = 1.5 * rx - 1.5 + m4f;
         let bias_x_hi = -1.5 * rx + 1.5 + m4f;
         let offset_y_lo = 1.5 * ry - 1.5 + m5f;
         let offset_y_hi = -1.5 * ry + 1.5 + m5f;
-        let positive_scale = rx > 0.0 && ry > 0.0;
-        let scaled_cull = cull_rect.map(|[cx0, cy0, cx1, cy1]| {
-            let irx = 1.0 / rx;
-            let iry = 1.0 / ry;
-            let lx0 = (cx0 - m4f) * irx;
-            let lx1 = (cx1 - m4f) * irx;
-            let ly0 = (cy0 - m5f) * iry;
-            let ly1 = (cy1 - m5f) * iry;
-            [lx0.min(lx1), ly0.min(ly1), lx0.max(lx1), ly0.max(ly1)]
-        });
         #[cfg(target_arch = "aarch64")]
         let simd_done = if scaled_cull.is_none() && positive_scale {
             use std::arch::aarch64::{
@@ -17497,21 +20420,7 @@ fn emit_cached_stream_polyline(
             for p in &entry.pieces {
                 match p.kind {
                     CACHED_ORIENTED_QUAD if p.has_extra == 0 => {
-                        if let Some([lcx0, lcy0, lcx1, lcy1]) = scaled_cull
-                            && ((p.v[0] < lcx0 && p.v[2] < lcx0 && p.v[4] < lcx0 && p.v[6] < lcx0)
-                                || (p.v[0] > lcx1
-                                    && p.v[2] > lcx1
-                                    && p.v[4] > lcx1
-                                    && p.v[6] > lcx1)
-                                || (p.v[1] < lcy0
-                                    && p.v[3] < lcy0
-                                    && p.v[5] < lcy0
-                                    && p.v[7] < lcy0)
-                                || (p.v[1] > lcy1
-                                    && p.v[3] > lcy1
-                                    && p.v[5] > lcy1
-                                    && p.v[7] > lcy1))
-                        {
+                        if scaled_cull.is_some_and(|cull| quad_culled(&p.v, cull)) {
                             continue;
                         }
                         work.shape = Shape {
@@ -17540,12 +20449,7 @@ fn emit_cached_stream_polyline(
                         out_n += 1;
                     }
                     CACHED_BBOX_TRI if positive_scale => {
-                        if let Some([lcx0, lcy0, lcx1, lcy1]) = scaled_cull
-                            && (p.ob[2] < lcx0
-                                || p.ob[0] > lcx1
-                                || p.ob[3] < lcy0
-                                || p.ob[1] > lcy1)
-                        {
+                        if scaled_cull.is_some_and(|cull| ob_culled(&p.ob, cull)) {
                             continue;
                         }
                         work.shape = Shape {
@@ -17569,12 +20473,7 @@ fn emit_cached_stream_polyline(
                         out_n += 1;
                     }
                     CACHED_BBOX_QUAD if positive_scale => {
-                        if let Some([lcx0, lcy0, lcx1, lcy1]) = scaled_cull
-                            && (p.ob[2] < lcx0
-                                || p.ob[0] > lcx1
-                                || p.ob[3] < lcy0
-                                || p.ob[1] > lcy1)
-                        {
+                        if scaled_cull.is_some_and(|cull| ob_culled(&p.ob, cull)) {
                             continue;
                         }
                         work.shape = Shape {
@@ -17645,7 +20544,8 @@ fn emit_cached_stream_polyline(
             }
         }
     }
-    // SAFETY: `spare[..out_n]` was initialized in-bounds after `reserve(n_pieces)`.
+    debug_assert!(out_n <= reserve_count);
+    // SAFETY: `spare[..out_n]` was initialized in-bounds after `reserve(reserve_count)`.
     unsafe {
         instances.set_len(first + out_n);
     }
@@ -17928,6 +20828,13 @@ fn coverage_support_bbox(inst: &Instance, cached_alpha: &mut (u32, f32)) -> [f32
             let d = inst.affine[3];
             let cx = inst.affine[4];
             let cy = inst.affine[5];
+            let x0 = a * inst.bounds[0] + cx;
+            let x1 = a * inst.bounds[2] + cx;
+            let y0 = d * inst.bounds[1] + cy;
+            let y1 = d * inst.bounds[3] + cy;
+            if inst.params[0] == 0.0 {
+                return [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)];
+            }
             let intensity = shadow_tail_intensity(inst.color) * inst.params[1].abs();
             let bits = intensity.to_bits();
             let k = if bits == cached_alpha.0 {
@@ -17939,10 +20846,6 @@ fn coverage_support_bbox(inst: &Instance, cached_alpha: &mut (u32, f32)) -> [f32
             };
             let rx = a.abs() * (inst.params[0] * k + inst.shape.half[0]);
             let ry = d.abs() * (inst.params[0] * k + inst.shape.half[1]);
-            let x0 = a * inst.bounds[0] + cx;
-            let x1 = a * inst.bounds[2] + cx;
-            let y0 = d * inst.bounds[1] + cy;
-            let y1 = d * inst.bounds[3] + cy;
             return [
                 x0.min(x1).max(cx - rx),
                 y0.min(y1).max(cy - ry),
@@ -17954,20 +20857,89 @@ fn coverage_support_bbox(inst: &Instance, cached_alpha: &mut (u32, f32)) -> [f32
     device_bbox(inst)
 }
 
-/// Checks whether a coverage-order pass with interleaved `Shadow` and `Simple`
-/// ranges can hoist every `Shadow` range ahead of every `Simple` range without
-/// changing a single pixel's blend order (`∀ j < k: support(S_k) ∩ support(P_j) = ∅`).
-fn compute_hoisted_shadow_count(
+/// Computes the scale-invariant 1-quadrant shadow mask key and local flat-interior
+/// half-extents `(fx_local, fy_local)` for a uniform circular rounded box.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    clippy::float_cmp,
+    reason = "dimensionless shadow ratios are finite, non-negative, and bounded"
+)]
+fn shadow_mask_key_and_flat(shape: Shape, sigma: f32) -> Option<(glyph::ShadowMaskKey, [f32; 2])> {
+    if sigma < 0.25 || !sigma.is_finite() || shape.aspect != 1.0 || shape.exponent != 2.0 {
+        return None;
+    }
+    let hx = shape.half[0];
+    let hy = shape.half[1];
+    if !hx.is_finite() || !hy.is_finite() || hx < 0.0 || hy < 0.0 {
+        return None;
+    }
+    let radius = shape.radii[0];
+    if !radius.is_finite()
+        || radius < 0.0
+        || shape.radii[1] != radius
+        || shape.radii[2] != radius
+        || shape.radii[3] != radius
+    {
+        return None;
+    }
+    let r_clamped = radius.min(hx.min(hy));
+    let inv_sigma = 1.0 / sigma;
+    let r_norm = r_clamped * inv_sigma;
+    if r_norm < glyph::SHADOW_MASK_MIN_R_OVER_SIGMA || r_norm > glyph::SHADOW_MASK_MAX_R_OVER_SIGMA
+    {
+        return None;
+    }
+    let support = glyph::SHADOW_MASK_SUPPORT_SIGMAS;
+    let q_scale = glyph::SHADOW_MASK_KEY_SCALE;
+    let inv_q = 1.0 / q_scale;
+    let quant_axis = |half: f32| -> (u32, f32) {
+        let half_norm = half * inv_sigma;
+        let flat_norm = (half_norm - r_norm - support).max(0.0);
+        let edge_norm = half_norm - flat_norm;
+        let edge_q = edge_norm.mul_add(q_scale, 0.5) as u32;
+        let flat_local = (edge_q as f32 * inv_q).mul_add(-sigma, half).max(0.0);
+        (edge_q, flat_local)
+    };
+    let (ex, flat_x) = quant_axis(hx);
+    let (ey, flat_y) = quant_axis(hy);
+    let radius_q = (r_norm.mul_add(q_scale, 0.5) as u32).min(ex.min(ey));
+    Some((
+        glyph::ShadowMaskKey {
+            ex,
+            ey,
+            radius: radius_q,
+        },
+        [flat_x, flat_y],
+    ))
+}
+
+/// Greedily partitions a coverage-order pass's interleaved `Shadow` and
+/// `Simple` ranges into waves where every `Shadow` range in a wave is pairwise
+/// disjoint from every earlier `Simple` range in the same wave
+/// (`∀ j < k in wave: support(S_k) ∩ support(P_j) = ∅`).
+///
+/// Returns an empty vector if wave hoisting would not strictly reduce the
+/// number of partial-phase draws compared to `ranges.len()`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "greedy wave partition with fast union-box rejection"
+)]
+fn compute_hoisted_waves(
     ranges: &[DrawRange],
     instances: &[Instance],
     simple_bboxes: &mut Vec<[f32; 4]>,
-) -> u32 {
+) -> Vec<HoistedWave> {
     if ranges.len() < 4 || !ranges.iter().any(|r| r.variant == ShaderVariant::Shadow) {
-        return 0;
+        return Vec::new();
     }
     let mut expected_start = ranges[0].instances.start;
-    let mut shadow_count = 0_u32;
-    let mut simple_count = 0_u32;
+    let mut waves = Vec::new();
+    let mut wave_range_start = 0_u32;
+    let mut wave_inst_start = ranges[0].instances.start;
+    let mut wave_shadow = 0_u32;
+    let mut wave_simple = 0_u32;
     let mut simple_union = [
         f32::INFINITY,
         f32::INFINITY,
@@ -17976,7 +20948,7 @@ fn compute_hoisted_shadow_count(
     ];
     simple_bboxes.clear();
     let mut cached_alpha = (u32::MAX, 3.0_f32);
-    for r in ranges {
+    for (ri, r) in ranges.iter().enumerate() {
         if r.gpu.is_some()
             || r.source.is_some()
             || r.image.is_some()
@@ -17985,7 +20957,7 @@ fn compute_hoisted_shadow_count(
             || r.instances.start != expected_start
             || !matches!(r.variant, ShaderVariant::Simple | ShaderVariant::Shadow)
         {
-            return 0;
+            return Vec::new();
         }
         expected_start = r.instances.end;
         let slice = &instances[r.instances.start as usize..r.instances.end as usize];
@@ -18001,14 +20973,16 @@ fn compute_hoisted_shadow_count(
         for inst in slice {
             let b = coverage_support_bbox(inst, &mut cached_alpha);
             if !b.iter().all(|v| v.is_finite()) {
-                return 0;
+                return Vec::new();
             }
             bbox[0] = bbox[0].min(b[0]);
             bbox[1] = bbox[1].min(b[1]);
             bbox[2] = bbox[2].max(b[2]);
             bbox[3] = bbox[3].max(b[3]);
         }
+        let r_len = r.instances.end - r.instances.start;
         if r.variant == ShaderVariant::Shadow {
+            let mut overlaps = false;
             if bbox[0] < simple_union[2]
                 && bbox[2] > simple_union[0]
                 && bbox[1] < simple_union[3]
@@ -18016,24 +20990,58 @@ fn compute_hoisted_shadow_count(
             {
                 for sb in simple_bboxes.iter() {
                     if bbox[0] < sb[2] && bbox[2] > sb[0] && bbox[1] < sb[3] && bbox[3] > sb[1] {
-                        return 0;
+                        overlaps = true;
+                        break;
                     }
                 }
             }
-            shadow_count = shadow_count.saturating_add(r.instances.end - r.instances.start);
+            if overlaps {
+                let ri_u32 = u32::try_from(ri).expect("range index fits u32");
+                waves.push(HoistedWave {
+                    range_start: wave_range_start,
+                    range_end: ri_u32,
+                    inst_start: wave_inst_start,
+                    shadow_count: wave_shadow,
+                    simple_count: wave_simple,
+                });
+                wave_range_start = ri_u32;
+                wave_inst_start = r.instances.start;
+                wave_shadow = r_len;
+                wave_simple = 0;
+                simple_union = [
+                    f32::INFINITY,
+                    f32::INFINITY,
+                    f32::NEG_INFINITY,
+                    f32::NEG_INFINITY,
+                ];
+                simple_bboxes.clear();
+            } else {
+                wave_shadow = wave_shadow.saturating_add(r_len);
+            }
         } else {
             simple_union[0] = simple_union[0].min(bbox[0]);
             simple_union[1] = simple_union[1].min(bbox[1]);
             simple_union[2] = simple_union[2].max(bbox[2]);
             simple_union[3] = simple_union[3].max(bbox[3]);
             simple_bboxes.push(bbox);
-            simple_count = simple_count.saturating_add(r.instances.end - r.instances.start);
+            wave_simple = wave_simple.saturating_add(r_len);
         }
     }
-    if shadow_count > 0 && simple_count > 0 {
-        shadow_count
+    waves.push(HoistedWave {
+        range_start: wave_range_start,
+        range_end: u32::try_from(ranges.len()).expect("range count fits u32"),
+        inst_start: wave_inst_start,
+        shadow_count: wave_shadow,
+        simple_count: wave_simple,
+    });
+    let hoisted_draws: usize = waves
+        .iter()
+        .map(|w| usize::from(w.shadow_count > 0) + usize::from(w.simple_count > 0))
+        .sum();
+    if hoisted_draws < ranges.len() {
+        waves
     } else {
-        0
+        Vec::new()
     }
 }
 
@@ -18715,11 +21723,22 @@ mod tests {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         enum Kind {
             Fill,
+            ShaderFill,
             Stroke,
             Dashed,
             ShaderStroke,
             RoundedStroke,
         }
+
+        let make_shader_paint = || {
+            ResolvedPaint::Shader(Box::new(super::super::prepared::ResolvedShader {
+                source: cherenkov::ShaderPaint {
+                    shader: cherenkov::ShaderId::new(1),
+                    uniforms: Vec::new(),
+                },
+                sampling: Affine::IDENTITY,
+            }))
+        };
 
         let (device, _queue) = device_and_queue().expect("coverage test device");
         let atlas = Atlas::new(&device, u64::MAX);
@@ -18738,10 +21757,12 @@ mod tests {
         // Fills and strokes of a large path take the GPU route when the
         // device computes; a stroke ships its centerline as records, and a
         // shader-painted stroke keeps its kurbo outline on the fill route.
+        // Only shader-painted paths retain `local_bounds`.
         // `frames` is 3 where the leaf retains: a hit, then a translation.
         for (has_compute, kind, large, gpu) in [
             (true, Kind::Fill, false, false),
             (true, Kind::Fill, true, true),
+            (true, Kind::ShaderFill, true, true),
             (false, Kind::Fill, true, false),
             (true, Kind::Stroke, true, true),
             (true, Kind::Stroke, false, false),
@@ -18752,8 +21773,9 @@ mod tests {
             (true, Kind::ShaderStroke, true, true),
             (true, Kind::RoundedStroke, true, true),
         ] {
+            let shader_paint = matches!(kind, Kind::ShaderFill | Kind::ShaderStroke);
             let op = match kind {
-                Kind::Fill => {
+                Kind::Fill | Kind::ShaderFill => {
                     let rectangles = if large { 1024 } else { 1 };
                     let mut geometry = BezPath::new();
                     for index in 0..rectangles {
@@ -18774,7 +21796,11 @@ mod tests {
                             content: path::hash_elements(&elements, FillRule::NonZero as u64),
                             elements: elements.into(),
                         },
-                        paint: ResolvedPaint::Solid([1.0; 4]),
+                        paint: if shader_paint {
+                            make_shader_paint()
+                        } else {
+                            ResolvedPaint::Solid([1.0; 4])
+                        },
                     }
                 }
                 Kind::Stroke | Kind::Dashed | Kind::ShaderStroke | Kind::RoundedStroke => {
@@ -18820,16 +21846,8 @@ mod tests {
                         rule: FillRule::NonZero,
                         complexity: path::Complexity::of_shape(&shape),
                         outline: super::super::prepared::Outline::Stroke { shape, stroke },
-                        paint: if kind == Kind::ShaderStroke {
-                            ResolvedPaint::Shader(Box::new(
-                                super::super::prepared::ResolvedShader {
-                                    source: cherenkov::ShaderPaint {
-                                        shader: cherenkov::ShaderId::new(1),
-                                        uniforms: Vec::new(),
-                                    },
-                                    sampling: Affine::IDENTITY,
-                                },
-                            ))
+                        paint: if shader_paint {
+                            make_shader_paint()
                         } else {
                             ResolvedPaint::Solid([1.0; 4])
                         },
@@ -18838,11 +21856,7 @@ mod tests {
             };
             // A shader paint reads device bounds, so a translation does not
             // re-place it: it is checked for its route on one frame.
-            let frames = if gpu && kind != Kind::ShaderStroke {
-                3
-            } else {
-                1
-            };
+            let frames = if gpu && !shader_paint { 3 } else { 1 };
             let mut cache = Realization::default();
             let mut retained = ContentData::new(cherenkov::Picture::record(|_| {}));
             let mut previous_geometry = None;
@@ -18955,7 +21969,7 @@ mod tests {
                     assert_eq!(prepared.path.strokes.is_empty(), !compute_stroke);
                     assert_eq!(prepared.path.elements.is_empty(), compute_stroke);
                     assert_eq!(prepared.path.dash.is_some(), kind == Kind::Dashed);
-                    assert_eq!(prepared.local_bounds.is_some(), !compute_stroke);
+                    assert_eq!(prepared.local_bounds.is_some(), shader_paint);
                     let geometry = if compute_stroke {
                         Arc::as_ptr(&prepared.path.strokes).cast::<u8>()
                     } else {
@@ -18988,6 +22002,41 @@ mod tests {
                     }
                     previous_draw = Arc::as_ptr(draw);
                 }
+            }
+            if gpu && matches!(kind, Kind::Fill | Kind::Stroke) {
+                let mut shader_op = op;
+                if let Op::Path { paint, .. } = &mut shader_op {
+                    *paint = make_shader_paint();
+                }
+                cache.valid = false;
+                retained
+                    .storage
+                    .retain_gpu_paths(std::slice::from_ref(&shader_op));
+                let mut frame = Frame::default();
+                let mut anchors = AnchorScratch::default();
+                let mut raster = path::EmitScratch::new();
+                let mut lowering = Lowering::new(
+                    &mut frame,
+                    (128, 128),
+                    &mut anchors,
+                    &mut raster,
+                    has_compute.then(test_limit),
+                );
+                lowering.begin_pass(Target::Part(0), None);
+                lowering
+                    .leaf(
+                        (0, &shader_op),
+                        None,
+                        &mut cache,
+                        &mut retained.storage,
+                        &glyphs,
+                        &cherenkov::DisplayList::default(),
+                    )
+                    .expect("shader paint after non-shader cache entry");
+                let prepared = &retained.storage.gpu_paths[&0];
+                assert!(prepared.local_bounds.is_some());
+                assert!(prepared.path.strokes.is_empty());
+                assert!(!prepared.path.elements.is_empty());
             }
         }
     }
@@ -19163,6 +22212,12 @@ mod tests {
         assert_eq!(variant_after(open, &image, &[]), ShaderVariant::Full);
         assert_eq!(
             variant_after(ShaderVariant::Full, &gradient(2), &[]),
+            ShaderVariant::Gradient
+        );
+        let mut clipped_gradient = gradient(2);
+        clipped_gradient.meta[3] |= FLAG_HAS_CLIP << 24;
+        assert_eq!(
+            variant_after(ShaderVariant::Full, &clipped_gradient, &[]),
             ShaderVariant::Full
         );
     }
@@ -19585,20 +22640,21 @@ mod tests {
         )
         .expect("shadow");
         assert_eq!(lowering.frame.instances.len(), 1);
-        assert!(
-            lowering.frame.instances[0]
-                .shape
-                .half
-                .iter()
-                .all(|h| *h > 0.0)
-        );
-        assert!(
-            lowering.frame.instances[0]
-                .shape
-                .radii
-                .iter()
-                .all(|r| *r >= 0.0)
-        );
+        let inst = &lowering.frame.instances[0];
+        assert!(inst.bounds[2] > inst.bounds[0] && inst.bounds[3] > inst.bounds[1]);
+        if inst.params[0] == 0.0 {
+            assert!(inst.shape.half.iter().all(|h| *h >= 0.0));
+            assert!(matches!(
+                lowering.pending.first(),
+                Some(glyph::PendingRaster::ShadowMask {
+                    key: glyph::ShadowMaskKey { ex, ey, .. },
+                    ..
+                }) if *ex > 0 && *ey > 0
+            ));
+        } else {
+            assert!(inst.shape.half.iter().all(|h| *h > 0.0));
+        }
+        assert!(inst.shape.radii.iter().all(|r| *r >= 0.0));
     }
 
     /// The strip tests' rects have integer coordinates, so every area and
@@ -20578,7 +23634,7 @@ mod tests {
             has_opaque_interior: false,
             has_analytic_path: false,
             vertex_flags: 0,
-            hoisted_shadow_count: 0,
+            hoisted_waves: Vec::new(),
         };
         let mut frame = Frame {
             instances: vec![
@@ -20703,7 +23759,7 @@ mod tests {
                     has_opaque_interior: false,
                     has_analytic_path: false,
                     vertex_flags: 0,
-                    hoisted_shadow_count: 0,
+                    hoisted_waves: Vec::new(),
                 },
                 Pass {
                     color_range: ColorRange::Standard,
@@ -20726,7 +23782,7 @@ mod tests {
                     has_opaque_interior: false,
                     has_analytic_path: false,
                     vertex_flags: 0,
-                    hoisted_shadow_count: 0,
+                    hoisted_waves: Vec::new(),
                 },
             ],
             filter_scopes: vec![FilterScope {
@@ -20902,7 +23958,7 @@ mod tests {
     }
 
     #[test]
-    fn hoisted_shadow_count_hoists_disjoint_cards_and_rejects_overlap() {
+    fn shadow_mask_batches_uniform_cards_and_waves_hoist_analytic_stacks() {
         use cherenkov::{Draw as _, Picture, Shadow};
         let Some((device, _queue)) = device_and_queue() else {
             return;
@@ -20913,8 +23969,9 @@ mod tests {
             spread: 0.0,
             color: WorkingColor::new([0.0, 0.0, 0.0, 0.22]),
         };
-        // Two well-separated cards: card 1's shadow is strictly below card 0.
-        let disjoint = ContentData::new(Picture::record(|c| {
+        // Uniform circular rounded-rect shadows sample the cached 1-quadrant atlas
+        // mask inside `ShaderVariant::Simple`, collapsing cards + shadows into 1 range.
+        let uniform = ContentData::new(Picture::record(|c| {
             for i in 0..3 {
                 let y = f64::from(i).mul_add(40.0, 10.0);
                 let card = kurbo::RoundedRect::new(8.0, y, 120.0, y + 28.0, 6.0);
@@ -20922,26 +23979,67 @@ mod tests {
                 c.fill(card, WorkingColor::WHITE);
             }
         }));
-        let frame = lower_clipped_root(&device, Rect::new(0.0, 0.0, 128.0, 128.0), disjoint);
-        assert!(
-            frame.passes[0].hoisted_shadow_count > 0,
-            "disjoint card stack must hoist shadow ranges"
+        let uniform_frame = lower_clipped_root(&device, Rect::new(0.0, 0.0, 128.0, 128.0), uniform);
+        assert_eq!(
+            uniform_frame.passes[0].ranges.len(),
+            1,
+            "cached uniform shadow masks must stay in a single Simple range"
+        );
+        assert_eq!(
+            uniform_frame.passes[0].ranges[0].variant,
+            ShaderVariant::Simple
         );
 
-        // Overlapping cards: card 1's shadow overlaps card 0, so hoisting must abort.
+        // Asymmetric corner radii fall back to analytic `ShaderVariant::Shadow`.
+        let asym = kurbo::RoundedRectRadii::new(6.0, 2.0, 6.0, 2.0);
+        // 1) Disjoint cards: all hoist into a single wave.
+        let disjoint = ContentData::new(Picture::record(|c| {
+            for i in 0..3 {
+                let y = f64::from(i).mul_add(40.0, 10.0);
+                let card = kurbo::RoundedRect::new(8.0, y, 120.0, y + 28.0, asym);
+                c.shadow(card, shadow);
+                c.fill(card, WorkingColor::WHITE);
+            }
+        }));
+        let frame = lower_clipped_root(&device, Rect::new(0.0, 0.0, 128.0, 128.0), disjoint);
+        assert_eq!(
+            frame.passes[0].hoisted_waves.len(),
+            1,
+            "disjoint analytic card stack must hoist into 1 wave"
+        );
+
+        // 2) Two stacked disjoint layers (k=2): partitions into 2 hoisted waves.
+        let stacked = ContentData::new(Picture::record(|c| {
+            for _layer in 0..2 {
+                for i in 0..3 {
+                    let y = f64::from(i).mul_add(40.0, 10.0);
+                    let card = kurbo::RoundedRect::new(8.0, y, 120.0, y + 28.0, asym);
+                    c.shadow(card, shadow);
+                    c.fill(card, WorkingColor::WHITE);
+                }
+            }
+        }));
+        let stacked_frame = lower_clipped_root(&device, Rect::new(0.0, 0.0, 128.0, 128.0), stacked);
+        assert_eq!(
+            stacked_frame.passes[0].hoisted_waves.len(),
+            2,
+            "two stacked analytic card layers must partition into 2 waves"
+        );
+
+        // 3) Strictly pairwise-overlapping cards: wave hoisting gives no win and stays off.
         let overlapping = ContentData::new(Picture::record(|c| {
             for i in 0..3 {
                 let y = f64::from(i).mul_add(16.0, 10.0);
-                let card = kurbo::RoundedRect::new(8.0, y, 120.0, y + 28.0, 6.0);
+                let card = kurbo::RoundedRect::new(8.0, y, 120.0, y + 28.0, asym);
                 c.shadow(card, shadow);
                 c.fill(card, WorkingColor::WHITE);
             }
         }));
         let overlap_frame =
             lower_clipped_root(&device, Rect::new(0.0, 0.0, 128.0, 128.0), overlapping);
-        assert_eq!(
-            overlap_frame.passes[0].hoisted_shadow_count, 0,
-            "overlapping shadow must never be hoisted ahead of earlier fills"
+        assert!(
+            overlap_frame.passes[0].hoisted_waves.is_empty(),
+            "strictly overlapping shadows must not hoist"
         );
     }
 
@@ -21065,5 +24163,279 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn prepared_gpu_reuses_local_geometry_across_small_scale_drift() {
+        let mut path = kurbo::BezPath::new();
+        for i in 0..500 {
+            let y = f64::from(i) * 0.5;
+            path.move_to((0.0, y));
+            path.line_to((40.0, y));
+            path.line_to((40.0, y + 0.25));
+            path.line_to((0.0, y + 0.25));
+            path.close_path();
+        }
+        let stroke = kurbo::Stroke::new(2.5);
+        let shape = cherenkov::ShapeData::Path {
+            elements: path.elements().to_vec().into(),
+            rule: FillRule::NonZero,
+        };
+        let op = Op::Path {
+            local: Affine::IDENTITY,
+            rule: FillRule::NonZero,
+            outline: super::super::prepared::Outline::Stroke {
+                shape: shape.clone(),
+                stroke,
+            },
+            paint: ResolvedPaint::Solid([1.0; 4]),
+            complexity: path::Complexity::of_shape(&shape),
+        };
+        let (device, _queue) = device_and_queue().expect("device");
+        let atlas = Atlas::new(&device, u64::MAX);
+        let fonts = FxHashMap::default();
+        let images = FxHashMap::default();
+        let bitmaps = FxHashMap::default();
+        let content = FxHashMap::default();
+        let glyphs = GlyphContext {
+            atlas: &atlas,
+            fonts: &fonts,
+            images: &images,
+            bitmaps: &bitmaps,
+            content: &content,
+            live_stamp: 0,
+        };
+        let mut storage = EmissionStorage::default();
+        let mut first_ptr = None;
+        let drift_step = 1.0 / 1_048_576.0;
+        for frame_i in [0_u32, 1, 30, 149] {
+            storage.retain_gpu_paths(std::slice::from_ref(&op));
+            let mut frame = Frame::default();
+            let mut anchors = AnchorScratch::default();
+            let mut raster = path::EmitScratch::new();
+            let mut lowering = Lowering::new(
+                &mut frame,
+                (2752, 2064),
+                &mut anchors,
+                &mut raster,
+                Some(test_limit()),
+            );
+            lowering.begin_pass(Target::Part(0), None);
+            let s = 5.375 * (f64::from(frame_i) + 1.0).mul_add(drift_step, 1.0);
+            lowering.transform = Affine::scale(s);
+            let mut cache = Realization::default();
+            lowering
+                .leaf(
+                    (0, &op),
+                    None,
+                    &mut cache,
+                    &mut storage,
+                    &glyphs,
+                    &cherenkov::DisplayList::default(),
+                )
+                .expect("lower gpu stroke");
+            let ptr = Arc::as_ptr(&storage.gpu_paths[&0].path.strokes);
+            if let Some(prev) = first_ptr {
+                assert_eq!(
+                    ptr, prev,
+                    "frame {frame_i}: PreparedGpu must reuse local stroke records across 2^-20 drift"
+                );
+            } else {
+                first_ptr = Some(ptr);
+            }
+        }
+    }
+
+    #[test]
+    fn surface_pass_culls_filter_free_isolation_scratch_only() {
+        let mut frame = Frame::default();
+        let mut anchors = AnchorScratch::default();
+        let mut raster = path::EmitScratch::new();
+        let mut lowering = Lowering::new(&mut frame, (400, 300), &mut anchors, &mut raster, None);
+        lowering.begin_pass(Target::Part(0), None);
+        assert!(lowering.is_surface_pass());
+
+        lowering.open_isolation(
+            None,
+            None,
+            0.8,
+            cherenkov::BlendMode::Normal,
+            cherenkov::BlendSpace::SrgbEncoded,
+        );
+        assert!(
+            lowering.is_surface_pass(),
+            "filter-free unprojected isolation scratch is bounded by the viewport"
+        );
+
+        lowering.open_isolation(
+            None,
+            Some(LayerFilter {
+                id: cherenkov::FilterId::new(1),
+                transform: None,
+            }),
+            1.0,
+            cherenkov::BlendMode::Normal,
+            cherenkov::BlendSpace::Linear,
+        );
+        assert!(
+            !lowering.is_surface_pass(),
+            "filtered isolation scratch must not cull off-viewport filter apron contributors"
+        );
+        lowering.close_isolation();
+        assert!(lowering.is_surface_pass());
+        lowering.close_isolation();
+        assert!(lowering.is_surface_pass());
+    }
+
+    #[test]
+    fn instance_buf_reserve_hint_preserves_direct_slot_and_overflow_records_need() {
+        let mut backing = vec![Instance::new(0); 8];
+        let mut buf = InstanceBuf::default();
+        // SAFETY: `backing` outlives the attached window and is exclusively borrowed.
+        unsafe {
+            buf.attach_direct(
+                std::ptr::NonNull::new(backing.as_mut_ptr()).expect("non-null vec"),
+                backing.len(),
+            );
+        }
+        buf.push(Instance::new(0));
+        assert!(buf.is_direct());
+        assert_eq!(buf.remaining_capacity(), 7);
+        assert_eq!(buf.direct_overflow_need(), 0);
+
+        // Over-estimating via `reserve_hint` must not overflow or read back a
+        // fixed-size direct slot.
+        buf.reserve_hint(64);
+        assert!(buf.is_direct());
+        assert_eq!(buf.remaining_capacity(), 7);
+        assert_eq!(buf.direct_overflow_need(), 0);
+
+        // An exact `reserve` past direct capacity materializes into `Vec` and
+        // preserves the peak needed slot count even if `len` later shrinks.
+        buf.reserve(16);
+        assert!(!buf.is_direct());
+        assert_eq!(buf.direct_overflow_need(), 17);
+        buf.truncate(1);
+        assert_eq!(buf.len(), 1);
+        assert_eq!(buf.direct_overflow_need(), 17);
+
+        buf.detach_direct();
+        assert_eq!(buf.direct_overflow_need(), 0);
+        // Detached `reserve_hint` pre-allocates the CPU `Vec`.
+        buf.reserve_hint(32);
+        assert!(buf.capacity() >= 32);
+    }
+
+    #[test]
+    fn emit_cached_stream_polyline_culls_before_overflowing_direct_slot() {
+        let mut els = Vec::with_capacity(201);
+        els.push(PathEl::MoveTo(Point::new(0.0, 50.0)));
+        for i in 1..=200 {
+            let x = f64::from(i) * 10.0;
+            let y = if i % 2 == 0 { 40.0 } else { 60.0 };
+            els.push(PathEl::LineTo(Point::new(x, y)));
+        }
+        let elements: Arc<[PathEl]> = els.into();
+        let stroke = kurbo::Stroke::new(2.0).with_join(kurbo::Join::Miter);
+        let template = Instance::new(KIND_CONVEX);
+        let mut cache = Vec::new();
+        let visible = Rect::new(0.0, 0.0, 200.0, 100.0);
+
+        // Build cache entry and measure exact visible vs total piece count.
+        let mut ref_buf = InstanceBuf::default();
+        let _ = emit_cached_stream_polyline(
+            &elements,
+            &stroke,
+            [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            true,
+            1.0,
+            Some(visible),
+            &template,
+            &mut ref_buf,
+            &mut cache,
+        )
+        .expect("cached stream polyline");
+        let total_pieces = cache[0].pieces.len();
+        let visible_exact = ref_buf.len();
+        assert!(
+            visible_exact > 0 && visible_exact * 3 < total_pieces,
+            "expected viewport culling to drop most pieces: visible={visible_exact}, total={total_pieces}"
+        );
+
+        // Exact-scale translation path with direct slot smaller than
+        // `total_pieces` but large enough for `visible_exact`.
+        let mut backing = vec![Instance::new(0); visible_exact + 4];
+        let mut direct_buf = InstanceBuf::default();
+        // SAFETY: `backing` outlives the attached window.
+        unsafe {
+            direct_buf.attach_direct(
+                std::ptr::NonNull::new(backing.as_mut_ptr()).expect("non-null vec"),
+                backing.len(),
+            );
+        }
+        let _ = emit_cached_stream_polyline(
+            &elements,
+            &stroke,
+            [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            true,
+            1.0,
+            Some(visible),
+            &template,
+            &mut direct_buf,
+            &mut cache,
+        )
+        .expect("exact-scale cached stream polyline");
+        assert!(
+            direct_buf.is_direct(),
+            "exact-scale culled polyline must stay direct without overflowing"
+        );
+        assert_eq!(direct_buf.len(), visible_exact);
+        assert_eq!(direct_buf.direct_overflow_need(), 0);
+        direct_buf.detach_direct();
+
+        // Scaled axis-aligned path with direct slot smaller than `total_pieces`.
+        let mut ref_scaled = InstanceBuf::default();
+        let _ = emit_cached_stream_polyline(
+            &elements,
+            &stroke,
+            [2.0, 0.0, 0.0, 2.0, 0.0, 0.0],
+            true,
+            2.0,
+            Some(visible),
+            &template,
+            &mut ref_scaled,
+            &mut cache,
+        )
+        .expect("scaled reference");
+        let visible_scaled = ref_scaled.len();
+        assert!(visible_scaled > 0 && visible_scaled < total_pieces);
+
+        let mut backing_scaled = vec![Instance::new(0); visible_scaled + 4];
+        // SAFETY: `backing_scaled` outlives the attached window.
+        unsafe {
+            direct_buf.attach_direct(
+                std::ptr::NonNull::new(backing_scaled.as_mut_ptr()).expect("non-null vec"),
+                backing_scaled.len(),
+            );
+        }
+        let _ = emit_cached_stream_polyline(
+            &elements,
+            &stroke,
+            [2.0, 0.0, 0.0, 2.0, 0.0, 0.0],
+            true,
+            2.0,
+            Some(visible),
+            &template,
+            &mut direct_buf,
+            &mut cache,
+        )
+        .expect("scaled direct cached stream polyline");
+        assert!(
+            direct_buf.is_direct(),
+            "scaled culled polyline must stay direct without overflowing"
+        );
+        assert_eq!(direct_buf.len(), visible_scaled);
+        assert_eq!(direct_buf.direct_overflow_need(), 0);
+        direct_buf.detach_direct();
     }
 }

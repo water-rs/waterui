@@ -1,9 +1,10 @@
-//! The render-thread contract every backend implements.
+//! The UI/main-thread backend contract every backend implements.
 //!
-//! The `cherenkov` crate owns the whole front end and the render thread's
-//! loop. A backend crate supplies the render side only: a config type, a
-//! [`Backend`] implementation, its capability implementations and an
-//! `interop` module.
+//! The `cherenkov` crate owns the whole front end and frame loop on the
+//! UI/main thread. A backend crate supplies the render side only: a config
+//! type, a [`Backend`] implementation, its capability implementations and an
+//! `interop` module. Blocking setup, teardown, shader compilation, and GPU
+//! waits offload onto the blocking thread pool.
 
 #[cfg(target_arch = "wasm32")]
 use core::future::{Future, ready};
@@ -13,8 +14,11 @@ use crate::WorkingColor;
 use rustc_hash::FxHashMap;
 use waterui_frame_rate::combine_all;
 
-/// Values crossing the native render-thread boundary. On wasm32 the render
-/// executor is local to the creating JS thread, so transfer is not required.
+/// Values transferable across threads on native targets.
+///
+/// Covers background init, off-thread teardown, external frame intake, and
+/// worker pool payloads. On wasm32 the engine is single-threaded, so `Send`
+/// is not required.
 #[cfg(not(target_arch = "wasm32"))]
 pub trait RenderTransfer: Send {}
 #[cfg(not(target_arch = "wasm32"))]
@@ -41,13 +45,17 @@ use crate::{Instant, Picture};
 use cherenkov_record::{ContentOp, LayerId, SurfaceId, TextLayoutId};
 use cherenkov_record::{ResourceId, SurfaceTree};
 
-/// The render-thread contract, a zero-sized marker type (`Gpu`, `Raster`).
+/// A blocking wait closure a backend hands to [`Engine::finish_timings_async`]
+/// to execute off the main thread on the blocking pool.
+#[cfg(not(target_arch = "wasm32"))]
+pub type BlockingWait = Box<dyn FnOnce() -> Result<(), RenderError> + Send>;
+
+/// The backend contract, a zero-sized marker type (`Gpu`, `Raster`).
 ///
 /// The [`cherenkov_record::Target`] the layer tree is generic over: an
 /// engine backend's queue is the engine's
 /// [`EngineQueue`](crate::EngineQueue) and its install payload the
-/// render-side [`InstallOp`](crate::message::InstallOp), which is
-/// render-thread transferable like every other render op.
+/// render-side [`InstallOp`](crate::message::InstallOp).
 pub trait Backend:
     Sized
     + cherenkov_record::Target<
@@ -62,15 +70,21 @@ pub trait Backend:
     /// A surface target: [`Offscreen`](crate::Offscreen) or an interop
     /// window target.
     type Target: From<crate::Offscreen> + RenderTransfer + 'static;
-    /// The render-thread state; never leaves that thread.
+    /// Transferable initialization output produced by [`Backend::init`]
+    /// (on the blocking pool in [`Engine::new_async`](crate::Engine::new_async))
+    /// and adopted onto the UI/main thread by [`Backend::adopt`].
+    type Prepared: RenderTransfer + 'static;
+    /// The UI/main-thread renderer state.
     type Renderer: Renderer<Target = Self::Target>;
 
-    /// Runs on the render thread, once. Creates the device or worker pool.
+    /// Initializes the device, pipelines, or worker pool. Runs on the blocking
+    /// pool in [`Engine::new_async`](crate::Engine::new_async), or synchronously
+    /// in [`Engine::new`](crate::Engine::new).
     ///
     /// # Errors
     /// [`EngineError`] when the device or pool cannot be created.
     #[cfg(not(target_arch = "wasm32"))]
-    fn init(config: Self::Config) -> Result<(Self::Renderer, Self::Info), EngineError>;
+    fn init(config: Self::Config) -> Result<(Self::Prepared, Self::Info), EngineError>;
 
     /// Initializes on the owning JS thread without blocking its event loop.
     ///
@@ -79,46 +93,43 @@ pub trait Backend:
     #[cfg(target_arch = "wasm32")]
     fn init(
         config: Self::Config,
-    ) -> impl core::future::Future<Output = Result<(Self::Renderer, Self::Info), EngineError>>;
+    ) -> impl core::future::Future<Output = Result<(Self::Prepared, Self::Info), EngineError>>;
+
+    /// Adopts [`Self::Prepared`] on the UI/main thread into the live renderer.
+    fn adopt(prepared: Self::Prepared) -> Self::Renderer;
 }
 
-/// Everything the render loop asks of a backend. Every method runs on the
-/// render thread.
+/// Everything the engine asks of a backend. Every method runs on the
+/// UI/main thread; blocking work (setup, teardown, custom shader compilation,
+/// GPU waits) is offloaded to the blocking pool.
 pub trait Renderer: 'static {
     /// A surface target.
     type Target;
     /// A font [`Renderer::prepare_font`] validated, ready for
     /// [`Renderer::add_font`].
     type Font: RenderTransfer + 'static;
-    /// The part of a rendered frame the render thread hands to the
-    /// frame's awaiting caller: on platforms whose system compositor owns
-    /// presentation, the work that must land on the platform's main
-    /// thread for the frame's parts to present (Apple window surfaces:
-    /// the `CATransaction` of layer geometry and drawable presents).
-    /// The frame applies it on the thread that resolves it, right after
-    /// the reply arrives, so a frame's present is ordered before the next
-    /// frame's acquire; a frame dropped before it resolves drops its
-    /// commit unapplied on the thread that next claims the frame slot.
-    /// `()` where a frame commits nothing off the render thread.
-    type FrameCommit: RenderTransfer + 'static;
-
-    /// Applies the frame's [`Self::FrameCommit`] on the thread that
-    /// resolves the frame: the thread polling the native
-    /// [`PendingFrame`](crate::PendingFrame) [`Engine::submit`](crate::Engine::submit)
-    /// returned, or waiting in [`Engine::render`](crate::Engine::render).
-    /// A backend whose commits are main-thread-bound asserts the caller is
-    /// on that thread here: a frame whose surfaces present on the
-    /// platform main thread must be resolved on it.
+    /// Transferable teardown payload dropped off the main thread when
+    /// [`Engine`](crate::Engine) drops in production (or dropped synchronously
+    /// in [`Engine::shutdown_and_join`](crate::Engine::shutdown_and_join)).
+    type Teardown: RenderTransfer + 'static;
+    /// Transferable in-flight pixel readback returned by
+    /// [`Renderer::start_readback`] and completed by
+    /// [`Renderer::finish_readback`] (on the blocking pool in
+    /// [`Surface::readback_async`](crate::Surface::readback_async)).
     #[cfg(not(target_arch = "wasm32"))]
-    fn apply_frame_commit(_commit: Self::FrameCommit) {}
+    type PendingReadback: Send + 'static;
+
+    /// Drops any main-thread-only state and returns the transferable teardown
+    /// payload whose drop releases GPU/worker resources.
+    fn into_teardown(self) -> Self::Teardown;
 
     /// Creates the render-side state for surface `id`. `waker` is the
     /// surface's host wake-up: for render-side completions that land after
-    /// a render (a promoted plane's attach on the main queue), and for the
-    /// redraw requests of the sources the backend drives on its own (a GPU
-    /// producer, a filter), which keep the wakers of the surfaces they draw
-    /// into in a [`SurfaceWakes`](crate::SurfaceWakes). It wakes nothing
-    /// while the surface is hidden.
+    /// a render, and for the redraw requests of the sources the backend
+    /// drives on its own (a GPU producer, a filter, a compiling custom shader),
+    /// which keep the wakers of the surfaces they draw into in a
+    /// [`SurfaceWakes`](crate::SurfaceWakes). It wakes nothing while the
+    /// surface is hidden.
     ///
     /// # Errors
     /// [`SurfaceError`] when the target cannot be drawn.
@@ -295,7 +306,7 @@ pub trait Renderer: 'static {
         &mut self,
         frame: &Frame<'_>,
         stats: &mut FrameStats,
-    ) -> Result<(FrameRedraw, Self::FrameCommit), RenderError>;
+    ) -> Result<FrameRedraw, RenderError>;
 
     /// Executes on the owning JS thread, yielding for browser operations.
     ///
@@ -306,20 +317,35 @@ pub trait Renderer: 'static {
         &mut self,
         frame: &Frame<'_>,
         stats: &mut FrameStats,
-    ) -> impl core::future::Future<Output = Result<(FrameRedraw, Self::FrameCommit), RenderError>>;
+    ) -> impl core::future::Future<Output = Result<FrameRedraw, RenderError>>;
 
-    /// Returns all GPU timings accumulated since the previous call,
-    /// oldest first. Timings stay on the renderer rather than being
-    /// returned by `render`; this tooling call waits for frames still on
-    /// the GPU. A backend that times frames synchronously, or not at all,
-    /// may have nothing outstanding.
+    /// Phase 1 of [`Engine::finish_timings`](crate::Engine::finish_timings) /
+    /// [`Engine::finish_timings_async`](crate::Engine::finish_timings_async):
+    /// returns a blocking wait for outstanding draw submissions that carry
+    /// timestamp queries, or `None` when none are in flight.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn begin_finish_timings_draws(&mut self) -> Option<BlockingWait> {
+        None
+    }
+
+    /// Phase 2 of finishing timings: drains completed draw queries, requests
+    /// staging buffer maps, and returns a blocking wait for outstanding
+    /// timestamp resolve submissions, or `None` when none are in flight.
     ///
     /// # Errors
-    /// [`RenderError::Timeout`] when the GPU makes no progress for a
-    /// wait window, and [`RenderError::Readback`] when the timing buffers
-    /// cannot be read.
+    /// [`RenderError::Readback`] when completed queries did not resolve.
     #[cfg(not(target_arch = "wasm32"))]
-    fn finish_timings(&mut self) -> Result<Vec<FrameTiming>, RenderError> {
+    fn finish_timings_draws_done(&mut self) -> Result<Option<BlockingWait>, RenderError> {
+        Ok(None)
+    }
+
+    /// Phase 3 of finishing timings: drains mapped timestamp buffers and
+    /// returns all accumulated timings, oldest first.
+    ///
+    /// # Errors
+    /// [`RenderError::Readback`] when mapped timing buffers did not complete.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn collect_timings(&mut self) -> Result<Vec<FrameTiming>, RenderError> {
         Ok(Vec::new())
     }
 
@@ -334,13 +360,35 @@ pub trait Renderer: 'static {
         ready(Ok(Vec::new()))
     }
 
-    /// Reads back a surface's pixels.
+    /// Encodes and submits a surface readback on the UI/main thread without
+    /// waiting for GPU completion, returning a transferable
+    /// [`Self::PendingReadback`] that [`Self::finish_readback`] maps and
+    /// decodes (synchronously or on `blocking::unblock`).
     ///
     /// # Errors
     /// [`RenderError::NotReadable`] for non-readable surfaces,
     /// [`RenderError::Readback`] on failure.
     #[cfg(not(target_arch = "wasm32"))]
-    fn readback(&mut self, surface: SurfaceId) -> Result<Readback, RenderError>;
+    fn start_readback(&mut self, surface: SurfaceId) -> Result<Self::PendingReadback, RenderError>;
+
+    /// Waits for, maps, and decodes a [`Self::PendingReadback`] started by
+    /// [`Self::start_readback`]. Safe to run on the blocking thread pool.
+    ///
+    /// # Errors
+    /// [`RenderError::Timeout`] or [`RenderError::Readback`] on failure.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn finish_readback(pending: Self::PendingReadback) -> Result<Readback, RenderError>;
+
+    /// Synchronous convenience wrapper over [`Self::start_readback`] and
+    /// [`Self::finish_readback`].
+    ///
+    /// # Errors
+    /// [`RenderError::NotReadable`], [`RenderError::Timeout`], or
+    /// [`RenderError::Readback`].
+    #[cfg(not(target_arch = "wasm32"))]
+    fn readback(&mut self, surface: SurfaceId) -> Result<Readback, RenderError> {
+        Self::finish_readback(self.start_readback(surface)?)
+    }
 
     /// Executes on the owning JS thread, yielding for browser operations.
     ///
@@ -351,6 +399,34 @@ pub trait Renderer: 'static {
         &mut self,
         surface: SurfaceId,
     ) -> impl core::future::Future<Output = Result<Readback, RenderError>>;
+
+    /// Drains any background custom-shader compilations that have completed
+    /// without blocking, installing ready pipelines and returning each
+    /// completed resource's outcome so the engine can record rejections and
+    /// mark affected surfaces dirty.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn poll_pending_resources(&mut self) -> Vec<(ResourceId, Result<(), ResourceError>)> {
+        Vec::new()
+    }
+
+    /// Blocks until every currently in-flight background custom-shader
+    /// compilation finishes, installing ready pipelines and returning each
+    /// outcome. Used by synchronous offscreen/test/bench callers.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn wait_pending_resources(&mut self) -> Vec<(ResourceId, Result<(), ResourceError>)> {
+        Vec::new()
+    }
+
+    /// Returns every resource currently compiling on the background pool.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn pending_resources(&self) -> Vec<ResourceId> {
+        Vec::new()
+    }
+
+    /// Registers `waker` to be woken once `resource`'s background compilation
+    /// finishes (or immediately if it already finished).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn watch_pending_resource(&self, _resource: ResourceId, _waker: crate::CompletionWaker) {}
 
     /// Layers whose last successful render handed every running property
     /// track to the system compositor. The backend must withdraw

@@ -17,7 +17,9 @@ use crate::ShaderId;
 use crate::error::ResourceError;
 use crate::glyph::FontId;
 use crate::image::{Format, ImageData, ImageUpload};
-use crate::message::{Message, ResOp};
+#[cfg(target_arch = "wasm32")]
+use crate::message::Message;
+use crate::message::ResOp;
 use cherenkov_record::{
     BackdropEffect, BackdropId, BackdropSample, BackdropShaderId, ContentShaderEffect,
     ContentShaderId, LayerContent, TextLayoutId,
@@ -527,34 +529,33 @@ impl ContentShader {
     }
 }
 
-/// The channel a [`FrameSink`] submits through — the engine's bounded
-/// transaction stream, so a decoder thread's submits keep backpressure.
+/// The lock-free retirement sink a [`GpuProducer`]'s last drop posts through on
+/// native targets: an unbounded channel drained before every render / maintenance
+/// call, plus a coalescing wakeup for the main-thread local executor so an idle
+/// engine still submits queued native releases at once (#1691).
 #[cfg(not(target_arch = "wasm32"))]
-type ProducerChannel<B> = crossbeam_channel::Sender<crate::message::Message<B>>;
-#[cfg(target_arch = "wasm32")]
-type ProducerChannel<B> = crate::local::Sender<crate::message::Message<B>>;
+pub struct RetireChannel<B: crate::Backend> {
+    pub(crate) tx: crossbeam_channel::Sender<crate::message::ResOp<B>>,
+    pub(crate) notify: async_channel::Sender<()>,
+}
 
-/// The channel a [`GpuProducer`]'s last drop posts its retirement
-/// through. A [`ProducerShared`] drop runs on any thread — including
-/// the render thread when a binding's last handle dies inside `unbind`,
-/// surface destroy or `drain_gpu_producers` — so it can never ride the
-/// bounded transaction channel: a render thread blocking on `send`
-/// waits on a channel it alone drains. On native the retirement is an
-/// unbounded channel the render loop waits on alongside the transaction
-/// stream — a retirement wakes the loop by itself — and still drains
-/// after each applied batch; on wasm the local sender is already
-/// unbounded. Ordering is safe: every pending bind closure holds a
-/// clone, so the last drop follows every bind of the producer, and the
-/// renderer records a retirement that beats the producer's registration
-/// to the stream.
 #[cfg(not(target_arch = "wasm32"))]
-type RetireChannel<B> = crossbeam_channel::Sender<crate::message::ResOp<B>>;
-#[cfg(target_arch = "wasm32")]
-type RetireChannel<B> = crate::local::Sender<crate::message::Message<B>>;
+impl<B: crate::Backend> Clone for RetireChannel<B> {
+    fn clone(&self) -> Self {
+        Self {
+            tx: self.tx.clone(),
+            notify: self.notify.clone(),
+        }
+    }
+}
 
-/// What a [`GpuProducer`] shares with the copies its binding holds on the
-/// render thread: the last `Arc` drop — handle or binding — retires the
-/// producer through the retirement queue.
+/// On wasm32 the local sender is already unbounded on the page's JS thread.
+#[cfg(target_arch = "wasm32")]
+pub type RetireChannel<B> = crate::local::Sender<crate::message::Message<B>>;
+
+/// What a [`GpuProducer`] shares across clones and bindings: the last `Arc`
+/// drop — handle or binding, on any thread — retires the producer through the
+/// lock-free retirement queue.
 struct ProducerShared<B: crate::GpuContent> {
     id: crate::message::ProducerId,
     retire: RetireChannel<B>,
@@ -566,10 +567,12 @@ impl<B: crate::GpuContent> Drop for ProducerShared<B> {
         let op: crate::message::ResOp<B> = Box::new(move |r: &mut B::Renderer| {
             B::retire_gpu_producer(r, id);
         });
-        // Unbounded, so the send cannot block the render thread it may
-        // run on. A lost render loop leaves nothing to retire.
+        // Unbounded, so the send never blocks any caller or re-entrant drop.
         #[cfg(not(target_arch = "wasm32"))]
-        let _ = self.retire.send(op);
+        {
+            let _ = self.retire.tx.send(op);
+            let _ = self.retire.notify.try_send(());
+        }
         #[cfg(target_arch = "wasm32")]
         let _ = self.retire.send(crate::message::Message::Resource(op));
     }
@@ -590,8 +593,7 @@ impl<B: crate::GpuContent> Drop for ProducerShared<B> {
 /// the surface compositor's ring — the ring buffer is the producer's
 /// current frame, and every binding samples `ImageSource::Content` of the
 /// producer's [`id`](Self::id). Dropping the last handle retires the
-/// producer through its own unbounded queue — a last drop on the render
-/// thread never blocks on the bounded transaction channel.
+/// producer through its lock-free retirement queue.
 pub struct GpuProducer<B: crate::GpuContent> {
     shared: Arc<ProducerShared<B>>,
 }
@@ -641,7 +643,9 @@ impl<B: crate::GpuContent> GpuProducer<B> {
     pub fn at(&self, size: (u32, u32)) -> cherenkov_record::LayerContent<B> {
         let producer = self.clone();
         let install: crate::message::InstallOp<B> = Box::new(move |r, surface, layer| {
-            B::bind_gpu_producer(r, surface, layer, &producer, size)
+            let id = producer.id();
+            let opaque = B::bind_gpu_producer(r, surface, layer, &producer, size);
+            (opaque, Some(id))
         });
         LayerContent::install(install)
     }
@@ -702,7 +706,7 @@ impl<B: crate::HostedLayers> Hosted<B> {
         let object = self.object.clone();
         let install: crate::message::InstallOp<B> = Box::new(move |r, surface, layer| {
             B::bind_hosted(r, surface, layer, object, size);
-            Some(false)
+            (Some(false), None)
         });
         LayerContent::install(install)
     }
@@ -723,7 +727,12 @@ impl<B: crate::HostedLayers> Hosted<B> {
 /// ([`drain_gpu_producers`](crate::GpuContent::drain_gpu_producers) is the
 /// device-replacement contract).
 pub struct FrameSink<B: crate::GpuContent> {
-    tx: ProducerChannel<B>,
+    #[cfg(not(target_arch = "wasm32"))]
+    tx: crossbeam_channel::Sender<crate::message::ExternalEvent<B>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    wakes: Arc<crate::SurfaceWakes>,
+    #[cfg(target_arch = "wasm32")]
+    tx: crate::local::Sender<Message<B>>,
     id: crate::message::ProducerId,
 }
 
@@ -736,23 +745,42 @@ impl<B: crate::GpuContent> std::fmt::Debug for FrameSink<B> {
 }
 
 impl<B: crate::GpuContent> FrameSink<B> {
-    pub(crate) const fn new(id: crate::message::ProducerId, tx: ProducerChannel<B>) -> Self {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) const fn new(
+        id: crate::message::ProducerId,
+        tx: crossbeam_channel::Sender<crate::message::ExternalEvent<B>>,
+        wakes: Arc<crate::SurfaceWakes>,
+    ) -> Self {
+        Self { tx, wakes, id }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) const fn new(
+        id: crate::message::ProducerId,
+        tx: crate::local::Sender<Message<B>>,
+    ) -> Self {
         Self { tx, id }
     }
 
-    /// Installs `frame` as the producer's current frame. The submit
-    /// travels in order with the engine's messages; each surface a
-    /// binding of the producer is on treats it as the layer's frame swap.
-    /// Once the frame lands on the render loop, each of those surfaces
-    /// wakes its host through its own wake — every frame, whenever it
-    /// lands relative to a render in flight — coalesced per surface until
-    /// the surface next renders; a hidden surface wakes nothing.
+    /// Installs `frame` as the producer's current frame. On native targets the
+    /// frame enters the lock-free intake queue and immediately wakes every
+    /// visible surface currently bound to this producer via its
+    /// [`SurfaceWaker`](crate::engine::SurfaceWaker); the engine drains the
+    /// intake queue at the start of [`Engine::render`](crate::Engine::render).
     pub fn submit(&self, frame: impl Into<B::Frame>) {
         let frame = frame.into();
         let opaque = B::frame_opaque(&frame);
         let id = self.id;
-        let _ = self.tx.send(crate::message::Message::ProducerFrame {
-            producer: id,
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = self.tx.send(crate::message::ExternalEvent::ProducerFrame {
+                opaque,
+                apply: Box::new(move |r| B::submit_frame(r, id, frame)),
+            });
+            self.wakes.wake();
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = self.tx.send(Message::ProducerFrame {
             opaque,
             apply: Box::new(move |r| B::submit_frame(r, id, frame)),
         });
@@ -763,6 +791,9 @@ impl<B: crate::GpuContent> FrameSink<B> {
     pub fn set_source_rate(&self, rate: Option<FrameRate>) {
         let id = self.id;
         let op: ResOp<B> = Box::new(move |r| B::set_source_rate(r, id, rate));
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = self.tx.send(crate::message::ExternalEvent::Resource(op));
+        #[cfg(target_arch = "wasm32")]
         let _ = self.tx.send(Message::Resource(op));
     }
 }

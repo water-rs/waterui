@@ -14,6 +14,53 @@ use crate::{
 /// language features and edition.
 pub const CLI_MINIMUM_RUST_VERSION: &str = env!("CARGO_PKG_RUST_VERSION");
 
+/// The Windows MSVC Rust target triple required by Windows builds on this host
+/// architecture (`x86_64-pc-windows-msvc` on `x86_64`, `aarch64-pc-windows-msvc`
+/// on ARM64). Returns `None` off Windows.
+#[must_use]
+#[cfg_attr(
+    all(
+        target_os = "windows",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "returns `None` on non-Windows hosts and unsupported Windows architectures"
+    )
+)]
+pub(crate) const fn host_windows_msvc_target() -> Option<&'static str> {
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    {
+        Some("x86_64-pc-windows-msvc")
+    }
+    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+    {
+        Some("aarch64-pc-windows-msvc")
+    }
+    #[cfg(not(any(
+        all(target_os = "windows", target_arch = "x86_64"),
+        all(target_os = "windows", target_arch = "aarch64"),
+    )))]
+    {
+        None
+    }
+}
+
+/// If `host_target` is a Windows Rust triple (`*-pc-windows-*`), returns the
+/// matching MSVC target triple (`x86_64-pc-windows-msvc` or
+/// `aarch64-pc-windows-msvc`) that `water build --platform windows` compiles
+/// for. Returns `None` for non-Windows triples.
+fn required_windows_msvc_target(host_target: &str) -> Option<&'static str> {
+    if !host_target.contains("-pc-windows-") {
+        return None;
+    }
+    match host_target.split('-').next() {
+        Some("x86_64") => Some("x86_64-pc-windows-msvc"),
+        Some("aarch64") => Some("aarch64-pc-windows-msvc"),
+        _ => host_windows_msvc_target(),
+    }
+}
+
 /// Rust toolchain checker.
 ///
 /// `minimum_version` is the rustc floor the build path must satisfy — the
@@ -22,9 +69,15 @@ pub const CLI_MINIMUM_RUST_VERSION: &str = env!("CARGO_PKG_RUST_VERSION");
 /// `rust-toolchain.toml`/`rust-toolchain` pin is read from the host's working
 /// directory at check time, matching how rustup resolves it for the commands
 /// the build path spawns there.
+///
+/// On Windows hosts (or whenever `rustc -vV` reports a Windows host triple),
+/// the checker also verifies that the matching Windows MSVC compilation target
+/// (`x86_64-pc-windows-msvc` / `aarch64-pc-windows-msvc`) is installed on the
+/// selected toolchain.
 #[derive(Debug, Clone)]
 pub struct RustToolchain {
     minimum_version: String,
+    required_targets: Vec<String>,
 }
 
 impl RustToolchain {
@@ -33,7 +86,18 @@ impl RustToolchain {
     pub fn new(minimum_version: &Version) -> Self {
         Self {
             minimum_version: minimum_version.to_string(),
+            required_targets: Vec::new(),
         }
+    }
+
+    /// Also require `target` to be installed on the selected toolchain.
+    #[must_use]
+    pub fn with_required_target(mut self, target: impl Into<String>) -> Self {
+        let target = target.into();
+        if !self.required_targets.contains(&target) {
+            self.required_targets.push(target);
+        }
+        self
     }
 }
 
@@ -41,6 +105,7 @@ impl Default for RustToolchain {
     fn default() -> Self {
         Self {
             minimum_version: String::from(CLI_MINIMUM_RUST_VERSION),
+            required_targets: Vec::new(),
         }
     }
 }
@@ -317,8 +382,14 @@ impl Toolchain for RustToolchain {
             &mut installation,
         )
         .await?;
-        check_required_targets_and_components(host, pin.as_ref(), &selected, &mut installation)
-            .await?;
+        check_required_targets_and_components(
+            host,
+            &self.required_targets,
+            pin.as_ref(),
+            &selected,
+            &mut installation,
+        )
+        .await?;
 
         installation
             .has_actions()
@@ -1036,23 +1107,10 @@ fn parse_required_rustc_version(
     })
 }
 
-async fn check_required_targets_and_components(
+async fn rustc_host_target(
     host: &Host,
-    pin: Option<&ToolchainPin>,
-    selected: &SelectedToolchain,
-    installation: &mut RustToolchainInstallation,
-) -> Result<(), ToolchainError<RustToolchainInstallation>> {
-    let SelectedToolchain::Rustup(name) = selected else {
-        return Ok(());
-    };
-    if !toolchain_is_rustup_managed(name) {
-        // Custom toolchains (esp, linked) carry their own standard library;
-        // rustup cannot add targets or components to them.
-        return Ok(());
-    }
-
-    let host_target = host
-        .run("rustc", ["-vV"])
+) -> Result<String, ToolchainError<RustToolchainInstallation>> {
+    host.run("rustc", ["-vV"])
         .await
         .map_err(|error| {
             ToolchainError::unfixable(
@@ -1067,14 +1125,67 @@ async fn check_required_targets_and_components(
                     "Ensure `rustc -vV` includes a `host: <target>` line; reinstall rustup if the output is incomplete.",
                 )
             })
-        })?;
+        })
+}
+
+fn push_unique_target(targets: &mut Vec<String>, target: &str) {
+    if !targets.iter().any(|existing| existing == target) {
+        targets.push(target.to_owned());
+    }
+}
+
+async fn check_required_targets_and_components(
+    host: &Host,
+    extra_required_targets: &[String],
+    pin: Option<&ToolchainPin>,
+    selected: &SelectedToolchain,
+    installation: &mut RustToolchainInstallation,
+) -> Result<(), ToolchainError<RustToolchainInstallation>> {
+    let SelectedToolchain::Rustup(name) = selected else {
+        let host_target = rustc_host_target(host).await?;
+        let mut required_targets = Vec::new();
+        if let Some(msvc_target) = required_windows_msvc_target(&host_target) {
+            push_unique_target(&mut required_targets, msvc_target);
+        }
+        for target in extra_required_targets {
+            push_unique_target(&mut required_targets, target);
+        }
+        let missing: Vec<String> = required_targets
+            .into_iter()
+            .filter(|target| target != &host_target)
+            .collect();
+        if !missing.is_empty() {
+            let targets_display = missing.join("`, `");
+            let add_args = missing.join(" ");
+            return Err(ToolchainError::unfixable(
+                format!(
+                    "Standalone Rust toolchain targets `{host_target}`, which is missing required target `{targets_display}` (and `rustup` is not on PATH to install it)."
+                ),
+                format!(
+                    "Install rustup from https://rustup.rs and run `rustup target add {add_args}` (or install an MSVC Rust toolchain)."
+                ),
+            ));
+        }
+        return Ok(());
+    };
+    if !toolchain_is_rustup_managed(name) {
+        // Custom toolchains (esp, linked) carry their own standard library;
+        // rustup cannot add targets or components to them.
+        return Ok(());
+    }
+
+    let host_target = rustc_host_target(host).await?;
 
     let mut required_targets: Vec<String> = vec![host_target.clone()];
+    if let Some(msvc_target) = required_windows_msvc_target(&host_target) {
+        push_unique_target(&mut required_targets, msvc_target);
+    }
+    for target in extra_required_targets {
+        push_unique_target(&mut required_targets, target);
+    }
     if let Some(pin) = pin {
         for target in &pin.targets {
-            if !required_targets.contains(target) {
-                required_targets.push(target.clone());
-            }
+            push_unique_target(&mut required_targets, target);
         }
     }
 
@@ -1525,5 +1636,218 @@ mod host_tests {
 
         smol::block_on(RustToolchain::default().check(&host))
             .expect("after `rustup toolchain install`, the check must pass");
+    }
+
+    #[test]
+    fn check_fixable_when_windows_gnu_toolchain_lacks_msvc_target() {
+        let machine = complete_machine();
+        let host = machine.host([
+            (
+                String::from("WATERUI_FAKE_RUSTC_VERSION"),
+                format!("{CLI_MINIMUM_RUST_VERSION}.0"),
+            ),
+            (
+                String::from("WATERUI_FAKE_RUSTC_HOST"),
+                String::from("x86_64-pc-windows-gnu"),
+            ),
+            (
+                String::from("WATERUI_FAKE_RUSTUP_ACTIVE_TOOLCHAIN"),
+                String::from("stable-x86_64-pc-windows-gnu (default)"),
+            ),
+            (
+                String::from("WATERUI_FAKE_RUSTUP_INSTALLED_TARGETS"),
+                String::from("x86_64-pc-windows-gnu"),
+            ),
+        ]);
+
+        let Err(ToolchainError::Fixable(installation)) =
+            smol::block_on(RustToolchain::default().check(&host))
+        else {
+            panic!("GNU-only Windows toolchain lacking MSVC target must be fixable");
+        };
+        let summary = installation.summary();
+        assert!(
+            summary.contains(
+                "rustup target add --toolchain stable-x86_64-pc-windows-gnu x86_64-pc-windows-msvc"
+            ),
+            "repair must install the MSVC target on the active GNU toolchain: {summary}"
+        );
+
+        smol::block_on(installation.install(&host)).expect("fake rustup target add must succeed");
+        smol::block_on(RustToolchain::default().check(&host))
+            .expect("after adding x86_64-pc-windows-msvc, the check must pass");
+    }
+
+    #[test]
+    fn check_ok_when_windows_gnu_toolchain_has_msvc_target_installed() {
+        let machine = complete_machine();
+        machine.respond(
+            "RUSTUP_INSTALLED_TARGETS",
+            "x86_64-pc-windows-gnu\nx86_64-pc-windows-msvc",
+        );
+        let host = machine.host([
+            (
+                String::from("WATERUI_FAKE_RUSTC_VERSION"),
+                format!("{CLI_MINIMUM_RUST_VERSION}.0"),
+            ),
+            (
+                String::from("WATERUI_FAKE_RUSTC_HOST"),
+                String::from("x86_64-pc-windows-gnu"),
+            ),
+            (
+                String::from("WATERUI_FAKE_RUSTUP_ACTIVE_TOOLCHAIN"),
+                String::from("stable-x86_64-pc-windows-gnu (default)"),
+            ),
+        ]);
+        smol::block_on(RustToolchain::default().check(&host))
+            .expect("Windows GNU toolchain with MSVC target installed must be ok");
+    }
+
+    #[test]
+    fn check_ok_when_windows_msvc_toolchain_installed() {
+        let machine = complete_machine();
+        let host = machine.host([
+            (
+                String::from("WATERUI_FAKE_RUSTC_VERSION"),
+                format!("{CLI_MINIMUM_RUST_VERSION}.0"),
+            ),
+            (
+                String::from("WATERUI_FAKE_RUSTC_HOST"),
+                String::from("x86_64-pc-windows-msvc"),
+            ),
+            (
+                String::from("WATERUI_FAKE_RUSTUP_ACTIVE_TOOLCHAIN"),
+                String::from("stable-x86_64-pc-windows-msvc (default)"),
+            ),
+            (
+                String::from("WATERUI_FAKE_RUSTUP_INSTALLED_TARGETS"),
+                String::from("x86_64-pc-windows-msvc"),
+            ),
+        ]);
+        smol::block_on(RustToolchain::default().check(&host))
+            .expect("Windows MSVC toolchain with its host target installed must be ok");
+    }
+
+    #[test]
+    fn check_fixable_when_windows_arm64_gnu_toolchain_lacks_msvc_target() {
+        let machine = complete_machine();
+        let host = machine.host([
+            (
+                String::from("WATERUI_FAKE_RUSTC_VERSION"),
+                format!("{CLI_MINIMUM_RUST_VERSION}.0"),
+            ),
+            (
+                String::from("WATERUI_FAKE_RUSTC_HOST"),
+                String::from("aarch64-pc-windows-gnullvm"),
+            ),
+            (
+                String::from("WATERUI_FAKE_RUSTUP_ACTIVE_TOOLCHAIN"),
+                String::from("stable-aarch64-pc-windows-gnullvm (default)"),
+            ),
+            (
+                String::from("WATERUI_FAKE_RUSTUP_INSTALLED_TARGETS"),
+                String::from("aarch64-pc-windows-gnullvm"),
+            ),
+        ]);
+        let Err(ToolchainError::Fixable(installation)) =
+            smol::block_on(RustToolchain::default().check(&host))
+        else {
+            panic!("ARM64 Windows GNU toolchain lacking MSVC target must be fixable");
+        };
+        assert!(
+            installation.summary().contains(
+                "rustup target add --toolchain stable-aarch64-pc-windows-gnullvm aarch64-pc-windows-msvc"
+            ),
+            "repair must install aarch64-pc-windows-msvc: {}",
+            installation.summary()
+        );
+    }
+
+    #[test]
+    fn check_unfixable_when_standalone_windows_gnu_toolchain_lacks_msvc_target() {
+        let machine = TestMachine::new();
+        machine.install("cargo");
+        machine.install("rustc");
+        let host = machine.host([
+            (
+                String::from("WATERUI_FAKE_RUSTC_VERSION"),
+                format!("{CLI_MINIMUM_RUST_VERSION}.0"),
+            ),
+            (
+                String::from("WATERUI_FAKE_RUSTC_HOST"),
+                String::from("x86_64-pc-windows-gnu"),
+            ),
+        ]);
+        let Err(ToolchainError::Unfixable(error)) =
+            smol::block_on(RustToolchain::default().check(&host))
+        else {
+            panic!("standalone GNU Windows toolchain without rustup must be unfixable");
+        };
+        assert!(
+            error.message().contains("x86_64-pc-windows-msvc"),
+            "diagnostic must name the missing MSVC target: {}",
+            error.message()
+        );
+        assert!(
+            error.suggestion().contains("rustup"),
+            "suggestion must guide installing rustup/MSVC target: {}",
+            error.suggestion()
+        );
+    }
+
+    #[test]
+    fn check_ok_when_standalone_windows_msvc_toolchain_present() {
+        let machine = TestMachine::new();
+        machine.install("cargo");
+        machine.install("rustc");
+        let host = machine.host([
+            (
+                String::from("WATERUI_FAKE_RUSTC_VERSION"),
+                format!("{CLI_MINIMUM_RUST_VERSION}.0"),
+            ),
+            (
+                String::from("WATERUI_FAKE_RUSTC_HOST"),
+                String::from("x86_64-pc-windows-msvc"),
+            ),
+        ]);
+        smol::block_on(RustToolchain::default().check(&host))
+            .expect("standalone MSVC Windows toolchain must be ok");
+    }
+
+    #[test]
+    fn check_fixable_when_explicit_required_target_missing() {
+        let machine = complete_machine();
+        let host = machine.host([
+            (
+                String::from("WATERUI_FAKE_RUSTC_VERSION"),
+                format!("{CLI_MINIMUM_RUST_VERSION}.0"),
+            ),
+            (
+                String::from("WATERUI_FAKE_RUSTC_HOST"),
+                String::from("x86_64-pc-windows-msvc"),
+            ),
+            (
+                String::from("WATERUI_FAKE_RUSTUP_ACTIVE_TOOLCHAIN"),
+                String::from("stable-x86_64-pc-windows-msvc (default)"),
+            ),
+            (
+                String::from("WATERUI_FAKE_RUSTUP_INSTALLED_TARGETS"),
+                String::from("x86_64-pc-windows-msvc"),
+            ),
+        ]);
+        let Err(ToolchainError::Fixable(installation)) = smol::block_on(
+            RustToolchain::default()
+                .with_required_target("aarch64-pc-windows-msvc")
+                .check(&host),
+        ) else {
+            panic!("missing explicit required target must be fixable");
+        };
+        assert!(
+            installation.summary().contains(
+                "rustup target add --toolchain stable-x86_64-pc-windows-msvc aarch64-pc-windows-msvc"
+            ),
+            "repair must add the explicitly required target: {}",
+            installation.summary()
+        );
     }
 }

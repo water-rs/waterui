@@ -6791,54 +6791,92 @@ fn run<S: Simd>(
                 let y1 = band.y0 + bh;
                 let top = band.y0.saturating_sub(*apron);
                 let bottom = y1.saturating_add(*apron).min(h);
-                let mut window = buffers.take_color(band.w * (bottom - top));
-                let coverage = buffers.take_coverage(
-                    band.w,
-                    index.coverage_capacity(true).unwrap_or(0),
-                    bottom - top,
-                );
-                let mut nested = buffers.take_sel_items(depth, ctx.meter);
-                index.query_items(i + 1..scope_end, (top, bottom), &mut nested);
-                buffers.charge_sel_items(depth, &nested, ctx.meter);
-                let nested_result = {
-                    let mut filter_band = Band {
-                        fb: &mut window,
-                        w: band.w,
-                        y0: top,
-                        space: *space,
+                #[cfg(feature = "shaders")]
+                let frozen = filter.0.frozen_capture();
+                #[cfg(feature = "shaders")]
+                let replayed =
+                    if let Some(captured) = frozen.and_then(super::filter::FrozenCapture::get) {
+                        let mut window = buffers.take_color_dirty(band.w * (bottom - top));
+                        captured.copy_window(top, bottom, band.w, &mut window);
+                        if let Err(error) = run_filter(filter, &mut window, top, (band.w, h)) {
+                            buffers.give_color(window);
+                            return Err(error);
+                        }
+                        if *space == cherenkov::BlendSpace::SrgbEncoded {
+                            let first = (band.y0 - top) * band.w;
+                            convert_span(
+                                simd,
+                                &mut window[first..first + band.fb.len()],
+                                cherenkov::BlendSpace::Linear,
+                                cherenkov::BlendSpace::SrgbEncoded,
+                            );
+                        }
+                        Some(window)
+                    } else {
+                        None
                     };
-                    let mut filter_acc = coverage;
-                    let mut filter_stack = Vec::new();
-                    let result = run_at(
-                        ctx.level,
-                        items,
-                        index,
-                        index.selected(&nested, items),
-                        scope_end,
-                        &mut filter_band,
-                        &mut filter_acc,
-                        &mut filter_stack,
-                        buffers,
-                        ctx,
-                        depth + 1,
+                #[cfg(not(feature = "shaders"))]
+                let replayed: Option<Vec<[f32; 4]>> = None;
+                let window = if let Some(window) = replayed {
+                    window
+                } else {
+                    let mut window = buffers.take_color(band.w * (bottom - top));
+                    let coverage = buffers.take_coverage(
+                        band.w,
+                        index.coverage_capacity(true).unwrap_or(0),
+                        bottom - top,
                     );
-                    for plane in filter_stack {
-                        buffers.give_color(plane.buf);
+                    let mut nested = buffers.take_sel_items(depth, ctx.meter);
+                    index.query_items(i + 1..scope_end, (top, bottom), &mut nested);
+                    buffers.charge_sel_items(depth, &nested, ctx.meter);
+                    let nested_result = {
+                        let mut filter_band = Band {
+                            fb: &mut window,
+                            w: band.w,
+                            y0: top,
+                            space: *space,
+                        };
+                        let mut filter_acc = coverage;
+                        let mut filter_stack = Vec::new();
+                        let result = run_at(
+                            ctx.level,
+                            items,
+                            index,
+                            index.selected(&nested, items),
+                            scope_end,
+                            &mut filter_band,
+                            &mut filter_acc,
+                            &mut filter_stack,
+                            buffers,
+                            ctx,
+                            depth + 1,
+                        );
+                        for plane in filter_stack {
+                            buffers.give_color(plane.buf);
+                        }
+                        buffers.give_coverage(filter_acc);
+                        result
+                    };
+                    buffers.give_sel_items(depth, nested);
+                    if let Err(error) = nested_result {
+                        buffers.give_color(window);
+                        return Err(error);
                     }
-                    buffers.give_coverage(filter_acc);
-                    result
+                    if let Err(error) = apply_filter(
+                        simd,
+                        filter,
+                        #[cfg(feature = "shaders")]
+                        frozen,
+                        &mut window,
+                        *space,
+                        top,
+                        (band.w, h),
+                    ) {
+                        buffers.give_color(window);
+                        return Err(error);
+                    }
+                    window
                 };
-                buffers.give_sel_items(depth, nested);
-                if let Err(error) = nested_result {
-                    buffers.give_color(window);
-                    return Err(error);
-                }
-                if let Err(error) =
-                    apply_filter(simd, filter, &mut window, *space, top, (band.w, h))
-                {
-                    buffers.give_color(window);
-                    return Err(error);
-                }
                 let first = (band.y0 - top) * band.w;
                 let central = &window[first..first + band.fb.len()];
                 band.composite_isolate(
@@ -7119,6 +7157,7 @@ fn run<S: Simd>(
 fn apply_filter<S: Simd>(
     simd: S,
     filter: &FrameFilter,
+    #[cfg(feature = "shaders")] frozen: Option<&super::filter::FrozenCapture>,
     pixels: &mut [[f32; 4]],
     space: cherenkov::BlendSpace,
     top: usize,
@@ -7132,6 +7171,11 @@ fn apply_filter<S: Simd>(
             cherenkov::BlendSpace::SrgbEncoded,
             cherenkov::BlendSpace::Linear,
         );
+    }
+    #[cfg(feature = "shaders")]
+    if let Some(frozen) = frozen {
+        let rows = pixels.len().checked_div(size.0).unwrap_or(0);
+        frozen.record_rows(top, rows, size.0, pixels);
     }
     run_filter(filter, pixels, top, size)?;
     if encoded {

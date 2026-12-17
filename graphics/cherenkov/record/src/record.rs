@@ -145,7 +145,7 @@ impl Draw for StaticRecorder {
         shape: impl Into<Fixed<S>>,
         paint: impl Into<Fixed<P>>,
     ) {
-        self.list.push(Command::Fill {
+        self.list.push_translucent(Command::Fill {
             shape: shape.into().0.into_data(),
             paint: paint.into().0.into(),
         });
@@ -157,7 +157,7 @@ impl Draw for StaticRecorder {
         stroke: impl Into<Fixed<Stroke>>,
         paint: impl Into<Fixed<P>>,
     ) {
-        self.list.push(Command::Stroke {
+        self.list.push_translucent(Command::Stroke {
             shape: shape.into().0.into_data(),
             stroke: stroke.into().0,
             paint: paint.into().0.into(),
@@ -165,7 +165,7 @@ impl Draw for StaticRecorder {
     }
 
     fn shadow<S: Shape>(&mut self, shape: impl Into<Fixed<S>>, shadow: impl Into<Fixed<Shadow>>) {
-        self.list.push(Command::Shadow {
+        self.list.push_translucent(Command::Shadow {
             shape: shape.into().0.into_data(),
             shadow: shadow.into().0,
         });
@@ -176,14 +176,14 @@ impl Draw for StaticRecorder {
         run: impl Into<Fixed<GlyphRun>>,
         paint: impl Into<Fixed<P>>,
     ) {
-        self.list.push(Command::Glyphs {
+        self.list.push_translucent(Command::Glyphs {
             run: run.into().0,
             paint: paint.into().0.into(),
         });
     }
 
     fn image(&mut self, image: ImageId, dst: impl Into<Fixed<Rect>>, sampling: Sampling) {
-        self.list.push(Command::Image {
+        self.list.push_translucent(Command::Image {
             image,
             dst: dst.into().0,
             sampling,
@@ -198,7 +198,7 @@ impl Draw for StaticRecorder {
     }
 
     fn text(&mut self, layout: TextLayoutId, transform: impl Into<Fixed<Affine>>) {
-        self.list.push(Command::Text {
+        self.list.push_translucent(Command::Text {
             layout,
             transform: transform.into().0,
             paint: None,
@@ -211,7 +211,7 @@ impl Draw for StaticRecorder {
         transform: impl Into<Fixed<Affine>>,
         paint: impl Into<Fixed<P>>,
     ) {
-        self.list.push(Command::Text {
+        self.list.push_translucent(Command::Text {
             layout,
             transform: transform.into().0,
             paint: Some(paint.into().0.into()),
@@ -414,20 +414,6 @@ impl<S: Signal> SharedSubscription<S::Output> for SignalSubscription<S> {
 
     fn current(&self) -> S::Output {
         self.0.snapshot()
-    }
-}
-
-impl<T> Subscribe<T> {
-    #[expect(
-        clippy::inline_always,
-        reason = "expose the concrete subscription to the recorder's call site"
-    )]
-    #[inline(always)]
-    // Starts a recorder's slot subscription.
-    #[must_use]
-    fn start(self, watch: Watch<T>) -> Option<Box<dyn Any>> {
-        self.0
-            .and_then(|subscription| subscription.start_owned(watch))
     }
 }
 
@@ -1502,14 +1488,27 @@ impl Recorder {
         command: u32,
         convert: fn(T) -> Operand,
     ) {
-        let guard = subscribe.start(Watch {
+        let Some(subscription) = subscribe.0 else {
+            return;
+        };
+        self.subscribe_live(subscription, command, convert);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn subscribe_live<T: 'static>(
+        &self,
+        subscription: Box<dyn Subscription<T>>,
+        command: u32,
+        convert: fn(T) -> Operand,
+    ) {
+        if let Some(guard) = subscription.start_owned(Watch {
             destination: Destination::Slot {
                 state: Rc::downgrade(&self.live),
                 command: self.key_base + command,
                 convert,
             },
-        });
-        if let Some(guard) = guard {
+        }) {
             self.live.keep(guard);
         }
     }
@@ -1530,7 +1529,7 @@ impl Draw for Recorder {
         let (shape, paint) = (shape.into(), paint.into());
         let shape_data = shape.value.into_data();
         let paint_data: Paint = paint.value.into();
-        let command = self.list.push(Command::Fill {
+        let command = self.list.push_translucent(Command::Fill {
             shape: shape_data,
             paint: paint_data,
         });
@@ -1549,7 +1548,7 @@ impl Draw for Recorder {
         let (shape, stroke, paint) = (shape.into(), stroke.into(), paint.into());
         let shape_data = shape.value.into_data();
         let paint_data: Paint = paint.value.into();
-        let command = self.list.push(Command::Stroke {
+        let command = self.list.push_translucent(Command::Stroke {
             shape: shape_data,
             stroke: stroke.value,
             paint: paint_data,
@@ -1564,7 +1563,7 @@ impl Draw for Recorder {
     fn shadow<S: Shape>(&mut self, shape: impl Into<Live<S>>, shadow: impl Into<Live<Shadow>>) {
         let (shape, shadow) = (shape.into(), shadow.into());
         let shape_data = shape.value.into_data();
-        let command = self.list.push(Command::Shadow {
+        let command = self.list.push_translucent(Command::Shadow {
             shape: shape_data,
             shadow: shadow.value,
         });
@@ -1587,7 +1586,7 @@ impl Draw for Recorder {
         let run = run.into();
         let paint = paint.into();
         let paint_data: Paint = paint.value.into();
-        let command = self.list.push(Command::Glyphs {
+        let command = self.list.push_translucent(Command::Glyphs {
             run: run.value,
             paint: paint_data,
         });
@@ -1597,7 +1596,7 @@ impl Draw for Recorder {
 
     fn image(&mut self, image: ImageId, dst: impl Into<Live<Rect>>, sampling: Sampling) {
         let dst = dst.into();
-        let command = self.list.push(Command::Image {
+        let command = self.list.push_translucent(Command::Image {
             image,
             dst: dst.value,
             sampling,
@@ -1616,7 +1615,7 @@ impl Draw for Recorder {
 
     fn text(&mut self, layout: TextLayoutId, transform: impl Into<Live<Affine>>) {
         let transform = transform.into();
-        let command = self.list.push(Command::Text {
+        let command = self.list.push_translucent(Command::Text {
             layout,
             transform: transform.value,
             paint: None,
@@ -1632,7 +1631,7 @@ impl Draw for Recorder {
     ) {
         let transform = transform.into();
         let paint = paint.into();
-        let command = self.list.push(Command::Text {
+        let command = self.list.push_translucent(Command::Text {
             layout,
             transform: transform.value,
             paint: Some(paint.value.into()),

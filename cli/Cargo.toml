@@ -1,6 +1,6 @@
 [package]
 name = "waterui-cli"
-version = "0.4.6"
+version = "0.6.3"
 edition.workspace = true
 authors.workspace = true
 rust-version.workspace = true
@@ -133,13 +133,16 @@ waterui-meta.workspace = true
 # `waterui_meta_widget_*` records carry.
 waterui-widgets.workspace = true
 waterui-preview-protocol.workspace = true
+# Perceptual FLIP diffing and HTML/JSON gallery reporting for `water preview --all`
+# without pulling `hydrolysis`, `waterui`, or `wgpu`.
+waterui-testing = { workspace = true, default-features = false, features = ["gallery"] }
 # Hardware video encoding and MP4 muxing for `water preview --video` and
 # `water preview test --video`. `default-features = false` omits `wgpu` and
 # software codecs so encoding uses only the host's hardware encoder and fails
 # fast where none exists.
 half = { version = "2.7", default-features = false }
-waterkit-codec = { version = "0.3", default-features = false }
-waterkit-video-container = { version = "0.3", default-features = false }
+waterkit-codec = { version = "0.4.0", default-features = false }
+waterkit-video-container = { version = "0.4.0", default-features = false }
 waterkit-video-core = { workspace = true, default-features = false }
 yuv = { version = "0.8.20", default-features = false, features = ["avx", "sse", "rdm"] }
 waterui-inspector-protocol.workspace = true
@@ -173,10 +176,9 @@ axoupdater = "0.10.2"
 # current-thread runtime. `net`/`time` are what reqwest needs the reactor to
 # actually drive.
 tokio = { version = "1.54", default-features = false, features = ["rt", "net", "time"] }
-ar = { version = "0.9.0", default-features = false }
-rpm = { version = "0.30.2", default-features = false, features = ["gzip-compression", "payload"] }
-tar = { version = "0.4.46", default-features = false }
+# MSIX block compression and ZIP record checksums.
 flate2 = { version = "1.1.10", default-features = false, features = ["rust_backend"] }
+crc32fast = "1.5"
 
 [features]
 default = ["svg-icons"]
@@ -197,6 +199,10 @@ libc = "0.2"
 # Process-group signalling for the `water run` web dev server (SIGTERM/SIGKILL
 # to the bundler tree the package manager re-execs).
 nix = { version = "0.31", features = ["fs", "process", "signal"] }
+# Linux deb and rpm packaging (`platforming::linux_package` is `#[cfg(unix)]`).
+ar = { version = "0.9.0", default-features = false }
+rpm = { version = "0.30.2", default-features = false, features = ["gzip-compression", "payload"] }
+tar = { version = "0.4.46", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # `.icns` encoding for hand-assembled app bundles. Only the macOS packaging path
@@ -235,7 +241,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [target.'cfg(not(target_vendor = "apple"))'.dependencies]
-zenwave = { workspace = true, features = ["rustls"] }
+zenwave = { workspace = true, features = ["rustls-ring"] }
 
 [build-dependencies]
 toml = "1.1.8"
@@ -245,4 +251,7 @@ waterui-git-head.workspace = true
 workspace = true
 
 [dev-dependencies]
+roxmltree = "0.21"
+# Framework-resolution fixtures synthesize `.crate` archives on every test host.
+tar = { version = "0.4.46", default-features = false }
 syn = { version = "3.0.9", default-features = false, features = ["parsing", "full"] }

@@ -59,6 +59,7 @@ fn compile_ios_sim_preview_shim() {
         .file("src/preview/ios_sim_shim.m")
         .flag("-fobjc-arc")
         .compile("waterui_ios_sim_preview_shim");
+    println!("cargo::rustc-link-lib=framework=CoreFoundation");
     println!("cargo::rustc-link-lib=framework=Foundation");
     println!("cargo::rustc-link-lib=framework=UIKit");
     println!("cargo::rustc-link-lib=framework=QuartzCore");

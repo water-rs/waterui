@@ -14,7 +14,8 @@ pub fn dialog_confirm() -> impl View {
     text("Document")
         .dialog(
             Dialog::new(&binding(true), "Delete this file?")
-                .action(DialogAction::new("Delete", || {}))
+                .message("You cannot undo this action.")
+                .action(DialogAction::destructive("Delete", || {}))
                 .action(DialogAction::cancel("Cancel", || {})),
         )
         .padding()

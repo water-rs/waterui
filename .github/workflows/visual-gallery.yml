@@ -1,0 +1,38 @@
+name: Visual Gallery
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Commit or ref to render (defaults to current branch HEAD)
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  gallery-hydrolysis:
+    name: Visual Gallery (Hydrolysis / Linux)
+    uses: water-rs/.github/.github/workflows/visual-gallery.yml@main
+    with:
+      ref: ${{ inputs.ref || github.sha }}
+      backend: hydrolysis
+      platform: linux
+      path: backends/hydrolysis/gallery
+      water-path: cli
+      artifact-name: visual-gallery-hydrolysis
+
+  gallery-apple:
+    name: Visual Gallery (Apple / macOS)
+    uses: water-rs/.github/.github/workflows/visual-gallery.yml@main
+    with:
+      ref: ${{ inputs.ref || github.sha }}
+      backend: apple
+      platform: macos
+      runs-on: xcode-27
+      path: components/devtools/preview/catalog
+      water-path: cli
+      artifact-name: visual-gallery-apple

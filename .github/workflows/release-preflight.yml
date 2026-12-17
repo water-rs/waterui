@@ -50,29 +50,177 @@ jobs:
       # both being withdrawn for not compiling — and then the baseline cannot be
       # selected at all. Ask the index for an unyanked version rather than for
       # the crate's mere existence.
+      #
+      # When a staged release PR holds `waterui` back via `release = false` in
+      # `release-plz.toml`, check the released library crates that already have
+      # a non-placeholder baseline on crates.io instead of `waterui`.
       - id: baseline
         if: github.event_name == 'workflow_dispatch' || startsWith(github.head_ref, 'release-plz-')
         run: |
           set -euo pipefail
-          index="$RUNNER_TEMP/waterui-index"
-          code="$(curl -sL --retry 10 -o "$index" -w '%{http_code}' https://index.crates.io/wa/te/waterui)"
-          # 404 is a real answer (nothing published yet); a transport or
-          # CDN failure must fail the job rather than silently skip the
-          # baseline check.
-          if [[ "$code" != 2* && "$code" != 404 ]]; then
-            echo "::error::the crates.io index probe failed with HTTP $code"
-            exit 1
-          fi
-          if [[ "$code" == 2* ]] && grep -q '"yanked":false' "$index"; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
-            echo "No unyanked waterui on crates.io; this release establishes the baseline."
-          fi
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          import re
+          import subprocess
+          import sys
+          import time
+          import tomllib
+          import urllib.error
+          import urllib.request
+
+          with open("release-plz.toml", "rb") as f:
+              rp = tomllib.load(f)
+          pkgs_cfg = {p["name"]: p for p in rp.get("package", [])}
+
+          meta = json.loads(
+              subprocess.check_output(["cargo", "metadata", "--format-version", "1", "--no-deps"])
+          )
+          local_versions = {pkg["name"]: pkg["version"] for pkg in meta["packages"]}
+
+          SEMVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:-([^+]+))?(?:\+.*)?$")
+
+          def parse_semver(vers: str):
+              m = SEMVER_RE.match(vers)
+              if not m:
+                  return None
+              return (int(m.group(1)), int(m.group(2)), int(m.group(3)), m.group(4), vers)
+
+          def semver_sort_key(parsed):
+              maj, minor, patch, pre, _ = parsed
+              return (maj, minor, patch, pre is None, pre or "")
+
+          def is_semver_major_bump(base, local) -> bool:
+              if base is None or local is None:
+                  return False
+              if base[3] is not None or local[3] is not None:
+                  return False
+              bmaj, bmin, bpat = base[:3]
+              lmaj, lmin, lpat = local[:3]
+              if lmaj > bmaj:
+                  return True
+              if lmaj == 0 and bmaj == 0 and lmin > bmin:
+                  return True
+              if lmaj == 0 and bmaj == 0 and lmin == 0 and lpat > bpat:
+                  return True
+              return False
+
+          def index_path(name: str) -> str:
+              if len(name) == 1:
+                  return f"1/{name}"
+              if len(name) == 2:
+                  return f"2/{name}"
+              if len(name) == 3:
+                  return f"3/{name[1]}/{name}"
+              return f"{name[:2]}/{name[2:4]}/{name}"
+
+          def latest_unyanked_baseline(name: str, ignore_placeholder: bool = False):
+              url = f"https://index.crates.io/{index_path(name)}"
+              lines = []
+              for attempt in range(10):
+                  try:
+                      with urllib.request.urlopen(url, timeout=30) as resp:
+                          lines = resp.read().decode().splitlines()
+                      break
+                  except urllib.error.HTTPError as err:
+                      # 404 is a real answer (nothing published yet); a
+                      # transport or CDN failure must fail the job rather than
+                      # silently skip the baseline check.
+                      if err.code == 404:
+                          return None
+                      if attempt == 9:
+                          print(
+                              f"::error::the crates.io index probe for {name} failed with HTTP {err.code}",
+                              file=sys.stderr,
+                          )
+                          sys.exit(1)
+                  except Exception as err:
+                      if attempt == 9:
+                          print(
+                              f"::error::the crates.io index probe for {name} failed: {err}",
+                              file=sys.stderr,
+                          )
+                          sys.exit(1)
+                  time.sleep(min(2 ** attempt, 15))
+              best = None
+              for line in lines:
+                  if not line.strip():
+                      continue
+                  entry = json.loads(line)
+                  vers = entry.get("vers", "")
+                  if entry.get("yanked") or (ignore_placeholder and vers == "0.0.0"):
+                      continue
+                  parsed = parse_semver(vers)
+                  if parsed is None:
+                      continue
+                  if best is None or semver_sort_key(parsed) > semver_sort_key(best):
+                      best = parsed
+              return best
+
+          waterui_released = pkgs_cfg.get("waterui", {}).get("release", True) is not False
+          if waterui_released:
+              base = latest_unyanked_baseline("waterui")
+              local_vers = local_versions.get("waterui", "")
+              if base is None:
+                  print("exists=false")
+                  print("packages=")
+                  print(
+                      "No unyanked waterui on crates.io; this release establishes the baseline.",
+                      file=sys.stderr,
+                  )
+              elif is_semver_major_bump(base, parse_semver(local_vers)):
+                  print("exists=false")
+                  print("packages=")
+                  print(
+                      f"Skipping waterui: {base[4]} -> {local_vers} is a semver-major bump (cargo-semver-checks skips all lints).",
+                      file=sys.stderr,
+                  )
+              else:
+                  print("exists=true")
+                  print("packages=waterui")
+          else:
+              candidates = []
+              for pkg in sorted(meta["packages"], key=lambda x: x["name"]):
+                  if pkg["publish"] == []:
+                      continue
+                  name = pkg["name"]
+                  cfg = pkgs_cfg.get(name, {})
+                  if cfg.get("release", True) is False or cfg.get("semver_check", True) is False:
+                      continue
+                  if not any("lib" in t["kind"] or "rlib" in t["kind"] for t in pkg["targets"]):
+                      continue
+                  base = latest_unyanked_baseline(name, ignore_placeholder=True)
+                  if base is None:
+                      continue
+                  if is_semver_major_bump(base, parse_semver(pkg["version"])):
+                      print(
+                          f"Skipping {name}: {base[4]} -> {pkg['version']} is a semver-major bump.",
+                          file=sys.stderr,
+                      )
+                      continue
+                  candidates.append(name)
+              if candidates:
+                  print("exists=true")
+                  print("packages=" + " ".join(candidates))
+              else:
+                  print("exists=false")
+                  print("packages=")
+                  print(
+                      "No released crate with a compatible published baseline in release-plz.toml.",
+                      file=sys.stderr,
+                  )
+          PY
       - if: (github.event_name == 'workflow_dispatch' || startsWith(github.head_ref, 'release-plz-')) && steps.baseline.outputs.exists == 'true'
         uses: ./.github/actions/cargo-semver-checks
       - if: (github.event_name == 'workflow_dispatch' || startsWith(github.head_ref, 'release-plz-')) && steps.baseline.outputs.exists == 'true'
-        run: cargo semver-checks check-release
+        env:
+          PACKAGES: ${{ steps.baseline.outputs.packages }}
+        run: |
+          set -euo pipefail
+          args=()
+          for pkg in $PACKAGES; do
+            args+=(-p "$pkg")
+          done
+          cargo semver-checks check-release "${args[@]}"
 
   resolve-gate:
     name: Consumer resolve and build
@@ -107,17 +255,43 @@ jobs:
         if: (github.event_name == 'workflow_dispatch' || startsWith(github.head_ref, 'release-plz-')) && steps.margo.outputs.cache-hit != 'true'
         run: cargo install --timings margo --version 0.1.7 --index sparse+https://integer32llc.github.io/margo/
       - name: Package the publishable set
+        id: package_set
         if: github.event_name == 'workflow_dispatch' || startsWith(github.head_ref, 'release-plz-')
         run: |
           set -euo pipefail
           # Only crates that would actually reach crates.io belong in the
-          # registry: `publish = false` members carry git and path-only
-          # dependencies that can never be packaged, and `cargo package
-          # --workspace` does not skip them.
-          mapfile -t specs < <(
-            cargo metadata --format-version 1 --no-deps \
-              | jq -r '.packages[] | select(.publish != []) | "-p\n" + .name'
+          # registry: `publish = false` members and crates held back with
+          # `release = false` in `release-plz.toml` are not published by
+          # `release.yml`, and `cargo package --workspace` does not skip them.
+          mapfile -t pkgs < <(python3 - <<'PY'
+          import json
+          import subprocess
+          import tomllib
+
+          with open("release-plz.toml", "rb") as f:
+              rp = tomllib.load(f)
+          disabled = {p["name"] for p in rp.get("package", []) if p.get("release") is False}
+          meta = json.loads(
+              subprocess.check_output(["cargo", "metadata", "--format-version", "1", "--no-deps"])
           )
+          for pkg in sorted(meta["packages"], key=lambda x: x["name"]):
+              if pkg["publish"] != [] and pkg["name"] not in disabled:
+                  print(pkg["name"])
+          PY
+          )
+          specs=()
+          releases_waterui="false"
+          releases_cli="false"
+          for name in "${pkgs[@]}"; do
+            specs+=(-p "$name")
+            if [[ "$name" == "waterui" ]]; then
+              releases_waterui="true"
+            elif [[ "$name" == "waterui-cli" ]]; then
+              releases_cli="true"
+            fi
+          done
+          echo "releases_waterui=${releases_waterui}" >> "$GITHUB_OUTPUT"
+          echo "releases_cli=${releases_cli}" >> "$GITHUB_OUTPUT"
           cargo package --no-verify "${specs[@]}"
       - name: Build a local registry that replaces crates.io
         if: github.event_name == 'workflow_dispatch' || startsWith(github.head_ref, 'release-plz-')
@@ -136,44 +310,112 @@ jobs:
           for crate in "$GITHUB_WORKSPACE"/target/package/*.crate; do
             tar -xzf "$crate" -C "$staged"
           done
-          {
-            printf '[package]\nname = "probe"\nversion = "0.0.0"\nedition = "2024"\npublish = false\n\n[workspace]\n\n[patch.crates-io]\n'
-            for dir in "$staged"/*/; do
-              base=$(basename "$dir")
-              name=$(sed -E 's/-[0-9]+\.[0-9]+\.[0-9]+.*//' <<< "$base")
-              printf '%s = { path = "%s" }\n' "$name" "${dir%/}"
-            done
-            printf '\n[dependencies]\n'
-            # Exact pins keep every staged name unified on its packaged
-            # version; without them a newer published minor would win each
-            # transitive `^` requirement and the staged crate would go
-            # unresolved.
-            for dir in "$staged"/*/; do
-              base=$(basename "$dir")
-              name=$(sed -E 's/-[0-9]+\.[0-9]+\.[0-9]+.*//' <<< "$base")
-              printf '%s = "=%s"\n' "$name" "${base#"$name"-}"
-            done
-            # A lockfile only records the deps a feature set enables, but the
-            # registry index demands every name a staged manifest declares —
-            # optional ones like `pulldown-cmark` included. Re-declare each
-            # non-dev dep with its requested features so the locked closure
-            # covers them all.
-            for dir in "$staged"/*/; do
-              cargo metadata --format-version 1 --no-deps \
-                --manifest-path "${dir%/}/Cargo.toml"
-            done | jq -rs '
-              [ .[].packages[0].dependencies[]
-                | select(.kind != "dev")
-                | select(.source == "registry+https://github.com/rust-lang/crates.io-index")
-                | {name, req, features, uses_default_features} ]
-              | unique | to_entries[]
-              | "gate_dep_\(.key) = { package = \(.value.name | @json)"
-                + ", version = \(.value.req | @json)"
-                + ", features = \(.value.features | @json)"
-                + (if .value.uses_default_features then "" else ", default-features = false" end)
-                + " }"'
-          } > "$scratch/probe/Cargo.toml"
-          cargo generate-lockfile --manifest-path "$scratch/probe/Cargo.toml"
+          # Build `probe/Cargo.toml` covering every staged crate, every non-dev
+          # crates.io dependency they declare (deduplicated per semver-compat
+          # bucket so `cargo metadata` accepts the manifest without duplicate
+          # renamed dependencies), and every registry-sourced `scaffold-packages`
+          # entry from the root manifest. Seeding `probe/Cargo.lock` from the
+          # workspace `Cargo.lock` preserves every locked version that `water
+          # create`'s certified lockfile expects (such as `log = 0.4.34`).
+          python3 - "$staged" "$GITHUB_WORKSPACE/Cargo.toml" "$scratch/probe/Cargo.toml" <<'PY'
+          import glob, json, os, re, subprocess, sys, tomllib
+
+          staged_dir, root_manifest, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
+          staged = []
+          for d in sorted(glob.glob(os.path.join(staged_dir, "*"))):
+              if not os.path.isdir(d):
+                  continue
+              base = os.path.basename(d)
+              m = re.match(r"^(.*)-([0-9]+\.[0-9]+\.[0-9]+.*)$", base)
+              assert m, f"unexpected staged directory name: {base}"
+              staged.append((m.group(1), m.group(2), d))
+          staged_names = {name for name, _, _ in staged}
+
+          def compat_bucket(req: str):
+              r = req.strip()
+              if r.startswith("="):
+                  return r
+              m = re.search(r"(\d+)(?:\.(\d+))?(?:\.(\d+))?", r)
+              if not m:
+                  return r
+              maj, minv, pat = int(m.group(1)), int(m.group(2) or 0), int(m.group(3) or 0)
+              if maj > 0:
+                  return f"maj:{maj}"
+              if minv > 0:
+                  return f"0.{minv}"
+              return f"0.0.{pat}"
+
+          buckets = {}
+          def add_dep(name, req, features, default_features):
+              if name in staged_names:
+                  return
+              key = (name, compat_bucket(req))
+              entry = buckets.setdefault(
+                  key,
+                  {"name": name, "reqs": set(), "features": set(), "default_features": False},
+              )
+              entry["reqs"].add(req)
+              entry["features"].update(features or [])
+              entry["default_features"] = entry["default_features"] or default_features
+
+          for _, _, d in staged:
+              meta = json.loads(
+                  subprocess.check_output(
+                      ["cargo", "metadata", "--format-version", "1", "--no-deps", "--manifest-path", os.path.join(d, "Cargo.toml")]
+                  )
+              )
+              for dep in meta["packages"][0]["dependencies"]:
+                  if dep.get("kind") == "dev":
+                      continue
+                  if dep.get("source") != "registry+https://github.com/rust-lang/crates.io-index":
+                      continue
+                  add_dep(
+                      dep["name"],
+                      dep["req"],
+                      dep.get("features"),
+                      dep.get("uses_default_features", True),
+                  )
+
+          with open(root_manifest, "rb") as f:
+              root_toml = tomllib.load(f)
+          ws_deps = root_toml.get("workspace", {}).get("dependencies", {})
+          wmeta = root_toml.get("package", {}).get("metadata", {}).get("waterui", {})
+          pins = wmeta.get("scaffold-pins", {})
+          for sp in wmeta.get("scaffold-packages", []):
+              dep = pins.get(sp, ws_deps.get(sp))
+              if isinstance(dep, str):
+                  add_dep(sp, dep, [], True)
+              elif isinstance(dep, dict) and "git" not in dep and "path" not in dep and "version" in dep:
+                  add_dep(sp, dep["version"], dep.get("features"), dep.get("default-features", True))
+
+          lines = [
+              '[package]',
+              'name = "probe"',
+              'version = "0.0.0"',
+              'edition = "2024"',
+              'publish = false',
+              '',
+              '[workspace]',
+              '',
+              '[patch.crates-io]',
+          ]
+          for name, _, d in staged:
+              lines.append(f'{name} = {{ path = {json.dumps(d)} }}')
+          lines += ['', '[dependencies]']
+          for name, ver, _ in staged:
+              lines.append(f'{name} = "={ver}"')
+          for i, ((name, _), entry) in enumerate(sorted(buckets.items())):
+              req = ", ".join(sorted(entry["reqs"]))
+              feats = json.dumps(sorted(entry["features"]))
+              df = "" if entry["default_features"] else ", default-features = false"
+              lines.append(
+                  f'gate_dep_{i} = {{ package = {json.dumps(name)}, version = {json.dumps(req)}, features = {feats}{df} }}'
+              )
+          with open(out_path, "w") as f:
+              f.write("\n".join(lines) + "\n")
+          PY
+          cp "$GITHUB_WORKSPACE/Cargo.lock" "$scratch/probe/Cargo.lock"
+          cargo metadata --format-version 1 --manifest-path "$scratch/probe/Cargo.toml" > /dev/null
           # `margo add` writes index entries for the packaged set first, into
           # the `index/` layout a local-registry source uses. The staged
           # entries must go in before `sync`: margo parses each existing index
@@ -194,7 +436,7 @@ jobs:
       # and hands it to `water create` directly; this is also the generator's
       # own end-to-end test.
       - name: Certify the candidate framework manifest
-        if: github.event_name == 'workflow_dispatch' || startsWith(github.head_ref, 'release-plz-')
+        if: (github.event_name == 'workflow_dispatch' || startsWith(github.head_ref, 'release-plz-')) && steps.package_set.outputs.releases_waterui == 'true'
         run: |
           set -euo pipefail
           cd "$GITHUB_WORKSPACE"
@@ -203,21 +445,18 @@ jobs:
             | jq -r '.packages[] | select(.name == "waterui") | .version')"
           python3 .github/scripts/framework_manifest.py stable \
             --tag "$tag" --revision "$GITHUB_SHA"
-      # `water create gate` certifies the release the way users meet it: with
-      # the newest published `waterui-cli` on crates.io satisfying this tree's
-      # `minimum-cli-version`. The CLI is in-tree at `cli/` and releases on
-      # its own cadence under `cli/v*` tags — a `waterui-cli` version
-      # identical to this workspace's no longer exists to install.
-      - name: Install the published CLI and scaffold a project
-        if: github.event_name == 'workflow_dispatch' || startsWith(github.head_ref, 'release-plz-')
+      # `water create gate` certifies the release with a `waterui-cli`
+      # satisfying this tree's `minimum-cli-version`. When `waterui-cli` is
+      # part of the packaged release cohort, install it from the staged local
+      # registry so a synchronized framework+CLI release tests the packaged
+      # CLI `.crate` that ships alongside it; otherwise install the newest
+      # published CLI from crates.io.
+      - name: Install the CLI and scaffold a project
+        if: (github.event_name == 'workflow_dispatch' || startsWith(github.head_ref, 'release-plz-')) && steps.package_set.outputs.releases_waterui == 'true'
         run: |
           set -euo pipefail
           scratch="$RUNNER_TEMP/resolve-gate"
           consumer="$scratch/consumer"
-          # The install must resolve the real crates.io, so it runs before the
-          # local-registry replacement below exists — and the replacement
-          # must not live in $CARGO_HOME either, where every cargo invocation
-          # (including this install) would see it.
           floor="$(cargo metadata --format-version 1 --no-deps \
             --manifest-path "$GITHUB_WORKSPACE/Cargo.toml" \
             | jq -r '.packages[] | select(.name == "waterui") | .metadata.waterui["minimum-cli-version"]')"
@@ -225,7 +464,60 @@ jobs:
             echo "::error file=Cargo.toml::package.metadata.waterui.minimum-cli-version is missing"
             exit 1
           fi
-          if ! cargo install --timings waterui-cli --version ">=$floor"; then
+          if [[ "${{ steps.package_set.outputs.releases_cli }}" == "true" ]]; then
+            shopt -s nullglob
+            cli_dirs=("$scratch/staged"/waterui-cli-*)
+            shopt -u nullglob
+            if ((${#cli_dirs[@]} != 1)); then
+              echo "::error::expected one staged waterui-cli directory, found ${#cli_dirs[@]}"
+              exit 1
+            fi
+            cli_dir="${cli_dirs[0]}"
+            cli_version="$(cargo metadata --format-version 1 --no-deps \
+              --manifest-path "$cli_dir/Cargo.toml" \
+              | jq -r '.packages[0].version')"
+            python3 - "$cli_version" "$floor" <<'PY'
+          import sys
+          def key(v: str):
+              return tuple(int(x) for x in v.split("-")[0].split("."))
+          cli_v, floor_v = sys.argv[1], sys.argv[2]
+          if key(cli_v) < key(floor_v):
+              print(
+                  f"::error::staged waterui-cli {cli_v} does not satisfy minimum-cli-version (>={floor_v})",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          PY
+            # Remove the packaged Cargo.lock and strip dev-dependencies from the
+            # unpacked scratch manifest (Cargo ignores dev-dependencies for
+            # registry installs, and `probe` intentionally excludes them from
+            # the local registry; `Cargo.toml.orig` stays intact for build.rs).
+            rm -f "$cli_dir/Cargo.lock"
+            python3 - "$cli_dir/Cargo.toml" <<'PY'
+          import re, sys
+          path = sys.argv[1]
+          out = []
+          skip = False
+          for line in open(path):
+              m = re.match(r"^\s*\[([^\]]+)\]\s*$", line)
+              if m:
+                  header = m.group(1).strip()
+                  skip = (
+                      header == "dev-dependencies"
+                      or header.startswith("dev-dependencies.")
+                      or header.endswith(".dev-dependencies")
+                      or ".dev-dependencies." in header
+                  )
+              if not skip:
+                  out.append(line)
+          with open(path, "w") as f:
+              f.writelines(out)
+          PY
+            cargo install --timings \
+              --path "$cli_dir" \
+              --config 'source.crates-io.replace-with="local-registry"' \
+              --config "source.local-registry.local-registry=\"$scratch/registry\""
+          elif ! cargo install --timings waterui-cli --version ">=$floor"; then
             echo "::error::no published waterui-cli satisfies the framework's minimum-cli-version (>=$floor)"
             exit 1
           fi
@@ -241,7 +533,7 @@ jobs:
           water create gate \
             --framework-manifest "$GITHUB_WORKSPACE/framework.json"
       - name: Resolve and build the scaffolded project
-        if: github.event_name == 'workflow_dispatch' || startsWith(github.head_ref, 'release-plz-')
+        if: (github.event_name == 'workflow_dispatch' || startsWith(github.head_ref, 'release-plz-')) && steps.package_set.outputs.releases_waterui == 'true'
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/resolve-gate/consumer/gate"
@@ -261,6 +553,54 @@ jobs:
             echo "The consumer graph carries two versions of a framework crate."
             exit 1
           fi
+      # When a staged release PR holds `waterui` back (`release = false` in
+      # `release-plz.toml`), scaffolded `water create` cannot resolve `waterui`
+      # from the local registry. Instead, resolve and type-check every staged
+      # crate directly from the local registry and confirm no framework crate
+      # resolves to two distinct versions.
+      - name: Resolve and check the released crates
+        if: (github.event_name == 'workflow_dispatch' || startsWith(github.head_ref, 'release-plz-')) && steps.package_set.outputs.releases_waterui != 'true'
+        run: |
+          set -euo pipefail
+          scratch="$RUNNER_TEMP/resolve-gate"
+          staged="$scratch/staged"
+          consumer="$scratch/consumer"
+          mkdir -p "$consumer/.cargo" "$consumer/src"
+          touch "$consumer/src/lib.rs"
+          cat > "$consumer/.cargo/config.toml" <<-EOF
+          [source.crates-io]
+          replace-with = "local-registry"
+
+          [source.local-registry]
+          local-registry = "$scratch/registry"
+          EOF
+          {
+            printf '[package]\nname = "gate-staged"\nversion = "0.0.0"\nedition = "2024"\npublish = false\n\n[workspace]\n\n[dependencies]\n'
+            for dir in "$staged"/*/; do
+              base=$(basename "$dir")
+              name=$(sed -E 's/-[0-9]+\.[0-9]+\.[0-9]+.*//' <<< "$base")
+              printf '%s = "=%s"\n' "$name" "${base#"$name"-}"
+            done
+          } > "$consumer/Cargo.toml"
+          cd "$consumer"
+          cargo check --timings
+          python3 - <<'PY'
+          import collections
+          import json
+          import re
+          import subprocess
+          import sys
+
+          meta = json.loads(subprocess.check_output(["cargo", "metadata", "--format-version", "1"]))
+          versions = collections.defaultdict(set)
+          for pkg in meta["packages"]:
+              if re.match(r"^(waterui|hydrolysis|waterkit|nami)", pkg["name"]):
+                  versions[pkg["name"]].add(pkg["version"])
+          dups = {name: sorted(vers) for name, vers in versions.items() if len(vers) > 1}
+          if dups:
+              print("The consumer graph carries multiple versions of a framework crate:", dups, file=sys.stderr)
+              sys.exit(1)
+          PY
       - uses: ./.github/actions/upload-cargo-timings
         if: always() && (github.event_name == 'workflow_dispatch' || startsWith(github.head_ref, 'release-plz-'))
         with:

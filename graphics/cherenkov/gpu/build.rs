@@ -30,12 +30,6 @@ mod bindings;
 mod capabilities;
 #[path = "build_dxil.rs"]
 mod dxil;
-/// The Apple Metal toolchain plumbing every in-tree build script shares —
-/// SDK and `-target` selection, `metal -c`/`metallib` driving, the
-/// deployment floor. `cocoa-ui`'s `build.rs` includes this same file by
-/// path for its capture compositor (waterui#2827).
-#[path = "build_metal.rs"]
-mod metal;
 #[path = "src/render/programs.rs"]
 mod programs;
 /// The stroke record ABI the compute stroker's kernels share with the CPU
@@ -53,7 +47,7 @@ use std::fs;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
-use metal::AppleTarget;
+use apple_availability::metal_build::{self as metal, AppleTarget};
 use naga::back::{msl, spv};
 use naga::valid::{ValidationFlags, Validator};
 
@@ -301,6 +295,7 @@ fn main() {
         tile,
         space_convert,
         glyph_fast,
+        cell_fast,
     ] = [
         "shared",
         "shader",
@@ -320,6 +315,7 @@ fn main() {
         "composite/tile",
         "space_convert",
         "glyph_fast",
+        "cell_fast",
     ]
     .map(read);
 
@@ -327,14 +323,15 @@ fn main() {
     // shares: filtrate-core's `space::WGSL`, rendered from the same
     // constants as the CPU conversion. It precedes `shared.wgsl` (and so
     // every module built on it), `present.wgsl`, `resolve.wgsl`,
-    // `headroom.wgsl` and `space_convert.wgsl`;
+    // `headroom.wgsl`, `space_convert.wgsl`, and `cell_fast.wgsl`;
     // the producer and shader-paint preludes are `cherenkov::wgsl`'s. Every
     // module spec lands in `OUT_DIR` below; the `shared` prelude, which the
     // runtime and the tests compose with their own sources, lands there too,
     // so nothing can drift from what this script compiles.
     let space = filtrate_core::space::WGSL;
-    let [shared, present, resolve, headroom, space_convert] =
-        [shared, present, resolve, headroom, space_convert].map(|s| format!("{space}\n{s}"));
+    let [shared, present, resolve, headroom, space_convert, cell_fast] =
+        [shared, present, resolve, headroom, space_convert, cell_fast]
+            .map(|s| format!("{space}\n{s}"));
     std::fs::write(out_dir.join("shared.wgsl"), &shared).unwrap();
 
     // The union member cap the WGSL fold is compiled against:
@@ -354,11 +351,7 @@ fn main() {
     // like every other, and the runtime's WGSL delivery reads that file.
     let coverage = format!("{}\n{coverage}\n{stroke}", stroke_prelude());
     let stripped = Stripped::new(&shader, &shared);
-    let specialized = drop_marked(&stripped.shader_plain, "full-fragment");
-    let glyph = format!("{specialized}\n{}", read("shader_glyph"));
-    let cell_specialized = drop_marked(&stripped.shader_cell_plain, "full-fragment");
-    let cell_glyph = format!("{cell_specialized}\n{}", read("shader_glyph"));
-    let composite = format!("{specialized}\n{}", read("shader_composite"));
+    let [glyph, cell_glyph, composite, gradient] = build_specialized(&stripped, &manifest);
     let modules = Modules {
         simple_entry: &read("entry_simple"),
         shadow_entry: &read("entry_shadow"),
@@ -374,6 +367,7 @@ fn main() {
         shader_plain: &stripped.shader_plain,
         glyph: &glyph,
         composite: &composite,
+        gradient: &gradient,
         union: &union,
         union_max: &union_max,
         blend: &blend,
@@ -392,7 +386,33 @@ fn main() {
         tile: &tile,
     };
     write_effect_templates(&out_dir, &manifest, &modules);
-    compile_specs(&out_dir, &module_specs(&modules));
+    compile_specs(&out_dir, &module_specs(&modules), &cell_fast);
+}
+
+fn build_specialized(stripped: &Stripped, manifest: &Path) -> [String; 4] {
+    let specialized = drop_marked(&stripped.shader_plain, "full-fragment");
+    let cell_specialized = drop_marked(&stripped.shader_cell_plain, "full-fragment");
+    let [glyph_src, composite_src, gradient_src] =
+        ["shader_glyph", "shader_composite", "shader_gradient"]
+            .map(|name| read_shader(manifest, name));
+    let glyph = format!("{specialized}\n{glyph_src}");
+    let cell_glyph = format!("{cell_specialized}\n{glyph_src}");
+    let composite = format!("{specialized}\n{composite_src}");
+    let gradient = format!(
+        "{}\n{gradient_src}",
+        strip_markers(
+            stripped.shader_long.clone(),
+            &["long-gradient-stub", "full-fragment"],
+        )
+    );
+    [glyph, cell_glyph, composite, gradient]
+}
+
+fn strip_markers(mut text: String, markers: &[&str]) -> String {
+    for marker in markers {
+        text = drop_marked(&text, marker);
+    }
+    text
 }
 
 /// Writes the three specialized WGSL templates for runtime user effect
@@ -403,12 +423,6 @@ fn main() {
 /// `PAINT_BACKDROP` shader surface.
 fn write_effect_templates(out_dir: &Path, manifest: &Path, m: &Modules<'_>) {
     let shader_effect = read_shader(manifest, "shader_effect");
-    let strip_markers = |mut text: String, markers: &[&str]| {
-        for marker in markers {
-            text = drop_marked(&text, marker);
-        }
-        text
-    };
     let effect_plain_fs = drop_marked(&shader_effect, "union-stub");
 
     let backdrop_body = strip_markers(
@@ -416,6 +430,7 @@ fn write_effect_templates(out_dir: &Path, manifest: &Path, m: &Modules<'_>) {
         &[
             "non-effect",
             "builtin-effects",
+            "non-custom-effect-fallback",
             "full-fragment",
             "backdrop-effect-stub",
             "content-effect-only",
@@ -438,6 +453,7 @@ fn write_effect_templates(out_dir: &Path, manifest: &Path, m: &Modules<'_>) {
             "image-source",
             "non-effect",
             "builtin-effects",
+            "non-custom-effect-fallback",
             "full-fragment",
             "backdrop-effect-stub",
             "content-effect-only",
@@ -469,6 +485,7 @@ fn write_effect_templates(out_dir: &Path, manifest: &Path, m: &Modules<'_>) {
         &[
             "non-effect",
             "builtin-effects",
+            "non-custom-effect-fallback",
             "full-fragment",
             "backdrop-only",
             "backdrop-effect-stub",
@@ -611,6 +628,7 @@ struct Modules<'a> {
     shader_plain: &'a str,
     glyph: &'a str,
     composite: &'a str,
+    gradient: &'a str,
     union: &'a str,
     /// The `UNION_MAX_MEMBERS` const fragment.
     union_max: &'a str,
@@ -646,7 +664,7 @@ const TILE_FAMILIES: [(&str, usize); 5] = [
     ("engine_tile_composite", 8),
 ];
 
-/// The fixed module set `render` creates: twelve paint/coverage specializations
+/// The fixed module set `render` creates: thirteen paint/coverage specializations
 /// of `shader.wgsl` plus `present`, `external`, `external_native`,
 /// `projective`, `mip`, `resolve`, `reduce`, `shadow`, `coverage` and
 /// `space_convert`.
@@ -657,15 +675,29 @@ const TILE_FAMILIES: [(&str, usize); 5] = [
 /// `union.wgsl` over `shader_no_long`; variant 4 (`LongGradient`) keeps the
 /// `// long-gradient-stub` spans and variant 6 (`Image`) the
 /// `// image-source` spans, the per-tap source texel conversion, each
-/// without union; the plain variants drop every marker family, so their
-/// modules carry neither the union fold and member-cap arrays, the binary
-/// stop search nor the source conversion. Variant 5 (`Cell`), which only
-/// GPU-routed rich paints use, keeps every span but the union's. GPU
-/// ordinary paints retain the same cell-buffer reads with their simple,
-/// glyph or full paint specialization, without source conversion or long
-/// gradient code. Other variants drop the cell-buffer spans.
-fn module_specs(m: &Modules<'_>) -> Vec<Spec> {
-    let mut specs: Vec<Spec> = (0..12u32)
+/// without union; variant 12 (`Gradient`) serves unclipped/unmasked short
+/// gradient fills without `JointPlanes`, backdrop, or blend modes. The plain
+/// variants drop every marker family, so their modules carry neither the
+/// union fold and member-cap arrays, the binary stop search nor the source
+/// conversion. Non-effect engine modules also drop the custom-effect
+/// `params: array<vec4<f32>, 16>` dispatch and stub functions. Variant 5
+/// (`Cell`), which only GPU-routed rich paints use, keeps every span but the
+/// union's. GPU ordinary paints retain the same cell-buffer reads with their
+/// simple, glyph or full paint specialization, without source conversion or
+/// long gradient code. Other variants drop the cell-buffer spans.
+/// The program table an engine variant serves. Only variants 0 (`Simple`),
+/// 1 (`Shadow`), and 5 (`Cell`) use coverage-order, analytic, or rect
+/// specialization entry points; every other variant draws strictly through the
+/// `vs_main` + `fs_main` painter entry pair.
+const fn engine_programs_for(variant: usize) -> &'static [programs::Program] {
+    match variant {
+        0 | 1 | 5 => programs::ENGINE,
+        _ => programs::MAIN,
+    }
+}
+
+fn engine_specs(m: &Modules<'_>) -> Vec<Spec> {
+    (0..13usize)
         .map(|variant| {
             let (cap, shared, shader, union) = match variant {
                 3 => (m.union_max, m.shared, m.shader_no_long, m.union),
@@ -676,8 +708,17 @@ fn module_specs(m: &Modules<'_>) -> Vec<Spec> {
                 8 => ("", m.shared_plain, m.composite, ""),
                 9 | 11 => ("", m.shared, m.shader_cell_plain, ""),
                 10 => ("", m.shared, m.cell_glyph, ""),
+                12 => ("", m.shared_plain, m.gradient, ""),
                 _ => ("", m.shared_plain, m.shader_plain, ""),
             };
+            let shader = strip_markers(
+                shader.to_owned(),
+                &[
+                    "custom-effect-dispatch",
+                    "content-effect-only",
+                    "backdrop-effect-stub",
+                ],
+            );
             let paint_variant = match variant {
                 9 => 0,
                 10 => 7,
@@ -696,13 +737,17 @@ fn module_specs(m: &Modules<'_>) -> Vec<Spec> {
                     m.blend
                 )),
                 groups: bindings::ENGINE_GROUPS,
-                programs: programs::ENGINE,
+                programs: engine_programs_for(variant),
                 metal: true,
                 merge_pair: None,
                 attachment: false,
             }
         })
-        .collect();
+        .collect()
+}
+
+fn module_specs(m: &Modules<'_>) -> Vec<Spec> {
+    let mut specs = engine_specs(m);
     specs.push(Spec {
         name: "present".into(),
         source: m.present.into(),
@@ -782,10 +827,10 @@ fn half_colour(source: &str) -> String {
         .replace("alias ColorScalar = f32;", "alias ColorScalar = f16;")
 }
 
-/// The full-precision colour twin of each of the twelve engine specs, for
+/// The full-precision colour twin of each of the thirteen engine specs, for
 /// `Rgba32Float` targets.
 fn precise_engine_specs(specs: &[Spec]) -> Vec<Spec> {
-    (0..12)
+    (0..13)
         .map(|index| Spec {
             name: format!("engine{index}_f32"),
             source: specs[index]
@@ -795,7 +840,7 @@ fn precise_engine_specs(specs: &[Spec]) -> Vec<Spec> {
                 .replace("alias ColorRgb = vec3<f16>;", "alias ColorRgb = vec3<f32>;")
                 .replace("alias ColorScalar = f16;", "alias ColorScalar = f32;"),
             groups: bindings::ENGINE_GROUPS,
-            programs: programs::ENGINE,
+            programs: engine_programs_for(index),
             metal: true,
             merge_pair: None,
             attachment: false,
@@ -833,12 +878,6 @@ fn helper_specs(m: &Modules<'_>, specs: &mut Vec<Spec>) {
             programs::SPACE_CONVERT,
         ),
         (
-            "glyph_fast",
-            m.glyph_fast,
-            bindings::GLYPH_FAST_GROUPS,
-            programs::MAIN,
-        ),
-        (
             "coverage",
             m.coverage,
             bindings::COVERAGE_GROUPS,
@@ -864,9 +903,27 @@ fn helper_specs(m: &Modules<'_>, specs: &mut Vec<Spec>) {
             attachment: false,
         });
     }
+    specs.push(Spec {
+        name: "glyph_fast".into(),
+        source: half_colour(&format!("enable f16;\n{}", m.glyph_fast)),
+        groups: bindings::GLYPH_FAST_GROUPS,
+        programs: programs::MAIN,
+        metal: true,
+        merge_pair: None,
+        attachment: false,
+    });
+    specs.push(Spec {
+        name: "glyph_fast_f32".into(),
+        source: m.glyph_fast.into(),
+        groups: bindings::GLYPH_FAST_GROUPS,
+        programs: programs::MAIN,
+        metal: true,
+        merge_pair: None,
+        attachment: false,
+    });
 }
 
-fn compile_specs(out_dir: &Path, specs: &[Spec]) {
+fn compile_specs(out_dir: &Path, specs: &[Spec], cell_fast: &str) {
     // wasm builds embed no passthrough artifacts, and Apple builds embed
     // no `.spv` (issue #241), so `xcrun` is required only on the targets
     // that consume its artifacts; the WGSL is still parsed and validated
@@ -945,6 +1002,27 @@ fn compile_specs(out_dir: &Path, specs: &[Spec]) {
             None,
             &[],
         );
+        compile(
+            out_dir,
+            &Spec {
+                name: "cell_fast".into(),
+                source: half_colour(&format!("enable f16;\n{cell_fast}")),
+                groups: bindings::CELL_FAST_GROUPS,
+                programs: programs::MAIN,
+                metal: true,
+                merge_pair: None,
+                attachment: false,
+            },
+            Some(apple),
+            false,
+            false,
+            &mut entries,
+            None,
+        );
+        let cov_simd = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap())
+            .join("src/render/cov_simd.metal");
+        println!("cargo::rerun-if-changed={}", cov_simd.display());
+        metal::compile_metal(out_dir, "cov_simd", &cov_simd, apple, (2, 3), None, &[]);
     }
 }
 
@@ -1003,6 +1081,18 @@ fn compile(
                     |name| entry.name == name,
                 )
         });
+    } else if !spec.attachment && !spec.programs.is_empty() {
+        module.entry_points.retain(|entry| {
+            spec.programs.iter().any(|program| match *program {
+                programs::Program::Render { vertex, fragment } => {
+                    (entry.stage == naga::ShaderStage::Vertex && entry.name == vertex)
+                        || (entry.stage == naga::ShaderStage::Fragment && entry.name == fragment)
+                }
+                programs::Program::Compute { entry: name, .. } => {
+                    entry.stage == naga::ShaderStage::Compute && entry.name == name
+                }
+            })
+        });
     }
     // Metal's attachment wrapper calls helper functions directly; its roots
     // are outside the generated module. Other modules expose only entry points.
@@ -1021,7 +1111,7 @@ fn compile(
         .any(|(_, variable)| variable.space == naga::AddressSpace::WorkGroup);
     assert!(
         !(spec.metal && uses_workgroup),
-        "{}: declares `var<workgroup>`, which cannot use Metal passthrough on wgpu 30.0.2 (gfx-rs/wgpu#10673 / #10800)",
+        "{}: declares `var<workgroup>`, which cannot use Metal passthrough on wgpu 31.0.1 (gfx-rs/wgpu#10673 / #10800)",
         spec.name
     );
     if !spec.programs.is_empty() {
@@ -1106,6 +1196,7 @@ fn binding_map(spec: &Spec, module: &naga::Module) -> spv::BindingMap {
                     descriptor_set: br.group,
                     binding: slot,
                     binding_array_size: None,
+                    external_texture: false,
                 },
             )
         })
@@ -1709,6 +1800,7 @@ fn write_metal(out_dir: &Path, spec: &Spec, module: &naga::Module, apple: Option
         };
         if spec.attachment {
             match spec.name.as_str() {
+                "engine_tile" => defines.push("TILE_MAIN".to_owned()),
                 "engine_tile_long" => defines.push("TILE_LONG_GRADIENT".to_owned()),
                 "engine_tile_glyph" => defines.push("TILE_GLYPH".to_owned()),
                 "engine_tile_composite" => defines.push("TILE_COMPOSITE_SOURCE_OVER".to_owned()),

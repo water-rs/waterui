@@ -116,6 +116,8 @@ pub struct OwnerRegistrations<E: crate::text::TextEngine> {
     pub gesture_occluders: Vec<RetainedEntry<(), E>>,
     /// Cursor-style targets.
     pub cursor_targets: Vec<RetainedEntry<crate::renderer::CursorTarget<E>, E>>,
+    /// Window-drag region targets (`.window_drag_region()`).
+    pub window_drag_regions: Vec<RetainedEntry<crate::renderer::input::WindowDragRegionTarget, E>>,
     /// Hover targets.
     pub hover_targets: Vec<RetainedEntry<crate::renderer::HoverTarget<E>, E>>,
     /// Press observers.
@@ -336,6 +338,10 @@ impl<E: crate::text::TextEngine> SetRegistrationOwner<E>
     for crate::renderer::input::NativeViewOcclusion
 {
 }
+impl<E: crate::text::TextEngine> SetRegistrationOwner<E>
+    for crate::renderer::input::WindowDragRegionTarget
+{
+}
 impl<E: crate::text::TextEngine> SetRegistrationOwner<E> for crate::theme::ModalInteraction {}
 impl<E: crate::text::TextEngine> SetRegistrationOwner<E> for PlatformViewRegistration {}
 
@@ -348,6 +354,7 @@ impl<E: crate::text::TextEngine> Default for OwnerRegistrations<E> {
             gesture_regions: Vec::default(),
             gesture_occluders: Vec::default(),
             cursor_targets: Vec::default(),
+            window_drag_regions: Vec::default(),
             hover_targets: Vec::default(),
             pointer_observers: Vec::default(),
             drop_targets: Vec::default(),

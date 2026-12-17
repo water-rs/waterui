@@ -3,12 +3,17 @@
 Signatures verified against the WaterUI source and compiled. Everything here is reachable
 from `use waterui::prelude::*;` unless an explicit import is shown.
 
-**Feature gates.** `waterui`'s default features are `gpu`, `assets`, `dialog`, `snackbar`,
-`highlight`, `locale-datetime` and `locale-list`. Everything else is opt-in, chiefly `image`,
-`video`, `video-gpu`, `map`, `map-gpu`, `webview`, `flow-markdown` (also gates `RichText` and
-`include_markdown!`), `math`, `markdown-math`, `navigation-restoration`, `haptics`, `inspector`, `remote`, `ts`,
-`widgets`, and the component features `canvas`, `chart`, `barcode` and `particle`. `all`
-turns on the full set except `ts`, `math`, `markdown-math` and `widgets`. A missing module here is
+**Feature gates.** `waterui`'s default features are `avatar`, `cpu-time`, `link`, `list`,
+`table`, `navigation`, `menu`, the standard form/control features (`calendar`, `color-picker`,
+`date-picker`, `file-picker`, `multi-date-picker`, `picker`, `secure-field`, `slider`,
+`stepper`, `text-field`, `toggle`, `validation`), `canvas`, `gpu`, `assets`, `dialog`,
+`snackbar`, `highlight`, `locale-datetime`, `locale-list`, and `locale-relative-time`.
+Everything else is opt-in, chiefly `image`, `video`, `video-gpu`, `camera`, `map`, `map-gpu`,
+`webview`, `flow-markdown` (also gates `RichText` and `include_markdown!`), `math`,
+`markdown-math`, `navigation-restoration`, `haptics`, `hotkey`, `capture`, `inspector`,
+`remote`, `ts`, `ts-ota`, `widgets`, `transition`, and the component features `chart`,
+`barcode`, and `particle`. `all` turns on the full set except `ts`, `ts-ota`, `math`,
+`markdown-math`, `widgets`, `camera`, and `erased-dispatch`. A missing module here is
 usually a missing feature in `Cargo.toml`, not a wrong path:
 
 ```toml

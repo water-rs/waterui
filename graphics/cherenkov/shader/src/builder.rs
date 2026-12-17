@@ -3,7 +3,7 @@
 
 use naga::{
     Binding, Expression, Function, FunctionArgument, FunctionResult, Handle, Literal, Range,
-    ScalarKind, Statement, Type,
+    Scalar, ScalarKind, Statement, Type,
 };
 
 use crate::{abi::Precision, import::GENERATED};
@@ -98,8 +98,10 @@ impl FunctionBuilder {
         }
         self.expression(Expression::As {
             expr: colour,
-            kind: ScalarKind::Float,
-            convert: Some(to.width()),
+            target: Scalar {
+                kind: ScalarKind::Float,
+                width: to.width(),
+            },
         })
     }
 

@@ -425,7 +425,7 @@ impl DesktopHost for LinuxHost<'_> {
     fn on_window_removing(
         &mut self,
         _id: Self::WindowId,
-        runtime: Option<&RuntimeWindow<Self::PlatformWindow, ParleyEngine>>,
+        runtime: Option<RuntimeWindow<Self::PlatformWindow, ParleyEngine>>,
     ) {
         if let Some(runtime) = runtime {
             self.state.display.unregister(&runtime.platform.kind);

@@ -15,8 +15,8 @@ use std::rc::Rc;
 use naga::valid::{FunctionInfo, ModuleInfo};
 use naga::{
     AddressSpace, BinaryOperator, Block, DerivativeAxis, DerivativeControl, Expression, Function,
-    Handle, Literal, MathFunction, Module, RelationalFunction, ScalarKind, Statement, SwitchValue,
-    UnaryOperator,
+    Handle, Literal, MathFunction, Module, RelationalFunction, Scalar, ScalarKind, Statement,
+    SwitchValue, UnaryOperator,
 };
 
 use super::exec::{Case, Cast, Cmp, Deriv, F1, F2, F3, I1, I2, Node, Op};
@@ -1068,37 +1068,41 @@ impl<'m> Compiler<'m> {
             }
             Expression::As {
                 expr,
-                kind,
-                convert,
+                target: Scalar { kind, width },
             } => {
                 let value = self.value(fx, expr)?;
                 let ty = self.result_ty(fx, handle)?;
                 let from = value.ty.scalar()?;
-                let regs = match convert {
-                    None => value.regs,
-                    Some(width) => value
-                        .regs
-                        .iter()
-                        .map(|&a| match (kind, from) {
-                            (ScalarKind::Float, Kind::Float) if width == 2 => {
-                                self.f1(out, F1::QuantizeF16, a)
-                            }
-                            (ScalarKind::Float, Kind::Sint) => self.cast(out, Cast::SintToFloat, a),
-                            (ScalarKind::Float, Kind::Uint) => self.cast(out, Cast::UintToFloat, a),
-                            (ScalarKind::Float, Kind::Bool) => self.cast(out, Cast::BoolToFloat, a),
-                            (ScalarKind::Sint, Kind::Float) => self.cast(out, Cast::FloatToSint, a),
-                            (ScalarKind::Uint, Kind::Float) => self.cast(out, Cast::FloatToUint, a),
-                            (ScalarKind::Bool, Kind::Float) => self.cast(out, Cast::FloatToBool, a),
-                            (ScalarKind::Bool, Kind::Sint | Kind::Uint) => {
-                                self.cast(out, Cast::BitsToBool, a)
-                            }
-                            // Same-width integer, bool-to-integer and
-                            // float-to-float conversions keep the bits.
-                            _ => a,
-                        })
-                        .collect(),
-                };
+                let regs = value
+                    .regs
+                    .iter()
+                    .map(|&a| match (kind, from) {
+                        (ScalarKind::Float, Kind::Float) if width == 2 => {
+                            self.f1(out, F1::QuantizeF16, a)
+                        }
+                        (ScalarKind::Float, Kind::Sint) => self.cast(out, Cast::SintToFloat, a),
+                        (ScalarKind::Float, Kind::Uint) => self.cast(out, Cast::UintToFloat, a),
+                        (ScalarKind::Float, Kind::Bool) => self.cast(out, Cast::BoolToFloat, a),
+                        (ScalarKind::Sint, Kind::Float) => self.cast(out, Cast::FloatToSint, a),
+                        (ScalarKind::Uint, Kind::Float) => self.cast(out, Cast::FloatToUint, a),
+                        (ScalarKind::Bool, Kind::Float) => self.cast(out, Cast::FloatToBool, a),
+                        (ScalarKind::Bool, Kind::Sint | Kind::Uint) => {
+                            self.cast(out, Cast::BitsToBool, a)
+                        }
+                        // Same-width integer, bool-to-integer and
+                        // float-to-float conversions keep the bits.
+                        _ => a,
+                    })
+                    .collect();
                 Cx::Val(Val { ty, regs })
+            }
+            Expression::Bitcast { expr, .. } => {
+                let value = self.value(fx, expr)?;
+                let ty = self.result_ty(fx, handle)?;
+                Cx::Val(Val {
+                    ty,
+                    regs: value.regs,
+                })
             }
             Expression::ImageSample { .. }
             | Expression::ImageLoad { .. }

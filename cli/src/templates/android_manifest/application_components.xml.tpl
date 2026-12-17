@@ -16,6 +16,7 @@
 {%- macro intent_filters(filters) -%}
 {%- for filter in filters.iter() %}
             <intent-filter
+{%- if let Some(auto_verify) = filter.auto_verify %} android:autoVerify="{{ auto_verify }}"{% endif %}
 {%- if let Some(priority) = filter.priority %} android:priority="{{ priority }}"{% endif %}>
 {%- for action in filter.actions %}
                 <action android:name="{{ action }}" />

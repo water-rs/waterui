@@ -3,10 +3,11 @@
 //!
 //! The shared front end lives in the [`cherenkov`] crate:
 //! [`Engine`](cherenkov::Engine), [`Surface`](cherenkov::Surface),
-//! [`Layer`](cherenkov::Layer), the layer tree and the render thread's loop
-//! are all generic over [`Backend`]. This crate supplies the render side
-//! only — [`Gpu`]'s [`Backend`] implementation drives the wgpu device on the
-//! render thread.
+//! [`Layer`](cherenkov::Layer) and the layer tree are all generic over
+//! [`Backend`]. This crate supplies the render side only — [`Gpu`]'s
+//! [`Backend`] implementation drives the wgpu device on the UI/main thread
+//! while offloading initialization, custom shader compilation, GPU waits and
+//! teardown to the background thread pool.
 //!
 //! ```no_run
 //! use cherenkov::{Draw, Engine, Offscreen, OffscreenFormat, WorkingColor};
@@ -118,10 +119,11 @@ pub struct CreationPoint<'a> {
 ///
 /// `cherenkov-bench creation` installs one through
 /// [`GpuConfig::creation_probe`] to snapshot process and driver memory at
-/// each phase boundary. The observer runs on the thread performing the
-/// phase — the engine's render thread for `init` — and returning `true`
-/// aborts creation just past it with [`EngineError::Backend`], the
-/// ledger's one-factor ablation handle.
+/// each phase boundary. The observer runs on the thread performing `init` —
+/// the calling thread for [`Engine::new`](cherenkov::Engine::new) or a
+/// blocking pool thread for [`Engine::new_async`](cherenkov::Engine::new_async)
+/// — and returning `true` aborts creation just past it with
+/// [`EngineError::Backend`], the ledger's one-factor ablation handle.
 ///
 /// Diagnostics only, like [`GpuConfig::alloc_diag`].
 #[derive(Clone)]
@@ -579,10 +581,11 @@ impl Backend for Gpu {
     type Config = GpuConfig;
     type Info = GpuInfo;
     type Target = GpuTarget;
+    type Prepared = render::GpuCore;
     type Renderer = render::GpuRenderer;
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn init(config: GpuConfig) -> Result<(Self::Renderer, Self::Info), EngineError> {
+    fn init(config: GpuConfig) -> Result<(Self::Prepared, Self::Info), EngineError> {
         render::init(config)
     }
 
@@ -591,8 +594,12 @@ impl Backend for Gpu {
         clippy::future_not_send,
         reason = "the browser uses the page event loop; wgpu handles' Send bound varies with Cargo feature unification"
     )]
-    async fn init(config: GpuConfig) -> Result<(Self::Renderer, Self::Info), EngineError> {
+    async fn init(config: GpuConfig) -> Result<(Self::Prepared, Self::Info), EngineError> {
         render::init(config).await
+    }
+
+    fn adopt(prepared: Self::Prepared) -> Self::Renderer {
+        render::GpuRenderer::adopt(prepared)
     }
 }
 
@@ -982,6 +989,7 @@ mod no_storage_parity_tests {
             tx[&content_layer].content_effect(content_shader.effect(vec![]));
         });
 
+        engine.wait_pending_shaders();
         engine.render(FrameTime::now()).expect("render succeeds");
         let pixels = surface.readback().expect("readback succeeds").pixels;
         F32Image {

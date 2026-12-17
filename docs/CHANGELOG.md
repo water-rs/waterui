@@ -7,6 +7,1069 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-13
+
+### Added
+
+- Per-pointer slider drag mapping (`SliderDrag`) and track-seek mode (`DragMapping::SeekOnTrack`) across `hydrolysis-style 0.7.0`, `hydrolysis 0.7.0`, `hydrolysis-m3 0.5.0`, and `hydrolysis-glass 0.2.0` ([#5936](https://github.com/water-rs/waterui/pull/5936)).
+
+## [0.6.0](https://github.com/water-rs/waterui/compare/v0.5.2...v0.6.0) - 2026-12-12
+
+### Added
+
+- *(graphics)* [**breaking**] upgrade wgpu and naga to 31.0.1
+- *(cli)* write Windows MSIX packages with services
+- *(cli)* metadata-driven preview backends and backend-generic preview test
+- *(preview)* one preview host over every backend's mounted session
+- *(cli)* give a service a runtime directory and a polkit action
+- *(cli)* [**breaking**] replace sccache integration with water-rs/stow
+- *(catalog)* cover every rendering entry and build the gallery on the cases
+- *(backend-core)* [**breaking**] offscreen session generalizing waterui-testing's RuntimeDriver
+- *(hydrolysis)* add Android CPU painter and run Android E2E on it
+- *(hydrolysis)* record video first frame in the capture content ledger
+- *(facade)* expose view transitions, waterui::transition feature, animation demo, and skill docs
+- *(hydrolysis,cli)* allow apps to supply their Hydrolysis RuntimeStyle via Environment
+- *(cli)* lower [network] ATS/cleartext settings and declare WebView internet permission
+- *(runtime)* add opt-in Tokio runtime support
+- *(text,controls)* [**breaking**] accept arbitrary signals in IntoText, IntoLabel, and a11y_label
+- *(core,list)* support per-element StateList::bindings() in ForEach and adopt nami collection signals
+- *(media)* add CameraPreview view and CameraSession controller
+- *(interaction)* add ViewExt::on_hover(bool) and OnEvent::hover
+- *(layout)* add EdgeSet single edges, BitOr, and ViewExt::padding_on
+- *(core)* add keyed restartable ViewExt::task_for
+- *(layout)* add ResizableSplit container with draggable dividers
+- *(layout)* add Pager with page snapping and page indicator
+- *(form,macros)* [**breaking**] redesign FormBuilder and #[form] attributes without doc-comment placeholders
+- *(facade)* add standalone math and map-gpu features
+- *(graphics)* support child accessibility elements on Canvas
+- *(text)* add ViewExt::font subtree default font modifier
+- *(preview)* emit module-unique symbols and .wmeta records from #[preview]
+- *(icons)* mirror directional icons under RTL layout
+- *(markdown)* render task list items as disabled checkbox toggles
+- *(hydrolysis)* [**breaking**] host Windows on Win32 and remove winit
+- *(media)* publish Image role by default on Photo and LivePhoto with .decorative()
+- *(hotkey)* expose system-wide global keyboard shortcuts via waterui::hotkey
+- *(window)* add creation-time present_mode and color_space policies
+- *(interaction)* add CursorStyle::Hidden ([#5293](https://github.com/water-rs/waterui/pull/5293))
+- *(controls)* add cross-platform .tooltip(...) view modifier
+- *(canvas)* add surface input and IME caret callbacks ([#5292](https://github.com/water-rs/waterui/pull/5292))
+- *(a11y)* add live regions, AccessibilityAnnouncer, Status/Alert roles, and accessible snackbar
+- *(list)* support collapsible sections bound to expanded state
+- *(form)* add PickerStyle::Wheel, ambient picker_style, and cross-platform Radio groups
+- *(toggle)* add mixed state for checkboxes
+- *(form)* expose validation errors through AccessibilityState
+- *(navigation)* [**breaking**] replace SheetDismiss with unified Dismiss extractor
+- *(controls)* make ControlSize ambient and available on every control
+- *(text)* add selectable text via Text::selectable and ViewExt::text_selectable
+- *(a11y)* add AccessibilityChildren::Combine across Apple, Hydrolysis, and TS
+- *(a11y)* add hint, custom-action, and adjustable modifiers
+- *(controls)* add Button::keyboard_shortcut and Shortcut::matches
+- *(layout)* add ViewExt::report_size for committed placement read-back
+- *(form)* [**breaking**] add prompt, content type, submit label and on_submit to SecureField
+- *(navigation)* support reactive disabled and visible states on toolbar items
+- *(controls)* make Button::action_async single-flight and add Button::pending
+- *(prelude)* export everyday traits, shapes, animation, and key types
+- *(controls)* [**breaking**] add capitalization, autocorrect, submit label and decimal keyboard
+- *(navigation)* implement Signal for NavigationPath and add length signals
+- *(layout)* return AspectRatio from aspect_ratio with content_mode builder
+- *(cli)* select Hydrolysis widget themes for app runs
+- *(hydrolysis-style)* take icon_size in TabsMetrics::new and sync style pins
+- *(backends)* lift Apple SfSymbol into waterui-backend-core and realize in hydrolysis
+- *(text)* [**breaking**] delegate Code to NativeBackend and WidgetTheme with Body font scaling
+- *(drag-drop)* [**breaking**] derive Transferable and accept IntoDragPayload
+- *(markdown)* publish heading roles with levels and image alt accessibility
+- *(locale)* dispatch text! number localization through LocalizedNumber
+- *(scroll)* [**breaking**] scroll ScrollView and List to items by identity
+- *(graphics)* [**breaking**] add signal-driven parameters to GpuContent and GpuView
+- *(components)* [**breaking**] collapse TextField, Map, and FilePicker constructor ladders
+- *(drag-drop)* [**breaking**] deliver local DropInfo and accept extractors in on_enter and on_exit
+- *(media)* [**breaking**] expose Media directly in MediaPicker with multi-select and PickerStatus
+- *(widgets)* [**breaking**] align widget vocabulary with main WaterUI API
+- *(style)* [**breaking**] inherit caster clip silhouette on Shadow and animate Shadow and Border metrics
+- *(controls)* [**breaking**] make value-control ranges and steps reactive and generic
+- *(widget)* [**breaking**] replace Accordion with backend-realized Disclosure
+- *(core)* [**breaking**] add delay, speed and repeat modifiers to Animation
+- *(view)* [**breaking**] accept signals and alignment tokens in ViewExt sizing shortcuts
+- *(canvas)* [**breaking**] add ImageSource::decode and remove facade image_decode
+- *(snackbar)* [**breaking**] accept ViewBuilder in Snackbar::icon without Clone
+- *(layout)* [**breaking**] add anchor and offset builders to PositionedChild
+- *(navigation)* support Tab::tag selection values
+- *(core)* [**breaking**] add Angle type across rotation, gradient, shape, filter, transition, and gesture APIs
+- *(widgets)* [**breaking**] add shared WidgetStore, App Group provisioning, and timeline reload
+- *(map)* [**breaking**] bind two-way camera, annotation identity, and selection
+- *(assets)* [**breaking**] accept asset handles directly in photo, video, and include_web!
+- *(navigation)* [**breaking**] add active state, submit and suggestions to searchable
+- *(list)* [**breaking**] carry item identity in on_delete and on_move
+- *(runtime)* [**breaking**] add in-window modal sheet presentation
+- *(interaction)* [**breaking**] use Duration for LongPressGesture and report held time
+- *(navigation)* [**breaking**] accept any ViewBuilder in Tab::new and remove Tab::container
+- *(table)* [**breaking**] redesign Table as row-major with identity, selection, sorting and view cells
+- *(color)* [**breaking**] accept color signals and tokens across color modifiers
+- *(window)* [**breaking**] drive app-declared secondary windows from their state binding
+- *(controls)* [**breaking**] share ButtonRole across buttons, commands, and dialog actions
+- *(badge)* [**breaking**] unify Badge and Tab::badge on BadgeValue
+- *(controls)* [**breaking**] accept IntoLabel in Slider, Stepper, and MediaPicker
+- *(shape)* [**breaking**] make RoundedRectangle take points and unify rounded corner shapes
+- *(list)* [**breaking**] make list rows plain views with list_row_deletable and list_row_insets
+- *(testing)* [**breaking**] accept Result in waterui::test and erase UiBuilder style
+- *(app)* [**breaking**] declare and title windows on App::new without a state binding
+- *(core)* [**breaking**] run ViewExt::task on appear and cancel on disappear
+- *(ts)* [**breaking**] treat runtime strings as verbatim and support localized interpolation
+- *(haptics)* [**breaking**] gate haptic feedback behind haptics and add ViewExt::sensory_feedback
+- *(testing)* [**breaking**] make UiBuilder environment configuration additive
+- *(layout)* [**breaking**] unify Lazy stacks into ScrollView-aware VStack/HStack::for_each
+- *(ts)* [**breaking**] project TsType and TsProps fields and unit variants as camelCase by default
+- *(form)* export picker(..) and date, color, and file pickers from prelude
+- *(graphics)* [**breaking**] unify self-drawn leaves on reactive offered_label and offered_value
+- *(testing)* [**breaking**] queue PerfRun::query interactions for the measured frame
+- *(view)* [**breaking**] make scale take one factor and add scale_xy
+- *(controls)* [**breaking**] require an action before Button implements View
+- *(form)* [**breaking**] make Calendar and MultiDatePicker visible month opt-in
+- *(form)* [**breaking**] make DatePicker generic over bound value type
+- *(webview)* [**breaking**] expose reactive page state on WebViewProxy and replace with_proxy with proxy_scope
+- *(navigation)* [**breaking**] accept app key types for matched transitions
+- *(navigation)* [**breaking**] rename ViewExt::title to navigation_title
+- *(text)* [**breaking**] accept any language token via CodeLanguage in Code::new and code()
+- *(shape)* [**breaking**] restrict morph_to to MorphableShape
+- *(media)* add Photo placeholder, on_failure, status binding, and Environment cache
+- *(preview)* support --theme glass, --color-scheme, and uniform scale
+- *(graphics)* classify refresh rate across backends with app vote
+- *(testing)* add waterui-conformance visual, perceptual, and interaction suite
+- add erased-dispatch debug build strategy
+- *(hydrolysis)* add AndroidContent and AndroidView for Android View embedding
+- *(controls)* add custom button and toggle styles
+- *(apple)* add AppleContent and AppleView for native view embedding
+- *(core)* [**breaking**] Dynamic carries its content type
+- *(core)* [**breaking**] branches dispatch statically through OneOfN
+- *(backend-core)* NativeBackend and the facade's feature export
+- *(facade)* prune unselected control and navigation APIs
+- *(facade)* forward optional control capabilities
+- *(hydrolysis)* draw filtered views on the CPU painter
+- *(animation)* [**breaking**] one curve and spring evaluator shared by core and the engine
+- *(hydrolysis)* [**breaking**] render offscreen through cherenkov-cpu
+- *(graphics)* give backend, style and GpuContent contract types their owners' paths
+- *(list)* [**breaking**] reject a selection over a list with no tagged row
+- *(shape)* morph shapes in shape space and draw them through Canvas
+- *(graphics)* draw AnimatedMeshGradient through Canvas
+- *(list)* [**breaking**] select List::content rows by the app's own values
+- *(list)* [**breaking**] let a Section hold a reactive collection
+- *(theme)* a subtree sets the tint its controls draw with
+- *(hydrolysis)* [**breaking**] declarative button look on live chrome operands
+- *(core)* let a change state that it must not animate
+- *(layout)* [**breaking**] order EdgeInsets edges as [top, leading, bottom, trailing]
+- *(graphics)* [**breaking**] expose waterui_graphics::canvas as waterui::canvas
+- *(theme)* add tertiary, disabled and unemphasized-selection color tokens
+- *(text)* platform bold trait distinct from weight 700
+- *(android)* [**breaking**] raise the API floor to 33
+- *(layout)* [**breaking**] add response geometry to the layout contract
+- *(api)* add accessors to public structs ahead of private fields
+- *(hydrolysis)* iPadOS menu bar and key commands
+- *(cli)* declare per-project Apple deployment targets in Water.toml
+- *(apple)* [**breaking**] lower the deployment floor to 26 and gate the navigation policy on OS 27
+- *(cli)* package, sign and install Hydrolysis apps for iOS
+- *(cli)* run Mac Catalyst application harnesses through test-runner
+- *(cli)* run Apple test binaries on simulator and device via water test-runner
+- *(widgets)* run declared widget intents in the extension
+- *(widgets)* author WidgetKit widgets through #[waterui::widget]
+- *(apple)* [**breaking**] support proposal-driven SwiftUI embedding
+- *(cherenkov-gpu)* embed build-time DXIL for the fixed DX12 shaders
+- *(cli)* [**breaking**] drop dynamic linking on Windows and document support tiers
+- *(layout)* [**breaking**] a segmented picker takes the width it is offered
+- *(core)* [**breaking**] migrate to nami 0.13's Collection and List API
+- [**breaking**] mark evolving public types #[non_exhaustive] and enforce it with clippy
+- build anchored overlay content per presentation
+- *(window)* support per-window icons
+- *(waterui)* add cancellable window close requests
+- *(dialog)* semantic Dialog API, composed card, Scrim token
+- *(cli)* resolve project backends from Water.toml
+- *(cli)* [**breaking**] remove the archived Dew backend and ESP32 selection paths
+- *(cli)* declare the Android Gradle release as framework metadata
+- *(hydrolysis)* render previews on Android through Hydrolysis
+- *(cli)* default Android to the Hydrolysis backend
+- *(hydrolysis)* drive the native menu bar through waterkit-menu
+- *(controls)* [**breaking**] add MenuItem::CloseWindow
+- *(hydrolysis)* blur behind a Material window on X11 and Wayland
+- *(hydrolysis)* blur behind a Material window on Windows
+- *(controls)* declare a text field's content type for autofill
+- *(controls)* [**breaking**] type shortcut keys as a character or a W3C named key
+- *(cli)* crate metadata requests app-supplied values from Water.toml
+- *(cli)* activity_recognition and nearby_wifi_devices permission keys
+- *(hydrolysis)* [**breaking**] animate programmatic scrolls along the request's curve
+- *(window)* realize a Material window background at the window
+- *(layout)* [**breaking**] add the keyboard safe-area region
+- *(graphics)* [**breaking**] record scenes into cherenkov-record and gate the engine behind features ([#1767](https://github.com/water-rs/waterui/pull/1767))
+- *(graphics)* import Cherenkov and the filtrate family in-tree
+- *(cli)* bring the water CLI in-tree
+- *(hydrolysis)* bring Hydrolysis in-tree with an affected-only CI gate
+- *(android)* compiling backend skeleton — text, container, button, host library, test app
+- *(android)* add waterui-android crate skeleton
+- *(apple)* bring Cocoa implementation into the native backend
+- *(apple)* return the native objc2 backend and its checks to WaterUI
+- add structural view transition contracts and native bindings
+- *(graphics)* portable effect description behind a GPU-free `effects` feature
+- scope native resource resolution to application environments
+- *(deps)* repin waterui-video-gpu to the external-frame port
+- *(graphics)* present external frames as a view's own engine layer
+- *(graphics)* [**breaking**] retire the GPU surface and drawing context for engine content
+- *(graphics)* [**breaking**] record scenes into cherenkov::Recorder with engine-owned resources
+- [**breaking**] port in-tree consumers to the Cherenkov engine API
+- *(waterui)* [**breaking**] keep media in the facade default and make video opt-in
+- *(waterui)* [**breaking**] take media and video out of the facade default
+- *(window)* [**breaking**] make the window background reactive
+- *(window)* [**breaking**] make the window style reactive
+- *(mcp)* drop_files tool and OS file drops in waterui-testing ([#1361](https://github.com/water-rs/waterui/pull/1361))
+- *(ffi)* carry window level, attention, maximize and resize increments
+- *(text)* [**breaking**] every Font modifier accepts a signal
+- *(scaffold)* pin the hydrolysis android host and carry its coordinates
+- *(app)* [**breaking**] allow zero windows and add an explicit last-window policy ([#1316](https://github.com/water-rs/waterui/pull/1316))
+- *(drag_drop)* [**breaking**] typed drag payloads chosen by the drop handler's argument type
+- *(markdown)* demo search overlay driven by on_key_press and on_submit
+- *(gesture)* route the pressing pointer button through the engine and FFI
+- anchored overlay, a view presented next to its anchor with flip and window clamp
+- *(views)* [**breaking**] watchers receive the CollectionChange a notification touched
+- *(list)* framework-owned selection binding
+- *(testing)* drive list arrow-key navigation through the accessibility tree
+- *(backend-core)* [**breaking**] carry the icon-only presentation through the button contract
+
+### Fixed
+
+- *(ci)* fall back to direct pull request lookup in release.yml detect job
+- *(ci)* respect release = false in release-preflight.yml
+- *(ci)* bump water-rs/release-plz rev for virtual file filtering and monorepo cache scope
+- *(ci)* disable debuginfo and free unused runner disk in nightly Coverage
+- *(ci)* measure kernels merge base in a detached worktree
+- *(cli)* the rpm owns the app's directories; document Linux packages
+- *(ci)* build compare-screenshots in release mode for Apple e2e
+- *(ci)* remove --no-run split so nextest discovery uses WATERUI_CEF_LIBRARY_PATH
+- *(ci)* verify iOS simulator reaches Booted state before running tests
+- *(ci)* compile e2e deadline supervisor as a native Swift binary
+- *(ci)* export CEF Linux runtime libraries and desktop rpath glib/pango/gdk-pixbuf
+- *(hydrolysis,cherenkov,cli,ci)* fix nightly lint, dma-buf probe, font signal, and video capture tests
+- *(hydrolysis,text,features)* wire canvas feature for svg/gpu/cpu, fix nested layout memo thrashing, and cache syntect grammars
+- *(ci)* include libstdc++ in desktop Nix rpath for C++ bench binaries
+- *(core)* keep suiteki no_std by default and forward suiteki/std
+- *(hydrolysis)* [**breaking**] assemble host environment before app factory and add SystemColorScheme
+- *(ci)* avoid let_underscore_future in skill_snippets and align cli Nix runtime
+- *(ci)* provide Nix libclang in desktop devShell for bindgen crates
+- *(cherenkov-bench)* update vello fork with overflow OOB write guards
+- *(ci)* raise macos lint matrix timeout to 25 minutes
+- *(markdown)* drive blockquote bar, divider, and inline code from theme tokens
+- *(ci)* route Ubuntu security suites to security.ubuntu.com and retry apt archive fetches
+- *(dylib)* align all feature list and guard feature-table symmetry
+- *(macros)* unify view_builder and view! branches statically without watch
+- resolve iOS host CI lints, feature gates, and menu metadata
+- forward StyleSlot across Hooked decorators and add NavigationView::map_toolbar
+- *(cli)* resolve scaffold capabilities from framework metadata
+- *(ci)* stop Android packaging when its run is cancelled
+- *(ci)* prune Cargo unit directories without losing live artifacts
+- *(inspector)* let the endpoint configuration choose how an inspector is launched
+- *(theme)* re-derive colour tokens for a subtree's colour scheme
+- *(view)* resolve .on_change handlers in their modifier chain's environment
+- *(a11y)* [**breaking**] merge nested accessibility state scopes field by field
+- *(core)* forward the content's stretch axis through installed plugins
+- *(build)* rerun commit-embedding build scripts only when HEAD moves
+- *(markdown)* keep a link inside the paragraph's flowing text
+- *(lazy)* scroll Lazy::hstack along x
+- *(suspense)* cancel the loading future when the view unmounts
+- *(waterui)* when(..) rebuilds the active branch only on a branch change
+- *(ci)* fail the apt refresh when an index cannot be fetched from any mirror
+- *(ci)* retry a fetch once per mirror so the next mirror is reached in time
+- *(ci)* fall back to the runner's mirrors when Ubuntu's archive is unreachable
+- *(deps)* open URLs through waterkit-deeplink instead of robius-open
+- *(core)* [**breaking**] give handler extraction a failure path
+- *(ci)* keep host and render diagnostics for every simulator failure
+- *(ci)* sample host load and the render path while a screenshot stalls
+- *(ci)* stage captures in a hidden directory under ordinary names
+- *(ci)* stage every capture and bound one-shot commands from their own start
+- *(ci)* keep harness overhead out of the iOS e2e capture and decode bounds
+- *(ci)* drop the package-before-boot reorder, keep the e2e diagnostics
+- *(ci)* package e2e examples before the simulator's clean-state boot
+- *(ci)* bound e2e screenshots by the example's settle budget only
+- *(hydrolysis)* [**breaking**] render through a software adapter when no GPU is available
+- *(ci)* key e2e first-paint markers to the launched process
+- *(e2e)* hold the macOS insertion point on during captures
+- *(ci)* drop the iOS screenshot warmup and its fatal gate
+- *(graphics)* [**breaking**] render through DX12 only on Windows
+- *(graphics)* [**breaking**] render through Vulkan only on Linux and Android
+- *(layout)* a max frame never shrinks below its child's answer
+- *(apple)* run macOS navigation pages under the window toolbar
+- *(filtrate-core)* round the narrowed matrix rows without std
+- *(cherenkov-bench)* calibrate large-path thresholds against the CPU sweep
+- *(widgets)* emit the Swift sources record only on Apple targets
+- *(e2e)* judge SwiftUI twins with shift-tolerant FLIP limits
+- *(ci)* run the fresh-user e2e legs without the runner's XDG_CONFIG_HOME
+- *(ci)* run the MSRV leg when its own check changes
+- *(ci)* verify MSRV without the release-index lookup
+- *(meta)* retain Apple tooling records in archives
+- *(ci)* install native dependencies through the package manager
+- *(ci)* satisfy lint on non-Apple hosts and declare the doctest-only dev-dep
+- *(ci)* accept prebuilt parity reference hosts
+- *(layout)* size ScrollView's non-scrolling axis to its content
+- *(e2e)* compare Apple screenshots with color-managed FLIP
+- *(inspector)* generate authentication tokens from OS entropy
+- *(cherenkov)* build the planes harnesses as workspace members
+- *(cherenkov)* split cubics at cusps before kurbo strokes them
+- *(ci)* dep-check updates only its own tracking issue
+- *(cli)* bound winget in doctor --fix and kill its process tree on timeout
+- *(release)* leave versions to release-plz and drop the registry-token path
+- *(ci)* bound the host log read in stall diagnostics too
+- *(ci)* collect simulator stall evidence when an iOS command wedges
+- *(ci)* separate hung capture commands from settle-budget exhaustion
+- *(hydrolysis)* build the app inside run so startup events reach the log
+- *(cherenkov)* allocate Metal shadow workgroup memory
+- *(ci)* name the missing tag when a republish validation fails
+- *(release)* correct the publish-set guard's index path and probe failure
+- *(ci)* route every remaining tool install through install-tool
+- *(ci)* let a dispatch republish a failed runtime tag's release
+- *(release)* make the published crate graph resolvable from crates.io
+- *(release)* put waterui-cli in the waterui version group
+- *(ci)* gate settle-loop iterations on the capture budget they need
+- *(cherenkov-bench)* select the installed Lavapipe driver
+- *(ci)* fetch declared fonts before CI builds an example
+- *(ci)* launch macOS e2e apps through LaunchServices so their windows are key
+- *(cli)* [**breaking**] use private Android launch environment handoffs
+- adapt anchored-overlay consumers to the per-presentation builder
+- *(ts)* read nami's snapshot and project the working colour
+- restore trailing newlines in shader-effect change
+- *(dialog)* title on the headline slot, localized acknowledgement, labelled card
+- *(hydrolysis)* reserve exactly the theme's label band in a labeled field
+- *(cli)* carry the framework's Apple deployment floor into projects
+- *(apple)* a compact split shows the column its selection chooses
+- *(stepper)* stretch horizontally only while the label is visible
+- *(toggle)* stretch only a switch with a visible label
+- *(cli)* derive the served host triples from the list dist ships
+- *(hydrolysis)* keep Android native calls off a destroyed session
+- *(cli)* serialize every build of the shared Android host and keep Ctrl-C off the cache sweep
+- *(cli)* resolve the preview host in one place and reap the build-cache cleanup child
+- *(cli)* lock Android previews only around device work and render the CI preview host through one path
+- *(cli)* serialize Android previews per device and project
+- *(cli)* harden the Android preview pipeline
+- *(apple)* derive the Metal -target for every platform
+- *(hydrolysis)* blur behind a Material window on macOS
+- *(testing)* scope declared fonts to the package under test and keep CLI hosts on staged fonts
+- *(ci)* serialize the iOS simulator boot across concurrent runner invocations
+- *(ci)* generate lint assets whenever the dev lint sweeps the workspace
+- *(text)* [**breaking**] make the highlighter opt-in for crates that name waterui-text
+- *(hydrolysis)* track programmatic scroll runs by outcome, not offset
+- *(hydrolysis)* clear the Windows-target clippy errors and gate the target
+- *(cherenkov)* expect future_not_send on the wasm test engine helper
+- *(browser-wpe)* [**breaking**] publish the WPE runtime under browser-wpe-runtime/v<version> tags ([#1741](https://github.com/water-rs/waterui/pull/1741))
+- *(cherenkov)* submit native releases when a retirement wakes the render loop ([#1691](https://github.com/water-rs/waterui/pull/1691))
+- *(cli)* resolve in-tree Hydrolysis and its Android host from the selected framework revision ([#1635](https://github.com/water-rs/waterui/pull/1635))
+- *(ci)* ask Xcode for the Metal toolchain's install state
+- *(release)* tag CLI releases cli/v<version>
+- *(ci)* lint hydrolysis for Android on pull requests that reach it
+- *(ci)* bound every _reap wait by one absolute cleanup deadline
+- *(cli)* opt generated iOS apps out of the ProMotion 60 Hz cap
+- *(ci)* reap children TERM-first so forwarding wrappers can deliver
+- *(cli)* drop the unused diffy dependency and a stale machete ignore
+- *(ci)* restore trailing newline in measure-native-launch.py
+- *(ci)* own every spawned child through a slot, not its delivered result
+- *(ci)* keep launch protocol failures alongside named cleanup failures
+- *(ci)* keep cleanup supervisor diagnostics live while child stderr is retained
+- *(ci)* supervise e2e capture and cleanup commands under one deadline
+- *(android)* drop unused deps and route export_app! through the crate's own jni
+- *(ts-schema)* carry metadata through a section directory on Windows
+- *(apple)* preserve fractional native layout coordinates
+- *(ci)* call Apple e2e inputs resolved before certification
+- *(apple)* select simulator SDK for native reference compiler
+- *(ci)* align Apple packaging with its declared stable toolchain
+- *(ci)* supply owned simulator before native reference preparation
+- *(ci)* build the Apple test CLI outside the framework workspace
+- *(apple)* reconcile imported feature and fixture contracts
+- *(apple)* reconcile workspace resolution and remove the stale Swift test scheme
+- resolve merged Hydrolysis snapshots and coherent DX12 bindings
+- pin integration graph to signed consumer heads
+- pin hydrolysis to the published scene recovery head
+- *(deps)* select the verified Hydrolysis navigation and resource fixes
+- align media feature documentation with current graph
+- *(deps)* declare shaderloom without default features at the workspace root
+- *(skill)* enable the opt-in video feature in the skill compile gate
+- *(drag_drop)* infer the payload type from the draggable value
+- *(ffi)* generate waterui.h as the union of per-target expansions
+- *(deps)* pin nami to keep debounce and throttle upstreams alive
+- *(build)* repin android-backend to dev head 986bc4e
+- repin satellites to migrated heads; patch all registry waterkit crates to 123b0581
+- *(layout)* resolve inverted frame constraints min-wins instead of panicking
+- *(layout)* [**breaking**] replace stack compression with sequential minimum-reserving allocation
+- *(testing)* make press_named_key a full key stroke
+- *(build)* stop linking the VA-API codec stack for bundled images
+- a child that renders nothing is not a stack member
+- *(core)* name the .state(&value) remedy in State extractor errors
+
+### Other
+
+- fix checkout-browsers registry resolution, reachability lockfile, and cherenkov-oracle target deps
+- *(release)* point split crates at crates.io and re-enable Layer 2 release
+- skip semver-major baseline builds and install staged waterui-cli in release-preflight
+- *(scaffold)* consume published hydrolysis-glass 0.1.0 from crates.io
+- *(deps)* widen split crate ranges for 0.6.0 middle wave
+- *(release)* wave 1 — publish Layer 1 framework and engine crates for 0.6.0
+- *(cocoa-ui)* make cocoa-ui publishable in release-plz
+- bump release-plz pin to cc74eecc
+- *(ci)* bump water-rs/release-plz rev to cache package files across diff walk
+- *(release)* bump water-rs/release-plz rev for submodule deinit and diff walk fix
+- *(release)* raise release-pr timeout to 60m and guard release.yml to release-plz merges
+- *(deps)* [**breaking**] drop upstream git patches and update suiteki, shaderloom, wgpu-external-frame, and waterkit
+- *(deps)* [**breaking**] update zenwave to 0.14.0
+- render catalog visual galleries via reusable workflow and narrow snapshot uploads
+- register waterui-cli in nextest test-fonts setup filter
+- *(skill)* document water preview --all gallery and backend-generic preview tests
+- cli, testing: add water preview --all gallery and catalog coverage
+- refresh example-package-weights.json from measured macOS packaging durations
+- graphics, apple: let surface input handlers claim macOS key equivalents
+- build waterui-apple benches in dev profile for host-native compile gate
+- guard nightly approve-held-runs against empty release-plz report
+- pin release-plz to fork rebased past git-url-parse removal
+- *(skill)* guide platform-adapted native chrome, toolbars, and performance verification
+- *(e2e)* give first iOS simctl_cleanup a 150s post-boot deadline
+- *(windows)* select the WARP software GPU adapter on verification runners
+- strip OUT_DIR in without_cargo_target_dir and serialize ignored cargo-build tests
+- give first iOS simulator capture_settled call a 150s deadline
+- extend job timeouts for cold-cache test and ios-device-tests runs
+- cache CEF_PATH on macOS all-features leg and retry transient downloads
+- *(oracle)* short-circuit identical compare-screenshots frames and skip settle heatmaps
+- *(cherenkov)* invoke cargo directly for android test JSON output
+- initialize MSVC environment in windows workflow jobs
+- install uv in apple-e2e ios-device-tests
+- *(android-e2e)* switch emulator GPU backend from swiftshader_indirect to lavapipe
+- check icons-example separately from the rest of the examples on macOS
+- *(android)* run Hydrolysis fixtures and dogfood apps on Android emulators
+- *(linux)* opt into Lavapipe software GPU adapter when gpu=true
+- *(test)* locate vulkan_external_android via cargo JSON output
+- *(nightly)* pass Nix env vars to Ubuntu fresh-user run step
+- *(apple-e2e)* bump pinned Rust toolchain to 1.100.1 and install uv in host-native
+- document wide-gamut and HDR capabilities per backend
+- *(nightly)* build Linux CLI artifact inside manylinux_2_28
+- align wgpu and naga to crates.io 30.0.2
+- *(deps)* restore browsers and split repo pins to branch main
+- bump workspace nami to 0.14 and nami-core to 0.6
+- *(deps)* restore hydrolysis-m3 patch to branch main
+- *(core)* [**breaking**] update nami and rename StateList to BindingList
+- *(deps)* restore waterui-map-gpu patch to main
+- *(deps)* track map-gpu refactor/encapsulate-parley branch and update Cargo.lock
+- *(deps)* restore split-crate main branch pins after #5354
+- *(reactive)* [**breaking**] unify IntoComputed into IntoSignal and bound IntoSignalF32 by 'static
+- sync origin/main and use typed Binding constructors in hover tests
+- *(deps)* bump hydrolysis-glass scaffold pin for cherenkov-record 0.1.0
+- point hydrolysis-m3 patch back to main
+- add smooth/snappy/bouncy presets and spring_response
+- *(deps)* point waterui-map-gpu patch back to main
+- restore binding(impl Into<T>), Binding::container, and typed constructors
+- [**breaking**] seal WidgetTheme metric and motion struct fields
+- *(graphics)* [**breaking**] decouple engine crates from facade and bump cherenkov to 0.1.0
+- *(deps)* [**breaking**] upgrade jiff to 1.0 and icu_* to 2.4
+- add Quit::terminate to skip on_quit_request
+- restore split-repository pins to main after #5325 and #5328
+- pin synced split repos for waterui-animation extraction
+- pin synced split repos for waterui-signal
+- restore svg, barcode, and math patch pins to main
+- *(core)* [**breaking**] extract animation_system and Angle into waterui-animation
+- *(core)* [**breaking**] move signal helpers and serial dispatch out of waterui-core
+- host Linux windows on Wayland and X11 instead of winit
+- pin synced split repos for layout transform move
+- *(core)* [**breaking**] move Dismiss into waterui-interaction
+- host macOS windows on cocoa-ui instead of winit
+- run the reachability hydrolysis leg on ubuntu-latest
+- move the reachability gate and dispatch-ir measurement into the nightly
+- *(graphics)* [**breaking**] replace SceneView, Picture and SceneContent with concrete backend contracts
+- adopt water-rs/stow@main across all Rust workflows
+- *(deps)* drop clipboard-rs fork patch and update waterkit
+- *(deps)* drop block patch and ban unmaintained block crate
+- *(deps)* drop the tree-sitter-md git pin for crates.io 0.5.4
+- switch DejaVu test font off archive.ubuntu.com and expose Lavapipe ICD under /etc/xdg
+- guard empty nix_env array on macOS bash and join Linux capability probes
+- provision Linux CI dependencies with Nix
+- remove 0.6.0 style migration fallbacks and sync external style pins
+- add ShapeExt::stroke and shape-aware Border
+- give hydrolysis-scoped and merge_group lint runs the 30m budget
+- add ListStyle attribute and remove SidebarContent
+- accept gradients in shape fills and add ViewExt::mask
+- add AppPhase and App::on_phase_change lifecycle hook
+- suppress decorative glyph/SVG internals and expose labeled Image nodes
+- *(cli)* advance hydrolysis-glass scaffold pin
+- *(cli)* advance hydrolysis-glass scaffold pin
+- *(style)* [**breaking**] remove legacy FloatingStyle shims from waterui
+- *(core)* [**breaking**] relocate DEP_WATERUI_FEATURES links anchor from waterui facade to waterui-core
+- *(avatar)* [**breaking**] realize Avatar through NativeBackend
+- *(style)* [**breaking**] tighten Shadow, Scale, Rotation, Offset, and NavigationView struct representations
+- *(cli)* [**breaking**] move dynamic_linking from waterui facade into generated host crates
+- *(waterui)* [**breaking**] move macro glue re-exports under __private
+- point README contributing guidance at main
+- *(agents)* define waterui as style-agnostic
+- *(graphics)* [**breaking**] use associated Params on GpuContent and remove Box<dyn GpuContent>
+- *(map)* adopt MapGpu plugin in examples, templates, and skills
+- *(chart)* [**breaking**] bump waterui-chart and update skill docs for theme-token colors
+- *(style)* [**breaking**] use TabStyle and NavigationSplitStyle enums and public Progress::style
+- *(style)* [**breaking**] switch Shadow::new to radius signal and drop four-arg shim
+- *(components)* [**breaking**] update examples and skills for non-shadowing builders
+- *(icon)* [**breaking**] unify icon packs on Icon, .foreground, and IconSize
+- *(video)* [**breaking**] unify video ContentMode with waterui_layout::ContentMode and add resizable
+- *(interaction)* [**breaking**] remove Step 1 event compatibility shims
+- *(deps)* bump hydrolysis-m3 and sync Window::new skill doc for IntoText
+- *(reactive)* [**breaking**] adopt nami Binding::new, typed binding(), and writable equal_to
+- *(canvas)* [**breaking**] narrow Cx::image and DrawingCx::image to two arguments
+- *(interaction)* [**breaking**] pass typed event payloads to gesture, hover and key handlers
+- *(accessibility)* [**breaking**] unify reactive a11y_state, a11y_hidden, and boolean state builders
+- *(prelude)* [**breaking**] rename grid row helper to grid_row and drop list row from prelude
+- *(graphics)* [**breaking**] split GpuView authoring builder from backend GpuContentLeaf
+- *(layout)* [**breaking**] remove bare tuple EdgeInsets conversion and add axis builders
+- *(macros)* [**breaking**] unify Project derive on nami with field visibility
+- *(runtime)* [**breaking**] remove FullScreenOverlayManager in favour of modal sheet presentation
+- *(navigation)* [**breaking**] build page transitions from core Transitions and rename to page_transition
+- *(controls)* [**breaking**] resolve ToggleStyle from environment instead of compile target
+- *(prelude)* [**breaking**] export StateList and SignalCollection in prelude
+- *(skill)* fix include_web! argument description in media reference
+- *(text)* [**breaking**] rename font and avatar size modifiers to font_size and side
+- *(prelude)* [**breaking**] rename media events and replace media glob export
+- *(window)* [**breaking**] make Window and App builder-only with WindowHandle state
+- *(interaction)* [**breaking**] remove gesture aliases and require NonZeroU32 for TapGesture::repeat
+- *(list)* update remaining ListItem references to plain rows
+- *(theme)* [**breaking**] remove duplicate color token keys, theme_color alias, and Background enum
+- *(testing)* [**breaking**] share Query and Selector filters and move expectations onto Query
+- *(graphics)* [**breaking**] validate ShaderPaint WGSL and parameters
+- *(testing)* fix Result and plain UiBuilder wording in skills and tests
+- *(graphics)* [**breaking**] resolve Gradient stops reactively with UnitPoint anchors and unify mesh gradients
+- *(avatar)* [**breaking**] unify dynamic_range vocabulary and remove color_space
+- *(controls)* [**breaking**] restrict Shortcut named keys to armable ShortcutNamedKey
+- *(runtime)* [**breaking**] make SnackbarManager and FullScreenOverlayManager constructors private
+- *(graphics)* [**breaking**] accept signals in color_matrix and perspective filters
+- *(text)* [**breaking**] unify boolean trait modifiers and add Text::strikethrough
+- *(core)* [**breaking**] unify extractors onto a single State environment channel
+- *(webview)* [**breaking**] derive #[js_api] TypeScript types from TsType schema
+- *(features)* [**breaking**] rename facade media feature to image and align video
+- *(graphics)* [**breaking**] rename per-frame redraw flags from animated
+- gate re-exported macros on their required features
+- [**breaking**] take jiff date/time types with reactive text! formatting and relative time
+- revert layout-spec.md prose tweak to avoid layout-decision gate
+- [**breaking**] accept a reactive line_limit signal on Text and TextField
+- *(ts)* remove <Suspense> references from jsx.md and waterui skill
+- [**breaking**] accept reactive content signal in Code
+- refuse a framework older than generated backend templates
+- [**breaking**] take typed Locale in TranslationCatalog, unify parser, list locales
+- wait for CoreSimulator runtimes before MetalToolchain and iOS selection
+- *(core)* make Environment::with consume and return Self
+- *(deps)* upgrade zenwave to 0.12.0 to match waterkit
+- *(text)* [**breaking**] rename Text::sub_headline() to subheadline()
+- *(windows)* stage WARP beside Cargo 1.100+ unit test outputs
+- *(testing)* fold FLIP diff and HTML gallery into waterui-testing and remove waterui-conformance
+- *(ci)* keep Android package legs within the 10-minute gate
+- repin hydrolysis-m3 and waterui-video-gpu patches to main
+- *(workspace)* register waterui-conformance in workspace.dependencies
+- *(waterui)* import std::io in facade_reachability test
+- [**breaking**] remove SceneViewMergeToParent and default-path AnyView in components
+- *(release)* register crates in release-plz, rename apple-availability, and tighten feature gates
+- *(hydrolysis)* extract renderer-independent hydrolysis-style crate
+- *(waterui)* polish prelude exports, ErrorView/Suspense/Host ergonomics, and drop dead tree
+- fix reachability workflow triggers, host tool target, and capture_binder marker
+- allow empty marker from Button TitleLabel hidden branch
+- *(window)* [**breaking**] make snackbar and full-screen overlay hosts opt-in
+- *(core,skills)* fix skill snippets and import AppMenuBar paths
+- drop stale unused-dependency job comments
+- *(cherenkov)* adopt core::mem::DropGuard in the panic-guard test
+- exclude liquid-glass-example from Linux affected scope
+- point split-repo pins back to main after #4827
+- *(backend-core,apple,hydrolysis)* bound erased reachability and realize provided payloads
+- *(webview)* pin waterui-browser-{cef,wpe} to refactor/4814-typed-webview-controller
+- add merge_group triggers to required workflows
+- *(markdown)* format push_slots after #4807 merge
+- *(deps)* pin companion split-repo branches for #4770
+- point waterui-map-gpu back to main
+- *(core)* extract accessibility and interaction crates
+- *(webview)* replace Environment-injected WebViewController with compile-time NativeBackend contract
+- *(deps)* pin map-gpu companion branch for static GpuView
+- remove default-path AnyView erasure in Dialog, Snackbar, FullScreenOverlayManager, TreeView, and RichText
+- *(core)* unify error views and remove environment AnyView factories in error and suspense
+- provide type-safe SfSymbol and remove SystemIcon
+- *(window)* [**breaking**] preserve Window::toolbar view type through static dispatch
+- *(markdown)* extract RichText and FlowMarkdown into waterui-markdown
+- *(inspector)* extract runtime server into waterui-inspector-runtime
+- gate optional form, link, avatar, and cpu-time deps
+- point browsers dependency back to main
+- *(core)* [**breaking**] move capture, resources, and bootstrap out of waterui-core
+- *(ci)* register waterui-apple in test-fonts nextest fixture filter
+- *(deps)* pin hydrolysis-m3 companion branch for typed control labels
+- realize WebView through compile-time selected engine
+- *(reachability)* add .wreach gate on minimal release app
+- *(window)* [**breaking**] preserve window content types across runtime opens
+- follow hydrolysis-m3 refactor/no-erased-defaults
+- *(list)* [**breaking**] list rows keep their view type
+- follow map-gpu and video-gpu main
+- clean up imports and list row type annotations
+- *(skill)* select engines with hooks and the GPU map by dependency
+- [**breaking**] scope engine realizations as hooks and backend methods
+- *(navigation)* [**breaking**] route-based navigation with typed pages and tab sets
+- *(app)* [**breaking**] application entry points keep the root view's type
+- consume chart, barcode, map-gpu and video-gpu from main
+- *(deps)* restore hydrolysis-m3 main integration
+- normalize git-checkout sources in macro contract snapshots
+- validate the menu panel surface with the paired M3 branch
+- consume nami's precise-capture fix and hydrolysis-m3's sequence port from git
+- *(layout)* [**breaking**] containers keep their children's types up to the backend
+- *(core)* [**breaking**] read the stretch axis from realized nodes
+- *(deps)* consume waterkit 0.3
+- *(core)* [**breaking**] strict metadata everywhere, OnChange as a composite over Retain
+- return the GpuView split crates to their main branches
+- *(dispatch-ir)* print the counts without colour for the step summary
+- *(core)* [**breaking**] move structural transitions out of waterui-core
+- *(hydrolysis)* dispatch micro-benchmarks
+- follow the split crates' GpuView branches
+- *(agents)* every backend implements every WaterUI component, with no fallback
+- run Effects as WaterKit video frame processors
+- *(agents)* keep the waterui skill in step with every public change
+- *(agents)* classify components in four kinds and tighten principle 11
+- *(agents)* backends and style packages provide components of their own
+- *(agents)* define WaterUI components versus vendor-capability plugins
+- *(agents)* record the contract-first extension pattern and static dispatch principles
+- *(deps)* restore hydrolysis-m3 main integration
+- validate widget capabilities with the paired M3 branch
+- build affected CLI artifact and parallelize Android packaging ([#4606](https://github.com/water-rs/waterui/pull/4606))
+- *(apple)* scope apple.yml rust checks with affected.yml and split PR legs ([#4607](https://github.com/water-rs/waterui/pull/4607))
+- exercise metadata selection when its inputs change
+- scope Android manifest triggers to scaffold metadata
+- remove transitional dev PR trigger ([#4593](https://github.com/water-rs/waterui/pull/4593)) ([#4594](https://github.com/water-rs/waterui/pull/4594))
+- read affected report from file instead of env var ([#4592](https://github.com/water-rs/waterui/pull/4592))
+- adopt single-trunk main workflow and nightly-certified release PRs ([#4587](https://github.com/water-rs/waterui/pull/4587))
+- update winui-backend and tui-backend repository URLs ([#4585](https://github.com/water-rs/waterui/pull/4585))
+- *(deps)* point migrated Batch 2 git dependencies to main ([#4582](https://github.com/water-rs/waterui/pull/4582)) ([#4583](https://github.com/water-rs/waterui/pull/4583))
+- resolve the Cargo 1.100 manifest lints ([#4581](https://github.com/water-rs/waterui/pull/4581))
+- *(deps)* point migrated Batch 1 git dependencies to main ([#4578](https://github.com/water-rs/waterui/pull/4578)) ([#4579](https://github.com/water-rs/waterui/pull/4579))
+- *(install-warp)* say the action runs after any target-directory restore
+- *(apple)* run the general-pasteboard tests one at a time
+- *(nightly)* preview the e2e app on the Linux and Windows legs
+- drop the apt mirror fallback
+- *(testing)* show a theme expression that exists
+- *(skill)* name Rect and the filter types through the graphics contract modules
+- *(skill)* bring SKILL.md and references in line with dev
+- *(deps)* lock every split component at the commit that builds without the engine re-exports
+- *(graphics)* [**breaking**] make the scene and picture types internal and drop the engine re-exports
+- *(agents)* take platform capabilities from waterkit first
+- close the nightly failure issue when a nightly certifies
+- *(core)* move contract_violation! into waterui-contract
+- *(agents)* label semantics-preserving layout source changes without asking
+- *(agents)* framework code logs contract violations in release builds
+- *(graphics)* move colour into the waterui-color foundation crate
+- *(layout)* a List stretches on both axes
+- build the test workflow's binaries without debug info
+- follow the downstream crates' dev branches again
+- run the nightly's ignored tests even when the workspace pass fails
+- follow the downstream surface-input adapters until they land
+- run the nightly's ignored CLI tests on the test jobs' build
+- let downloadable artifacts follow the repository's retention setting
+- drop branching release-line fixes off main
+- correct stale statements in the AGENTS.md files
+- name cherenkov-benchmarks and allow GPU/CPU render builds
+- keep the apps and tools CI already builds as downloadable artifacts
+- build the nightly's release water CLI once per platform and publish it
+- *(nightly)* restore the test fonts in cli-ignored and coverage
+- install the Metal toolchain in test.yml's macOS jobs
+- *(nightly)* run only the WebView bridge test in the hydrolysis ignored step
+- *(agents)* use the CI's debug artifacts instead of building binaries from source
+- keep the nightly's debug water binary as a workflow artifact
+- cache the Hydrolysis test fonts
+- records use #[used] on every target
+- collect each cargo timings report once when the roots nest
+- upload Release scripts timings only when the job ran
+- run the macOS fresh-user doctor and build against this branch (experiment)
+- follow the split repositories' dev again
+- drop the timings upload from cli-dist, whose dist build passes no --timings
+- name --timings on each compiling cargo command
+- probe per-user Metal Toolchain discovery (experiment)
+- publish a cargo timings report from every compiling job
+- probe Metal Toolchain visibility for a fresh macOS user (experiment)
+- record simulator state and CoreSimulator logs in ios-device-tests
+- HWUI is one of Hydrolysis's renderers, not the Android backend
+- fetch the test fonts' GitHub sources with the job token
+- *(agents)* realize components natively on every backend
+- *(nightly)* consent to system installs and verify metal on the fresh-user leg
+- *(apple)* kill the sampler's whole subtree, not just its direct children
+- *(apple)* define DIAG_DEADLINE_S before the sampler and reap children first
+- *(apple)* isolate each sampler's fired marker and bound its collectors
+- *(apple)* finish the stall sampler's collection before the bound lands
+- scope the waterui-macros retry to the trybuild binary
+- *(apple)* drain sampler output instead of head-closing the pipes
+- *(apple)* bound the crash-report log show and keep diagnostics non-fatal
+- *(apple)* detach the stall sampler from the command-substitution pipe
+- *(apple)* sample the wedged screenshot channel before the deadline kills it
+- *(apple)* collect diagnostics when an iOS example reports no first paint
+- *(nextest)* retry the trybuild contracts on their own warmed cache
+- *(nextest)* let the trybuild contracts retry after the timeout warms the cache
+- *(apple)* fail the shard when the screenshot warmup cannot produce a frame
+- *(apple)* drop the stale warmup local declaration
+- *(apple)* warm the screenshot pipeline before the settle budget starts
+- *(layout)* place a list row's narrower content on the leading edge
+- pin the split components to their response-geometry branches
+- file the nightly failure issue through the shared step
+- share the nightly failure-issue step
+- make the Windows nightly leg informational
+- rewrap the gate comment
+- remove the metadata-edit job names and conditions
+- lint wasm32-only code in the PR gate for the affected packages
+- *(agents)* import with use instead of writing absolute paths
+- do not start the pull request gate for description edits
+- *(agents)* Linux and Android are Vulkan-only; GL serves only web browsers
+- *(agents)* GL on Linux is an opt-in Tier 2 feature
+- *(agents)* GPU rendering on Linux and Android is Vulkan-only
+- state that a competitor-adapter defect is still ours to fix
+- run the competitor-engine corpus renders outside nightly certification
+- *(agents)* require a verified minimal reproduction on bug issues
+- drop the typos check
+- attest release artifacts with build provenance
+- compute the affected scope through the shared affected-crates action
+- [**breaking**] make the fields of non_exhaustive public structs private
+- *(graphics)* make native GLES support explicit
+- build the macOS test and lint legs at Apple deployment target 27
+- return the hydrolysis-m3 pin to dev
+- *(apple)* create the device-test simulator on a runtime that has the iPhone 17
+- *(apple)* produce SwiftUI reference metrics under Mac Catalyst
+- track the hydrolysis-m3 tab indicator branch
+- *(apple)* suppress iOS notification banners after the shard reboots the simulator
+- *(bench)* run every micro-benchmark on divan
+- make AGENTS.md an overview with per-crate files and a benchmark matrix
+- *(hydrolysis)* enforce pure HWUI application dependency boundary
+- *(e2e)* drop the unused coreutils setup from Apple e2e shards
+- *(cli)* [**breaking**] close public struct representations behind accessors
+- *(apple)* keep the host display awake for the native suites
+- *(apple)* scan the index store SwiftPM 6.4 writes
+- consume the WPE runtime water-rs/browsers publishes
+- drop CodeQL Swift and point Periphery at its index store
+- build Apple targets on the Xcode 27 image
+- *(apple)* [**breaking**] raise the deployment floor to 27.0
+- index the apt sources a job names for its own packages
+- consume browsers dev with the Clang-built WPE 2.54.2 runtime
+- *(agents)* ban non_exhaustive structs with public fields
+- consume the browser engine crates from water-rs/browsers
+- *(widgets)* emit widget records through dir_static!
+- *(cherenkov)* share SIMD dispatch math and span kernels
+- *(ci)* use official Ubuntu HTTPS archives for cold installs
+- *(ci)* cache the native dependency archives across Linux jobs
+- *(ci)* scope Android packaging to its inputs
+- *(release)* put hydrolysis in the waterui version group
+- *(ci)* omit runtime fonts in cross-target lint
+- *(ci)* avoid runtime font downloads in compile jobs
+- capture stalled native installation diagnostics
+- *(apple)* skip comparer preparation when no captures run
+- *(apple)* prepare the screenshot comparer once per run
+- *(cherenkov)* allow fresh path scaling validation
+- *(deps)* move glow to 0.18
+- *(cherenkov-bench)* move the vello baselines to vello 0.11
+- lint the planes harnesses on their platform targets
+- end the planes manifests with a newline
+- upgrade the text stack to parley/fontique 0.12, skrifa 0.48, read-fonts 0.45, skera 0.8
+- give pull requests reaching 70% of the workspace the 30-minute lint budget
+- give test_affected's scratch commits their own identity
+- run test_affected's determinator-backed tests and fix their stale wording
+- give workspace-wide pull requests the 30-minute lint budget
+- run the CPU instruction gate's cargo commands with --locked
+- *(deps)* upgrade the platform binding crates
+- *(cli)* size the release bundle-mount test's timeout to its cold build
+- *(apple-e2e)* pin rustc 1.99.1 to meet the workspace rust-version
+- *(deps)* drop workspace dependencies no crate inherits
+- lint the affected packages with clippy alone
+- *(deps)* upgrade outdated runtime dependencies
+- *(cli)* upgrade the CLI's outdated dependencies
+- *(deps)* pin the vello fork patches by branch
+- *(cherenkov)* build the engine at opt-level 1 in test builds
+- *(cherenkov-gpu)* drop route_diff's unread compare and optimize the oracle in dev
+- *(cherenkov-gpu)* declare the build script's dependencies to the hygiene checks
+- stage the pinned WARP beside spawned binaries too
+- rendered-output tests assert FLIP, not pixels
+- judge all rendering output by visual equivalence
+- *(windows)* generate scene assets for the all-features job
+- stop describing vello as WaterUI's renderer
+- run Windows GPU tests on a pinned current WARP
+- *(cherenkov)* measure the kernel gate on unstripped benches against a real baseline
+- keep the Windows all-features pass off dynamic linking
+- *(cherenkov)* remove redundant radix passes and edge lookups
+- *(cherenkov)* parallelize coverage scans and retain route eligibility
+- *(release)* claim a new crate name with a scratch placeholder
+- install the e2e build lane's nextest without the cached wrapper
+- e2e lanes build fully cold, with no Actions cache and no compile wrapper
+- make room for cache saves instead of failing the job, and stop PR caches eating the quota
+- *(nightly)* record cold compile time per cli-e2e leg
+- classify the two-state tab-bar chrome in compares
+- patch tree-sitter-md with the unmerged wasm32 fix
+- *(hydrolysis)* lint the system webview bridges on their platforms
+- *(cherenkov-cpu)* track verified wide fix by branch
+- *(cherenkov)* scale silhouette blur resolution
+- accept visual equivalence for rendering optimizations
+- *(cherenkov)* dynamically claim raster bands with reusable scratch
+- *(cherenkov-cpu)* pin wide constant-construction fix
+- point installs and updates at this repository's releases
+- fail a resolve that splits the facade's re-exported crates
+- patch homedir and clipboard-rs onto windows 0.62
+- *(windows)* drop the stale stress-example red comment
+- move off the zip versions with open advisories
+- *(cherenkov-cpu)* shade spans without zeroing or allocating scratch
+- restore final newlines and rustfmt in the font fetch change
+- fetch missing fonts during a build, like Cargo fetches dependencies
+- *(layout)* record the page-root fill rule as a deliberate divergence
+- *(cherenkov)* judge corpus changes by perceptible difference, not bit identity
+- scope each font fetch to the backend it builds
+- *(cherenkov-cpu)* span kernels for coverage, paint evaluation and composite
+- run every bench script unit suite in the Ir workflow
+- find the Ir gate's roots without relying on inlining
+- key the Cherenkov font subsets on what prepare-fonts reads
+- run the harness tests in the GPU leg, which has the Vulkan headers
+- profile the CPU backend in the instruction gate
+- release builds use opt-level 3 instead of "z"
+- hydrolysis web: handle the non-exhaustive video enums in the web video bridge
+- [**breaking**] move to waterkit 0.2
+- follow the split components' dev branches after the nami 0.13 migration
+- *(cherenkov)* run the Ir gate on every engine pull request
+- consume the split components from their nami 0.13 branches
+- *(cherenkov)* measure a pull request as merged into dev
+- Revert "ci(cherenkov): re-profile the candidate once (temporary, #1962)"
+- *(cherenkov)* re-profile the candidate once (temporary, #1962)
+- *(cherenkov)* scope the gate's concurrency to runs that measure
+- *(cherenkov)* run the instruction gate from one script command
+- *(cherenkov)* rebuild baseline workspace artifacts after warming
+- *(cherenkov)* add an opt-in instruction gate lane
+- rewrap the cli-e2e platform comment
+- drop the experimental GTK leg from the nightly
+- gate the Linux fresh-user leg on Hydrolysis, report GTK informationally
+- run the Apple e2e suite when the scheduled nightly calls it
+- run the e2e scripts under bash 4.2 or newer on macOS runners
+- document that windowless Catalyst capture draws materials without backdrop blur
+- never write from bash 3.2 while a child can deliver SIGCHLD in example discovery
+- prune Cargo targets and save cache generations before retiring them
+- remove the Apple preview support app
+- render --platform ios previews in-process through Mac Catalyst
+- let a conditional own its ghost and claim transitions only at the content root
+- retain required contexts for scoped source checks
+- preserve source checks on pull request metadata edits
+- own transitions at navigation page roots, list rows and uncontained conditionals
+- admit the bridge at creation and gate state behind ready
+- let water package provision for a specific iOS device
+- *(ci)* reuse check-profile dependencies for rustdoc
+- *(hydrolysis)* fix private intra-doc links under runner features (fixes #2013)
+- remove unreachable waterkit-screen and xcb patches
+- *(cherenkov)* gate the large-path scenes against the oracle and across routes
+- consume unreleased cross-repository changes through the dev branch and the lockfile
+- pin waterui-map-gpu at per-tile pictures
+- *(test)* compile cherenkov-bench test targets in lint
+- finish the Kotlin runtime and `waterui-ffi` removal after the merge
+- pin video-gpu at 5485c671 for the Fit leaf contract
+- *(ts)* serve the test fonts to the waterui-ts test binary
+- fix remaining compile and lint fallout in moved tests
+- *(cli)* rustfmt the scrubbed test paths
+- scrub the developer-shaped git URL from the cli patch fixture
+- *(hydrolysis)* rustfmt the merged webview code paths
+- *(hydrolysis)* move tests off waterui-testing and hydrolysis-m3
+- split the iOS simulator lint into per-group legs
+- *(macos-lint)* lint every Apple-gated crate --all-targets on the iOS simulator
+- run each macOS host lint pass as its own leg
+- the Fit contract's unspecified and maximum width probes
+- one leaf contract for a Fit video
+- clean up device selection lint fallout
+- shader effect parameters over a window or scene view
+- select the Android device for preview and the inspector
+- *(test)* lint affected Apple-gated crates on macOS host and iOS simulator ([#2476](https://github.com/water-rs/waterui/pull/2476))
+- *(media)* generate the live photo motion clip instead of committing it
+- bridge the browser's <video> element as the web video player
+- *(list)* disabled rows are inert to selection
+- *(waterui)* simplify the window close-request machine
+- build cherenkov-android at the framework's API floor
+- *(skill)* .dialog usage in the waterui skill
+- generate fixtures through nextest setup scripts
+- *(browser-wpe)* store the WebKit prefix in GHCR instead of the Actions cache
+- *(deps)* pin wgpu with premultiplied alpha on WebGPU
+- *(deps)* pin video-gpu with async picture-in-picture
+- *(layout)* images only scale down; pin the image component that does
+- *(apple)* lint cherenkov-gpu on the Apple targets
+- re-run the layout and version-boundary gates when a pull request is retargeted
+- compile the embedded consumer against what the library render reports
+- *(deps)* pin waterkit with a single cpal
+- assemble the embedded Android library and compile a consumer of it
+- scope pull requests against their base branch and let cache writers finish
+- report the lint target size only when the Linux leg compiled
+- *(layout)* a visible-label switch toggle stretches horizontally
+- run sdkmanager as the runner so it does not leave a root-owned Android config
+- install the Linux native dependencies before building the CLI in the Android package job
+- provision the Android toolchain through doctor --fix and install the CLI unoptimised
+- *(cli)* remove the Dew remnants the backend removal left reachable
+- share the Android platform install and scope the package check to every Android path
+- drop libudev installs the serialport-free CLI no longer needs
+- drop the archived Dew backend
+- report a red nightly only for runs on dev
+- add Android create/build/package check to the PR gate and nightly cli-e2e
+- lint the gpu module and prove host POM generation
+- drop the remaining waterui-ffi and Kotlin runtime references
+- update Android backend guidance and refresh captured fixtures
+- *(cli)* [**breaking**] retire Kotlin runtime and use Apple-only companions
+- *(hydrolysis)* run the bun-dependent JS round-trip on nightly
+- clippy leg and :webview:lintDebug for the Android system WebView
+- pin hydrolysis-m3 to its tabs-bar divider port
+- move particle and video-gpu to shaderloom 0.2.1 and drop the shaderloom pin
+- move waterkit to shaderloom 0.2.1 for the explicit Metal target
+- pass the release pull request's gate without CI
+- build the UIKit realization for Mac Catalyst
+- one keyboard region per UIWindow; CI clippy gate and trial fixes
+- render macOS previews in-process through a generated Apple preview package
+- stream waterkit camera frames through the zero-copy Frame API
+- bound the apt index refresh with fetch timeouts and a deadline
+- lint macOS-only hydrolysis and waterui-cli code in the PR gate
+- the iOS device-test lane creates and owns its simulator
+- *(platform)* consume the published wgpu-external-frame 0.3.0 in the browser backends
+- *(skill)* state how backends realize a material window and a behind-window view material
+- record that no dependency comes from the Tauri project
+- pin the GTK, WinUI and Dew scaffold packages to their nami 0.12 heads
+- clear the shellcheck findings actionlint reports
+- *(release)* install the CLI's native deps with dnf in the manylinux legs
+- generate test and scene assets for the lint-target writer sweep
+- lint the Hydrolysis Android host and its checked feature set on the fast gate
+- *(apple)* run iOS native cases that need a UIApplication inside a launched app
+- pin the WinUI scaffold to its nami 0.12 head
+- *(deps)* pin particle and image to their surface-wake merges
+- pin the GTK backend at its nami 0.12 head
+- *(layout)* dock chrome bars to their edge under the keyboard
+- state the Material contract for HWUI, blur-behind-less compositors and windows
+- *(layout)* state the chrome container rule of the safe area
+- *(examples)* trim the keyboard-panel sample
+- drop the stale nami pins in the cherenkov plane examples
+- pin the split components on nami 0.12
+- [**breaking**] pin waterkit and suiteki revisions on nami 0.12
+- consume nami 0.12 / nami-core 0.4 from crates.io
+- pin the split components at their recording-contract ports
+- pin nami to the dev head carrying the per-watcher distinct fix ([#1819](https://github.com/water-rs/waterui/pull/1819))
+- *(agents)* typesetting belongs to the platform, not to layout
+- *(browser-wpe)* cache the WebKit install prefix across runs
+- *(browser-wpe)* drop the runtime smoke from the release path
+- Android is served by Hydrolysis, not a View bridge
+- [**breaking**] retire the backends/android View bridge
+- cache the Cherenkov font subsets and generate the corpus only where it is read ([#1773](https://github.com/water-rs/waterui/pull/1773))
+- write lint-target only after a workspace sweep ([#1765](https://github.com/water-rs/waterui/pull/1765))
+- *(android)* [**breaking**] raise the minimum API level to 31 ([#1754](https://github.com/water-rs/waterui/pull/1754))
+- link no shaderloom code generator into the runtime ([#1745](https://github.com/water-rs/waterui/pull/1745))
+- an agent applies the layout-decision label once the maintainer approves the change ([#1740](https://github.com/water-rs/waterui/pull/1740))
+- clean up AGENTS.md ([#1682](https://github.com/water-rs/waterui/pull/1682))
+- *(deps)* repin waterui-gtk to the gtk-backend dev head ([#1737](https://github.com/water-rs/waterui/pull/1737))
+- *(windows)* generate scene assets for lint and exclude filtrate from all-features
+- *(deps)* pin hydrolysis-m3 to cc8be84 for the Material typeface fix
+- *(hydrolysis)* install the test fonts instead of embedding them
+- Revert "ci(apple): probe every Apple SDK before building Metal shaders"
+- *(apple)* probe every Apple SDK before building Metal shaders
+- *(release)* expect the experimental backends as workspace git pins
+- drop the four unused [patch.crates-io] entries
+- *(deps)* pin waterui-particle to the signed water-rs/particle#36 head
+- *(deps)* pin waterui-particle to feat/1449-target-contract head
+- *(typos)* allow the CLI's deliberate andriod key and the secur32 library name
+- *(agents)* gestures share layout's cross-platform contract
+- *(cache)* drop the writer-less cargo-home restores ([#1441](https://github.com/water-rs/waterui/pull/1441))
+- *(windows)* restore the cargo-sources-Windows writer on the test job ([#1441](https://github.com/water-rs/waterui/pull/1441))
+- *(cache)* fold the global sweep into retire-cargo-caches ([#1441](https://github.com/water-rs/waterui/pull/1441))
+- *(nextest)* cap hydrolysis GPU tests on Windows and name slow tests
+- *(gate)* cache the determinator tool binary across runs
+- *(windows)* run stress-example again — its red is the honest state
+- *(cache)* make every nightly leg restore-only ([#1441](https://github.com/water-rs/waterui/pull/1441))
+- *(windows)* cut the nightly cold compile and make the leg restore-only ([#1441](https://github.com/water-rs/waterui/pull/1441))
+- *(cache)* delete superseded cache entries after every save ([#1441](https://github.com/water-rs/waterui/pull/1441))
+- *(apple)* gate the overlay window test reach behind native-test
+- *(android)* gate waterui-android clippy and build the host and test app nightly
+- *(apple)* compile capture utilities once per job
+- *(apple)* omit unused native archives from capture handoffs
+- *(ci)* share Cargo sources and retire superseded target caches
+- *(ci)* share Apple caches within the repository budget
+- *(agents)* reflect the in-tree backends and keep AGENTS.md maintainer-only
+- issue and pull request conventions with templates
+- *(collections)* verify the coordinated Hydrolysis snapshot consumer
+- *(backends)* define mainline and experimental guarantees
+- pin scene recovery consumers and native Apple backend
+- prohibit support for retired platforms
+- *(deps)* pin cherenkov, hydrolysis and hydrolysis-m3 to the system compositor planes revision
+- *(graphics)* describe effects against filtrate without its GPU stack
+- *(deps)* pin hydrolysis-m3 to the commit on the same cherenkov revision
+- *(deps)* pin cherenkov and hydrolysis to the filtrate output-size revision
+- [**breaking**] stop shipping the inspector in default feature sets
+- [**breaking**] make the media stack opt-in
+- remove the FFI Header check
+- *(deps)* drop unused dependencies reported by cargo-machete
+- install SPIRV-Tools in the ffi-header action on macOS
+- *(deps)* bump hydrolysis pin to a833de9
+- pin cherenkov to 52236561
+- check Windows DX12 dependency compatibility on pull requests ([#1390](https://github.com/water-rs/waterui/pull/1390))
+- repin android-backend to d3cad64
+- install SPIRV-Tools through the shared Linux deps action
+- install SPIRV-Tools for cherenkov-gpu's shader build on non-Apple legs
+- pin hydrolysis, hydrolysis-m3 and video-gpu at their lock-consistent heads
+- document the gradient views in the skill and the graphics README
+- *(facade)* reach the Effect/Filter contract through the filtrate re-export
+- pin the ported components and drop the vello patch
+- *(deps)* pin hydrolysis at its final head
+- *(deps)* pin video-gpu, hydrolysis and hydrolysis-m3 at their delivered heads
+- *(deps)* pin hydrolysis and video-gpu at their final heads
+- *(deps)* pin hydrolysis-m3 and video-gpu at their final heads
+- *(deps)* pin the repinned consumers at their new heads
+- *(deps)* pin cherenkov at the signed testing-font fix
+- *(deps)* pin video-gpu at the repinned port
+- *(deps)* pin hydrolysis-m3 at the merge-fix rev
+- *(deps)* pin waterui-video-gpu at the m3 repin
+- *(deps)* pin hydrolysis-m3 at its self-consistent head
+- *(deps)* pin waterui-video-gpu at the cherenkov-fix repin
+- *(deps)* pin cherenkov at the self-contained testing fix
+- *(deps)* pin waterui-video-gpu at its final port head
+- *(deps)* repin the backend pair and video-gpu at the merged lines
+- pin waterui-canvas to canvas-port-r2 and correct the hydrolysis rev
+- repin waterkit to waterkit#105 and the engine pins it requires
+- repin waterui-image and waterui-svg to their Cherenkov ports
+- pin cherenkov to 8d00976 and unify the codec graph
+- drop stale vello patch pins and a stale vello frame comment
+- repin cherenkov and the ported components to their rewritten revisions
+- require the layout-decision label only for semantic layout changes
+- pin the Apple backend to the objc2 Rust backend
+- repin hydrolysis to 8a3ba01 ([#1373](https://github.com/water-rs/waterui/pull/1373))
+- *(deps)* pin the Android backend that paints the reactive window background
+- *(deps)* pin the backends that apply the reactive window background
+- *(deps)* pin the backends that apply the reactive window style
+- *(deps)* pin hydrolysis and hydrolysis-m3 with per-state interaction styling
+- *(ffi)* cover Floating's state-driven shadows and bridge Selected/InteractionReport
+- *(deps)* measure the runtime guard with web-time instead of minstant
+- pin hydrolysis and native backends to the window-API merges
+- *(agents)* measure cold builds and app-level incremental and preview time only
+- *(deps)* repin hydrolysis to b4bc68c26 for clip-aware activation points
+- pin android-backend 7081966 (embedding API, declared fonts) ([#1326](https://github.com/water-rs/waterui/pull/1326))
+- drop the removed package type from manifests and docs ([#1322](https://github.com/water-rs/waterui/pull/1322))
+- pin water-rs dependencies to their dev merges ([#1321](https://github.com/water-rs/waterui/pull/1321))
+- *(graphics)* defer SceneView vello verification across the frame boundary ([#1318](https://github.com/water-rs/waterui/pull/1318))
+- pin hydrolysis with the WM_CLASS instance name
+- pin hydrolysis with typed drag payloads
+- pin hydrolysis and hydrolysis-m3 with the scroll offset
+- pin hydrolysis and hydrolysis-m3 with slider sizes and the value indicator
+- slider sizes and value indicator in gallery and skill snippets
+- pin hydrolysis and hydrolysis-m3 with horizontal tab items
+- pin hydrolysis to key bubbling and on_submit
+- pin hydrolysis to the anchored overlay placed edge and exit
+- pin hydrolysis to non-primary pointer button routing
+- one Test result check that a code-free pull request can satisfy
+- water package builds the release profile by default
+- *(agents)* the self-drawn performance target is 120fps
+- *(agents)* Hydrolysis is the only self-drawn backend, on Cherenkov GPU or CPU
+- *(agents)* let measurements decide Hydrolysis's frame model
+- *(deps)* pin hydrolysis and hydrolysis-m3 to the landed silhouette
+- *(deps)* pin hydrolysis to the anchored overlay renderer
+- *(deps)* pin hydrolysis to the per-row collection change fix
+- pin waterkit and waterui-image to the platform-AVIF heads
+- pin waterui-gtk to its migration head with the webview fix
+- pin backend crates to their nami-migration heads
+- repin the vello fork to the glifo canonical-location fix
+- repin water-rs dependencies to merged dev heads
+- repin all water-rs dependencies to unified migration heads; drop redundant video import
+- [**breaking**] migrate workspace to nami snapshot API
+- pin hydrolysis to the merged list-selection revision
+- *(layout)* add layout-twins measurement harness and results
+- *(layout)* apply the adopted spec-audit wording to layout-spec.md
+- pin hydrolysis to the list-selection r2 head
+- repin hydrolysis to the merged dev revision
+- *(layout)* state the budget comparison's forward-error bound
+- require a maintainer's layout-decision label for changes to the frozen layout
+- pin hydrolysis and hydrolysis-m3 to their dev merges of the icon-button contract
+- pin the re-signed hydrolysis and hydrolysis-m3 icon-button revisions
+- pin hydrolysis at the merged refresh-rate change
+- consume the hydrolysis revision that supplies the refresh rate
+- *(task)* document when the local executor becomes available
+- *(ci)* state the real reason stable withholds a git-pinned package ([#1187](https://github.com/water-rs/waterui/pull/1187))
+- install the prebuilt CLI, not a from-source build ([#1184](https://github.com/water-rs/waterui/pull/1184))
+
 ## [0.5.2](https://github.com/water-rs/waterui/compare/v0.5.1...v0.5.2) - 2026-09-22
 
 ### Fixed

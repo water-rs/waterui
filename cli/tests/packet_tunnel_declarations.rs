@@ -186,6 +186,8 @@ fn each_generated_entry_links_against_the_provider_archive() {
                 "--sdk".into(),
                 "macosx".into(),
                 "clang".into(),
+                "-target".into(),
+                "arm64-apple-macos".into(),
                 "-fobjc-arc".into(),
                 "-framework".into(),
                 "Foundation".into(),

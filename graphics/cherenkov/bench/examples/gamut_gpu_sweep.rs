@@ -171,6 +171,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         format: wgpu::TextureFormat::Rgba16Float,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let mut data = Vec::with_capacity((width * height * 8) as usize);
     for y in 0..height {
@@ -207,6 +208,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let delivery = shader_delivery(shared.adapter.get_info().backend, device)?;
     let mut presenter = Presenter::new(device, delivery);
@@ -249,7 +251,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let _ = send.send(result);
         });
     device.poll(wgpu::PollType::Wait {
-        submission_index: Some(submission),
+        submission_index: submission,
         timeout: Some(std::time::Duration::from_secs(60)),
     })?;
     recv.recv()??;

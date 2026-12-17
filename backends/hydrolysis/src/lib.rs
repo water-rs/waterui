@@ -221,6 +221,14 @@ pub use runner::{SemanticPumpResult, SemanticRuntime};
     hydrolysis_cherenkov
 ))]
 mod offscreen_session;
+#[cfg(all(
+    feature = "offscreen-session",
+    not(target_arch = "wasm32"),
+    hydrolysis_cherenkov
+))]
+pub use offscreen_session::{CaptureFailure, HydrolysisSession};
+#[cfg(all(feature = "preview", not(target_arch = "wasm32"), hydrolysis_cherenkov))]
+pub mod preview;
 #[cfg(any(test, hydrolysis_hwui))]
 pub use text::HwuiTextEngine;
 #[cfg(hydrolysis_cherenkov)]

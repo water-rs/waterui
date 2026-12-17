@@ -864,6 +864,31 @@ impl Host {
         &self,
         command: &MetadataCommand,
     ) -> Result<String, cargo_metadata::Error> {
+        match self.run_cargo_metadata_once(command).await {
+            Ok(json) => Ok(json),
+            Err(cargo_metadata::Error::CargoMetadata { stderr })
+                if is_cold_cache_unused_patch_lock_rejection(command, &stderr) =>
+            {
+                // Cargo < 1.102 resolves unused registry patches through
+                // `FuturesUnordered` and compares `[[patch.unused]]` in async
+                // completion order on a cold sparse-index cache
+                // (rust-lang/cargo#17375). The failed run above has now warmed
+                // the index cache; retrying the exact same `--locked` command
+                // once succeeds if `Cargo.lock` was already valid and surfaces
+                // the real lockfile mismatch otherwise.
+                tracing::debug!(
+                    "retrying `cargo metadata --locked` once after cold-cache unused-patch rejection (rust-lang/cargo#17375)"
+                );
+                self.run_cargo_metadata_once(command).await
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn run_cargo_metadata_once(
+        &self,
+        command: &MetadataCommand,
+    ) -> Result<String, cargo_metadata::Error> {
         let invocation = command.cargo_command();
         let mut cargo = self.command("cargo")?;
         cargo.args(invocation.get_args()).kill_on_drop(true);
@@ -1194,6 +1219,16 @@ fn seed_process_plumbing(env: &mut BTreeMap<OsString, OsString>) {
 #[cfg(not(target_os = "windows"))]
 const fn seed_process_plumbing(_env: &mut BTreeMap<OsString, OsString>) {}
 
+fn is_cold_cache_unused_patch_lock_rejection(command: &MetadataCommand, stderr: &str) -> bool {
+    let is_locked = command
+        .cargo_command()
+        .get_args()
+        .any(|arg| arg == "--locked");
+    is_locked
+        && stderr.contains("cannot update the lock file")
+        && stderr.contains("was not used in the crate graph")
+}
+
 #[cfg(test)]
 mod tests {
     use super::Host;
@@ -1432,6 +1467,132 @@ mod tests {
         assert_eq!(
             declared(&[("HOME", "/home/declared"), ("XDG_CACHE_HOME", "/xdg/cache")]).cache_dir(),
             Some(std::path::PathBuf::from("/xdg/cache"))
+        );
+    }
+
+    #[test]
+    fn cold_cache_unused_patch_lock_rejection_predicate_is_scoped() {
+        use super::is_cold_cache_unused_patch_lock_rejection;
+
+        let mut locked = cargo_metadata::MetadataCommand::new();
+        locked.other_options(vec!["--locked".to_string()]);
+        let unlocked = cargo_metadata::MetadataCommand::new();
+
+        let matching_stderr = "\
+warning: patch `cherenkov-cpu v0.1.0` was not used in the crate graph
+error: cannot update the lock file /tmp/demo/Cargo.lock because --locked was passed to prevent this
+";
+        assert!(is_cold_cache_unused_patch_lock_rejection(
+            &locked,
+            matching_stderr
+        ));
+        assert!(
+            !is_cold_cache_unused_patch_lock_rejection(&unlocked, matching_stderr),
+            "unlocked invocations must never trigger the --locked retry"
+        );
+        assert!(
+            !is_cold_cache_unused_patch_lock_rejection(
+                &locked,
+                "error: cannot update the lock file /tmp/demo/Cargo.lock because --locked was passed to prevent this\n"
+            ),
+            "lockfile rejection without unused patches must not trigger retry"
+        );
+        assert!(
+            !is_cold_cache_unused_patch_lock_rejection(
+                &locked,
+                "warning: patch `cherenkov-cpu v0.1.0` was not used in the crate graph\nerror: failed to parse manifest\n"
+            ),
+            "unrelated errors with unused-patch warnings must not trigger retry"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cargo_metadata_json_retries_once_after_cold_cache_unused_patch_lock_rejection() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let machine = TestMachine::new();
+        let count_file = machine.root().join("cargo-invocations");
+        let cargo_script = machine.bin().join("cargo");
+        std::fs::write(
+            &cargo_script,
+            format!(
+                r#"#!/bin/sh
+count=0
+if [ -f "{count}" ]; then
+    read -r count < "{count}"
+fi
+count=$((count + 1))
+printf '%s\n' "$count" > "{count}"
+if [ "$count" -eq 1 ]; then
+    printf 'warning: patch `cherenkov-cpu v0.1.0` was not used in the crate graph\n' >&2
+    printf 'error: cannot update the lock file /tmp/demo/Cargo.lock because --locked was passed to prevent this\n' >&2
+    exit 101
+fi
+printf '{{"ok":true,"attempt":%s}}\n' "$count"
+"#,
+                count = count_file.display()
+            ),
+        )
+        .expect("write fake cargo script");
+        std::fs::set_permissions(&cargo_script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake cargo script");
+
+        let host = machine.host(Vec::<(String, String)>::new());
+        let mut command = cargo_metadata::MetadataCommand::new();
+        command.other_options(vec!["--locked".to_string()]);
+        let json = smol::block_on(host.cargo_metadata_json(&command))
+            .expect("second --locked attempt should succeed once cache is warm");
+        assert_eq!(json, r#"{"ok":true,"attempt":2}"#);
+        assert_eq!(
+            std::fs::read_to_string(&count_file)
+                .expect("read invocation count")
+                .trim(),
+            "2"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cargo_metadata_json_surfaces_persistent_locked_mismatch_after_single_retry() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let machine = TestMachine::new();
+        let count_file = machine.root().join("cargo-invocations");
+        let cargo_script = machine.bin().join("cargo");
+        std::fs::write(
+            &cargo_script,
+            format!(
+                r#"#!/bin/sh
+count=0
+if [ -f "{count}" ]; then
+    read -r count < "{count}"
+fi
+count=$((count + 1))
+printf '%s\n' "$count" > "{count}"
+printf 'warning: patch `cherenkov-cpu v0.1.0` was not used in the crate graph\n' >&2
+printf 'error: cannot update the lock file /tmp/demo/Cargo.lock because --locked was passed to prevent this\n' >&2
+exit 101
+"#,
+                count = count_file.display()
+            ),
+        )
+        .expect("write fake cargo script");
+        std::fs::set_permissions(&cargo_script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake cargo script");
+
+        let host = machine.host(Vec::<(String, String)>::new());
+        let mut command = cargo_metadata::MetadataCommand::new();
+        command.other_options(vec!["--locked".to_string()]);
+        let error = smol::block_on(host.cargo_metadata_json(&command))
+            .expect_err("real lockfile mismatch must still fail");
+        assert!(error.to_string().contains("cannot update the lock file"));
+        assert_eq!(
+            std::fs::read_to_string(&count_file)
+                .expect("read invocation count")
+                .trim(),
+            "2",
+            "retry must be bounded to one attempt"
         );
     }
 }

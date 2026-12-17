@@ -885,6 +885,16 @@ impl cherenkov::lowering::Operation for Op {
         std::mem::discriminant(self) == std::mem::discriminant(other)
             && !matches!((self, other), (Self::Glyphs { run: a, .. }, Self::Glyphs { run: b, .. }) if a.len() != b.len())
     }
+    fn update_picture_transform(&mut self, pic: &cherenkov::Picture, ambient: Affine) -> bool {
+        if let Self::BeginPicture { picture, local, .. } = self
+            && std::ptr::eq(picture.display_list(), pic.display_list())
+        {
+            *local = ambient;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// Resources needed while resolving content-space operations.

@@ -14,7 +14,7 @@ use waterui_cli::{
         platform::{build_rust_lib, package_apple, stage_packaged_host_library},
         toolchain::AppleSdk,
     },
-    build::{BuildOptions, BuildProfile, BuiltTarget, stage_dxc_runtime},
+    build::{BuildOptions, BuildProfile, BuiltTarget},
     device::Artifact,
     gtk4::platform::{build_gtk4, package_gtk4},
     hydrolysis::{
@@ -262,9 +262,8 @@ struct PackagingContext {
     /// The final package options the Gradle/Xcode step runs with, resolved
     /// alongside the signing plan so the plan binds to exactly these values.
     package_options: PackageOptions,
-    /// The release-signing plan an Android-platform package resolved before
-    /// the Rust builds — bound to this project and `package_options`.
-    /// `None` on every other platform.
+    /// The Android signing plan resolved before the Rust builds — bound to
+    /// this project and `package_options`. `None` on every other platform.
     prepared_signing: Option<waterui_cli::android::signing::PreparedSigning>,
 }
 
@@ -356,13 +355,14 @@ async fn prepare_packaging_context(shell: &Shell, args: &Args) -> Result<Option<
         bail!("--painter only applies to `--platform android --backend hydrolysis`");
     }
 
-    // Resolve the release-signing plan once, before the Rust builds: a
-    // release package without [signing.android] can only produce artifacts
-    // nothing installs or accepts. The plan is bound to this project and to
-    // the final package options, and the Gradle step re-proves that binding
-    // instead of re-probing the manifest and the environment. `[signing.
-    // android]` is an Android platform contract, resolved here for every
-    // Android package.
+    // Resolve the Android signing plan once, before the Rust builds: a
+    // release package without `[signing.android.release]` (and without
+    // `--unsigned`), or a debug package with an invalid
+    // `[signing.android.debug]`, fails here before compilation. The plan is
+    // bound to this project and to the final package options, and the Gradle
+    // step re-proves that binding instead of re-probing the manifest and the
+    // environment. `[signing.android]` is an Android platform contract,
+    // resolved here for every Android package.
     let package_options = PackageOptions::packaging(
         if args.distribution {
             PackageAudience::Distribution
@@ -613,7 +613,13 @@ async fn package_artifact(
     built: Option<&BuiltTarget>,
 ) -> Result<()> {
     let spinner = shell.spinner("Packaging application...");
-    let artifact = package_artifact_inner(args, context, built, shell.is_interactive()).await?;
+    let artifact = Box::pin(package_artifact_inner(
+        args,
+        context,
+        built,
+        shell.is_interactive(),
+    ))
+    .await?;
     let artifact = place_in_project(&context.project, artifact).await?;
     // Consumers read the host library beside the `.app` this command reports,
     // so it stages against the placed path, which only exists after the move.
@@ -622,21 +628,6 @@ async fn package_artifact(
         && let Some(dir) = artifact.path().parent()
     {
         stage_packaged_host_library(built, dir).await?;
-    }
-    // A packaged Windows hydrolysis binary is statically linked, but wgpu's
-    // DirectX 12 backend still `LoadLibrary`s `dxcompiler.dll` and `dxil.dll`
-    // by name at run time; the pair has to ship beside the artifact.
-    if cfg!(windows)
-        && context.backend == TargetBackend::Hydrolysis
-        && args.platform == TargetPlatform::Windows
-    {
-        let destination = artifact.path().parent().ok_or_else(|| {
-            eyre::eyre!(
-                "packaged artifact {} has no parent directory",
-                artifact.path().display()
-            )
-        })?;
-        stage_dxc_runtime(context.project.host(), destination).await?;
     }
     if let Some(pb) = spinner {
         pb.finish_and_clear();

@@ -773,7 +773,12 @@ impl EdgeTiles {
         unsafe {
             let prepared =
                 std::slice::from_raw_parts_mut(payload.as_mut_ptr().cast::<Boundary>(), count);
-            if !presorted {
+            if presorted {
+                debug_assert!(
+                    prepared.windows(2).all(|w| w[0].top() <= w[1].top()),
+                    "presorted boundaries must be ordered by top"
+                );
+            } else {
                 prepared.sort_unstable_by_key(|b| b.top());
             }
             let (band, window) = intervals::vertical_capacity(prepared, ends);
@@ -1239,5 +1244,102 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
         assert!(worst <= 1.0 / 128.0, "worst coverage delta {worst}");
+    }
+
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "small synthetic test coordinates fit f32"
+    )]
+    #[test]
+    fn parallel_strips_compile_matches_single_threaded_and_keeps_top_order() {
+        // Build >= 256 edges spanning multiple Y-strips with tall vertical
+        // sides (slope == 0.0), overlapping/crossing bars, and coincident
+        // collinear edges so parallel strips route clipped edges through
+        // `topology::Sweep` and exercise `intervals::vertical_capacity`.
+        let mut edges = Vec::new();
+        let push_rect = |edges: &mut Vec<Edge>, x0: f32, y0: f32, x1: f32, y1: f32| {
+            edges.push(edge(x0, y0, x1, y0));
+            edges.push(edge(x1, y0, x1, y1));
+            edges.push(edge(x1, y1, x0, y1));
+            edges.push(edge(x0, y1, x0, y0));
+        };
+        // Short bars scattered vertically across [0, 200] so `cuts` splits into
+        // multiple strips and early bottoms sit well ahead of later tops.
+        for i in 0..80 {
+            let x = ((i % 16) as f32).mul_add(8.0, 2.0);
+            let y = (i as f32).mul_add(2.25, 1.0);
+            push_rect(&mut edges, x, y, x + 5.0, y + 6.0);
+        }
+        // Tall overlapping vertical bars crossing all strip boundaries,
+        // including coincident collinear sides and diagonals that force
+        // groups through `Sweep::compile` instead of `try_emit_pair`.
+        for i in 0..16 {
+            let x = (i as f32).mul_add(8.0, 3.0);
+            push_rect(&mut edges, x, 0.5, x + 6.0, 198.5);
+            push_rect(&mut edges, x, 40.0, x + 6.0, 150.0);
+            edges.push(edge(x, 0.5, x + 6.0, 198.5));
+            edges.push(edge(x + 6.0, 198.5, x + 6.0, 0.5));
+            edges.push(edge(x + 6.0, 0.5, x, 198.5));
+            edges.push(edge(x, 198.5, x, 0.5));
+        }
+
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .expect("build test thread pool");
+        let (w, h) = (140usize, 204usize);
+
+        for rule in [cherenkov::FillRule::NonZero, cherenkov::FillRule::EvenOdd] {
+            let mut single_scratch = EdgeScratch::default();
+            single_scratch.edges.extend_from_slice(&edges);
+            let single = EdgeTiles::compile_scratch_edges(
+                &mut single_scratch,
+                CompileMode::Sweep(rule),
+                None,
+            );
+
+            let mut parallel_scratch = EdgeScratch::default();
+            parallel_scratch.edges.extend_from_slice(&edges);
+            let parallel = EdgeTiles::compile_scratch_edges(
+                &mut parallel_scratch,
+                CompileMode::Sweep(rule),
+                Some(&pool),
+            );
+
+            assert!(
+                parallel
+                    .boundaries()
+                    .windows(2)
+                    .all(|w| w[0].top() <= w[1].top()),
+                "parallel strip boundaries must be sorted by top for {rule:?}"
+            );
+
+            let rasterize = |tiles: &EdgeTiles| {
+                let mut out = vec![0.0f32; w * h];
+                let mut compiler = crate::render::coverage::Compiler::default();
+                for top in (0..h).step_by(16) {
+                    let end = (top + 16).min(h);
+                    compiler.prepare(tiles, Fixed::default(), top..end, w);
+                    compiler.rows(end - top, |y, range, run| {
+                        for (i, x) in range.enumerate() {
+                            out[(top + y) * w + x] = run.at(i);
+                        }
+                    });
+                }
+                out
+            };
+
+            let expected = rasterize(&single);
+            let actual = rasterize(&parallel);
+            let worst = expected
+                .iter()
+                .zip(&actual)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                worst <= 1e-6,
+                "parallel strips coverage diverged for {rule:?}: worst delta {worst}"
+            );
+        }
     }
 }

@@ -11,6 +11,12 @@ description = "Compile-time gates on the Apple OS version a build targets"
 keywords = ["apple", "deployment-target", "availability"]
 categories = ["no-std"]
 
+[features]
+# Build-script helpers for Apple Metal shader precompilation (`xcrun metal` /
+# `metallib` driver and deployment-floor validation), shared by `cherenkov-gpu`
+# and `cocoa-ui`. Opt-in so runtime consumers keep `no_std`.
+metal-build = []
+
 # `apple_available!` expands to `objc2::available!`, reached through this
 # crate so an application names neither.
 [target.'cfg(target_vendor = "apple")'.dependencies]

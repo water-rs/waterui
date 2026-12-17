@@ -536,6 +536,11 @@ impl Slot {
         &self.params
     }
 
+    /// The RGB plane's sampled view, when this slot holds an RGB frame.
+    pub const fn rgb_view(&self) -> Option<&wgpu::TextureView> {
+        self.rgb.as_ref()
+    }
+
     /// The group-1 bind for a draw under `mask`.
     ///
     /// Unused plane bindings carry the matching-type dummy so validation

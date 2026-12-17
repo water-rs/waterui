@@ -731,6 +731,7 @@ fn present_target(device: &wgpu::Device, size: (u32, u32), kind: PresentKind) ->
         format: present_format(kind),
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     })
 }
 
@@ -778,7 +779,7 @@ fn read_texture(
         });
     device
         .poll(wgpu::PollType::Wait {
-            submission_index: Some(submission),
+            submission_index: submission,
             timeout: Some(std::time::Duration::from_secs(30)),
         })
         .map_err(|e| BenchError::Gpu(format!("presentation readback wait: {e}")))?;
@@ -2043,6 +2044,7 @@ impl<const PICTURES: bool> Engine for Adapter<PICTURES> {
             backdrop_group,
         )?;
         convert::apply_backdrop_members(&surface, pending, &content_layers, &self.backdrop_groups);
+        self.engine.wait_pending_shaders();
         if PICTURES && content_layers.iter().any(|layer| !layer.motions.is_empty()) {
             return Err(BenchError::Engine(
                 "cherenkov-picture: immutable recordings cannot preserve paint-motion interpolation".into(),
@@ -2177,12 +2179,12 @@ impl<const PICTURES: bool> Engine for Adapter<PICTURES> {
             render_error,
         )?;
         let mut stats = self.engine.stats();
-        if stats.filters_pending > 0 {
+        if stats.filters_pending > 0 || stats.shaders_pending > 0 {
             if let Some(wake) = &self.filter_wake {
                 wake.waiting
                     .store(true, std::sync::atomic::Ordering::Release);
             }
-            while stats.filters_pending > 0 {
+            while stats.filters_pending > 0 || stats.shaders_pending > 0 {
                 if matches!(
                     self.surface.as_ref().map(cherenkov::Surface::next_frame),
                     Some(cherenkov::Next::Idle)

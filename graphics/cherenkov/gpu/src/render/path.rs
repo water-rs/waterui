@@ -22,8 +22,8 @@ use stroke::{DashTable, GpuStrokeRecord, StrokeParams};
 /// Coverage strip height in device rows.
 pub const STRIP_H: usize = 4;
 
-/// Columns owned by one GPU coverage classification invocation.
-pub const GPU_CLASSIFY_WIDTH: u32 = 128;
+/// Coverage tile width in device columns.
+pub const TILE_W: usize = 16;
 
 /// A path whose raster bbox fits inside this edge length is emitted as one
 /// whole-bbox cell, skipping strips.
@@ -560,6 +560,12 @@ pub struct GpuPath {
     /// A stroke's subpaths as [`InputUnit`]s in the encoding frame, in
     /// record order; empty for a fill, whose units are its elements.
     subpaths: Arc<[InputUnit]>,
+    /// Conservative `(active_tiles, instance_cap, dilated_active)` deduplicated
+    /// via a `16x4` tile bitset for large placements whose ceiling scale ratio
+    /// stays in `[0.9985, 1.0]`. `dilated_active` dilates each set bit across
+    /// its 2x2 neighborhood so clipped placements remain sound under arbitrary
+    /// tile-origin phase shifts.
+    pub(crate) tight_active: Option<(usize, usize, usize)>,
 }
 
 /// What a path's compute inputs, or a subset of them, add to a batch:
@@ -912,6 +918,8 @@ pub struct GpuBound {
     pub bins: usize,
     /// Segment/cell incidences bounded by control-polygon L1 variation.
     pub fragments: usize,
+    /// Upper bound on active 16x4 tiles touched by the path's segments.
+    pub active_tiles: usize,
     /// Logical key stride; the kernel's tighter grid fits within it.
     pub grid_w: usize,
     /// Bound raster grid rows.
@@ -997,6 +1005,20 @@ pub fn encodable(raster: Affine, points: &[Point]) -> bool {
     points.iter().all(|&p| finite(p) && finite(raster * p))
 }
 
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "device extents and control-polygon variation are nonnegative"
+)]
+fn element_active_tiles(dev: Rect, variation: Vec2, degree: usize) -> usize {
+    let dev_tile_cols = (dev.width() / 16.0).ceil() as usize + 2;
+    let dev_tile_rows = (dev.height() / 4.0).ceil() as usize + 2;
+    let bbox_tiles = dev_tile_cols.saturating_mul(dev_tile_rows);
+    let var_tiles = 2
+        * ((variation.x / 16.0).ceil() as usize + (variation.y / 4.0).ceil() as usize + 2 * degree);
+    bbox_tiles.min(var_tiles)
+}
+
 /// The element walk state of [`gpu_bound`]: the encoded records so far,
 /// the running bounds and the subpath cursor.
 struct GpuEncode {
@@ -1005,6 +1027,7 @@ struct GpuEncode {
     start: Point,
     raster: Affine,
     bound: GpuBound,
+    track_profile: bool,
     /// Each element's bound contribution and its device rows.
     charges: Vec<RowCharge>,
 }
@@ -1013,54 +1036,65 @@ impl GpuEncode {
     /// Encodes one producing element — a line, quad or cubic from the
     /// cursor's `last` to `p1` — into a [`GpuElement`] and adds its
     /// device bbox to the hull and touched-cell bound.
-    #[expect(clippy::cast_possible_truncation, reason = "device coords are f32")]
     #[expect(
+        clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
-        reason = "absolute control-polygon variation is nonnegative"
+        reason = "device coords are f32; absolute control-polygon variation is nonnegative"
     )]
     fn push(&mut self, hull: &mut Rect, kind: u32, a: Point, b: Point, p1: Point) {
         if kind == 0 && p1 == self.last {
             return;
         }
-        let points = [self.last, a, b, p1];
-        if !encodable(self.raster, &points) {
+        let finite = |p: Point| (p.x as f32).is_finite() && (p.y as f32).is_finite();
+        let p0 = self.last;
+        let dp0 = self.raster * p0;
+        let dp1 = self.raster * p1;
+        let (da, db) = match kind {
+            0 => (dp0, dp0),
+            1 => (self.raster * a, dp0),
+            _ => (self.raster * a, self.raster * b),
+        };
+        let ok = match kind {
+            0 => finite(p0) && finite(p1) && finite(dp0) && finite(dp1),
+            1 => finite(p0) && finite(a) && finite(p1) && finite(dp0) && finite(da) && finite(dp1),
+            _ => {
+                finite(p0)
+                    && finite(a)
+                    && finite(b)
+                    && finite(p1)
+                    && finite(dp0)
+                    && finite(da)
+                    && finite(db)
+                    && finite(dp1)
+            }
+        };
+        if !ok {
             self.last = p1;
             return;
         }
         // The subdivision count is measured on the device-space control
         // hull; the element itself is uploaded in local space for the
         // kernel to transform.
-        let n = wang_segments(
-            kind,
-            self.raster * self.last,
-            self.raster * a,
-            self.raster * b,
-            self.raster * p1,
-        );
-        let mut dev = Rect::from_points(self.raster * self.last, self.raster * p1);
-        dev = dev.union_pt(self.raster * a);
-        if kind == 2 {
-            dev = dev.union_pt(self.raster * b);
+        let n = wang_segments(kind, dp0, da, db, dp1);
+        let mut dev = Rect::from_points(dp0, dp1);
+        if kind >= 1 {
+            dev = dev.union_pt(da);
+            if kind == 2 {
+                dev = dev.union_pt(db);
+            }
         }
         *hull = hull.union(dev);
-        let short;
-        let points: &[Point] = match kind {
-            0 => {
-                short = [self.last, p1, p1];
-                &short[..2]
-            }
-            1 => {
-                short = [self.last, a, p1];
-                &short
-            }
-            _ => &points,
+        let variation = match kind {
+            0 => Vec2::new((dp1.x - dp0.x).abs(), (dp1.y - dp0.y).abs()),
+            1 => Vec2::new(
+                (da.x - dp0.x).abs() + (dp1.x - da.x).abs(),
+                (da.y - dp0.y).abs() + (dp1.y - da.y).abs(),
+            ),
+            _ => Vec2::new(
+                (da.x - dp0.x).abs() + (db.x - da.x).abs() + (dp1.x - db.x).abs(),
+                (da.y - dp0.y).abs() + (db.y - da.y).abs() + (dp1.y - db.y).abs(),
+            ),
         };
-        let mut variation = kurbo::Vec2::ZERO;
-        for pair in points.windows(2) {
-            let delta = self.raster * pair[1] - self.raster * pair[0];
-            variation.x += delta.x.abs();
-            variation.y += delta.y.abs();
-        }
         // Each chord visits at most |dx|+|dy|+3 cells, including
         // horizontal/vertical boundary ownership. Bezier variation is
         // bounded by its control polygon's variation.
@@ -1068,32 +1102,38 @@ impl GpuEncode {
             + (variation.y / f64::from(u32::try_from(STRIP_H).expect("strip height fits u32")))
                 .ceil() as usize;
         let fragments = n * 3 + (variation.x + variation.y).ceil() as usize;
+        // A degree-d Bezier curve has at most d x-monotone and d y-monotone
+        // runs inside its control hull `dev`. Doubling the monotone boundary-
+        // crossing count covers f32 rounding straddling an exact tile/strip edge.
         self.bound.bins += bins;
         self.bound.fragments += fragments;
+        self.bound.active_tiles += element_active_tiles(dev, variation, (kind + 1) as usize);
         // The flattened chords lie in the control hull; a line is one
         // straight chord.
-        let (bins, fragments) = (bins as u64, fragments as u64);
-        self.charges.push(if kind == 0 && variation.y > 0.0 {
-            RowCharge {
-                top: dev.y0,
-                bottom: dev.y1,
-                straight: Some(StraightChords {
-                    chords: 1,
-                    slope: variation.x / variation.y * (1.0 + SLOPE_MARGIN),
+        if self.track_profile {
+            let (bins, fragments) = (bins as u64, fragments as u64);
+            self.charges.push(if kind == 0 && variation.y > 0.0 {
+                RowCharge {
+                    top: dev.y0,
+                    bottom: dev.y1,
+                    straight: Some(StraightChords {
+                        chords: 1,
+                        slope: variation.x / variation.y * (1.0 + SLOPE_MARGIN),
+                        bins,
+                        fragments,
+                    }),
+                    ..RowCharge::default()
+                }
+            } else {
+                RowCharge {
+                    top: dev.y0,
+                    bottom: dev.y1,
                     bins,
                     fragments,
-                }),
-                ..RowCharge::default()
-            }
-        } else {
-            RowCharge {
-                top: dev.y0,
-                bottom: dev.y1,
-                bins,
-                fragments,
-                ..RowCharge::default()
-            }
-        });
+                    ..RowCharge::default()
+                }
+            });
+        }
         self.out.push(GpuElement {
             head: [
                 kind,
@@ -1101,12 +1141,7 @@ impl GpuEncode {
                 0,
                 u32::try_from(self.bound.segments).expect("segment count"),
             ],
-            lo: [
-                self.last.x as f32,
-                self.last.y as f32,
-                a.x as f32,
-                a.y as f32,
-            ],
+            lo: [p0.x as f32, p0.y as f32, a.x as f32, a.y as f32],
             hi: [b.x as f32, b.y as f32, p1.x as f32, p1.y as f32],
         });
         self.bound.segments += n;
@@ -1120,14 +1155,34 @@ impl GpuEncode {
 /// device bounding boxes. Returns the element records (their `path` and
 /// `slot` fields zeroed — the caller stamps them) and the bound.
 pub fn prepare_gpu(elements: &[PathEl], raster: Affine, surface: (f64, f64)) -> GpuPath {
+    prepare_gpu_inner(elements, raster, surface, true)
+}
+
+/// Like [`prepare_gpu`], without building the row-slicing profile (for
+/// `CoverageRoute::Automatic`, where admitted paths always fit whole).
+pub fn prepare_gpu_automatic(elements: &[PathEl], raster: Affine, surface: (f64, f64)) -> GpuPath {
+    prepare_gpu_inner(elements, raster, surface, false)
+}
+
+fn prepare_gpu_inner(
+    elements: &[PathEl],
+    raster: Affine,
+    surface: (f64, f64),
+    track_profile: bool,
+) -> GpuPath {
     let mut hull = Rect::new(f64::MAX, f64::MAX, f64::MIN, f64::MIN);
     let mut state = GpuEncode {
-        out: Vec::new(),
+        out: Vec::with_capacity(elements.len()),
         last: Point::ORIGIN,
         start: Point::ORIGIN,
         raster,
         bound: GpuBound::default(),
-        charges: Vec::new(),
+        track_profile,
+        charges: if track_profile {
+            Vec::with_capacity(elements.len())
+        } else {
+            Vec::new()
+        },
     };
     for &el in elements {
         match el {
@@ -1161,6 +1216,12 @@ pub fn prepare_gpu(elements: &[PathEl], raster: Affine, surface: (f64, f64)) -> 
     let (out, bound) = (state.out, state.bound);
     let [.., e, f] = raster.as_coeffs();
     let origin = Vec2::new(e, f);
+    let profile = if track_profile {
+        Arc::new(RowProfile::new(state.charges.iter(), None))
+    } else {
+        Arc::default()
+    };
+    let tight_active = dedup_fill_tiles(&out, raster, hull, bound.active_tiles);
     GpuPath {
         elements: out.into(),
         strokes: Arc::from([]),
@@ -1169,10 +1230,242 @@ pub fn prepare_gpu(elements: &[PathEl], raster: Affine, surface: (f64, f64)) -> 
         bound,
         hull,
         origin,
-        profile: Arc::new(RowProfile::new(state.charges.iter(), None)),
+        profile,
         subpaths: Arc::from([]),
+        tight_active,
     }
     .placed(origin, surface)
+}
+
+/// Minimum grid tile count at which tile-bitset deduplication runs. Below
+/// 16K tiles (~1 MiB worst-case arena), the additive bound is already tiny.
+const TILE_BITSET_MIN_TILES: usize = 16_384;
+/// Maximum grid tile count supported by the `32 KiB` deduplication bitset.
+const TILE_BITSET_MAX_TILES: usize = 262_144;
+
+/// Compact `16x4` tile bitset relative to a path's device hull origin,
+/// deduplicating overlapping geometry for tighter unclipped arena bounds.
+pub struct TileBitset {
+    ox: f64,
+    oy: f64,
+    pad_x: f64,
+    pad_y: f64,
+    cols: usize,
+    rows: usize,
+    bits: Vec<u64>,
+}
+
+impl TileBitset {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "hull extents are finite and nonnegative"
+    )]
+    pub(crate) fn new(hull: Rect, additive_active: usize) -> Option<Self> {
+        if hull.x0 > hull.x1 || hull.y0 > hull.y1 || !hull.is_finite() {
+            return None;
+        }
+        let w = (hull.x1.ceil() - hull.x0.floor() + 2.0).max(0.0) as usize;
+        let h = (hull.y1.ceil() - hull.y0.floor() + 2.0).max(0.0) as usize;
+        let cols = w.div_ceil(TILE_W);
+        let rows = h.div_ceil(STRIP_H);
+        let total = cols.checked_mul(rows)?;
+        if !(TILE_BITSET_MIN_TILES..=TILE_BITSET_MAX_TILES).contains(&total)
+            || additive_active < total / 4
+        {
+            return None;
+        }
+        // Cover fractional origin shift [0, 1), f32 rounding (1.0), and up to
+        // 0.15% uniform scale-down from the 1/512-octave ceiling.
+        let pad_x = (0.0016 * hull.width()).mul_add(1.0, 2.5);
+        let pad_y = (0.0016 * hull.height()).mul_add(1.0, 2.5);
+        Some(Self {
+            ox: hull.x0.floor() - 1.0,
+            oy: hull.y0.floor() - 1.0,
+            pad_x,
+            pad_y,
+            cols,
+            rows,
+            bits: vec![0u64; total.div_ceil(64)],
+        })
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "tile indices are clamped to [0, cols/rows)"
+    )]
+    pub(crate) fn mark_rect(&mut self, x0: f64, y0: f64, x1: f64, y1: f64) {
+        let c0 = ((x0 - self.ox - self.pad_x) / 16.0).floor().max(0.0) as usize;
+        let c1 =
+            (((x1 - self.ox + self.pad_x) / 16.0).floor().max(0.0) as usize).min(self.cols - 1);
+        let r0 = ((y0 - self.oy - self.pad_y) / 4.0).floor().max(0.0) as usize;
+        let r1 = (((y1 - self.oy + self.pad_y) / 4.0).floor().max(0.0) as usize).min(self.rows - 1);
+        if c0 > c1 || r0 > r1 {
+            return;
+        }
+        for r in r0..=r1 {
+            let row_base = r * self.cols;
+            let mut idx = row_base + c0;
+            let end = row_base + c1;
+            while idx <= end {
+                let word = idx >> 6;
+                let lo = idx & 63;
+                let hi = (end - (word << 6)).min(63);
+                let mask = (!0u64 >> (63 - (hi - lo))) << lo;
+                self.bits[word] |= mask;
+                idx = (word + 1) << 6;
+            }
+        }
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss,
+        reason = "segment subdivision count is bounded to <= 64"
+    )]
+    pub(crate) fn mark_segment(&mut self, a: Point, b: Point, extra_pad: f64) {
+        let dx = (b.x - a.x).abs();
+        let dy = (b.y - a.y).abs();
+        let steps = ((dx / 16.0).max(dy / 4.0).ceil() as usize).max(1);
+        if steps > 64 {
+            self.mark_rect(
+                a.x.min(b.x) - extra_pad,
+                a.y.min(b.y) - extra_pad,
+                a.x.max(b.x) + extra_pad,
+                a.y.max(b.y) + extra_pad,
+            );
+            return;
+        }
+        let inv = 1.0 / (steps as f64);
+        let mut prev = a;
+        for i in 1..=steps {
+            let t = (i as f64) * inv;
+            let next = Point::new((b.x - a.x).mul_add(t, a.x), (b.y - a.y).mul_add(t, a.y));
+            self.mark_rect(
+                prev.x.min(next.x) - extra_pad,
+                prev.y.min(next.y) - extra_pad,
+                prev.x.max(next.x) + extra_pad,
+                prev.y.max(next.y) + extra_pad,
+            );
+            prev = next;
+        }
+    }
+
+    fn mark_cubic(&mut self, p0: Point, c0: Point, c1: Point, p1: Point, depth: u8) {
+        let x0 = p0.x.min(c0.x).min(c1.x).min(p1.x);
+        let x1 = p0.x.max(c0.x).max(c1.x).max(p1.x);
+        let y0 = p0.y.min(c0.y).min(c1.y).min(p1.y);
+        let y1 = p0.y.max(c0.y).max(c1.y).max(p1.y);
+        let approx_tiles = ((x1 - x0) / 16.0 + 1.0) * ((y1 - y0) / 4.0 + 1.0);
+        if depth < 3 && approx_tiles > 24.0 {
+            let m01 = p0.midpoint(c0);
+            let m12 = c0.midpoint(c1);
+            let m23 = c1.midpoint(p1);
+            let q0 = m01.midpoint(m12);
+            let q1 = m12.midpoint(m23);
+            let mid = q0.midpoint(q1);
+            self.mark_cubic(p0, m01, q0, mid, depth + 1);
+            self.mark_cubic(mid, q1, m23, p1, depth + 1);
+        } else {
+            self.mark_rect(x0, y0, x1, y1);
+        }
+    }
+
+    fn mark_quad(&mut self, p0: Point, c0: Point, p1: Point, depth: u8) {
+        let x0 = p0.x.min(c0.x).min(p1.x);
+        let x1 = p0.x.max(c0.x).max(p1.x);
+        let y0 = p0.y.min(c0.y).min(p1.y);
+        let y1 = p0.y.max(c0.y).max(p1.y);
+        let approx_tiles = ((x1 - x0) / 16.0 + 1.0) * ((y1 - y0) / 4.0 + 1.0);
+        if depth < 3 && approx_tiles > 24.0 {
+            let m0 = p0.midpoint(c0);
+            let m1 = c0.midpoint(p1);
+            let mid = m0.midpoint(m1);
+            self.mark_quad(p0, m0, mid, depth + 1);
+            self.mark_quad(mid, m1, p1, depth + 1);
+        } else {
+            self.mark_rect(x0, y0, x1, y1);
+        }
+    }
+
+    /// Returns `(active_tiles, tight_instance_cap, dilated_active)`.
+    pub(crate) fn finish(self) -> (usize, usize, usize) {
+        let mut active = 0usize;
+        let mut inst_cap = 0usize;
+        let mut dilated = 0usize;
+        for r in 0..self.rows {
+            let row_base = r * self.cols;
+            let mut row_active = 0usize;
+            let mut empty_runs = 0usize;
+            let mut in_empty = false;
+            let mut prev_m = false;
+            for c in 0..self.cols {
+                let idx = row_base + c;
+                let set = (self.bits[idx >> 6] & (1u64 << (idx & 63))) != 0;
+                if set {
+                    row_active += 1;
+                    in_empty = false;
+                } else if !in_empty {
+                    empty_runs += 1;
+                    in_empty = true;
+                }
+                let above = r > 0 && {
+                    let pidx = idx - self.cols;
+                    (self.bits[pidx >> 6] & (1u64 << (pidx & 63))) != 0
+                };
+                let m = set | above;
+                dilated += usize::from(m | prev_m);
+                prev_m = m;
+            }
+            dilated += usize::from(prev_m);
+            active += row_active;
+            // Each active tile emits at most 2 instances; each maximal run of
+            // empty tiles emits at most 2 solid spans (for a 4-row strip).
+            inst_cap += (2 * self.cols).min(2 * row_active + 2 * empty_runs);
+        }
+        // Final extra row `r = self.rows` of the 2x2 dilation over `(0..=rows) x (0..=cols)`.
+        if self.rows > 0 {
+            let last_base = (self.rows - 1) * self.cols;
+            let mut prev_m = false;
+            for c in 0..self.cols {
+                let idx = last_base + c;
+                let m = (self.bits[idx >> 6] & (1u64 << (idx & 63))) != 0;
+                dilated += usize::from(m | prev_m);
+                prev_m = m;
+            }
+            dilated += usize::from(prev_m);
+        }
+        (active, inst_cap, dilated)
+    }
+}
+
+fn dedup_fill_tiles(
+    elements: &[GpuElement],
+    raster: Affine,
+    hull: Rect,
+    additive_active: usize,
+) -> Option<(usize, usize, usize)> {
+    let mut set = TileBitset::new(hull, additive_active)?;
+    for el in elements {
+        let kind = el.head[0];
+        let p0 = raster * Point::new(f64::from(el.lo[0]), f64::from(el.lo[1]));
+        let p1 = raster * Point::new(f64::from(el.hi[2]), f64::from(el.hi[3]));
+        match kind {
+            0 => set.mark_segment(p0, p1, 0.0),
+            1 => {
+                let c0 = raster * Point::new(f64::from(el.lo[2]), f64::from(el.lo[3]));
+                set.mark_quad(p0, c0, p1, 0);
+            }
+            _ => {
+                let c0 = raster * Point::new(f64::from(el.lo[2]), f64::from(el.lo[3]));
+                let c1 = raster * Point::new(f64::from(el.hi[0]), f64::from(el.hi[1]));
+                set.mark_cubic(p0, c0, c1, p1, 0);
+            }
+        }
+    }
+    Some(set.finish())
 }
 
 impl GpuPath {
@@ -1183,10 +1476,27 @@ impl GpuPath {
         self.clone().with_bound(self.bound_at(translation, surface))
     }
 
+    /// Like [`Self::placed`], when the geometry was prepared at a uniform
+    /// ceiling scale `L_prep = (1 / scale) * L_actual` (`0 < scale <= 1.0`,
+    /// `origin == Vec2::ZERO`): scales the stored device hull down by `scale`
+    /// before placing at `translation`.
+    pub fn placed_scaled(&self, scale: f64, translation: Vec2, surface: (f64, f64)) -> Self {
+        if scale.to_bits() == 1.0_f64.to_bits() {
+            return self.placed(translation, surface);
+        }
+        self.clone()
+            .with_bound(self.bound_at_scaled(scale, translation, surface))
+    }
+
     /// The same geometry under `bound`.
     pub const fn with_bound(mut self, bound: GpuBound) -> Self {
         self.bound = bound;
         self
+    }
+
+    /// Whether this path carries a row-slicing profile (`RowProfile`).
+    pub fn has_slicing_profile(&self) -> bool {
+        !self.profile.starts.is_empty()
     }
 
     /// [`GpuPath::placed`]'s bound alone: [`GpuPath::grid_bound`] of the
@@ -1194,10 +1504,50 @@ impl GpuPath {
     #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     pub fn bound_at(&self, translation: Vec2, surface: (f64, f64)) -> GpuBound {
         let (r, clipped) = clipped_grid(self.hull + (translation - self.origin), surface);
-        let mut bound = self.grid_bound(r.width() as usize, r.height() as usize);
+        let mut bound =
+            self.grid_bound_tight(r.width() as usize, r.height() as usize, clipped, true);
         bound.rect = [r.x0 as f32, r.y0 as f32, r.x1 as f32, r.y1 as f32];
         bound.clipped = clipped;
         bound
+    }
+
+    /// [`GpuPath::placed_scaled`]'s bound alone.
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    pub fn bound_at_scaled(&self, scale: f64, translation: Vec2, surface: (f64, f64)) -> GpuBound {
+        let h = self.hull - self.origin;
+        let scaled = if h.x0 > h.x1 || h.y0 > h.y1 {
+            h
+        } else {
+            Rect::new(h.x0 * scale, h.y0 * scale, h.x1 * scale, h.y1 * scale)
+        };
+        let (r, clipped) = clipped_grid(scaled + translation, surface);
+        let mut bound = self.grid_bound_tight(
+            r.width() as usize,
+            r.height() as usize,
+            clipped,
+            scale >= 0.9985,
+        );
+        bound.rect = [r.x0 as f32, r.y0 as f32, r.x1 as f32, r.y1 as f32];
+        bound.clipped = clipped;
+        bound
+    }
+
+    fn grid_bound_tight(&self, w: usize, h: usize, clipped: bool, scale_ok: bool) -> GpuBound {
+        let mut base = self.bound;
+        if scale_ok && let Some((active, inst_cap, dilated_active)) = self.tight_active {
+            if !clipped {
+                base.active_tiles = base.active_tiles.min(active);
+                let mut bound = sized(base, w, h);
+                bound.instance_cap = bound.instance_cap.min(inst_cap);
+                bound.cell_cap = bound.cell_cap.min(bound.instance_cap);
+                return bound;
+            }
+            // Left-edge clamping can activate at most one extra tile (col 0) per strip.
+            let clipped_active = dilated_active.saturating_add(h.div_ceil(STRIP_H));
+            base.active_tiles = base.active_tiles.min(clipped_active);
+            return sized(base, w, h);
+        }
+        sized(base, w, h)
     }
 
     /// This path's bound on a `w` x `h` grid: everything
@@ -1232,6 +1582,7 @@ impl GpuPath {
         slice.bins = usize::try_from(bins).map_or(bound.bins, |bins| bins.min(bound.bins));
         slice.fragments = usize::try_from(fragments)
             .map_or(bound.fragments, |fragments| fragments.min(bound.fragments));
+        slice.active_tiles = slice.fragments.min(bound.active_tiles);
         let height = usize::try_from(rows.end - rows.start).expect("a window of rows");
         let mut slice = sized(slice, bound.grid_w, height);
         slice.rect = [
@@ -1304,34 +1655,28 @@ impl GpuPath {
 }
 
 /// `bound`'s capacities on a `w` x `h` grid: everything a placement
-/// derives from the grid's size and `bound`'s fragments.
+/// derives from the grid's size, `bound.fragments`, and `bound.active_tiles`.
 fn sized(mut bound: GpuBound, w: usize, h: usize) -> GpuBound {
     bound.grid_w = w;
     bound.grid_h = h;
-    // Partial columns, absorbed gaps (<=8) and demoted full runs (<8)
-    // need at most 16 columns per touched boundary column. Four rows
-    // per strip; the retained large full interval is implicit.
-    bound.texels = if w <= 32 && h <= 32 {
-        w * h
-    } else {
-        (bound.fragments * 64).min(w * h)
-    };
     bound.empty = w == 0 || h == 0;
-    // classify demotes full runs shorter than 8 columns and bridges
-    // empty gaps up to 8. Within a chunk, separate cells therefore have
-    // at least 8 intervening columns; chunk edges can split a run.
-    // Spans occupy at least 8 columns and all outputs are disjoint.
     let strips = h.div_ceil(STRIP_H);
-    let chunks = w.div_ceil(GPU_CLASSIFY_WIDTH as usize);
-    let cells_per_strip = w.div_ceil(8) + chunks;
-    let strip_cap = strips * w;
-    let cell_cap = (strips * cells_per_strip).min(strip_cap);
-    let instance_cap = (strips * (cells_per_strip + w / 8)).min(strip_cap);
-    bound.cell_cap = bound
-        .fragments
-        .min(cell_cap)
-        .max(usize::from(w <= 32 && h <= 32));
-    bound.instance_cap = (bound.cell_cap * 2 + strips).min(instance_cap);
+    let tiles_per_strip = w.div_ceil(TILE_W);
+    let total_tiles = strips * tiles_per_strip;
+    let active_tiles = total_tiles.min(bound.fragments).min(bound.active_tiles);
+    // Each 16x4 active tile emits at most 2 instances (full/partial runs after
+    // demoting full < 8, bridging empty gaps <= 8, and folding P+F+P into one
+    // cell with an interior span), and each strip of T tiles with A_s active
+    // tiles emits at most 2*A_s + 2*min(A_s + 1, T - A_s) <= 2*T instances
+    // across active tiles and empty-tile solid spans.
+    let instance_cap = (2 * total_tiles).min(4 * active_tiles + 2 * strips);
+    // Each active tile writes at most tile_w <= 16 texel words (64 bytes), and
+    // each strip writes at most w texel words (4 * w bytes), already including
+    // per-cell 4-byte word rounding since ceil(k * sh / 4) <= k for sh in 1..=4.
+    let texel_words = (active_tiles * TILE_W).min(strips * w);
+    bound.texels = texel_words * 4;
+    bound.cell_cap = (2 * active_tiles).min(instance_cap);
+    bound.instance_cap = instance_cap;
     bound
 }
 
@@ -1379,6 +1724,16 @@ impl CoverageKey {
     /// The path content the key was made for.
     pub const fn content(&self) -> u64 {
         self.content
+    }
+
+    /// The target surface size in pixels.
+    pub const fn surface(&self) -> [u32; 2] {
+        self.surface
+    }
+
+    /// The quantized `f32` bits of the 2x2 linear transform `[xx, yx, xy, yy]`.
+    pub const fn linear(&self) -> [u32; 4] {
+        self.linear
     }
 }
 

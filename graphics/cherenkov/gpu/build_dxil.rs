@@ -3,14 +3,14 @@
 //! DX12 passthrough modules hold exactly one entry point, and naga
 //! specializes a vertex stage's output linkage against the fragment stage
 //! it links with, so every program in `src/render/programs.rs` is emitted
-//! per stage: naga writes HLSL exactly as wgpu-hal 30's DX12 backend
+//! per stage: naga writes HLSL exactly as wgpu-hal 31's DX12 backend
 //! would at pipeline creation (`dx12/device.rs` `load_shader`), and `dxc`
 //! from `PATH` compiles it with wgpu's own arguments
 //! (`dx12/shader_compilation.rs` `compile_dxc`) plus optimization at the
 //! default level and stripped debug and reflection data — debug and
 //! release builds embed the same optimized DXIL.
 //!
-//! The register assignment restates wgpu-hal 30's `create_pipeline_layout`
+//! The register assignment restates wgpu-hal 31's `create_pipeline_layout`
 //! (`dx12/device.rs`): CBV, SRV and UAV registers each count from 0 in
 //! space 0 over the whole layout, groups in order, entries in binding
 //! order. Within a group, every non-sampler entry but a dynamic uniform
@@ -189,6 +189,7 @@ impl Emitter<'_> {
         });
         let pipeline_options = hlsl::PipelineOptions {
             entry_point: Some((stage, entry.to_string())),
+            multisampled: false,
         };
         let mut source = String::new();
         let mut reflection = hlsl::Writer::new(&mut source, options, &pipeline_options)

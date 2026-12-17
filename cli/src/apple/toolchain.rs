@@ -172,12 +172,30 @@ impl AppleSdk {
     }
 }
 
-/// The development team used to sign device builds.
+/// Resolve the Apple development team to sign and provision under.
 ///
-/// Physical-device builds must be signed in every profile — iOS refuses
-/// unsigned code outright — so `DEVELOPMENT_TEAM` cannot come from the Xcode
-/// project (which does not know the developer's team) and is resolved here
-/// instead. Preference order:
+/// When `configured_team` is `Some` (from `[signing.apple].team_id` in
+/// `Water.toml`), returns it verbatim without probing Xcode preferences or
+/// keychain certificates. Otherwise falls back to [`development_team_id`].
+///
+/// # Errors
+/// Fails when no team is configured and [`development_team_id`] cannot locate
+/// a team on the host.
+pub async fn resolve_development_team_id(
+    host: &Host,
+    configured_team: Option<&str>,
+) -> eyre::Result<String> {
+    if let Some(team) = configured_team {
+        return Ok(team.to_owned());
+    }
+    development_team_id(host).await
+}
+
+/// The development team used to sign device and provisioned builds.
+///
+/// Physical-device builds and macOS builds with restricted entitlements must
+/// be signed in every profile, so `DEVELOPMENT_TEAM` is resolved here when
+/// `[signing.apple].team_id` is not set in `Water.toml`. Preference order:
 ///
 /// 1. The team Xcode last provisioned with
 ///    (`IDEProvisioningTeamManagerLastSelectedTeamID`), then any other team
@@ -194,7 +212,8 @@ impl AppleSdk {
 ///
 /// # Errors
 /// Fails when neither an Xcode account team nor a development certificate
-/// exists — the error tells the user where to add an account.
+/// exists — the error tells the user where to configure a team or add an
+/// account.
 pub async fn development_team_id(host: &Host) -> eyre::Result<String> {
     if let Some(team) = xcode_account_team(host).await? {
         return Ok(team);
@@ -206,9 +225,9 @@ pub async fn development_team_id(host: &Host) -> eyre::Result<String> {
         }
     }
     Err(eyre::eyre!(
-        "No signing team found. Physical iOS builds must be signed: open \
-         Xcode → Settings → Accounts and sign in an Apple ID (a free \
-         account is enough), then re-run `water run`."
+        "No signing team found. Set `[signing.apple] team_id = \"<your-team-id>\"` \
+         in Water.toml or open Xcode → Settings → Accounts and sign in an Apple ID \
+         (a free account is enough), then re-run."
     ))
 }
 
@@ -760,6 +779,37 @@ mod tests {
         );
         let host = machine.host(Vec::<(String, String)>::new());
         assert!(smol::block_on(xcode_account_team(&host)).is_err());
+    }
+
+    #[test]
+    fn resolve_development_team_id_prefers_configured_team_without_host_probes() {
+        // An empty TestMachine has neither Xcode preferences nor `security` on PATH;
+        // a configured team must succeed immediately without touching either.
+        let machine = TestMachine::new();
+        let host = machine.host(Vec::<(String, String)>::new());
+        let team = smol::block_on(super::resolve_development_team_id(
+            &host,
+            Some("CONFTEAM99"),
+        ))
+        .expect("configured team must resolve without host probes");
+        assert_eq!(team, "CONFTEAM99");
+    }
+
+    #[test]
+    fn resolve_development_team_id_falls_back_to_xcode_preferences_when_unconfigured() {
+        let machine = TestMachine::new();
+        write_xcode_plist(
+            &machine,
+            &serde_json::json!({
+                "IDEProvisioningTeamByIdentifier": {
+                    "DE0DE8B1-3DBB-4F70-B15D-B16BF1872F1C": [{"teamID": "4AZ53N9R83"}]
+                }
+            }),
+        );
+        let host = machine.host(Vec::<(String, String)>::new());
+        let team = smol::block_on(super::resolve_development_team_id(&host, None))
+            .expect("unconfigured team falls back to Xcode preferences");
+        assert_eq!(team, "4AZ53N9R83");
     }
 }
 

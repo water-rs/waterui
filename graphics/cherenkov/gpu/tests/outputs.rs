@@ -66,6 +66,7 @@ fn f16_texture(device: &wgpu::Device, queue: &wgpu::Queue, pixels: &[[f32; 4]]) 
         format: wgpu::TextureFormat::Rgba16Float,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let mut data = Vec::new();
     for p in pixels {
@@ -115,7 +116,8 @@ fn oracle_present(color: OutputColor, headroom: f64, pixels: &[[f32; 4]]) -> Ima
 /// returns the stored values as f64.
 #[expect(
     clippy::too_many_arguments,
-    reason = "one helper runs the whole pass: device triple, source, output shape and the corpus row"
+    clippy::significant_drop_tightening,
+    reason = "one helper runs the whole pass: device triple, source, output shape, corpus row, and mapped readback until return"
 )]
 fn present_gpu(
     adapter: &wgpu::Adapter,
@@ -142,6 +144,7 @@ fn present_gpu(
         format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let source_view = source.create_view(&wgpu::TextureViewDescriptor::default());
     let mut presenter =
@@ -186,7 +189,7 @@ fn present_gpu(
             let _ = send.send(result);
         });
     device.poll(wgpu::PollType::Wait {
-        submission_index: Some(submission),
+        submission_index: submission,
         timeout: Some(std::time::Duration::from_secs(30)),
     })?;
     receive.recv()??;
@@ -194,7 +197,7 @@ fn present_gpu(
     let mut out = Vec::with_capacity(pixels.len());
     for i in 0..pixels.len() {
         let base = i * usize::try_from(texel)?;
-        out.push(if format.is_srgb() || texel == 4 {
+        out.push(if format.has_srgb_suffix() || texel == 4 {
             // unorm-8 channels
             let px: [u8; 4] = bytes[base..base + 4].try_into().unwrap();
             px.map(|b| f64::from(b) / 255.0)

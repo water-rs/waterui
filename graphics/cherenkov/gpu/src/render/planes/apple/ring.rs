@@ -104,36 +104,50 @@ impl Ring {
     /// The buffer this render draws into, or `None` when every buffer
     /// is still held by the system compositor — the render is skipped
     /// with the redraw flag kept rather than blocking the CPU.
+    ///
+    /// Buffers allocate lazily up to [`DEPTH`]: a producer that is composited
+    /// directly without a hardware plane only ever needs one buffer, and a
+    /// promoted producer allocates only as deep as the compositor holds in
+    /// flight.
     pub fn next(
         &mut self,
         device: &wgpu::Device,
         size: (u32, u32),
     ) -> Result<Option<RingBuffer<'_>>, RenderError> {
         if self.size != size {
-            let mut buffers = Vec::with_capacity(DEPTH);
-            for index in 0..DEPTH {
-                // `u64::MAX` generation: the ring manages its own frame
-                // generations; a buffer's own is unused on this path.
-                buffers.push(Buffer::new(device, size, u64::MAX - index as u64)?);
-            }
-            self.buffers = buffers;
+            self.buffers.clear();
             self.size = size;
             self.next = 0;
             self.version += 1;
         }
+        let mut chosen = None;
         for _ in 0..self.buffers.len() {
             let index = self.next;
             self.next = (self.next + 1) % self.buffers.len();
-            let buffer = &self.buffers[index];
-            if !buffer.held() {
-                return Ok(Some(RingBuffer {
-                    texture: &buffer.raster.texture,
-                    view: &buffer.view,
-                    version: identity(self.version, index),
-                }));
+            if !self.buffers[index].held() {
+                chosen = Some(index);
+                break;
             }
         }
-        Ok(None)
+        let index = match chosen {
+            Some(index) => index,
+            None if self.buffers.len() < DEPTH => {
+                let index = self.buffers.len();
+                // `u64::MAX` generation: the ring manages its own frame
+                // generations; a buffer's own is unused on this path.
+                self.buffers
+                    .push(Buffer::new(device, size, u64::MAX - index as u64)?);
+                self.next = (index + 1) % self.buffers.len();
+                index
+            }
+            None => return Ok(None),
+        };
+        let buffer = &self.buffers[index];
+        Ok(Some(RingBuffer {
+            texture: &buffer.raster.texture,
+            view: &buffer.view,
+            version: identity(self.version, index),
+        }))
     }
 }
 
@@ -151,9 +165,29 @@ mod tests {
         Some(device)
     }
 
+    /// An unpromoted producer (nothing outside the ring retains its
+    /// `IOSurface`) keeps a single buffer rather than eagerly allocating
+    /// all `DEPTH` surfaces.
+    #[test]
+    fn unheld_ring_allocates_lazily() {
+        let Some(device) = device() else {
+            return;
+        };
+        let size = (16, 16);
+        let mut ring = Ring::new();
+        for _ in 0..DEPTH * 2 {
+            assert!(ring.next(&device, size).expect("the scan").is_some());
+        }
+        assert_eq!(
+            ring.buffers.len(),
+            1,
+            "an unheld ring reuses its single buffer without allocating the full depth"
+        );
+    }
+
     /// The compositor holding every ring buffer skips the frame: `next`
-    /// never hands a held buffer to a render, and a released buffer is
-    /// the one it returns.
+    /// never hands a held buffer to a render, grows lazily up to `DEPTH`
+    /// while earlier buffers are held, and reuses a released buffer.
     #[test]
     fn a_held_buffer_is_never_drawn_into() {
         let Some(device) = device() else {
@@ -161,18 +195,16 @@ mod tests {
         };
         let size = (16, 16);
         let mut ring = Ring::new();
-        for _ in 0..DEPTH {
-            ring.next(&device, size)
-                .expect("a buffer")
-                .expect("nothing holds a fresh buffer");
-        }
         // A retained `IOSurface` is what a queued sample or a showing
         // plane does to a buffer — the hold the ring must never draw into.
-        let held: Vec<_> = ring
-            .buffers
-            .iter()
-            .map(|buffer| buffer.raster.surface.clone())
-            .collect();
+        let mut held = Vec::with_capacity(DEPTH);
+        for expected in 1..=DEPTH {
+            ring.next(&device, size)
+                .expect("a buffer")
+                .expect("a slot below DEPTH allocates lazily");
+            assert_eq!(ring.buffers.len(), expected);
+            held.push(ring.buffers[expected - 1].raster.surface.clone());
+        }
         for _ in 0..DEPTH {
             assert!(
                 ring.next(&device, size).expect("the scan").is_none(),

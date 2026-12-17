@@ -370,6 +370,62 @@ mod gallery_tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn gallery_coverage_report_serializes_and_renders_html() {
+        use crate::{CatalogCoverageEntry, CatalogCoverageReport, CatalogCoverageStatus};
+
+        let coverage = CatalogCoverageReport::new(vec![
+            CatalogCoverageEntry {
+                component: "button".to_string(),
+                kind: "parent".to_string(),
+                status: CatalogCoverageStatus::Rendered,
+                cases: vec!["styles".to_string()],
+                failures: Vec::new(),
+            },
+            CatalogCoverageEntry {
+                component: "map".to_string(),
+                kind: "native".to_string(),
+                status: CatalogCoverageStatus::Failed,
+                cases: vec!["basic".to_string()],
+                failures: vec!["dark: timed out after 30s".to_string()],
+            },
+            CatalogCoverageEntry {
+                component: "slider".to_string(),
+                kind: "native".to_string(),
+                status: CatalogCoverageStatus::NoCase,
+                cases: Vec::new(),
+                failures: Vec::new(),
+            },
+            CatalogCoverageEntry {
+                component: "webview".to_string(),
+                kind: "native".to_string(),
+                status: CatalogCoverageStatus::FeatureDisabled,
+                cases: Vec::new(),
+                failures: Vec::new(),
+            },
+        ]);
+        assert_eq!(coverage.summary.total, 4);
+        assert_eq!(coverage.summary.rendered, 1);
+        assert_eq!(coverage.summary.failed, 1);
+        assert_eq!(coverage.summary.no_case, 1);
+        assert_eq!(coverage.summary.feature_disabled, 1);
+
+        let report = GalleryReport::new("Catalog Gallery", Vec::new()).with_coverage(coverage);
+        assert!(!report.passed());
+
+        let json = report.to_json_pretty().expect("serialize coverage report");
+        let parsed: GalleryReport = serde_json::from_str(&json).expect("round-trip coverage");
+        assert_eq!(parsed, report);
+        assert!(json.contains("\"feature_disabled\""));
+        assert!(json.contains("\"no_case\""));
+
+        let html = report.render_html().expect("render coverage HTML");
+        assert!(html.contains("Catalog Coverage"));
+        assert!(html.contains("1/4 rendered"));
+        assert!(html.contains("Feature Disabled"));
+        assert!(html.contains("timed out after 30s"));
+    }
 }
 
 #[test]

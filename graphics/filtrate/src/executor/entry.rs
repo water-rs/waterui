@@ -16,7 +16,7 @@ use cherenkov_shader::{
     naga::{
         AddressSpace, BinaryOperator, Binding, BuiltIn, EntryPoint, Expression, GlobalVariable,
         Handle, ImageClass, ImageDimension, ImageQuery, Literal, MemoryDecorations, Module,
-        ResourceBinding, ScalarKind, ShaderStage, Span, SwizzleComponent, Type, TypeInner,
+        ResourceBinding, Scalar, ScalarKind, ShaderStage, Span, SwizzleComponent, Type, TypeInner,
         VectorSize, valid::Capabilities,
     },
     validate,
@@ -225,8 +225,7 @@ impl Inputs<'_> {
             SegmentArg::Color => {
                 let coordinate = self.builder.expression(Expression::As {
                     expr: self.pixel,
-                    kind: ScalarKind::Sint,
-                    convert: Some(4),
+                    target: Scalar::I32,
                 });
                 let level = self
                     .builder
@@ -241,14 +240,13 @@ impl Inputs<'_> {
                 if matches!(
                     self.module.types[ty].inner,
                     TypeInner::Vector {
-                        scalar: cherenkov_shader::naga::Scalar::F16,
+                        scalar: Scalar::F16,
                         ..
                     }
                 ) {
                     self.builder.expression(Expression::As {
                         expr: colour,
-                        kind: ScalarKind::Float,
-                        convert: Some(2),
+                        target: Scalar::F16,
                     })
                 } else {
                     colour
@@ -265,8 +263,7 @@ impl Inputs<'_> {
                 });
                 let size = self.builder.expression(Expression::As {
                     expr: size,
-                    kind: ScalarKind::Float,
-                    convert: Some(4),
+                    target: Scalar::F32,
                 });
                 self.builder.expression(Expression::Binary {
                     op: BinaryOperator::Divide,
@@ -348,8 +345,7 @@ fn output_colour(
     ) {
         let result = builder.expression(Expression::As {
             expr: result,
-            kind: ScalarKind::Float,
-            convert: Some(4),
+            target: Scalar::F32,
         });
         let ty = insert_type(
             module,

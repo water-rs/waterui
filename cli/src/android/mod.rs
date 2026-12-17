@@ -10,7 +10,7 @@ pub mod ndk_version;
 pub(crate) mod output_metadata;
 /// Android platform configuration.
 pub mod platform;
-/// Android release signing (`[signing.android]`).
+/// Android signing (`[signing.android.debug]` and `[signing.android.release]`).
 pub mod signing;
 pub(crate) mod toolchain;
 

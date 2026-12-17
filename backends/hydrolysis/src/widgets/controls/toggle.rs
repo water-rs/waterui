@@ -550,7 +550,8 @@ fn switch_track(
                 toggle.begin_drag(at);
             }
             if dragging.get() {
-                toggle.drag_to(offset, at);
+                let overscroll = drag.overscroll(binding.snapshot(), Some(offset));
+                toggle.drag_to(offset, overscroll, at);
             }
         }
         Track::Release {

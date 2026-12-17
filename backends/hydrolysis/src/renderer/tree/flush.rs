@@ -37,6 +37,7 @@ fn with_caster_clip<E: TextEngine, R>(
             | WrapperEffect::Draggable(_)
             | WrapperEffect::DropDestination(_)
             | WrapperEffect::Hittable(_)
+            | WrapperEffect::WindowDragRegion
             | WrapperEffect::OnEvent(_)
             | WrapperEffect::OnKeyPress(_)
             | WrapperEffect::GestureObserver(_)
@@ -789,6 +790,11 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
                             node.child.flush(r, ctx, child_env, kurbo::Affine::IDENTITY);
                         });
                     }
+                    WrapperEffect::WindowDragRegion => {
+                        renderer.register_window_drag_region(ctx.bounds(), child_env);
+                        node.child
+                            .flush(renderer, ctx, child_env, kurbo::Affine::IDENTITY);
+                    }
                     WrapperEffect::OnEvent(handler) => {
                         HydrolysisRenderer::apply_on_event(
                             renderer,
@@ -901,6 +907,7 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
                 if wants_input {
                     renderer.register_surface_input_target(
                         ctx.bounds(),
+                        env,
                         Rc::clone(&node.runtime),
                         #[cfg(feature = "accessibility")]
                         focus_node,
@@ -1363,6 +1370,7 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
                             focus,
                         ) {
                             let env = sheet_modal_environment(child_env, &effect.sheet);
+                            renderer.register_modal_scope(&env);
                             let mut slot = effect.content.borrow_mut();
                             let layer = slot
                                 .get_or_insert_with(|| (effect.build_layer)(SheetLook::default()));
@@ -1388,6 +1396,7 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
                             focus,
                         ) {
                             let env = dialog_modal_environment(child_env, &effect.dialog);
+                            renderer.register_modal_scope(&env);
                             let mut slot = effect.content.borrow_mut();
                             let layer = slot
                                 .get_or_insert_with(|| (effect.build_layer)(DialogLook::default()));
@@ -1436,6 +1445,7 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
                 if wants_input {
                     renderer.register_surface_input_target(
                         kurbo::Rect::ZERO,
+                        env,
                         Rc::clone(&node.runtime),
                         focus_node,
                     );
@@ -1630,6 +1640,7 @@ fn record_hosted_gpu<E, R>(
     if wants_input {
         renderer.register_surface_input_target(
             ctx.bounds(),
+            env,
             Rc::clone(runtime),
             #[cfg(feature = "accessibility")]
             focus_node,
@@ -1656,6 +1667,11 @@ fn emit_hosted_gpu_accessibility<E, R>(
         emit_graphics_image_accessibility(renderer, None, env, label, value, wants_input);
     renderer.pop_accessibility_owner();
     if wants_input {
-        renderer.register_surface_input_target(kurbo::Rect::ZERO, Rc::clone(runtime), focus_node);
+        renderer.register_surface_input_target(
+            kurbo::Rect::ZERO,
+            env,
+            Rc::clone(runtime),
+            focus_node,
+        );
     }
 }

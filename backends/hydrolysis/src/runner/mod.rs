@@ -127,8 +127,15 @@ mod tests;
     )
 ))]
 mod web_accessibility;
+#[cfg(any(
+    all(target_arch = "wasm32", feature = "web"),
+    all(test, not(target_arch = "wasm32"))
+))]
+mod web_deadline;
 #[cfg(all(target_arch = "wasm32", feature = "web"))]
 mod web_runner;
+#[cfg(all(target_arch = "wasm32", feature = "web"))]
+pub use web_runner::yield_browser_macrotask;
 // Bare wasm compiles the module for its profile types (the semantic runtime
 // uses them everywhere) but has no window pump to call the rest.
 // `pub` within the private `runner` module: the platform surfaces name
@@ -214,11 +221,7 @@ use window::{acquire_surface_frame, surface_error_requires_reconfigure};
 #[cfg(all(hydrolysis_inspector, hydrolysis_cherenkov))]
 mod inspector;
 
-#[cfg(any(
-    hydrolysis_appkit,
-    hydrolysis_win32,
-    all(test, hydrolysis_desktop_host)
-))]
+#[cfg(any(hydrolysis_win32, all(test, hydrolysis_desktop_host)))]
 pub use window::window_requires_transparency;
 pub use window::{FrameCounters, FramePhases, FrameProfile};
 #[cfg(all(not(target_arch = "wasm32"), hydrolysis_cherenkov))]
@@ -296,6 +299,8 @@ fn subscribe_window_declaration_signals<E: crate::text::TextEngine, C, T>(
         core.refresh_watch(window.frame()),
         core.refresh_watch(window.state()),
         core.refresh_watch(window.style()),
+        core.refresh_watch(window.title_visibility()),
+        core.refresh_watch(window.titlebar_separator()),
         core.refresh_watch(&window.resolved_background(env)),
         core.refresh_watch(&waterui_controls::theme::current_color_scheme(env)),
         core.refresh_watch(window.level()),

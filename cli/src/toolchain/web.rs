@@ -121,7 +121,16 @@ impl Installation for PackageManagerInstallation {
                         PackageManager::Pnpm => "iwr https://get.pnpm.io/install.ps1 -useb | iex",
                         _ => unreachable!(),
                     };
-                    host.run("powershell", ["-c", script])
+                    let (shell, shell_host) = crate::toolchain::stow::select_powershell(host)
+                        .await
+                        .ok_or_else(|| {
+                            eyre::eyre!(
+                                "PowerShell is required to install {} on Windows",
+                                package_manager.binary()
+                            )
+                        })?;
+                    shell_host
+                        .run(shell, ["-NoProfile", "-Command", script])
                         .await
                         .map(|_| ())
                         .map_err(Into::into)

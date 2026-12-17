@@ -77,7 +77,7 @@ enum Commands {
     Fetch(fetch::Args),
 
     /// Preview a view function as PNG.
-    Preview(preview::Args),
+    Preview(Box<preview::Args>),
 
     /// Launch the `WaterUI` inspector app.
     Inspector(inspector::Args),
@@ -237,7 +237,7 @@ fn main() -> Result<()> {
                 Box::pin(until_interrupt(fetch::run(&shell, args), &interrupt_rx)).await
             }
             Commands::Preview(args) => {
-                until_interrupt(Box::pin(preview::run(&shell, args)), &interrupt_rx).await
+                until_interrupt(Box::pin(preview::run(&shell, *args)), &interrupt_rx).await
             }
             Commands::Inspector(args) => Box::pin(inspector::run(&shell, args, interrupt_rx))
                 .await

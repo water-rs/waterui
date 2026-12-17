@@ -697,6 +697,14 @@ impl WaylandWindow {
         self.role.wl_surface()
     }
 
+    pub(crate) fn start_window_drag(&self) {
+        if let Some(window) = self.role.toplevel()
+            && let Some((serial, seat)) = self.activation_serial.borrow().as_ref()
+        {
+            window.move_(seat, *serial);
+        }
+    }
+
     pub(crate) fn raw_handle(&self) -> LinuxSurfaceHandle {
         LinuxSurfaceHandle::wayland(self.display, self.role.wl_surface().id().as_ptr().cast())
     }

@@ -28,7 +28,7 @@ fn pass(target: Target, clear: bool, source: Option<Source>, instance: u32) -> P
         has_opaque_interior: true,
         has_analytic_path: false,
         vertex_flags: 0,
-        hoisted_shadow_count: 0,
+        hoisted_waves: Vec::new(),
     }
 }
 
@@ -509,7 +509,10 @@ fn every_materialization_reason_is_attributed() {
 
     // A blend the on-chip executor does not implement.
     let mut projective = frame(fuses);
-    projective.passes[2].ranges[0].pipeline = PipelineKind::Projective { replace: false };
+    projective.passes[2].ranges[0].pipeline = PipelineKind::Projective {
+        replace: false,
+        affine: false,
+    };
     let plan = ExecutionPlan::build(&projective, formats(format), Ok(limits(4)));
     assert_eq!(
         plan.materialization(1),

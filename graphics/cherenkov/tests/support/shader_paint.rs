@@ -40,6 +40,7 @@ pub fn coverage_and_presentation_time<B: Backend + ShaderPaintCapability>(
 ) -> Outcome {
     let engine = wait!(Engine::<B>::new(config))?;
     let shader = engine.shader(ShaderSource::wgsl(PAINT).time_dependent())?;
+    engine.wait_pending_shaders();
     let surface = wait!(engine.surface(Offscreen::new((16, 16), OffscreenFormat::LinearF16), || {}))?;
     let layer = surface.layer();
     surface.update(|tx| {
@@ -89,6 +90,7 @@ split_fn! {
 pub fn producer_color_helpers<B: Backend + ShaderPaintCapability>(config: B::Config) -> Outcome {
     let engine = wait!(Engine::<B>::new(config))?;
     let shader = engine.shader(ShaderSource::wgsl(SRGB))?;
+    engine.wait_pending_shaders();
     let surface = wait!(engine.surface(Offscreen::new((8, 4), OffscreenFormat::LinearF16), || {}))?;
     surface.update(|tx| {
         tx[surface.root()].content(surface.record(|r| {
@@ -128,6 +130,7 @@ pub fn live_operands_keep_other_uses<B: Backend + ShaderPaintCapability>(
     let shader = engine.shader(ShaderSource::wgsl(
         "@fragment fn main() -> @location(0) vec4<f32> { return params[0]; }",
     ))?;
+    engine.wait_pending_shaders();
     let surface = wait!(engine.surface(Offscreen::new((16, 8), OffscreenFormat::LinearF16), || {}))?;
     let value = nami::binding([1.0_f32, 0.0, 0.0, 1.0]);
     let id = shader.id();
@@ -168,6 +171,7 @@ pub fn clipped_paths_keep_full_geometry<B: Backend + ShaderPaintCapability>(
 ) -> Outcome {
     let engine = wait!(Engine::<B>::new(config))?;
     let shader = engine.shader(ShaderSource::wgsl(UV_X))?;
+    engine.wait_pending_shaders();
     let surface = wait!(engine.surface(Offscreen::new((8, 8), OffscreenFormat::LinearF16), || {}))?;
     let mut path = cherenkov::kurbo::BezPath::new();
     path.move_to((-8.0, 0.0));
@@ -202,6 +206,7 @@ pub fn removed_shader_is_an_error<B: Backend + ShaderPaintCapability>(
 ) -> Outcome {
     let engine = wait!(Engine::<B>::new(config))?;
     let shader = engine.shader(ShaderSource::wgsl(WHITE))?;
+    engine.wait_pending_shaders();
     let surface = wait!(engine.surface(Offscreen::new((8, 8), OffscreenFormat::LinearF16), || {}))?;
     let id = shader.id();
     drop(shader);
@@ -238,6 +243,7 @@ pub fn strokes_and_degenerate_geometry_keep_coverage<B: Backend + ShaderPaintCap
 ) -> Outcome {
     let engine = wait!(Engine::<B>::new(config))?;
     let shader = engine.shader(ShaderSource::wgsl(WHITE))?;
+    engine.wait_pending_shaders();
     let surface = wait!(engine.surface(Offscreen::new((16, 16), OffscreenFormat::LinearF16), || {}))?;
     for geometry in 0..3 {
         let mut outputs = Vec::new();
@@ -276,6 +282,7 @@ pub fn stroke_coordinates_include_the_outline<B: Backend + ShaderPaintCapability
 ) -> Outcome {
     let engine = wait!(Engine::<B>::new(config))?;
     let shader = engine.shader(ShaderSource::wgsl(UV_X))?;
+    engine.wait_pending_shaders();
     let surface = wait!(engine.surface(Offscreen::new((16, 16), OffscreenFormat::LinearF16), || {}))?;
     surface.update(|tx| {
         tx[surface.root()].content(surface.record(|r| {
@@ -303,6 +310,7 @@ split_fn! {
 pub fn glyph_runs_span_their_ink<B: Backend + ShaderPaintCapability>(config: B::Config) -> Outcome {
     let engine = wait!(Engine::<B>::new(config))?;
     let shader = engine.shader(ShaderSource::wgsl(UV_X))?;
+    engine.wait_pending_shaders();
     let font = engine.font(cherenkov::FontSource::bytes(std::fs::read(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../scenes/fonts/NotoSans.ttf"
@@ -373,6 +381,7 @@ pub fn paint_transform_moves_sampling_not_geometry<B: Backend + ShaderPaintCapab
 ) -> Outcome {
     let engine = wait!(Engine::<B>::new(config))?;
     let shader = engine.shader(ShaderSource::wgsl(PAINT))?;
+    engine.wait_pending_shaders();
     let surface = wait!(engine.surface(Offscreen::new((32, 32), OffscreenFormat::LinearF16), || {}))?;
     surface.update(|tx| {
         tx[surface.root()].content(surface.record(|c| {

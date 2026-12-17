@@ -281,6 +281,62 @@ The complete placement set: `Principal` (title-area content), `PrimaryAction`,
 belongs in `SecondaryAction`, not hardcoded into `TopBarTrailing`; iOS puts confirmation
 on the right and Android puts it in the app bar, and that difference is the point.
 
+### Styling, icons, fullscreen hiding, and backend differences
+
+- **Use `.borderless()` on custom toolbar buttons.** Each backend draws its own toolbar
+  platter or bar-button styling (macOS glass capsules, iOS bar buttons, Material 3 / Glass
+  action buttons on Hydrolysis); `.bordered()` inside a toolbar item produces a double
+  border on platforms that already wrap items in a capsule.
+- **Give toolbar actions semantic labels and icons.** Prefer
+  `NavigationToolbarItem::action(placement, label("...").icon(...), handler)` so each
+  backend promotes the item to a real platform toolbar item with tooltip, overflow entry,
+  and accessible name. On Apple targets you can pair `#[cfg(target_vendor = "apple")]`
+  `SfSymbol` with a portable icon set (`waterui-icons-lucide`, `waterui-icons-material-icon`)
+  elsewhere. Toolbars default to `LabelDisplayMode::IconOnly`; labels without an icon fall
+  back to showing their title rather than hiding text.
+- **Hide bar chrome reactively in fullscreen** by driving `.navigation_bar_visibility(..)`
+  from the window's `Binding<WindowState>`:
+
+```rust
+use waterui::window::WindowState;
+
+fn workspace(window_state: Binding<WindowState>) -> impl View {
+    let show_bar = window_state
+        .map(|state| state != WindowState::Fullscreen)
+        .computed();
+
+    workspace_body()
+        .navigation_title("Workspace")
+        .navigation_bar_visibility(show_bar)
+        .navigation_toolbar(NavigationToolbar::default().item(
+            NavigationToolbarItem::action(
+                NavigationToolbarPlacement::PrimaryAction,
+                label("Settings").icon(mdi::cog()),
+                open_settings,
+            ),
+        ))
+}
+```
+
+- **Know how each backend maps `NavigationToolbar` vs `Window::toolbar`:**
+  - **Hydrolysis (Android, Linux, Windows, Web, macOS):** realizes every item in each
+    placement group (`Principal` in the title area, `Cancellation`/`TopBarLeading` leading,
+    `PrimaryAction`/`SecondaryAction`/`Confirmation`/`TopBarTrailing` trailing,
+    `BottomBar`/`Status` in the bottom bar) and renders `.navigation_subtitle(..)`.
+  - **Apple UIKit (iOS / iPadOS):** lays out every leading and trailing item in
+    `UINavigationBar` and renders `.navigation_subtitle(..)`.
+  - **Apple AppKit (macOS titled windows):** promotes `NavigationView` chrome into the
+    window's `NSToolbar` with one slot each for `leading`, `trailing`, and centered
+    `status` (first visible item per slot); `.navigation_subtitle(..)` is unused on AppKit.
+    Put informational status in `NavigationToolbarPlacement::Status`, group multiple
+    per-page trailing controls in one `hstack` inside a single `NavigationToolbarItem`, or
+    use `Window::toolbar(..)` when a macOS desktop window needs several independent
+    window-wide `NSToolbarItem`s.
+  - **`NavigationView::navigation_toolbar` vs `Window::toolbar`:** use
+    `NavigationView::navigation_toolbar` for portable per-screen chrome across every
+    backend (mobile, desktop, and web). Use `Window::toolbar` (see Windows below) for
+    persistent macOS desktop window-level items.
+
 ## Transitions
 
 How a destination *arrives* and leaves is `.page_transition(..)` on the destination (named separately so it never shadows `ViewExt::transition(..)`). It accepts both built-in platform hints and any core `Transition` or `TransitionSpec`:
@@ -353,11 +409,31 @@ Declare an application's windows directly on `App::new(env)` with `.window(...)`
 ```rust
 use waterui::window::{Window, WindowStyle};
 
+fn window_toolbar(status: &Binding<Str>) -> impl View + use<> {
+    let status = status.clone();
+    hstack((
+        button(label("Compose").icon(mdi::pencil()))
+            .borderless()
+            .action(compose),
+        button(label("Settings").icon(mdi::cog()))
+            .borderless()
+            .action(open_settings),
+        text!("{status}").caption(),
+    ))
+    .spacing(8.0)
+}
+
 App::new(env).window(
     Window::new("WaterUI Menu Examples", move || scene())
         .toolbar(window_toolbar(&status)),
 )
 ```
+
+`Window::toolbar` installs `LabelDisplayMode::IconOnly` over its subtree (labels without an
+icon fall back to their title). On macOS, each child of the toolbar's container becomes an
+independent `NSToolbarItem`, promoting icon buttons into native toolbar items and hosting
+other views inline; for portable per-screen chrome across Android, iOS, desktop, and web,
+use `NavigationView::navigation_toolbar` above.
 
 The windows are a window set, and `fn app(env: Environment) -> App<impl Windows>` (with
 `waterui::app::{App, Windows}`) returns it unnamed: one `Window`, a tuple of windows whose

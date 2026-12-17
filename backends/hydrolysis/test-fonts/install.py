@@ -689,9 +689,9 @@ def generate() -> None:
         write_verified("NotoColorEmojiSubset.ttf", out.read_bytes())
 
         # DejaVuSansEmojiCoverage — the monochrome-emoji coverage face (the
-        # `fonts-dejavu-core` 2.37-2build1 package, immutable Launchpad Librarian URL).
+        # `fonts-dejavu-core` 2.37-2build1 package from the Ubuntu pool archive).
         dejavu_deb = fetch(
-            "https://launchpadlibrarian.net/524409029/fonts-dejavu-core_2.37-2build1_all.deb",
+            "https://archive.ubuntu.com/ubuntu/pool/main/f/fonts-dejavu/fonts-dejavu-core_2.37-2build1_all.deb",
             "c33fe8bf33b50d99d6448804a090123b1bbba37d7a8703c630695676d110a47d",
         )
         dejavu = work / "DejaVuSans.ttf"

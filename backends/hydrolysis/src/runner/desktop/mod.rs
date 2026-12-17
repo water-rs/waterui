@@ -316,12 +316,13 @@ pub trait DesktopHost {
         runtime_window_origin(runtime)
     }
 
-    /// Runs host teardown for `id` before its [`RuntimeWindow`] (and underlying
-    /// native handle) is removed and dropped.
+    /// Runs host teardown for `id` after its [`RuntimeWindow`] has been removed
+    /// from [`DesktopState`]. Taking ownership lets a host defer dropping the
+    /// native window handle until after any surrounding state borrow ends.
     fn on_window_removing(
         &mut self,
         id: Self::WindowId,
-        runtime: Option<&RuntimeWindow<Self::PlatformWindow, ParleyEngine>>,
+        runtime: Option<RuntimeWindow<Self::PlatformWindow, ParleyEngine>>,
     );
 
     /// Synchronizes host-level aggregate state after windows are reaped or
@@ -330,6 +331,14 @@ pub trait DesktopHost {
         &mut self,
         windows: &HashMap<Self::WindowId, RuntimeWindow<Self::PlatformWindow, ParleyEngine>>,
     );
+
+    /// Files a required termination when the last-window policy ends the event
+    /// loop. Hosts whose termination call synchronously re-enters controller
+    /// callbacks override this to defer the request until after the
+    /// surrounding state borrow ends.
+    fn request_last_window_exit(&mut self, termination: &TerminationHandle) {
+        termination.request(TerminationKind::Required);
+    }
 
     /// Handles a permanent surface failure before any window has presented a
     /// frame. Defaults to logging and exiting the process via
@@ -651,17 +660,12 @@ where
         &self.accessibility_active
     }
 
-    #[cfg(any(target_os = "windows", test))]
+    #[cfg(any(hydrolysis_appkit, target_os = "windows", test))]
     pub const fn termination(&self) -> &TerminationHandle {
         &self.termination
     }
 
-    #[cfg(hydrolysis_appkit)]
-    pub fn request_cancellable_termination(&self) {
-        self.termination.request(TerminationKind::Cancellable);
-    }
-
-    #[cfg(any(hydrolysis_appkit, hydrolysis_linux, test))]
+    #[cfg(any(hydrolysis_linux, test))]
     pub fn request_required_termination(&self) {
         self.termination.request(TerminationKind::Required);
     }
@@ -718,11 +722,27 @@ where
         self.windows.len() + pending_declared + pending_imperative
     }
 
+    /// Whether the application's last-window policy says a runner with no
+    /// window left should stop now.
+    pub fn should_exit_after_last_window_closed(&self) -> bool {
+        ends_event_loop(self.last_window, self.open_window_count())
+    }
+
     /// Files a required termination when the application's last-window policy
     /// says a runner with no window left stops.
+    #[cfg(any(target_os = "windows", test))]
     pub fn exit_if_last_window_closed(&self) {
-        if ends_event_loop(self.last_window, self.open_window_count()) {
+        if self.should_exit_after_last_window_closed() {
             self.termination.request(TerminationKind::Required);
+        }
+    }
+
+    fn exit_if_last_window_closed_with<H: DesktopHost<WindowId = Id, PlatformWindow = W>>(
+        &self,
+        host: &mut H,
+    ) {
+        if self.should_exit_after_last_window_closed() {
+            host.request_last_window_exit(&self.termination);
         }
     }
 
@@ -846,7 +866,7 @@ where
         match action {
             DeclaredWindowAction::None => {
                 if target == WindowState::Closed {
-                    self.exit_if_last_window_closed();
+                    self.exit_if_last_window_closed_with(host);
                 }
             }
             DeclaredWindowAction::QueueOpen => {
@@ -943,7 +963,7 @@ where
         }
 
         host.on_windows_changed(&self.windows);
-        self.exit_if_last_window_closed();
+        self.exit_if_last_window_closed_with(host);
     }
 
     fn remove_window_entry<H: DesktopHost<WindowId = Id, PlatformWindow = W>>(
@@ -951,14 +971,13 @@ where
         host: &mut H,
         window_id: Id,
     ) {
-        host.on_window_removing(window_id, self.windows.get(&window_id));
+        let removed = self.windows.remove(&window_id);
         if self.focused_window == Some(window_id) {
             self.focused_window = None;
         }
         if self.last_pointer_window == Some(window_id) {
             self.last_pointer_window = None;
         }
-        self.windows.remove(&window_id);
         self.popup_window_ids.remove(&window_id);
         for declared in &mut self.declared_windows {
             if matches!(declared.phase, DeclaredWindowPhase::Open(open_id) if open_id == window_id)
@@ -966,6 +985,7 @@ where
                 declared.phase = DeclaredWindowPhase::Closed;
             }
         }
+        host.on_window_removing(window_id, removed);
         self.sync_app_phase();
     }
 
@@ -978,7 +998,7 @@ where
     ) {
         self.remove_window_entry(host, window_id);
         host.on_windows_changed(&self.windows);
-        self.exit_if_last_window_closed();
+        self.exit_if_last_window_closed_with(host);
     }
 
     /// Ends a window whose surface failed for good. When no window on the

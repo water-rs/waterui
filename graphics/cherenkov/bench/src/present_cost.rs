@@ -171,6 +171,7 @@ pub(crate) fn run(
         format: wgpu::TextureFormat::Rgba16Float,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     fill_pattern(queue, &source, width, height, pattern);
     let source_view = source.create_view(&wgpu::TextureViewDescriptor::default());
@@ -188,6 +189,7 @@ pub(crate) fn run(
         format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let queries = device.create_query_set(&wgpu::QuerySetDescriptor {
         label: Some("present-cost timestamps"),
@@ -245,7 +247,7 @@ pub(crate) fn run(
         });
     device
         .poll(wgpu::PollType::Wait {
-            submission_index: Some(submission),
+            submission_index: submission,
             timeout: Some(std::time::Duration::from_secs(30)),
         })
         .map_err(|e| BenchError::Gpu(format!("present-cost wait: {e}")))?;

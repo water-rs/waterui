@@ -699,6 +699,7 @@ mod tests {
             draggable: waterui_interaction::drag_drop::Draggable,
             drop_destination: waterui_interaction::drag_drop::DropDestination,
             hittable: waterui_interaction::interaction::Hittable,
+            window_drag_region: waterui_interaction::interaction::WindowDragRegion,
             focused: waterui_interaction::focus::Focused,
             secure: waterui_controls::secure::Secure,
             dynamic_range: waterui_controls::secure::DynamicRangeMetadata,

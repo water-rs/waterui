@@ -7,9 +7,11 @@
 //! `applicationShouldTerminate:`) even when `App::menu_bar` is unset or the
 //! `menu` feature is off (#1831).
 //!
-//! When `feature = "menu"` is enabled, declared top-level menus are projected
-//! via `waterui_apple_menu::menu_tree` and appended to the bar; reactive
-//! changes to the menu list or any nested menu rebuild the bar live.
+//! When `feature = "menu"` is enabled, declared top-level menus are assembled
+//! in canonical Apple HIG order (`App → [File] → Edit → [View] → [custom] →
+//! Window → [Help]`) through `waterui_apple_menu::macos`, merging declared
+//! `Edit` and `Window` items into the system menus; reactive changes to the
+//! menu list or any nested menu rebuild the bar live.
 
 #[cfg(feature = "menu")]
 use std::cell::RefCell;
@@ -17,45 +19,35 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use cocoa_ui::MainThreadMarker;
-use cocoa_ui::appkit::{Application, KeyModifiers, Menu, MenuAction, MenuItem};
+use cocoa_ui::appkit::Application;
+#[cfg(not(feature = "menu"))]
+use cocoa_ui::appkit::{KeyModifiers, Menu, MenuAction, MenuItem};
 #[cfg(feature = "menu")]
 use nami::watcher::BoxWatcherGuard;
 #[cfg(feature = "menu")]
 use nami::{Computed, Signal as _};
 #[cfg(feature = "menu")]
-use waterui_controls::menu::{CloseWindowChord, CloseWindowPlacement, ResolvedMenuItem, Shortcut};
+use waterui_apple_menu::macos::{self, AppMenuConfig};
+#[cfg(feature = "menu")]
+use waterui_controls::menu::ResolvedMenuItem;
 #[cfg(feature = "menu")]
 use waterui_core::Environment;
 
-/// The application's display name for its menu bar items: bundle display name,
-/// then bundle name, then the process name.
-fn app_name() -> String {
-    cocoa_ui::bundle::info_string("CFBundleDisplayName")
+/// Installs the standard macOS menu bar with no declared menus.
+#[cfg(feature = "menu")]
+pub(super) fn install_default(mtm: MainThreadMarker, application: &Application) {
+    macos::install_default_macos_menu_bar(mtm, application, AppMenuConfig::default());
+}
+
+/// Installs the standard macOS menu bar when `feature = "menu"` is disabled
+/// (and `waterui-apple-menu` is not in the dependency graph).
+#[cfg(not(feature = "menu"))]
+pub(super) fn install_default(mtm: MainThreadMarker, application: &Application) {
+    let name = cocoa_ui::bundle::info_string("CFBundleDisplayName")
         .or_else(|| cocoa_ui::bundle::info_string("CFBundleName"))
-        .unwrap_or_else(cocoa_ui::process::name)
-}
-
-/// The standard Quit item — ⌘Q sending `terminate:` to the application.
-fn standard_quit_item(mtm: MainThreadMarker, name: &str) -> MenuItem {
-    MenuItem::new(mtm, &format!("Quit {name}"), Some(MenuAction::Quit), "q")
-}
-
-/// Builds the standard macOS menu bar: App, Edit, and Window.
-///
-/// `include_window_close` decides whether the Window menu carries Close
-/// (`performClose:`); when `feature = "menu"` is on and the application places
-/// `MenuItem::CloseWindow` in a declared menu, the Window menu leaves its own
-/// out (`CloseWindowPlacement`).
-fn build_default(
-    mtm: MainThreadMarker,
-    application: &Application,
-    include_window_close: bool,
-    #[cfg(feature = "menu")] close_chord: Option<&Shortcut>,
-) -> Menu {
-    let name = app_name();
+        .unwrap_or_else(cocoa_ui::process::name);
     let main = Menu::new(mtm, "");
 
-    // App menu: About, Services, Hide, Hide Others, Show All, Quit.
     let app_menu = Menu::new(mtm, "");
     app_menu.add_item(MenuItem::new(
         mtm,
@@ -85,12 +77,14 @@ fn build_default(
         "",
     ));
     app_menu.add_separator();
-    app_menu.add_item(standard_quit_item(mtm, &name));
+    app_menu.add_item(MenuItem::new(
+        mtm,
+        &format!("Quit {name}"),
+        Some(MenuAction::Quit),
+        "q",
+    ));
     main.add_item(MenuItem::new(mtm, "", None, "").with_submenu(&app_menu));
 
-    // Edit menu: standard responder-chain editing commands (Paste routes to
-    // `InputView::paste:`; selectors the input view does not implement stay
-    // disabled so their key equivalents fall through to Hydrolysis's key path).
     let edit_menu = Menu::new(mtm, "Edit");
     edit_menu.add_item(MenuItem::new(mtm, "Undo", Some(MenuAction::Undo), "z"));
     edit_menu.add_item(
@@ -110,19 +104,13 @@ fn build_default(
     ));
     main.add_item(MenuItem::new(mtm, "Edit", None, "").with_submenu(&edit_menu));
 
-    // Window menu: registered so AppKit fills it with the live window list.
     let window_menu = Menu::new(mtm, "Window");
-    if include_window_close {
-        #[cfg(feature = "menu")]
-        let close_item = MenuItem::standard(
-            mtm,
-            &waterui_apple_menu::standard_close_window_command(close_chord),
-            MenuAction::CloseWindow,
-        );
-        #[cfg(not(feature = "menu"))]
-        let close_item = MenuItem::new(mtm, "Close", Some(MenuAction::CloseWindow), "w");
-        window_menu.add_item(close_item);
-    }
+    window_menu.add_item(MenuItem::new(
+        mtm,
+        "Close",
+        Some(MenuAction::CloseWindow),
+        "w",
+    ));
     window_menu.add_item(MenuItem::new(
         mtm,
         "Minimize",
@@ -140,20 +128,6 @@ fn build_default(
     application.set_windows_menu(&window_menu);
     main.add_item(MenuItem::new(mtm, "Window", None, "").with_submenu(&window_menu));
 
-    main
-}
-
-/// Installs the standard macOS menu bar with no declared menus.
-pub(super) fn install_default(mtm: MainThreadMarker, application: &Application) {
-    #[cfg(feature = "menu")]
-    let close_chord = ResolvedMenuItem::<()>::close_window_chord(&[]);
-    let main = build_default(
-        mtm,
-        application,
-        true,
-        #[cfg(feature = "menu")]
-        close_chord.as_ref(),
-    );
     application.set_main_menu(&main);
 }
 
@@ -171,13 +145,14 @@ fn install_resolved(
     items: &[ResolvedMenuItem],
     env: &Environment,
 ) {
-    let nodes = waterui_apple_menu::menu_tree(items, env, &waterui_apple_menu::no_menu_icon);
-    let include_window_close =
-        CloseWindowPlacement::for_declared(items) == CloseWindowPlacement::WindowMenu;
-    let close_chord = CloseWindowChord::of(env);
-    let main = build_default(mtm, application, include_window_close, close_chord.as_ref());
-    main.append_nodes(&nodes);
-    application.set_main_menu(&main);
+    macos::install_macos_menu_bar(
+        mtm,
+        application,
+        items,
+        env,
+        &waterui_apple_menu::no_menu_icon,
+        AppMenuConfig::default(),
+    );
 }
 
 #[cfg(feature = "menu")]
@@ -196,8 +171,9 @@ fn watch_nested_menus(
     }
 }
 
-/// Installs `menu_items` into `NSApp.mainMenu` and rebuilds the bar whenever
-/// the top-level menu list or any nested menu's items change.
+/// Installs `menu_items` into `NSApp.mainMenu` in canonical Apple HIG order
+/// and rebuilds the bar whenever the top-level menu list or any nested menu's
+/// items change.
 #[cfg(feature = "menu")]
 pub(super) fn install_declared(
     mtm: MainThreadMarker,

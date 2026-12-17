@@ -512,6 +512,17 @@ fn layer_filter_reports_its_uploaded_image() -> Result<(), Box<dyn std::error::E
         tx[&layer].filter(invert.id());
     });
     wait!(render_until_filters_ready(&engine, &signal, FrameTime::now()))?;
+    // Warm every slot of the 3-slot UMA direct-upload ring with the filtered
+    // layer so lazy per-slot uniform growth does not land on the `blend`
+    // measurement below when shader compilation finished in fewer than 3 frames.
+    for width in [7.0, 8.0] {
+        surface.update(|tx| {
+            tx[&layer].content(
+                surface.record(|r| r.fill(Rect::new(0.0, 0.0, width, 8.0), WorkingColor::WHITE)),
+            );
+        });
+        wait!(engine.render(FrameTime::now()))?;
+    }
     let plain = wait!(engine.memory())?;
     assert_eq!(plain.filter_images, cherenkov::Bytes(0));
     let blend = engine.filter(filtrate::filters::BlendWithImage {

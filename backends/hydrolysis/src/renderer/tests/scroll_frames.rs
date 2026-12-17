@@ -235,6 +235,118 @@ fn scrollbar_gutter_drag_maps_track_position_to_offset() {
         offset < 0.5,
         "releasing the thumb must keep the dragged offset (got {offset})"
     );
+
+    // Moving the cursor after release must not keep dragging the scrollbar.
+    assert!(
+        runtime.renderer().hit_test.active_scrollbar_drag.is_none(),
+        "releasing the scrollbar thumb must clear active_scrollbar_drag"
+    );
+    runtime.push_input_event(InputEvent::PointerMove {
+        id: 1,
+        kind: PointerKind::Mouse,
+        x: gutter_x,
+        y: crate::num_cast::u32_as_f32(WINDOW_HEIGHT) - 2.0,
+    });
+    let after_move = runtime.pump_at(false, start + Duration::from_millis(64));
+    assert!(
+        after_move.tree_update().is_none(),
+        "moving after scrollbar release must not scroll or publish an accessibility update"
+    );
+}
+
+#[test]
+fn scrollbar_drag_released_outside_viewport_or_cancelled_stops_dragging() {
+    let mut runtime = runtime();
+    let start = Instant::now();
+    let _ = runtime.pump_at(false, start);
+
+    let gutter_x = crate::num_cast::u32_as_f32(WINDOW_WIDTH) - 4.0;
+    let bottom_y = crate::num_cast::u32_as_f32(WINDOW_HEIGHT) - 2.0;
+
+    // Start dragging the scrollbar thumb, then release past the right edge of the viewport.
+    runtime.push_input_event(InputEvent::PointerDown {
+        id: 1,
+        kind: PointerKind::Mouse,
+        x: gutter_x,
+        y: bottom_y,
+        button: PointerButton::Primary,
+    });
+    let pressed = runtime.pump_at(false, start + Duration::from_millis(16));
+    let (offset_after_press, max) = scroll_extents(&pressed);
+    assert!(
+        (offset_after_press - max).abs() < 0.5,
+        "pressing bottom of track should jump to end (got {offset_after_press}, max {max})"
+    );
+    assert!(
+        runtime.renderer().hit_test.active_scrollbar_drag.is_some(),
+        "pressing the scrollbar must activate active_scrollbar_drag"
+    );
+
+    runtime.push_input_event(InputEvent::PointerUp {
+        id: 1,
+        kind: PointerKind::Mouse,
+        x: crate::num_cast::u32_as_f32(WINDOW_WIDTH) + 40.0,
+        y: bottom_y,
+        button: PointerButton::Primary,
+    });
+    let _ = runtime.pump_at(false, start + Duration::from_millis(32));
+    assert!(
+        runtime.renderer().hit_test.active_scrollbar_drag.is_none(),
+        "releasing past the viewport edge must clear active_scrollbar_drag"
+    );
+
+    runtime.push_input_event(InputEvent::PointerMove {
+        id: 1,
+        kind: PointerKind::Mouse,
+        x: gutter_x,
+        y: 0.0,
+    });
+    let after_move = runtime.pump_at(false, start + Duration::from_millis(48));
+    assert!(
+        after_move.tree_update().is_none(),
+        "moving back over the scrollbar after an outside release must not keep dragging"
+    );
+
+    // Same for PointerCancel (e.g. lostpointercapture, window blur, or buttons == 0 recovery).
+    runtime.push_input_event(InputEvent::PointerDown {
+        id: 1,
+        kind: PointerKind::Mouse,
+        x: gutter_x,
+        y: 0.0,
+        button: PointerButton::Primary,
+    });
+    let dragged_home = runtime.pump_at(false, start + Duration::from_millis(64));
+    let (offset_home, _) = scroll_extents(&dragged_home);
+    assert!(
+        offset_home < 0.5,
+        "pressing top of track should scroll home (got {offset_home})"
+    );
+    assert!(
+        runtime.renderer().hit_test.active_scrollbar_drag.is_some(),
+        "second scrollbar press must activate active_scrollbar_drag"
+    );
+
+    runtime.push_input_event(InputEvent::PointerCancel {
+        id: 1,
+        kind: PointerKind::Mouse,
+    });
+    let _ = runtime.pump_at(false, start + Duration::from_millis(80));
+    assert!(
+        runtime.renderer().hit_test.active_scrollbar_drag.is_none(),
+        "cancelling the pointer must clear active_scrollbar_drag"
+    );
+
+    runtime.push_input_event(InputEvent::PointerMove {
+        id: 1,
+        kind: PointerKind::Mouse,
+        x: gutter_x,
+        y: bottom_y,
+    });
+    let after_cancel_move = runtime.pump_at(false, start + Duration::from_millis(96));
+    assert!(
+        after_cancel_move.tree_update().is_none(),
+        "moving after scrollbar drag cancel must not keep scrolling"
+    );
 }
 
 #[test]

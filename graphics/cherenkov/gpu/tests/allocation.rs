@@ -226,8 +226,8 @@ fn atlas_growth_preserves_coverage_and_commits() -> Result<(), Box<dyn std::erro
     )), "growth discarded the completed coverage instead of moving it");
     let relocated = wait!(surface.readback())?;
     assert_images_match(
-        &original.crop(0..64, 488..512),
-        &relocated.crop(0..64, 488..512),
+        &F32Image::from(original.crop(0..64, 488..512)),
+        &F32Image::from(relocated.crop(0..64, 488..512)),
     );
     // Redraw the committed batch without changing its content: relocated
     // references must hit, with no new rasterization or atlas uploads.
@@ -906,7 +906,10 @@ fn picture_realization_pins_cached_atlas_cells_across_repack()
         "test must trigger an atlas repack"
     );
     let after = wait!(surface.readback())?;
-    assert_images_match(&baseline.crop(8..48, 4..44), &after.crop(8..48, 4..44));
+    assert_images_match(
+        &F32Image::from(baseline.crop(8..48, 4..44)),
+        &F32Image::from(after.crop(8..48, 4..44)),
+    );
     Ok(())
 }
 }

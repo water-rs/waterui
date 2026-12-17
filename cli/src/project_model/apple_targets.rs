@@ -1,5 +1,6 @@
-//! The `[apple.deployment-targets]` section of `Water.toml`: the Apple OS
-//! versions a project declares it runs on.
+//! The `[apple]` section of `Water.toml`: the Apple OS versions a project
+//! declares it runs on (`[apple.deployment-targets]`) and any app-level
+//! entitlements the signature must claim (`[apple.entitlements]`).
 //!
 //! The framework's `apple-deployment-targets` metadata is the floor; a project
 //! that needs a newer OS (an API gated on it only compiles at that deployment
@@ -9,6 +10,7 @@
 //! selection — reads the *effective* target this module resolves, never the
 //! framework's floor directly.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use color_eyre::eyre::{Result, bail};
@@ -16,6 +18,7 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 
 use crate::framework::ResolvedFramework;
+pub use crate::project_model::assets::{DeclaredValue, EntitlementKey};
 use crate::runtime::utils::{VersionParseError, parse_semver_version};
 
 /// The platform keys of the framework's deployment-target tables and of
@@ -82,13 +85,29 @@ pub struct AppleConfig {
         skip_serializing_if = "AppleDeploymentTargets::is_empty"
     )]
     deployment_targets: AppleDeploymentTargets,
+    /// `[apple.entitlements]`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    entitlements: BTreeMap<EntitlementKey, DeclaredValue>,
 }
 
 impl AppleConfig {
     /// A section declaring `deployment_targets`.
     #[must_use]
     pub const fn new(deployment_targets: AppleDeploymentTargets) -> Self {
-        Self { deployment_targets }
+        Self {
+            deployment_targets,
+            entitlements: BTreeMap::new(),
+        }
+    }
+
+    /// Replaces `[apple.entitlements]` on this section.
+    #[must_use]
+    pub fn with_entitlements(
+        mut self,
+        entitlements: BTreeMap<EntitlementKey, DeclaredValue>,
+    ) -> Self {
+        self.entitlements = entitlements;
+        self
     }
 
     /// `[apple.deployment-targets]`.
@@ -97,10 +116,16 @@ impl AppleConfig {
         &self.deployment_targets
     }
 
+    /// `[apple.entitlements]`.
+    #[must_use]
+    pub const fn entitlements(&self) -> &BTreeMap<EntitlementKey, DeclaredValue> {
+        &self.entitlements
+    }
+
     /// Whether the section declares nothing.
     #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.deployment_targets.is_empty()
+    pub fn is_empty(&self) -> bool {
+        self.deployment_targets.is_empty() && self.entitlements.is_empty()
     }
 }
 
@@ -246,5 +271,129 @@ mod tests {
             "27.0"
         );
         assert!(AppleConfig::default().is_empty());
+    }
+
+    #[test]
+    fn entitlements_round_trip_through_water_toml() {
+        let text = r#"[package]
+name = "Demo"
+bundle_identifier = "com.example.demo"
+
+[apple.deployment-targets]
+ios = "27.0"
+
+[apple.entitlements]
+"com.apple.developer.icloud-container-environment" = "Production"
+"com.apple.developer.usernotifications.time-sensitive" = true
+"com.apple.security.application-groups" = ["group.com.example.demo", "group.com.example.shared"]
+"com.apple.security.custom-limit" = 4
+"#;
+        let parsed = crate::project::Manifest::parse(text).expect("manifest parses");
+        assert_eq!(
+            parsed
+                .apple()
+                .deployment_targets()
+                .declared("ios")
+                .map(AppleVersion::as_str),
+            Some("27.0")
+        );
+        let entitlements = parsed.apple().entitlements();
+        assert_eq!(
+            entitlements.get(
+                &EntitlementKey::try_from("com.apple.security.application-groups".to_owned())
+                    .unwrap()
+            ),
+            Some(&DeclaredValue::Strings(vec![
+                "group.com.example.demo".to_owned(),
+                "group.com.example.shared".to_owned(),
+            ]))
+        );
+        assert_eq!(
+            entitlements.get(
+                &EntitlementKey::try_from(
+                    "com.apple.developer.icloud-container-environment".to_owned()
+                )
+                .unwrap()
+            ),
+            Some(&DeclaredValue::String("Production".to_owned()))
+        );
+        assert_eq!(
+            entitlements.get(
+                &EntitlementKey::try_from(
+                    "com.apple.developer.usernotifications.time-sensitive".to_owned()
+                )
+                .unwrap()
+            ),
+            Some(&DeclaredValue::Boolean(true))
+        );
+        assert_eq!(
+            entitlements.get(
+                &EntitlementKey::try_from("com.apple.security.custom-limit".to_owned()).unwrap()
+            ),
+            Some(&DeclaredValue::Integer(4))
+        );
+
+        let serialized = toml::to_string(&parsed).expect("manifest serializes");
+        assert!(
+            serialized.contains("[apple.deployment-targets]"),
+            "{serialized}"
+        );
+        assert!(serialized.contains("[apple.entitlements]"), "{serialized}");
+        let reparsed = crate::project::Manifest::parse(&serialized).expect("round-trip parses");
+        assert_eq!(reparsed.apple(), parsed.apple());
+    }
+
+    #[test]
+    fn apple_config_is_empty_reflects_targets_and_entitlements() {
+        assert!(AppleConfig::default().is_empty());
+
+        let targets_only: AppleConfig =
+            toml::from_str("[deployment-targets]\nios = \"27.0\"\n").expect("targets-only parses");
+        assert!(!targets_only.is_empty());
+
+        let entitlements_only: AppleConfig = toml::from_str(
+            "[entitlements]\n\"com.apple.security.application-groups\" = [\"group.com.example.app\"]\n",
+        )
+        .expect("entitlements-only parses");
+        assert!(!entitlements_only.is_empty());
+
+        let empty_tables: AppleConfig =
+            toml::from_str("[deployment-targets]\n[entitlements]\n").expect("empty tables parse");
+        assert!(empty_tables.is_empty());
+
+        let built = AppleConfig::default().with_entitlements(BTreeMap::from([(
+            EntitlementKey::try_from("com.apple.security.application-groups".to_owned()).unwrap(),
+            DeclaredValue::Strings(vec!["group.com.example.app".to_owned()]),
+        )]));
+        assert!(!built.is_empty());
+    }
+
+    #[test]
+    fn invalid_manifest_entitlements_are_rejected() {
+        let base = "[package]\nname = \"Demo\"\nbundle_identifier = \"com.example.demo\"\n\n[apple.entitlements]\n";
+        for entry in [
+            // Empty key.
+            "\"\" = true\n",
+            // Profile-derived keys.
+            "\"application-identifier\" = \"TEAM.com.example.demo\"\n",
+            "\"com.apple.application-identifier\" = \"TEAM.com.example.demo\"\n",
+            "\"com.apple.developer.team-identifier\" = \"TEAM\"\n",
+            "\"get-task-allow\" = true\n",
+            // Environment-derived keys.
+            "\"aps-environment\" = \"development\"\n",
+            "\"com.apple.developer.aps-environment\" = \"production\"\n",
+            "\"com.apple.developer.devicecheck.appattest-environment\" = \"development\"\n",
+            // Apple Pay merchant IDs belong under [app_values].
+            "\"com.apple.developer.in-app-payments\" = [\"merchant.com.example\"]\n",
+            // Unsupported value shapes.
+            "\"com.apple.security.nested\" = { a = 1 }\n",
+            "\"com.apple.security.numbers\" = [1, 2]\n",
+        ] {
+            let text = format!("{base}{entry}");
+            assert!(
+                crate::project::Manifest::parse(&text).is_err(),
+                "must reject: {entry}"
+            );
+        }
     }
 }
