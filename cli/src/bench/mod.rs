@@ -7,11 +7,17 @@
 //! `waterui-testing` while the benches run — a blown budget is a failed test,
 //! which surfaces here as a failed nextest run.
 
+pub mod artifact;
 pub mod report;
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
+pub use artifact::{
+    BENCH_ARTIFACT_MANIFEST_FILE, BENCH_ARTIFACT_SCHEMA_VERSION, BenchArtifactBinary,
+    BenchArtifactBuild, BenchArtifactBuildOptions, BenchArtifactManifest, BenchArtifactRunOptions,
+    build_bench_artifact, run_bench_artifact,
+};
 use eyre::{Result, WrapErr as _, bail};
 
 use waterui_preview_protocol::bench::{
@@ -152,30 +158,7 @@ pub async fn run_bench_suite(
 ) -> Result<BenchSuiteRun> {
     ensure_nextest_installed(host).await?;
 
-    // Held so a temporary report directory outlives collection.
-    let _temp_dir;
-    let report_dir = if let Some(dir) = &options.report_dir {
-        // Absolute, and deliberately so: this path is both created and read
-        // here, in the CLI's working directory, but it is handed to a nextest
-        // process whose working directory is the bench crate. A relative path
-        // therefore names two different directories on the two sides — the
-        // benches write their reports under the crate, and collection then
-        // finds nothing and reports the crate as having no benches at all.
-        let dir = absolute_path(host, dir);
-        smol::fs::create_dir_all(&dir)
-            .await
-            .wrap_err_with(|| format!("failed to create report directory {}", dir.display()))?;
-        clear_stale_reports(&dir).await?;
-        dir
-    } else {
-        let temp_dir = tempfile::Builder::new()
-            .prefix("waterui-bench-")
-            .tempdir_in(host.temp_dir())
-            .wrap_err("failed to create temporary bench report directory")?;
-        let path = temp_dir.path().to_path_buf();
-        _temp_dir = temp_dir;
-        path
-    };
+    let (_temp_dir, report_dir) = prepare_report_dir(host, options.report_dir.as_deref()).await?;
 
     // nextest paints its progress UI on the user's terminal but never reads
     // stdin — monitored, not interactive.
@@ -187,18 +170,15 @@ pub async fn run_bench_suite(
         .arg("-E")
         .arg(nextest_filter_expression(options.filter.as_deref()))
         .current_dir(&options.path)
-        .env(BENCH_WARMUPS_ENV, options.config.warmups().to_string());
+        .kill_on_drop(true);
     // Cargo runs in the project and reads its CLI-managed deployment targets
     // from .cargo/config.toml, just like the user's own cargo commands.
-    command
-        .env(BENCH_SAMPLES_ENV, options.config.samples().to_string())
-        .env(
-            BENCH_REPETITIONS_ENV,
-            options.config.repetitions().to_string(),
-        )
-        .env(BENCH_REPORT_DIR_ENV, &report_dir)
-        .kill_on_drop(true);
-    apply_budget_cap_envs(&mut command, options.budget_caps);
+    apply_bench_run_envs(
+        &mut command,
+        options.config,
+        &report_dir,
+        options.budget_caps,
+    );
 
     let status = command
         .status()
@@ -206,8 +186,10 @@ pub async fn run_bench_suite(
         .wrap_err("failed to run `cargo nextest`")?;
 
     let reports = collect_reports(&report_dir).await?;
-    if reports.is_empty() && status.success() {
-        bail!(
+    ensure_reports_non_empty(
+        &reports,
+        status.success(),
+        &format!(
             "no `#[waterui::bench]` reports were produced under {}; \
              the crate has no benches{}",
             options.path.display(),
@@ -215,13 +197,69 @@ pub async fn run_bench_suite(
                 .filter
                 .as_deref()
                 .map_or_default(|filter| format!(" matching `{filter}`"))
-        );
-    }
+        ),
+    )?;
 
     Ok(BenchSuiteRun {
         reports,
         nextest_succeeded: status.success(),
     })
+}
+
+pub(crate) async fn prepare_report_dir(
+    host: &crate::toolchain::Host,
+    configured: Option<&Path>,
+) -> Result<(Option<tempfile::TempDir>, PathBuf)> {
+    if let Some(dir) = configured {
+        // Absolute, and deliberately so: this path is both created and read
+        // here, in the CLI's working directory, but it is handed to a runner
+        // process whose working directory may differ. A relative path
+        // therefore names two different directories on the two sides — the
+        // benches write their reports elsewhere, and collection then
+        // finds nothing and reports the suite as having no benches at all.
+        let dir = absolute_path(host, dir);
+        smol::fs::create_dir_all(&dir)
+            .await
+            .wrap_err_with(|| format!("failed to create report directory {}", dir.display()))?;
+        clear_stale_reports(&dir).await?;
+        Ok((None, dir))
+    } else {
+        let temp_dir = tempfile::Builder::new()
+            .prefix("waterui-bench-")
+            .tempdir_in(host.temp_dir())
+            .wrap_err("failed to create temporary bench report directory")?;
+        let path = temp_dir.path().to_path_buf();
+        Ok((Some(temp_dir), path))
+    }
+}
+
+pub(crate) fn apply_bench_run_envs(
+    command: &mut smol::process::Command,
+    config: BenchRunConfig,
+    report_dir: &Path,
+    budget_caps: BenchBudgets,
+) {
+    command
+        .env(BENCH_WARMUPS_ENV, config.warmups().to_string())
+        .env(BENCH_SAMPLES_ENV, config.samples().to_string())
+        .env(BENCH_REPETITIONS_ENV, config.repetitions().to_string())
+        .env(BENCH_REPORT_DIR_ENV, report_dir);
+    apply_budget_cap_envs(command, budget_caps);
+}
+
+pub(crate) fn ensure_reports_non_empty(
+    reports: &[BenchReport],
+    succeeded: bool,
+    empty_message: &str,
+) -> Result<()> {
+    if reports.is_empty() && succeeded {
+        bail!("{empty_message}");
+    }
+    Ok(())
+}
+
+pub(crate) fn is_bench_test(test_name: &str, filter: Option<&str>) -> bool {
+    test_name.contains(BENCH_TEST_PREFIX) && filter.is_none_or(|needle| test_name.contains(needle))
 }
 
 /// Fails fast with an install hint when `cargo-nextest` is unavailable.
