@@ -1,13 +1,13 @@
-//! User GPU work inside the scene: [`GpuContent`](crate::GpuContent),
+//! User GPU work inside the scene: [`GpuContent`],
 //! external frames, and the views that host them.
 //!
 //! The engine owns the device. Content that draws with `wgpu` directly — a
-//! particle system, a 3D viewport — implements [`GpuContent`](crate::GpuContent)
+//! particle system, a 3D viewport — implements [`GpuContent`]
 //! and the backend installs it on a layer of an engine whose backend hosts GPU
 //! content, where it renders into a texture the engine composites like any
 //! other layer. The content runs on the render thread: it is `Send`, and
 //! reactive UI parameters cross through
-//! [`GpuContent::update`](crate::GpuContent::update) and
+//! [`GpuContent::update`] and
 //! [`GpuView::params`](crate::GpuView::params).
 //!
 //! Frames that already exist in GPU memory — a video decoder's or a camera's
@@ -90,7 +90,7 @@ type Shared<T> = Rc<T>;
 
 pub use crate::host::RedrawHandle;
 
-/// The engine's device, handed to [`GpuContent::setup`](crate::GpuContent::setup).
+/// The engine's device, handed to [`GpuContent::setup`].
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct Context<'a> {
@@ -180,7 +180,7 @@ pub enum SourceRateUpdate {
     Set(waterui_frame_rate::FrameRate),
 }
 
-/// Per-frame context passed into [`GpuContent::render`](crate::GpuContent::render).
+/// Per-frame context passed into [`GpuContent::render`].
 #[derive(Debug)]
 pub struct Frame<'a> {
     /// Engine-owned device.
@@ -371,7 +371,7 @@ fn measure_by_intrinsic_size(intrinsic: Option<Size>, proposal: ProposalSize) ->
     }))
 }
 
-/// A UI-side handler for input the backend routes to a [`GpuView`](crate::GpuView)
+/// A UI-side handler for input the backend routes to a [`GpuView`]
 /// or an [`ExternalFrameView`].
 pub type InputHandler = Rc<dyn Fn(&SurfaceInputEvent) -> SurfaceInputHandling>;
 
@@ -442,7 +442,7 @@ impl SurfaceHooks {
     }
 }
 
-/// Shared access to a [`GpuContent`](crate::GpuContent) after the engine took it.
+/// Shared access to a [`GpuContent`] after the engine took it.
 ///
 /// The engine drives the content through this handle; the view keeps a clone
 /// so UI-side queries — layout measurement, the HDR preference — still reach
