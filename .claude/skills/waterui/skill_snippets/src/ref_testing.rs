@@ -339,6 +339,34 @@ pub mod gated {
     }
 
     // -----------------------------------------------------------------------
+    // testing.md § "## Visual tests and snapshots" (prose): golden baseline
+    // comparison APIs (`GoldenStore`, `GoldenThreshold`, `assert_golden`,
+    // `TestArtifacts::assert_snapshot`, `WATERUI_UPDATE_GOLDENS`).
+    // Not counted as a rust block.
+    // -----------------------------------------------------------------------
+    pub fn testing_golden_baselines_prose(app: &mut OffscreenApp) {
+        use waterui_testing::{GoldenStore, GoldenThreshold, TestArtifacts, UPDATE_GOLDENS_ENV};
+
+        let _ = UPDATE_GOLDENS_ENV;
+        let shot = app.snapshot();
+        let store = GoldenStore::new("tests/goldens")
+            .with_threshold(GoldenThreshold::perceptual_display_p3());
+        let _ = store.assert_match("cards", "settled", &shot);
+        let _ = shot.assert_golden("tests/goldens/cards/settled.png", GoldenThreshold::exact());
+        let _ = shot.assert_golden(
+            "tests/goldens/cards/settled.png",
+            GoldenThreshold::tolerant(2, 0.01),
+        );
+        let _ = TestArtifacts::new("gallery").assert_snapshot(
+            "cards",
+            "settled",
+            "tests/goldens",
+            &shot,
+            GoldenThreshold::perceptual_display_p3(),
+        );
+    }
+
+    // -----------------------------------------------------------------------
     // testing.md § "## `#[waterui::bench]` and `water bench`" — rust block 14/15
     // -----------------------------------------------------------------------
     use waterui_testing::PerfApp;

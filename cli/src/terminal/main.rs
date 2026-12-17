@@ -18,8 +18,8 @@ use tracing_subscriber::EnvFilter;
 #[cfg(target_os = "macos")]
 use commands::test_runner;
 use commands::{
-    bench, build, channel, clean, completions, create, device, devices, doctor, fetch, gc, init,
-    inspector, mcp, ota, package, preview, run, skill, update,
+    bench, build, channel, clean, completions, components, create, device, devices, doctor, fetch,
+    gc, init, inspector, mcp, ota, package, preview, run, skill, update,
 };
 
 /// `WaterUI` command line interface.
@@ -45,6 +45,9 @@ enum Commands {
 
     /// Inspect or explicitly update the project's framework channel.
     Channel(channel::Args),
+
+    /// Inspect public `WaterUI` components and view modifiers (`--json`).
+    Components(components::Args),
 
     /// Build and run on device/simulator.
     Run(run::Args),
@@ -121,6 +124,7 @@ impl Commands {
             Self::Ota(args) => Some(args.project_dir()),
             Self::Skill(args) => Some(args.project_dir()),
             Self::Channel(args) => Some(args.project_dir()),
+            Self::Components(args) => Some(args.project_dir()),
             Self::Create(_)
             | Self::Init(_)
             | Self::Doctor(_)
@@ -244,6 +248,9 @@ async fn dispatch_command(
         }
         Commands::Channel(args) => {
             Box::pin(until_interrupt(channel::run(shell, args), &interrupt_rx)).await
+        }
+        Commands::Components(args) => {
+            Box::pin(until_interrupt(components::run(shell, args), &interrupt_rx)).await
         }
         Commands::Bench(args) => until_interrupt(bench::run(shell, args), &interrupt_rx).await,
         Commands::Build(args) => {

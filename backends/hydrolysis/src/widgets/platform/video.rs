@@ -8,12 +8,17 @@
 //! GPU effects do not apply to them.
 //!
 //! The bridge plays what the element plays. Progressive sources play
-//! everywhere; an HLS source plays where the element reports it can; DASH and
-//! DRM-protected sources fail with a playback error. The browser owns
-//! buffering, so the playback policy's buffering hints have no counterpart
-//! here, the element cannot step by frame, and it exposes no embedded audio
-//! or video tracks to select. Sidecar subtitle tracks become `<track>`
-//! children of the element.
+//! everywhere; an HLS source plays where the element reports it can; DASH
+//! fails with a playback error. DRM-protected sources are realized through W3C
+//! Encrypted Media Extensions (EME): the coordinator selects a browser key
+//! system from the media's initialization data, exchanges license and
+//! provisioning messages through `DrmConfiguration` over Fetch, manages the
+//! `MediaKeys` and `MediaKeySession` lifecycle per loaded source, and fails
+//! fast when EME is unavailable or the required key system is unsupported. The
+//! browser owns buffering, so the playback policy's buffering hints have no
+//! counterpart here, the element cannot step by frame, and it exposes no
+//! embedded audio or video tracks to select. Sidecar subtitle tracks become
+//! `<track>` children of the element.
 
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
@@ -31,11 +36,17 @@ use waterui_video::video::{
     VideoEvent, VideoPlayerConfig, VideoProjection, VideoTrackSelection,
 };
 use waterui_video::{
-    Delivery, LiveWindow, MediaItem, PlaybackMetrics, PlaybackPhase, PlayerController, RepeatMode,
-    Video, VideoPlayer, Volume, fit_video,
+    Delivery, DrmConfiguration, LiveWindow, MediaItem, OfflineDrmKeySet, PlaybackMetrics,
+    PlaybackPhase, PlayerController, RepeatMode, Video, VideoPlayer, Volume, fit_video,
 };
-use web_sys::{HtmlElement, HtmlTrackElement, HtmlVideoElement, TextTrackMode};
+use web_sys::{
+    Headers, HtmlElement, HtmlTrackElement, HtmlVideoElement, MediaEncryptedEvent,
+    MediaKeyMessageEvent, MediaKeyMessageType, MediaKeySession, MediaKeySessionType,
+    MediaKeySystemAccess, MediaKeySystemConfiguration, MediaKeySystemMediaCapability, MediaKeys,
+    MediaKeysRequirement, Navigator, Request, RequestInit, RequestMode, Response, TextTrackMode,
+};
 
+use super::video_eme;
 use crate::time::Instant;
 use crate::{HostedContent, HostedObject, HostedOcclusion, HostedView};
 
@@ -216,9 +227,14 @@ struct Player {
     bindings: Bindings,
     controller: PlayerController,
     emit: Option<Rc<dyn Fn(VideoEvent)>>,
-    /// The `(url, delivery)` of the loaded source; a repeated source is not
-    /// reloaded.
-    source_key: RefCell<Option<(String, Delivery)>>,
+    /// The `(url, delivery, drm)` of the loaded source; a repeated source is
+    /// not reloaded.
+    source_key: RefCell<Option<(String, Delivery, Option<DrmConfiguration>)>>,
+    /// Incremented on every load, failure, and release so stale async EME
+    /// tasks stop mutating the coordinator.
+    load_generation: Cell<u64>,
+    /// Active EME state for the current DRM-protected source, if any.
+    active_drm: RefCell<Option<ActiveDrm>>,
     /// Whether `ReadyToPlay` was reported for the current source.
     ready: Cell<bool>,
     /// Whether the current source's end was handled.
@@ -289,6 +305,8 @@ impl Player {
                 Rc::new(move |event| handler.call(event))
             }),
             source_key: RefCell::new(None),
+            load_generation: Cell::new(0),
+            active_drm: RefCell::new(None),
             ready: Cell::new(false),
             ended: Cell::new(false),
             stalled: Cell::new(false),
@@ -345,10 +363,11 @@ impl Player {
         }
     }
 
-    /// Fails the current source: an error event, the failed phase, and an
-    /// element that loads nothing.
+    /// Fails the current source: tears down any EME session, emits an error
+    /// event, enters the failed phase, and leaves the element unloaded.
     fn fail(&self, message: impl Into<String>) {
         let message = message.into();
+        self.clear_drm();
         self.fail_first_frame(&message);
         dom_call(self.element.remove_attribute("src"), "clearing the source");
         self.element.load();
@@ -356,15 +375,47 @@ impl Player {
         self.set_phase(PlaybackPhase::Failed);
     }
 
+    /// Tears down any active EME sessions and detaches `MediaKeys` from the
+    /// element while invalidating in-flight async EME tasks.
+    fn clear_drm(&self) {
+        self.load_generation
+            .set(self.load_generation.get().wrapping_add(1));
+        if let Some(active) = self.active_drm.take() {
+            for session in active.sessions {
+                session.close();
+            }
+            if active.media_keys.is_some() {
+                ignore_promise(self.element.set_media_keys(None));
+            }
+        }
+    }
+
+    fn is_drm_current(&self, generation: u64) -> bool {
+        self.load_generation.get() == generation
+            && self
+                .active_drm
+                .borrow()
+                .as_ref()
+                .is_some_and(|drm| drm.generation == generation)
+    }
+
+    fn fail_if_drm_current(&self, generation: u64, message: impl Into<String>) {
+        if self.is_drm_current(generation) {
+            self.fail(message);
+        }
+    }
+
     /// Loads `media` into the element, unless it is the source already
     /// loaded.
-    fn load(&self, media: &MediaItem) {
+    fn load(self: &Rc<Self>, media: &MediaItem) {
         let url = media.source().to_string();
-        let key = (url.clone(), media.get_delivery());
+        let key = (url.clone(), media.get_delivery(), media.get_drm().cloned());
         if self.source_key.borrow().as_ref() == Some(&key) {
             return;
         }
         self.source_key.replace(Some(key));
+        self.clear_drm();
+        let generation = self.load_generation.get();
         // Register the new source's entry before dropping any previous one so
         // the ledger's pending count never dips to zero mid-transition.
         let replacement = (self.owe_first_frame)(&self.ledger_env, url.clone());
@@ -388,21 +439,127 @@ impl Player {
             self.fail("MPEG-DASH is not supported by the web video element realization");
             return;
         }
-        if media.get_drm().is_some() {
-            self.fail(
-                "DRM-protected sources are not supported by the web video element realization",
-            );
-            return;
-        }
         if media.get_delivery() == Delivery::Hls && self.element.can_play_type(HLS_MIME).is_empty()
         {
             self.fail("this browser's video element does not play HLS");
             return;
         }
+        if let Some(drm) = media.get_drm() {
+            if let Err(reason) = video_eme::validate_drm_spec(drm_spec(drm)) {
+                self.fail(reason);
+                return;
+            }
+            if let Err(reason) = eme_navigator() {
+                self.fail(reason);
+                return;
+            }
+            self.active_drm
+                .replace(Some(ActiveDrm::new(generation, drm.clone())));
+            if let Some(offline_key_set) = drm.resolved_offline_key_set() {
+                self.add_subtitle_tracks(media);
+                self.set_phase(PlaybackPhase::Preparing);
+                let player = Rc::clone(self);
+                let key_set_bytes = offline_key_set.as_bytes().to_vec();
+                wasm_bindgen_futures::spawn_local(async move {
+                    restore_offline_drm(player, generation, key_set_bytes, url).await;
+                });
+                return;
+            }
+        }
 
         self.element.set_src(&url);
         self.add_subtitle_tracks(media);
         self.set_phase(PlaybackPhase::Preparing);
+    }
+
+    /// Handles the `<video>` element's `encrypted` event by selecting a key
+    /// system, acquiring `MediaKeys` once per source, and opening an EME
+    /// session for each distinct initialization payload.
+    fn on_encrypted(self: &Rc<Self>, event: web_sys::Event) {
+        if self.active_drm.borrow().is_none() {
+            if self.source_key.borrow().is_some()
+                && self.bindings.phase.snapshot() != PlaybackPhase::Failed
+            {
+                self.fail("encrypted media source requires a DrmConfiguration");
+            }
+            return;
+        }
+        let Ok(encrypted) = event.dyn_into::<MediaEncryptedEvent>() else {
+            return;
+        };
+        let init_data_type = encrypted.init_data_type();
+        let init_data = match encrypted.init_data() {
+            Ok(Some(buffer)) => js_sys::Uint8Array::new(&buffer).to_vec(),
+            Ok(None) => Vec::new(),
+            Err(error) => {
+                self.fail(format!(
+                    "failed to read encrypted media initialization data: {}",
+                    js_error_message(&error)
+                ));
+                return;
+            }
+        };
+        if init_data.is_empty() {
+            self.fail(format!(
+                "encrypted media event for `{init_data_type}` carried empty initialization data"
+            ));
+            return;
+        }
+
+        let mut active_borrow = self.active_drm.borrow_mut();
+        let Some(active) = active_borrow.as_mut() else {
+            return;
+        };
+        let generation = active.generation;
+        if generation != self.load_generation.get() {
+            return;
+        }
+        if active
+            .seen_init_data
+            .iter()
+            .any(|(kind, data)| kind == &init_data_type && data == &init_data)
+        {
+            return;
+        }
+        active
+            .seen_init_data
+            .push((init_data_type.clone(), init_data.clone()));
+
+        if let Some(media_keys) = active.media_keys.clone() {
+            drop(active_borrow);
+            let player = Rc::clone(self);
+            wasm_bindgen_futures::spawn_local(async move {
+                open_streaming_session(player, generation, media_keys, init_data_type, init_data)
+                    .await;
+            });
+            return;
+        }
+        if active.acquiring_keys {
+            active.pending_init_data.push((init_data_type, init_data));
+            return;
+        }
+        let candidates = match video_eme::select_key_systems(&init_data_type, &init_data) {
+            Ok(candidates) => candidates,
+            Err(reason) => {
+                drop(active_borrow);
+                self.fail(reason);
+                return;
+            }
+        };
+        active.acquiring_keys = true;
+        drop(active_borrow);
+
+        let player = Rc::clone(self);
+        wasm_bindgen_futures::spawn_local(async move {
+            acquire_keys_and_open_sessions(
+                player,
+                generation,
+                candidates,
+                init_data_type,
+                init_data,
+            )
+            .await;
+        });
     }
 
     /// The source's sidecar subtitles, as `<track>` children and as the
@@ -786,6 +943,7 @@ impl Player {
                 }
             },
         );
+        self.clear_drm();
         self.fail_first_frame(&message);
         self.emit_error(message);
         self.set_phase(PlaybackPhase::Failed);
@@ -858,6 +1016,22 @@ impl Player {
                 continue;
             }
             listeners.push(closure);
+        }
+
+        let weak = Rc::downgrade(self);
+        let encrypted = Closure::<dyn FnMut(web_sys::Event)>::new(move |event: web_sys::Event| {
+            if let Some(player) = weak.upgrade() {
+                player.on_encrypted(event);
+            }
+        });
+        if dom_call(
+            self.element
+                .add_event_listener_with_callback("encrypted", encrypted.as_ref().unchecked_ref()),
+            "listening for encrypted",
+        )
+        .is_some()
+        {
+            listeners.push(encrypted);
         }
     }
 
@@ -935,8 +1109,9 @@ impl Player {
         ))));
     }
 
-    /// Stops the element and releases its source, listeners and shields.
+    /// Stops the element and releases its source, DRM sessions, listeners and shields.
     fn release(&self) {
+        self.clear_drm();
         self.owed_first_frame.borrow_mut().take();
         dom_call(self.element.pause(), "HTMLMediaElement.pause");
         dom_call(self.element.remove_attribute("src"), "clearing the source");
@@ -991,4 +1166,749 @@ impl HostedContent for VideoContent {
     fn request_focus(&self) {
         let _ = self.player.element.focus();
     }
+}
+
+/// An open EME `MediaKeySession` together with its registered DOM callbacks.
+struct ManagedKeySession {
+    session: MediaKeySession,
+    _on_message: Listener,
+    _on_key_statuses_change: Listener,
+}
+
+impl ManagedKeySession {
+    fn close(self) {
+        self.session.set_onmessage(None);
+        self.session.set_onkeystatuseschange(None);
+        ignore_promise(self.session.close());
+    }
+}
+
+/// Per-source EME state owned by [`Player`].
+struct ActiveDrm {
+    generation: u64,
+    config: DrmConfiguration,
+    key_system: Option<String>,
+    media_keys: Option<MediaKeys>,
+    acquiring_keys: bool,
+    pending_init_data: Vec<(String, Vec<u8>)>,
+    seen_init_data: Vec<(String, Vec<u8>)>,
+    sessions: Vec<ManagedKeySession>,
+}
+
+impl ActiveDrm {
+    const fn new(generation: u64, config: DrmConfiguration) -> Self {
+        Self {
+            generation,
+            config,
+            key_system: None,
+            media_keys: None,
+            acquiring_keys: false,
+            pending_init_data: Vec::new(),
+            seen_init_data: Vec::new(),
+            sessions: Vec::new(),
+        }
+    }
+}
+
+fn drm_spec(drm: &DrmConfiguration) -> video_eme::DrmSpec<'_> {
+    video_eme::DrmSpec {
+        license_url: drm.resolved_license_url().map(AsRef::as_ref),
+        provisioning_url: drm.resolved_provisioning_url().map(AsRef::as_ref),
+        request_headers: drm.request_headers(),
+        max_response_bytes: drm.resolved_maximum_response_bytes().get(),
+        offline_key_set: drm
+            .resolved_offline_key_set()
+            .map(OfflineDrmKeySet::as_bytes),
+    }
+}
+
+fn ignore_promise(promise: js_sys::Promise) {
+    wasm_bindgen_futures::spawn_local(async move {
+        let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+    });
+}
+
+fn js_error_message(error: &JsValue) -> String {
+    if let Some(text) = error.as_string() {
+        return text;
+    }
+    if let Some(js_err) = error.dyn_ref::<js_sys::Error>() {
+        let message = String::from(js_err.message());
+        if !message.is_empty() {
+            return message;
+        }
+    }
+    format!("{error:?}")
+}
+
+fn eme_navigator() -> Result<Navigator, &'static str> {
+    let window = web_sys::window().ok_or("no browser window is available for EME")?;
+    let navigator = window.navigator();
+    let available = js_sys::Reflect::get(
+        &navigator,
+        &JsValue::from_str("requestMediaKeySystemAccess"),
+    )
+    .is_ok_and(|value| value.is_function());
+    if available {
+        Ok(navigator)
+    } else {
+        Err(
+            "Encrypted Media Extensions (EME) are unavailable in this browser context \
+             (a secure HTTPS or localhost origin is required)",
+        )
+    }
+}
+
+fn make_capabilities(content_types: &[&str], robustness: &str) -> js_sys::Array {
+    let list = js_sys::Array::new();
+    for content_type in content_types {
+        let capability = MediaKeySystemMediaCapability::new();
+        capability.set_content_type(content_type);
+        if !robustness.is_empty() {
+            capability.set_robustness(robustness);
+        }
+        list.push(&capability);
+    }
+    list
+}
+
+fn make_key_system_config(
+    init_data_types: &[&str],
+    session_type: MediaKeySessionType,
+    robustness: &str,
+    include_audio: bool,
+) -> MediaKeySystemConfiguration {
+    let config = MediaKeySystemConfiguration::new();
+    let init_types = js_sys::Array::new();
+    for init_type in init_data_types {
+        init_types.push(&JsValue::from_str(init_type));
+    }
+    config.set_init_data_types(init_types.as_ref());
+
+    let session_types = js_sys::Array::new();
+    let session_type_name = match session_type {
+        MediaKeySessionType::PersistentLicense => "persistent-license",
+        _ => "temporary",
+    };
+    session_types.push(&JsValue::from_str(session_type_name));
+    config.set_session_types(session_types.as_ref());
+    config.set_persistent_state(match session_type {
+        MediaKeySessionType::PersistentLicense => MediaKeysRequirement::Required,
+        _ => MediaKeysRequirement::Optional,
+    });
+
+    let video_caps = make_capabilities(video_eme::VIDEO_CONTENT_TYPES, robustness);
+    config.set_video_capabilities(video_caps.as_ref());
+    if include_audio {
+        let audio_caps = make_capabilities(video_eme::AUDIO_CONTENT_TYPES, robustness);
+        config.set_audio_capabilities(audio_caps.as_ref());
+    }
+    config
+}
+
+fn build_key_system_configs(
+    key_system: &str,
+    init_data_types: &[&str],
+    session_type: MediaKeySessionType,
+) -> js_sys::Array {
+    let configs = js_sys::Array::new();
+    let robustness = video_eme::robustness_for_key_system(key_system);
+    configs.push(&make_key_system_config(
+        init_data_types,
+        session_type,
+        robustness,
+        true,
+    ));
+    if !robustness.is_empty() {
+        configs.push(&make_key_system_config(
+            init_data_types,
+            session_type,
+            "",
+            true,
+        ));
+    }
+    configs.push(&make_key_system_config(
+        init_data_types,
+        session_type,
+        robustness,
+        false,
+    ));
+    configs
+}
+
+#[allow(
+    clippy::future_not_send,
+    reason = "wasm32 browser EME futures run on the single-threaded JS event loop"
+)]
+async fn request_key_system_access(
+    navigator: &Navigator,
+    key_system: &str,
+    init_data_types: &[&str],
+    session_type: MediaKeySessionType,
+) -> Result<MediaKeySystemAccess, String> {
+    let configs = build_key_system_configs(key_system, init_data_types, session_type);
+    let promise = navigator.request_media_key_system_access(key_system, configs.as_ref());
+    let value = wasm_bindgen_futures::JsFuture::from(promise)
+        .await
+        .map_err(|error| js_error_message(&error))?;
+    value
+        .dyn_into::<MediaKeySystemAccess>()
+        .map_err(|_| format!("browser returned unexpected object for key system `{key_system}`"))
+}
+
+fn attach_session(
+    player: &Rc<Player>,
+    generation: u64,
+    media_keys: &MediaKeys,
+    session_type: MediaKeySessionType,
+) -> Result<ManagedKeySession, String> {
+    let session = media_keys
+        .create_session_with_session_type(session_type)
+        .map_err(|error| {
+            format!(
+                "failed to create EME key session: {}",
+                js_error_message(&error)
+            )
+        })?;
+
+    let weak_msg = Rc::downgrade(player);
+    let session_for_msg = session.clone();
+    let on_message = Closure::<dyn FnMut(web_sys::Event)>::new(move |event: web_sys::Event| {
+        let Some(player) = weak_msg.upgrade() else {
+            return;
+        };
+        if !player.is_drm_current(generation) {
+            return;
+        }
+        let Ok(message_event) = event.dyn_into::<MediaKeyMessageEvent>() else {
+            return;
+        };
+        let kind = match message_event.message_type() {
+            MediaKeyMessageType::LicenseRequest => video_eme::MessageKind::LicenseRequest,
+            MediaKeyMessageType::LicenseRenewal => video_eme::MessageKind::LicenseRenewal,
+            MediaKeyMessageType::LicenseRelease => video_eme::MessageKind::LicenseRelease,
+            MediaKeyMessageType::IndividualizationRequest => {
+                video_eme::MessageKind::IndividualizationRequest
+            }
+            other => {
+                player.fail_if_drm_current(
+                    generation,
+                    format!("unsupported EME key message type: {other:?}"),
+                );
+                return;
+            }
+        };
+        let challenge = match message_event.message() {
+            Ok(buffer) => js_sys::Uint8Array::new(&buffer),
+            Err(error) => {
+                player.fail_if_drm_current(
+                    generation,
+                    format!(
+                        "failed to read EME license challenge payload: {}",
+                        js_error_message(&error)
+                    ),
+                );
+                return;
+            }
+        };
+        let session_clone = session_for_msg.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            exchange_drm_message(
+                player,
+                generation,
+                session_clone,
+                session_type,
+                kind,
+                challenge,
+            )
+            .await;
+        });
+    });
+
+    let weak_status = Rc::downgrade(player);
+    let session_for_status = session.clone();
+    let on_key_statuses_change = Closure::<dyn FnMut(web_sys::Event)>::new(move |_event| {
+        let Some(player) = weak_status.upgrade() else {
+            return;
+        };
+        if !player.is_drm_current(generation) {
+            return;
+        }
+        let statuses = collect_key_statuses(&session_for_status);
+        if let video_eme::KeyStatusOutcome::Fatal(reason) =
+            video_eme::evaluate_key_statuses(statuses.iter().map(String::as_str))
+        {
+            player.fail_if_drm_current(generation, reason);
+        }
+    });
+
+    session.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
+    session.set_onkeystatuseschange(Some(on_key_statuses_change.as_ref().unchecked_ref()));
+
+    Ok(ManagedKeySession {
+        session,
+        _on_message: on_message,
+        _on_key_statuses_change: on_key_statuses_change,
+    })
+}
+
+fn collect_key_statuses(session: &MediaKeySession) -> Vec<String> {
+    let mut statuses = Vec::new();
+    let iter = session.key_statuses().values();
+    while let Ok(next) = iter.next() {
+        if next.done() {
+            break;
+        }
+        if let Some(status) = next.value().as_string() {
+            statuses.push(status);
+        }
+    }
+    statuses
+}
+
+#[allow(
+    clippy::future_not_send,
+    reason = "wasm32 browser EME futures run on the single-threaded JS event loop"
+)]
+async fn select_and_create_media_keys(
+    candidates: &[&'static str],
+    init_data_type: &str,
+) -> Result<(String, MediaKeys), String> {
+    let navigator = eme_navigator().map_err(str::to_owned)?;
+    let mut selected = None;
+    let mut last_error = String::new();
+    for candidate in candidates {
+        match request_key_system_access(
+            &navigator,
+            candidate,
+            &[init_data_type],
+            MediaKeySessionType::Temporary,
+        )
+        .await
+        {
+            Ok(access) => {
+                selected = Some(access);
+                break;
+            }
+            Err(error) => {
+                last_error = error;
+            }
+        }
+    }
+
+    let Some(access) = selected else {
+        return Err(format!(
+            "no supported EME key system for `{init_data_type}` (tried: {}; last error: {last_error})",
+            candidates.join(", ")
+        ));
+    };
+
+    let key_system = access.key_system();
+    let value = wasm_bindgen_futures::JsFuture::from(access.create_media_keys())
+        .await
+        .map_err(|error| {
+            format!(
+                "failed to create MediaKeys for `{key_system}`: {}",
+                js_error_message(&error)
+            )
+        })?;
+    let Ok(media_keys) = value.dyn_into::<MediaKeys>() else {
+        return Err(format!(
+            "browser returned unexpected MediaKeys for `{key_system}`"
+        ));
+    };
+    Ok((key_system, media_keys))
+}
+
+#[allow(
+    clippy::future_not_send,
+    reason = "wasm32 browser EME futures run on the single-threaded JS event loop"
+)]
+async fn acquire_keys_and_open_sessions(
+    player: Rc<Player>,
+    generation: u64,
+    candidates: Vec<&'static str>,
+    init_data_type: String,
+    init_data: Vec<u8>,
+) {
+    let (key_system, media_keys) =
+        match select_and_create_media_keys(&candidates, &init_data_type).await {
+            Ok(pair) => pair,
+            Err(reason) => {
+                player.fail_if_drm_current(generation, reason);
+                return;
+            }
+        };
+
+    if !player.is_drm_current(generation) {
+        return;
+    }
+
+    if let Err(error) =
+        wasm_bindgen_futures::JsFuture::from(player.element.set_media_keys(Some(&media_keys))).await
+    {
+        player.fail_if_drm_current(
+            generation,
+            format!(
+                "failed to attach MediaKeys to <video> element: {}",
+                js_error_message(&error)
+            ),
+        );
+        return;
+    }
+
+    let pending = {
+        let mut active_borrow = player.active_drm.borrow_mut();
+        let Some(active) = active_borrow.as_mut() else {
+            return;
+        };
+        if active.generation != generation || player.load_generation.get() != generation {
+            return;
+        }
+        active.key_system = Some(key_system);
+        active.media_keys = Some(media_keys.clone());
+        active.acquiring_keys = false;
+        core::mem::take(&mut active.pending_init_data)
+    };
+
+    open_streaming_session(
+        Rc::clone(&player),
+        generation,
+        media_keys.clone(),
+        init_data_type,
+        init_data,
+    )
+    .await;
+    for (queued_type, queued_data) in pending {
+        if !player.is_drm_current(generation) {
+            return;
+        }
+        open_streaming_session(
+            Rc::clone(&player),
+            generation,
+            media_keys.clone(),
+            queued_type,
+            queued_data,
+        )
+        .await;
+    }
+}
+
+#[allow(
+    clippy::future_not_send,
+    reason = "wasm32 browser EME futures run on the single-threaded JS event loop"
+)]
+async fn open_streaming_session(
+    player: Rc<Player>,
+    generation: u64,
+    media_keys: MediaKeys,
+    init_data_type: String,
+    init_data: Vec<u8>,
+) {
+    let managed = match attach_session(
+        &player,
+        generation,
+        &media_keys,
+        MediaKeySessionType::Temporary,
+    ) {
+        Ok(managed) => managed,
+        Err(reason) => {
+            player.fail_if_drm_current(generation, reason);
+            return;
+        }
+    };
+    let session = managed.session.clone();
+    {
+        let mut active_borrow = player.active_drm.borrow_mut();
+        let Some(active) = active_borrow.as_mut() else {
+            managed.close();
+            return;
+        };
+        if active.generation != generation || player.load_generation.get() != generation {
+            managed.close();
+            return;
+        }
+        active.sessions.push(managed);
+    }
+
+    let init_array = js_sys::Uint8Array::from(init_data.as_slice());
+    if let Err(error) = wasm_bindgen_futures::JsFuture::from(
+        session.generate_request_with_js_u8_array(&init_data_type, &init_array),
+    )
+    .await
+    {
+        player.fail_if_drm_current(
+            generation,
+            format!(
+                "EME generateRequest failed for `{init_data_type}`: {}",
+                js_error_message(&error)
+            ),
+        );
+    }
+}
+
+#[allow(
+    clippy::future_not_send,
+    reason = "wasm32 browser EME futures run on the single-threaded JS event loop"
+)]
+async fn restore_offline_drm(
+    player: Rc<Player>,
+    generation: u64,
+    key_set_bytes: Vec<u8>,
+    url: String,
+) {
+    let session_id = match video_eme::decode_offline_session_id(&key_set_bytes) {
+        Ok(id) => id.to_owned(),
+        Err(reason) => {
+            player.fail_if_drm_current(generation, reason);
+            return;
+        }
+    };
+    let navigator = match eme_navigator() {
+        Ok(navigator) => navigator,
+        Err(reason) => {
+            player.fail_if_drm_current(generation, reason);
+            return;
+        }
+    };
+
+    for &candidate in video_eme::OFFLINE_PROBE_KEY_SYSTEMS {
+        if !player.is_drm_current(generation) {
+            return;
+        }
+        let Ok(access) = request_key_system_access(
+            &navigator,
+            candidate,
+            video_eme::offline_init_data_types(candidate),
+            MediaKeySessionType::PersistentLicense,
+        )
+        .await
+        else {
+            continue;
+        };
+        let key_system = access.key_system();
+        let Ok(keys_val) = wasm_bindgen_futures::JsFuture::from(access.create_media_keys()).await
+        else {
+            continue;
+        };
+        let Ok(media_keys) = keys_val.dyn_into::<MediaKeys>() else {
+            continue;
+        };
+        if !player.is_drm_current(generation) {
+            return;
+        }
+        if wasm_bindgen_futures::JsFuture::from(player.element.set_media_keys(Some(&media_keys)))
+            .await
+            .is_err()
+        {
+            continue;
+        }
+        let Ok(managed) = attach_session(
+            &player,
+            generation,
+            &media_keys,
+            MediaKeySessionType::PersistentLicense,
+        ) else {
+            ignore_promise(player.element.set_media_keys(None));
+            continue;
+        };
+        let loaded = wasm_bindgen_futures::JsFuture::from(managed.session.load(&session_id))
+            .await
+            .ok()
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false);
+        if loaded {
+            let mut active_borrow = player.active_drm.borrow_mut();
+            let Some(active) = active_borrow.as_mut() else {
+                managed.close();
+                return;
+            };
+            if active.generation != generation || player.load_generation.get() != generation {
+                managed.close();
+                return;
+            }
+            active.key_system = Some(key_system);
+            active.media_keys = Some(media_keys);
+            active.sessions.push(managed);
+            drop(active_borrow);
+            player.element.set_src(&url);
+            return;
+        }
+        managed.close();
+        ignore_promise(player.element.set_media_keys(None));
+    }
+
+    player.fail_if_drm_current(
+        generation,
+        format!("offline DRM session `{session_id}` was not found in any supported EME key system"),
+    );
+}
+
+#[allow(
+    clippy::future_not_send,
+    reason = "wasm32 browser EME futures run on the single-threaded JS event loop"
+)]
+async fn exchange_drm_message(
+    player: Rc<Player>,
+    generation: u64,
+    session: MediaKeySession,
+    session_type: MediaKeySessionType,
+    kind: video_eme::MessageKind,
+    challenge: js_sys::Uint8Array,
+) {
+    let (config, key_system) = {
+        let active_borrow = player.active_drm.borrow();
+        let Some(active) = active_borrow.as_ref() else {
+            return;
+        };
+        if active.generation != generation || player.load_generation.get() != generation {
+            return;
+        }
+        (
+            active.config.clone(),
+            active.key_system.clone().unwrap_or_default(),
+        )
+    };
+
+    let spec = drm_spec(&config);
+    let endpoint = match video_eme::endpoint_for_message(spec, kind) {
+        Ok(url) => url.to_owned(),
+        Err(reason) => {
+            player.fail_if_drm_current(generation, reason);
+            return;
+        }
+    };
+
+    let response_bytes = match fetch_drm_response(&endpoint, &key_system, spec, &challenge).await {
+        Ok(bytes) => bytes,
+        Err(reason) => {
+            player.fail_if_drm_current(generation, reason);
+            return;
+        }
+    };
+
+    if !player.is_drm_current(generation) {
+        return;
+    }
+
+    if let Err(error) =
+        wasm_bindgen_futures::JsFuture::from(session.update_with_js_u8_array(&response_bytes)).await
+    {
+        player.fail_if_drm_current(
+            generation,
+            format!(
+                "EME session update failed for `{endpoint}`: {}",
+                js_error_message(&error)
+            ),
+        );
+        return;
+    }
+
+    if player.is_drm_current(generation) && session_type == MediaKeySessionType::PersistentLicense {
+        let session_id = session.session_id();
+        if !session_id.is_empty() {
+            player.emit(VideoEvent::OfflineDrmKeySetChanged {
+                key_set: OfflineDrmKeySet::new(session_id.into_bytes()),
+            });
+        }
+    }
+}
+
+#[allow(
+    clippy::future_not_send,
+    reason = "wasm32 browser EME futures run on the single-threaded JS event loop"
+)]
+async fn fetch_drm_response(
+    endpoint: &str,
+    key_system: &str,
+    spec: video_eme::DrmSpec<'_>,
+    challenge: &js_sys::Uint8Array,
+) -> Result<js_sys::Uint8Array, String> {
+    let window =
+        web_sys::window().ok_or_else(|| String::from("no browser window for DRM fetch"))?;
+    let headers = Headers::new().map_err(|error| {
+        format!(
+            "failed to allocate DRM request headers: {}",
+            js_error_message(&error)
+        )
+    })?;
+    for (name, value) in spec.request_headers {
+        headers.append(name, value).map_err(|error| {
+            format!(
+                "failed to set DRM request header `{name}`: {}",
+                js_error_message(&error)
+            )
+        })?;
+    }
+    if let Some(content_type) = video_eme::default_content_type(key_system, spec.request_headers) {
+        headers
+            .append("Content-Type", content_type)
+            .map_err(|error| {
+                format!(
+                    "failed to set default DRM Content-Type: {}",
+                    js_error_message(&error)
+                )
+            })?;
+    }
+
+    let init = RequestInit::new();
+    init.set_method("POST");
+    init.set_mode(RequestMode::Cors);
+    init.set_headers_headers(&headers);
+    init.set_body_opt_u8_array(Some(challenge));
+
+    let request = Request::new_with_str_and_init(endpoint, &init).map_err(|error| {
+        format!(
+            "failed to build DRM HTTP request for `{endpoint}`: {}",
+            js_error_message(&error)
+        )
+    })?;
+
+    let response_value = wasm_bindgen_futures::JsFuture::from(window.fetch_with_request(&request))
+        .await
+        .map_err(|error| {
+            format!(
+                "DRM HTTP request to `{endpoint}` failed: {}",
+                js_error_message(&error)
+            )
+        })?;
+    let response: Response = response_value
+        .dyn_into()
+        .map_err(|_| format!("browser returned unexpected fetch response for `{endpoint}`"))?;
+
+    if !response.ok() {
+        let status = response.status();
+        let status_text = response.status_text();
+        return Err(format!(
+            "DRM server returned HTTP {status} {status_text} for `{endpoint}`"
+        ));
+    }
+
+    if let Ok(Some(length_header)) = response.headers().get("content-length")
+        && let Ok(declared_len) = length_header.trim().parse::<usize>()
+    {
+        video_eme::validate_response_size(declared_len, spec.max_response_bytes)?;
+    }
+
+    let buffer_promise = response.array_buffer().map_err(|error| {
+        format!(
+            "failed to read DRM response body from `{endpoint}`: {}",
+            js_error_message(&error)
+        )
+    })?;
+    let buffer_value = wasm_bindgen_futures::JsFuture::from(buffer_promise)
+        .await
+        .map_err(|error| {
+            format!(
+                "failed to await DRM response body from `{endpoint}`: {}",
+                js_error_message(&error)
+            )
+        })?;
+    let buffer: js_sys::ArrayBuffer = buffer_value
+        .dyn_into()
+        .map_err(|_| format!("DRM response body from `{endpoint}` was not an ArrayBuffer"))?;
+    let bytes = js_sys::Uint8Array::new(&buffer);
+    let actual_len = crate::num_cast::u64_as_usize(u64::from(bytes.length()));
+    video_eme::validate_response_size(actual_len, spec.max_response_bytes)?;
+    Ok(bytes)
 }

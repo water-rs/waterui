@@ -127,6 +127,20 @@ impl TsBuildMetadata {
         Self::from_artifacts(&app, &internal, &ts)
     }
 
+    /// Reads only the compiled `waterui_meta_ts_catalog` record from a built target.
+    ///
+    /// # Errors
+    /// Returns an error if artifacts cannot be read, catalog records conflict,
+    /// or decoding fails.
+    pub async fn read_catalog(built: &BuiltTarget) -> Result<Option<Catalog>> {
+        let (app, internal, ts) = futures_util::try_join!(
+            built.app_symbols(),
+            built.waterui_internal_symbols(),
+            built.waterui_ts_symbols()
+        )?;
+        first_ts_catalog([&internal, &app, &ts])
+    }
+
     /// Decodes and joins TS metadata across the app, `waterui-internal`, and
     /// `waterui-ts` artifacts.
     ///
@@ -596,6 +610,266 @@ pub async fn prepare_project_ts_artifacts(
                 .await?;
         }
         Ok(metadata)
+    })
+    .await
+}
+
+/// Children slot accepted by a catalog component.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum CatalogChildrenKind {
+    /// Component accepts no children.
+    None,
+    /// Component accepts general child elements.
+    Content,
+    /// Component accepts a label child.
+    Label,
+    /// Component accepts text content.
+    Text,
+}
+
+impl From<ChildrenSlot> for CatalogChildrenKind {
+    fn from(slot: ChildrenSlot) -> Self {
+        match slot {
+            ChildrenSlot::Content => Self::Content,
+            ChildrenSlot::Label => Self::Label,
+            ChildrenSlot::Text => Self::Text,
+            _ => Self::None,
+        }
+    }
+}
+
+/// Machine-readable description of a component attribute.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct CatalogAttributeEntry {
+    /// Attribute property name (`camelCase`).
+    pub name: String,
+    /// Whether callers must supply the attribute.
+    pub required: bool,
+    /// Formatted TypeScript type signature for the attribute value.
+    pub signature: String,
+    /// Full decoded schema for the attribute value.
+    pub schema: owned::Schema,
+}
+
+/// Machine-readable description of one public component in the host catalog.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct CatalogComponentEntry {
+    /// JSX / component tag name (`"VStack"`, `"Text"`).
+    pub name: String,
+    /// TypeScript module exposing the component (`"waterui/jsx-runtime"`).
+    pub module: &'static str,
+    /// One-sentence summary from the host component catalog.
+    pub summary: String,
+    /// Children slot accepted by the component.
+    pub children: CatalogChildrenKind,
+    /// Formatted TypeScript JSX signature for editor library panels.
+    pub signature: String,
+    /// Component configuration attributes in declaration order.
+    pub attributes: Vec<CatalogAttributeEntry>,
+}
+
+/// Machine-readable description of one view modifier in the host catalog.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct CatalogModifierEntry {
+    /// Modifier attribute name (`"padding"`, `"background"`).
+    pub name: String,
+    /// TypeScript module exposing `WateruiModifiers` (`"waterui/jsx-runtime"`).
+    pub module: &'static str,
+    /// One-sentence summary from the host modifier catalog.
+    pub summary: String,
+    /// Formatted TypeScript type signature accepted by the modifier.
+    pub signature: String,
+    /// Full decoded schema for the modifier parameter.
+    pub schema: owned::Schema,
+}
+
+/// Machine-readable component and modifier catalog for `water components --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ComponentsCatalogReport {
+    /// JSON object discriminator (`"components"`).
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    /// Components exported by the host catalog in declaration order.
+    pub components: Vec<CatalogComponentEntry>,
+    /// View modifiers exported by the host catalog in declaration order.
+    pub modifiers: Vec<CatalogModifierEntry>,
+}
+
+/// Projects a decoded [`Catalog`] into the machine-readable report emitted by
+/// `water components --json`.
+///
+/// # Errors
+/// Returns an error if any attribute or modifier schema cannot be formatted.
+pub fn build_components_catalog_report(catalog: &Catalog) -> Result<ComponentsCatalogReport> {
+    let hoisted = HoistedTypes::default();
+    let mut components = Vec::with_capacity(catalog.components().len());
+    for component in catalog.components() {
+        let mut attributes = Vec::with_capacity(component.attributes().len());
+        let mut sig_parts = Vec::with_capacity(component.attributes().len());
+        for field in component.attributes() {
+            let (required, signature) = match field.ty() {
+                owned::Schema::Option(inner) => (
+                    false,
+                    format!(
+                        "{} | null",
+                        render_schema(inner, &hoisted, TypeContext::JsxAttribute)?
+                    ),
+                ),
+                ty => (
+                    true,
+                    render_schema(ty, &hoisted, TypeContext::JsxAttribute)?,
+                ),
+            };
+            let opt = if required { "" } else { "?" };
+            sig_parts.push(format!(
+                "{}{opt}: {signature}",
+                ts_property_name(field.name())
+            ));
+            attributes.push(CatalogAttributeEntry {
+                name: ts_property_name(field.name()),
+                required,
+                signature,
+                schema: field.ty().clone(),
+            });
+        }
+        let children = CatalogChildrenKind::from(component.children());
+        let attrs_text = sig_parts.join(", ");
+        let body = match children {
+            CatalogChildrenKind::None => String::new(),
+            CatalogChildrenKind::Content => "children?: Children".to_owned(),
+            CatalogChildrenKind::Label => "children?: LabelChildren".to_owned(),
+            CatalogChildrenKind::Text => "children?: TextChildren".to_owned(),
+        };
+        let signature = match (attrs_text.is_empty(), body.is_empty()) {
+            (true, true) => format!("<{} />", component.name()),
+            (false, true) => format!("<{} {attrs_text} />", component.name()),
+            (true, false) => format!("<{}>{{{body}}}</{}>", component.name(), component.name()),
+            (false, false) => format!(
+                "<{} {attrs_text}>{{{body}}}</{}>",
+                component.name(),
+                component.name()
+            ),
+        };
+        components.push(CatalogComponentEntry {
+            name: component.name().to_owned(),
+            module: "waterui/jsx-runtime",
+            summary: component.summary().to_owned(),
+            children,
+            signature,
+            attributes,
+        });
+    }
+
+    let mut modifiers = Vec::with_capacity(catalog.modifiers().len());
+    for modifier in catalog.modifiers() {
+        let signature = render_schema(modifier.value(), &hoisted, TypeContext::JsxAttribute)?;
+        modifiers.push(CatalogModifierEntry {
+            name: ts_property_name(modifier.name()),
+            module: "waterui/jsx-runtime",
+            summary: modifier.summary().to_owned(),
+            signature,
+            schema: modifier.value().clone(),
+        });
+    }
+
+    Ok(ComponentsCatalogReport {
+        kind: "components",
+        components,
+        modifiers,
+    })
+}
+
+/// Resolves the Cargo feature list needed to expose `waterui_meta_ts_catalog`
+/// when building `project`'s host `.rlib`.
+///
+/// # Errors
+/// Returns an error if the manifest cannot be parsed or the crate does not
+/// depend on `waterui` or `waterui-ts`.
+pub async fn resolve_ts_catalog_features(
+    project: &Project,
+    user_features: &[String],
+) -> Result<Vec<String>> {
+    Box::pin(async move {
+        let links_ts = project
+            .links_runtime_package(&target_lexicon::Triple::host(), "waterui-ts")
+            .await?;
+        let cargo_toml_path = project.root().join("Cargo.toml");
+        let manifest = smol::unblock(move || cargo_toml::Manifest::from_path(&cargo_toml_path))
+            .await
+            .wrap_err("failed to parse project Cargo.toml")?;
+        let auto_feature = resolve_ts_feature_for_manifest(&manifest, links_ts)?;
+
+        let mut features = Vec::with_capacity(user_features.len() + 1);
+        for feature in user_features {
+            if !features.contains(feature) {
+                features.push(feature.clone());
+            }
+        }
+        if let Some(extra) = auto_feature
+            && !features.contains(&extra)
+        {
+            features.push(extra);
+        }
+        Ok(features)
+    })
+    .await
+}
+
+fn resolve_ts_feature_for_manifest(
+    manifest: &cargo_toml::Manifest,
+    links_ts: bool,
+) -> Result<Option<String>> {
+    if links_ts {
+        return Ok(None);
+    }
+    if let Some(package) = manifest.package.as_ref() {
+        if matches!(package.name.as_str(), "waterui" | "waterui-internal") {
+            return Ok(Some("ts".to_owned()));
+        }
+        if package.name == "waterui-ts" {
+            return Ok(None);
+        }
+    }
+    let deps = manifest
+        .dependencies
+        .iter()
+        .chain(manifest.target.values().flat_map(|t| t.dependencies.iter()))
+        .collect::<Vec<_>>();
+    for target_pkg in ["waterui", "waterui-internal"] {
+        if let Some((key, _)) = deps
+            .iter()
+            .find(|(key, dep)| dep.package().unwrap_or(key.as_str()) == target_pkg)
+        {
+            return Ok(Some(format!("{key}/ts")));
+        }
+    }
+    bail!(
+        "this crate does not depend on `waterui` or `waterui-ts`, so no component catalog is available"
+    );
+}
+
+/// Builds the project's host `.rlib` with TypeScript catalog metadata enabled
+/// and decodes [`waterui_meta_ts_catalog`].
+///
+/// # Errors
+/// Returns an error if TS feature resolution fails, the host `.rlib` build
+/// fails, or compiled artifacts carry no `waterui_meta_ts_catalog` record.
+pub async fn read_project_ts_catalog(project: &Project, features: &[String]) -> Result<Catalog> {
+    Box::pin(async move {
+        let effective_features = resolve_ts_catalog_features(project, features).await?;
+        let built = Box::pin(build_host_rlib(project, &effective_features))
+            .await
+            .map_err(eyre::Report::new)?;
+        let Some(catalog) = TsBuildMetadata::read_catalog(&built).await? else {
+            bail!("compiled artifacts carry no `{TS_CATALOG_META_NAME}` metadata record");
+        };
+        Ok(catalog)
     })
     .await
 }
@@ -1642,5 +1916,81 @@ mod tests {
             Ok::<_, eyre::Report>(())
         })
         .expect("cleanup stale leaf TS requirement files");
+    }
+
+    #[test]
+    fn builds_components_catalog_report_and_resolves_ts_feature_for_manifest() {
+        const PADDING_TYPE: TypeSchema =
+            TypeSchema::Union(&[TypeSchema::Bool, TypeSchema::Number(NumberKind::F64)]);
+        const MODIFIERS: [ModifierSchema; 1] = [ModifierSchema::new(
+            "padding",
+            "Insets around the view.",
+            &PADDING_TYPE,
+        )];
+        const VSTACK_ATTRS: StructSchema = StructSchema::new(
+            "VStackAttributes",
+            &[FieldSchema::new(
+                "spacing",
+                TypeSchema::Option(&TypeSchema::Accessor(&TypeSchema::Number(NumberKind::F32))),
+            )],
+        );
+        const COMPONENTS: [ComponentSchema; 1] = [ComponentSchema::new(
+            "VStack",
+            "Stacks its children top to bottom.",
+            VSTACK_ATTRS,
+            ChildrenSlot::Content,
+        )];
+        const SCHEMA: CatalogSchema = CatalogSchema::new(&COMPONENTS, &MODIFIERS);
+        const BYTES: [u8; waterui_ts_schema::catalog_encoded_len(&SCHEMA) + 1] =
+            encode_catalog(&SCHEMA);
+
+        let catalog = decode_catalog(payload(&BYTES)).expect("decode catalog");
+        let report = build_components_catalog_report(&catalog).expect("build catalog report");
+        assert_eq!(report.kind, "components");
+        assert_eq!(report.components.len(), 1);
+        assert_eq!(report.components[0].name, "VStack");
+        assert_eq!(report.components[0].module, "waterui/jsx-runtime");
+        assert_eq!(report.components[0].children, CatalogChildrenKind::Content);
+        assert_eq!(report.components[0].attributes.len(), 1);
+        assert!(!report.components[0].attributes[0].required);
+        assert!(
+            report.components[0]
+                .signature
+                .starts_with("<VStack spacing?: MaybeReactive<number>")
+        );
+        assert_eq!(report.modifiers.len(), 1);
+        assert_eq!(report.modifiers[0].name, "padding");
+        assert_eq!(report.modifiers[0].signature, "boolean | number");
+
+        let json = serde_json::to_value(&report).expect("serialize report");
+        assert_eq!(json["type"], "components");
+
+        let app_manifest = cargo_toml::Manifest::from_str(
+            "[package]\nname = \"my-app\"\nversion = \"0.1.0\"\n\n[dependencies]\nwaterui = \"0.6\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_ts_feature_for_manifest(&app_manifest, false).unwrap(),
+            Some("waterui/ts".to_owned())
+        );
+        assert_eq!(
+            resolve_ts_feature_for_manifest(&app_manifest, true).unwrap(),
+            None
+        );
+
+        let renamed_manifest = cargo_toml::Manifest::from_str(
+            "[package]\nname = \"my-app\"\nversion = \"0.1.0\"\n\n[dependencies]\nwui = { package = \"waterui\", version = \"0.6\" }\n",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_ts_feature_for_manifest(&renamed_manifest, false).unwrap(),
+            Some("wui/ts".to_owned())
+        );
+
+        let unrelated_manifest = cargo_toml::Manifest::from_str(
+            "[package]\nname = \"unrelated\"\nversion = \"0.1.0\"\n\n[dependencies]\nserde = \"1\"\n",
+        )
+        .unwrap();
+        assert!(resolve_ts_feature_for_manifest(&unrelated_manifest, false).is_err());
     }
 }

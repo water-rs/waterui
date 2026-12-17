@@ -458,6 +458,7 @@ water package --platform android --arch arm64 # Android needs --arch (comma-sepa
 water package --platform android --arch arm64 --distribution  # store build (AAB / App Store); --unsigned leaves it unsigned
 water package --platform linux --format deb  # or rpm: an installable package; the default `dir` is the staged directory
 water devices                          # list simulators and devices (--platform to narrow)
+water components --json                # machine-readable catalog of public components and modifiers
 water doctor                           # check the toolchain; --fix repairs what it can
 water clean                            # --backend, --recursive, --global-cache
 water gc build-cache                   # garbage-collect stale build caches; --dry-run reports only

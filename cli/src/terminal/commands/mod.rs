@@ -217,6 +217,7 @@ pub mod build;
 pub mod channel;
 pub mod clean;
 pub mod completions;
+pub mod components;
 pub mod create;
 pub mod device;
 pub mod devices;
