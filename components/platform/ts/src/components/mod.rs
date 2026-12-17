@@ -20,9 +20,10 @@ mod control_flow;
 mod modifiers;
 
 use core::cell::RefCell;
+use core::num::NonZeroUsize;
 
 use nami::collection::BindingList;
-use nami::{Computed, SignalExt as _};
+use nami::{Computed, Signal as _, SignalExt as _};
 use suiteki::Str;
 use waterui_controls::label::{ErasedLabel, Label, TitleLabel};
 use waterui_controls::{Button, Slider, Stepper, TextField, Toggle};
@@ -32,6 +33,7 @@ use waterui_core::layout::{Alignment, HorizontalAlignment, VerticalAlignment};
 use waterui_core::views::ForEach;
 use waterui_core::{AnyView, Environment, Error, View};
 use waterui_form::picker::{Picker, PickerItem};
+use waterui_form::secure::{SecureField, SecureFormField};
 use waterui_layout::Spacer;
 use waterui_layout::scroll::{Axis, ScrollView};
 use waterui_layout::stack::{HStack, HStackLayout, VStack, VStackLayout, ZStack};
@@ -49,6 +51,7 @@ use waterui_controls::table::{Table, TableColumn};
 use waterui_core::handler::ViewBuilder as _;
 #[cfg(feature = "image")]
 use waterui_media::Photo;
+use waterui_text::font::{Font, FontWeight};
 use waterui_text::{IntoText as _, Text};
 use waterui_ts::engine::{JsError, JsFunction, JsValue};
 use waterui_ts::{Bridge, FromJs, HostTable, JsViewBuilder};
@@ -57,14 +60,15 @@ use waterui_ts::{Bridge, FromJs, HostTable, JsViewBuilder};
 use crate::catalog::ImageAttributes;
 use crate::catalog::{
     AvatarAttributes, BadgeAttributes, ButtonAttributes, CardAttributes, ColumnAttributes,
-    DisclosureAttributes, HStackAttributes, LinkAttributes, ListAttributes,
+    DisclosureAttributes, HStackAttributes, LabelAttributes, LinkAttributes, ListAttributes,
     NavigationLinkAttributes, NavigationStackAttributes, PickerAttributes, PickerOption,
-    ProgressAttributes, ProgressStyleValue, ScrollAxis, ScrollViewAttributes, SliderAttributes,
-    SpacerAttributes, StepperAttributes, TabAttributes, TableAttributes, TabsAttributes,
-    TextContent, TextFieldAttributes, ToggleAttributes, VStackAttributes, ZStackAttributes,
-    attribute_names, component_named, component_names, modifier_names,
+    ProgressAttributes, ProgressStyleValue, ScrollAxis, ScrollViewAttributes, SectionAttributes,
+    SecureFieldAttributes, SliderAttributes, SpacerAttributes, StepperAttributes, TabAttributes,
+    TableAttributes, TabsAttributes, TextAttributes, TextContent, TextFieldAttributes,
+    ToggleAttributes, VStackAttributes, ZStackAttributes, attribute_names, component_named,
+    component_names, modifier_names,
 };
-use collection::Spliced;
+use collection::{ScriptSection, Spliced};
 
 /// `WaterUI`'s component vocabulary, as the TypeScript runtime's host table.
 ///
@@ -266,10 +270,41 @@ fn leaves(
             AnyView::new(Divider)
         }
         "Text" => {
+            let (font, weight, line_limit) = TextAttributes::from_js(config, bridge)?.into_parts();
             let content = children::text(bridge, children)?;
-            AnyView::new(content.unwrap_or_else(|| Text::verbatim("")))
+            let mut text = content.unwrap_or_else(|| Text::verbatim(""));
+            if let Some(font) = font {
+                text = text.font(font.map(Font::from).computed());
+            }
+            if let Some(weight) = weight {
+                text = text.weight(weight.map(FontWeight::from).computed());
+            }
+            if let Some(line_limit) = line_limit {
+                if line_limit.snapshot() == Some(0) {
+                    return Err(JsError::conversion(
+                        "<Text lineLimit> must be a positive integer (at least 1) or null",
+                    ));
+                }
+                text = text.line_limit(
+                    line_limit
+                        .map(|limit| {
+                            limit
+                                .and_then(|count| usize::try_from(count).ok())
+                                .and_then(NonZeroUsize::new)
+                        })
+                        .computed(),
+                );
+            }
+            AnyView::new(text)
         }
-        "Label" => AnyView::new(children::label(bridge, component, None, children)?),
+        "Label" => {
+            let attributes = LabelAttributes::from_js(config, bridge)?;
+            let label = children::label(bridge, component, None, children)?;
+            AnyView::new(match attributes.into_icon() {
+                Some(icon) => label.icon(Rebuilt(icon)).erase(),
+                None => label,
+            })
+        }
         "Badge" => {
             let attributes = BadgeAttributes::from_js(config, bridge)?;
             children::none(component, children)?;
@@ -321,19 +356,34 @@ fn collections(
             // scroll recycles it, after an edit — and a view that crossed from
             // JavaScript is realized once. `<For>` is what can answer that: its
             // rows are rendered by calling back into the module, as often as
-            // the list asks. So a list's content is a collection, which is also
-            // the fine-grained path the framework wants for a list.
-            match collection::splice(children::content(bridge, children)?) {
-                Spliced::Lazy(items) => collection::into_list(&items, attributes),
-                Spliced::Fixed(_) => {
-                    return Err(JsError::conversion(
-                        "<List> takes a <For> as its content. A list realizes a row again \
-                         whenever it needs it — after a scroll recycles it, after an edit — and a \
-                         view written straight into the list can be realized only once, so the \
-                         rows come from <For each={…}>, which renders each one on demand",
-                    ));
+            // the list asks. So a list's content is either a `<For>` or one or
+            // more `<Section>`s carrying `<For>` rows.
+            let content = children::content(bridge, children)?;
+            if content.iter().any(AnyView::is::<Carried<ScriptSection>>) {
+                let sections = content
+                    .into_iter()
+                    .map(|child| Carried::<ScriptSection>::take_from(child, "Section", "List"))
+                    .collect::<Result<Vec<_>, _>>()?;
+                collection::into_sectioned_list(sections, attributes)?
+            } else {
+                match collection::splice(content) {
+                    Spliced::Lazy(items) => collection::into_list(&items, attributes),
+                    Spliced::Fixed(_) => {
+                        return Err(JsError::conversion(
+                            "<List> takes <For> or <Section> children. A list realizes a row again \
+                             whenever it needs it — after a scroll recycles it, after an edit — and a \
+                             view written straight into the list can be realized only once, so the \
+                             rows come from <For each={…}>, which renders each one on demand",
+                        ));
+                    }
                 }
             }
+        }
+        "Section" => {
+            let attributes = SectionAttributes::from_js(config, bridge)?;
+            let section =
+                collection::into_section(attributes, children::content(bridge, children)?)?;
+            AnyView::new(Carried::new(section))
         }
         "Table" => {
             TableAttributes::from_js(config, bridge)?;
@@ -454,6 +504,52 @@ fn title_of(title: Option<crate::catalog::TextContent>) -> Text {
 }
 
 /// The controls, every one of which takes a label at construction.
+fn slider(bridge: &Bridge, config: &JsValue, children: &[JsValue]) -> Result<AnyView, JsError> {
+    let (value, range, step, label) = SliderAttributes::from_js(config, bridge)?.into_parts();
+    let label = children::label(bridge, "Slider", label, children)?;
+    let mut slider = Slider::new(label, &value);
+    if let Some(range) = range {
+        let [start, end] = range.snapshot();
+        if !start.is_finite() || !end.is_finite() || start > end {
+            return Err(JsError::conversion(
+                "<Slider range> expects `[min, max]` with finite numbers and `min <= max`",
+            ));
+        }
+        slider = slider.range(range.map(|[start, end]| start..=end).computed());
+    }
+    if let Some(step) = step {
+        let initial = step.snapshot();
+        if !initial.is_finite() || initial <= 0.0 {
+            return Err(JsError::conversion(
+                "<Slider step> must be a finite number greater than 0",
+            ));
+        }
+        slider = slider.step(step);
+    }
+    Ok(AnyView::new(slider))
+}
+
+/// Builds a `<Stepper>` control from validated range and step attributes.
+fn stepper(bridge: &Bridge, config: &JsValue, children: &[JsValue]) -> Result<AnyView, JsError> {
+    let (value, range, step, label) = StepperAttributes::from_js(config, bridge)?.into_parts();
+    let label = children::label(bridge, "Stepper", label, children)?;
+    let mut stepper = Stepper::new(label, &value);
+    if let Some(range) = range {
+        let [start, end] = range.snapshot();
+        if start > end {
+            return Err(JsError::conversion(
+                "<Stepper range> expects `[min, max]` with `min <= max`",
+            ));
+        }
+        stepper = stepper.range(range.map(|[start, end]| start..=end).computed());
+    }
+    if let Some(step) = step {
+        stepper = stepper.step(step);
+    }
+    Ok(AnyView::new(stepper))
+}
+
+/// The controls, every one of which takes a label at construction.
 fn controls(
     bridge: &Bridge,
     component: &str,
@@ -477,24 +573,23 @@ fn controls(
                 None => toggle,
             }))
         }
-        "Slider" => {
-            let mut attributes = SliderAttributes::from_js(config, bridge)?;
-            let label = children::label(bridge, component, attributes.take_label(), children)?;
-            Ok(AnyView::new(Slider::new(label, attributes.value())))
-        }
-        "Stepper" => {
-            let (value, step, label) = StepperAttributes::from_js(config, bridge)?.into_parts();
-            let label = children::label(bridge, component, label, children)?;
-            let stepper = Stepper::new(label, &value);
-            Ok(AnyView::new(match step {
-                Some(step) => stepper.step(step),
-                None => stepper,
-            }))
-        }
+        "Slider" => slider(bridge, config, children),
+        "Stepper" => stepper(bridge, config, children),
         "TextField" => {
             let (value, prompt, label) = TextFieldAttributes::from_js(config, bridge)?.into_parts();
             let label = children::label(bridge, component, label, children)?;
             let field = TextField::new(label, &value);
+            Ok(AnyView::new(match prompt {
+                Some(prompt) => field.prompt(Text::new(TextContent::flatten_computed(&prompt))),
+                None => field,
+            }))
+        }
+        "SecureField" => {
+            let (value, prompt, label) =
+                SecureFieldAttributes::from_js(config, bridge)?.into_parts();
+            let label = children::label(bridge, component, label, children)?;
+            let secure_value = <Str as SecureFormField>::into_secure_binding(&value);
+            let field = SecureField::new(label, &secure_value);
             Ok(AnyView::new(match prompt {
                 Some(prompt) => field.prompt(Text::new(TextContent::flatten_computed(&prompt))),
                 None => field,
@@ -654,7 +749,7 @@ impl<T: 'static> View for Carried<T> {
         if self.0.borrow().is_some() {
             waterui_core::contract_violation!(
                 "this element is a piece of the component that contains it, and was written outside \
-                 one: a <Column> belongs in a <Table> and a <Tab> in a <Tabs>; it renders nothing"
+                 one: a <Column> belongs in a <Table>, a <Section> in a <List>, and a <Tab> in a <Tabs>; it renders nothing"
             );
         }
         // A carrier its parent already emptied renders nothing, which is what
@@ -685,14 +780,299 @@ fn options(options: &Computed<Vec<PickerOption>>) -> Computed<Vec<PickerItem<Str
 
 #[cfg(test)]
 mod tests {
-    use waterui_core::{AnyView, Environment, View};
+    use core::num::NonZeroUsize;
 
-    use super::Carried;
+    use nami::Signal as _;
+    use waterui_controls::label::{ErasedLabel, Label};
+    use waterui_controls::list::ListConfig;
+    use waterui_controls::{Slider, Stepper};
+    use waterui_core::{AnyView, Environment, Metadata, Retain, View};
+    use waterui_form::secure::SecureField;
+    use waterui_text::text::Text;
+    use waterui_ts::engine::{JsRuntime as _, JsValue};
+    use waterui_ts::{HostTable as _, TsRuntime};
+
+    use super::{Carried, Components};
+
+    const RUNTIME_FIXTURE: &str = include_str!("../../tests/fixtures/runtime.js");
+
+    fn runtime_with_fixture() -> TsRuntime {
+        let runtime = TsRuntime::new(Environment::new(), Components).expect("runtime constructs");
+        runtime.load(RUNTIME_FIXTURE).expect("fixture bundle loads");
+        runtime
+    }
+
+    fn eval_entries(runtime: &TsRuntime, expr: &str, name: &str) -> Vec<(String, JsValue)> {
+        match runtime
+            .bridge()
+            .engine()
+            .eval(expr, name)
+            .expect("eval config object")
+        {
+            JsValue::Object(entries) => entries,
+            other => panic!("expected config object in `{name}`, got {other:?}"),
+        }
+    }
 
     #[test]
     #[cfg_attr(debug_assertions, should_panic(expected = "written outside"))]
     fn a_carrier_nobody_took_renders_nothing() {
         let body = Carried::new(1_u32).body(&Environment::new());
         assert!(AnyView::new(body).is::<()>());
+    }
+
+    #[test]
+    fn text_applies_typography_and_rejects_zero_line_limit() {
+        let runtime = runtime_with_fixture();
+        let bridge = runtime.bridge();
+
+        let config = eval_entries(
+            &runtime,
+            "({ font: 'headline', weight: 'semiBold', lineLimit: 2 })",
+            "text_typography",
+        );
+        let built = Components
+            .create(
+                bridge,
+                "Text",
+                &config,
+                &[JsValue::String(String::from("Hello"))],
+            )
+            .expect("Text builds with typography");
+        let text_view = built.downcast::<Text>().expect("builds Text");
+        let text_config = text_view.resolve(&Environment::new());
+        assert_eq!(text_config.line_limit().snapshot(), NonZeroUsize::new(2));
+
+        let bad_config = eval_entries(&runtime, "({ lineLimit: 0 })", "text_bad_limit");
+        let error = Components
+            .create(
+                bridge,
+                "Text",
+                &bad_config,
+                &[JsValue::String(String::from("Hello"))],
+            )
+            .expect_err("lineLimit: 0 must be refused");
+        assert!(
+            error.to_string().contains("lineLimit"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn label_accepts_optional_icon_builder() {
+        let runtime = runtime_with_fixture();
+        let bridge = runtime.bridge();
+        let _scope = bridge.open_scope();
+
+        let plain = Components
+            .create(
+                bridge,
+                "Label",
+                &[],
+                &[JsValue::String(String::from("Settings"))],
+            )
+            .expect("plain Label builds")
+            .downcast::<Label<ErasedLabel>>()
+            .expect("builds Label<ErasedLabel>");
+        assert!(!plain.has_icon());
+
+        let config = eval_entries(
+            &runtime,
+            "({ icon: () => globalThis.__waterui_host.create('Text', {}, ['*']) })",
+            "label_icon",
+        );
+        let with_icon = Components
+            .create(
+                bridge,
+                "Label",
+                &config,
+                &[JsValue::String(String::from("Settings"))],
+            )
+            .expect("Label with icon builds")
+            .downcast::<Label<ErasedLabel>>()
+            .expect("builds Label<ErasedLabel>");
+        assert!(with_icon.has_icon());
+    }
+
+    #[test]
+    fn slider_and_stepper_accept_and_validate_range_and_step() {
+        let runtime = runtime_with_fixture();
+        let bridge = runtime.bridge();
+        let _scope = bridge.open_scope();
+
+        let slider_cfg = eval_entries(
+            &runtime,
+            "globalThis.__slider = globalThis.__waterui_runtime.createSignal(25); \
+             ({ value: globalThis.__slider, range: [0, 100], step: 5 })",
+            "slider_valid",
+        );
+        let slider_view = Components
+            .create(
+                bridge,
+                "Slider",
+                &slider_cfg,
+                &[JsValue::String(String::from("Volume"))],
+            )
+            .expect("Slider with range and step builds");
+        assert!(slider_view.is::<Slider<ErasedLabel, (), ()>>());
+
+        let bad_slider_range = eval_entries(
+            &runtime,
+            "({ value: globalThis.__slider, range: [10, 0] })",
+            "slider_bad_range",
+        );
+        assert!(
+            Components
+                .create(
+                    bridge,
+                    "Slider",
+                    &bad_slider_range,
+                    &[JsValue::String(String::from("Volume"))],
+                )
+                .is_err()
+        );
+
+        let bad_slider_step = eval_entries(
+            &runtime,
+            "({ value: globalThis.__slider, step: 0 })",
+            "slider_bad_step",
+        );
+        assert!(
+            Components
+                .create(
+                    bridge,
+                    "Slider",
+                    &bad_slider_step,
+                    &[JsValue::String(String::from("Volume"))],
+                )
+                .is_err()
+        );
+
+        let stepper_cfg = eval_entries(
+            &runtime,
+            "globalThis.__stepper = globalThis.__waterui_runtime.createSignal(3); \
+             ({ value: globalThis.__stepper, range: [1, 10], step: 2 })",
+            "stepper_valid",
+        );
+        let stepper_view = Components
+            .create(
+                bridge,
+                "Stepper",
+                &stepper_cfg,
+                &[JsValue::String(String::from("Guests"))],
+            )
+            .expect("Stepper with range and step builds");
+        assert!(stepper_view.is::<Stepper<ErasedLabel, i32>>());
+
+        let bad_stepper_range = eval_entries(
+            &runtime,
+            "({ value: globalThis.__stepper, range: [10, 1] })",
+            "stepper_bad_range",
+        );
+        assert!(
+            Components
+                .create(
+                    bridge,
+                    "Stepper",
+                    &bad_stepper_range,
+                    &[JsValue::String(String::from("Guests"))],
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn secure_field_builds_and_refuses_missing_label() {
+        let runtime = runtime_with_fixture();
+        let bridge = runtime.bridge();
+        let _scope = bridge.open_scope();
+
+        let cfg = eval_entries(
+            &runtime,
+            "globalThis.__secret = globalThis.__waterui_runtime.createSignal('hunter2'); \
+             ({ value: globalThis.__secret, prompt: 'Enter password' })",
+            "secure_field_valid",
+        );
+        let built = Components
+            .create(
+                bridge,
+                "SecureField",
+                &cfg,
+                &[JsValue::String(String::from("Password"))],
+            )
+            .expect("SecureField builds");
+        assert!(built.is::<SecureField<ErasedLabel>>());
+
+        assert!(
+            Components.create(bridge, "SecureField", &cfg, &[]).is_err(),
+            "SecureField without a label must be refused"
+        );
+    }
+
+    #[test]
+    fn sectioned_list_builds_sections_and_rejects_invalid_children_or_list_handlers() {
+        let runtime = runtime_with_fixture();
+        let bridge = runtime.bridge();
+        let _scope = bridge.open_scope();
+
+        let section_handle = bridge
+            .engine()
+            .eval(
+                "globalThis.__expanded = globalThis.__waterui_runtime.createSignal(true); \
+                 const list = globalThis.__waterui_host.each( \
+                     ['One', 'Two'], \
+                     (item) => ({ handle: globalThis.__waterui_host.create('Text', {}, [item]), dispose: () => {} }), \
+                     undefined \
+                 ); \
+                 globalThis.__waterui_host.create( \
+                     'Section', \
+                     { title: 'Group', footer: 'Done', expanded: globalThis.__expanded }, \
+                     [list] \
+                 )",
+                "section_build",
+            )
+            .expect("eval Section");
+
+        let list_view = Components
+            .create(bridge, "List", &[], &[section_handle])
+            .expect("List with Section builds");
+        let meta = list_view
+            .downcast::<Metadata<Retain, super::collection::SectionedList>>()
+            .expect("sectioned list retains <For> subscriptions");
+        let list = meta.content;
+        let config: ListConfig<_> = list.config();
+        let section = config.sections().section(0).expect("section 0 exists");
+        assert!(section.label().is_some());
+        assert!(section.footer().is_some());
+        assert!(section.expanded().is_some());
+
+        // A static view inside <Section> is refused.
+        let static_text = bridge
+            .engine()
+            .eval(
+                "globalThis.__waterui_host.create('Text', {}, ['Inline'])",
+                "section_static_text",
+            )
+            .expect("Text handle builds");
+        assert!(
+            Components
+                .create(bridge, "Section", &[], &[static_text])
+                .is_err()
+        );
+
+        // List-level onDelete is refused on sectioned lists.
+        let bad_list = eval_entries(&runtime, "({ onDelete: () => {} })", "list_section_delete");
+        let section_handle_2 = bridge
+            .engine()
+            .eval(
+                "globalThis.__waterui_host.create('Section', { title: 'Empty' }, [])",
+                "section_empty",
+            )
+            .expect("empty Section builds");
+        assert!(
+            Components
+                .create(bridge, "List", &bad_list, &[section_handle_2])
+                .is_err()
+        );
     }
 }

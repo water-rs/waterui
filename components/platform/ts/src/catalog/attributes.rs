@@ -28,8 +28,9 @@ use waterui_ts::JsViewBuilder;
 
 use super::values::{
     A11yChildrenValue, A11yRoleValue, A11yStateValue, BackgroundValue, BorderValue, ColorValue,
-    HorizontalAlign, JsAction, PaddingValue, PickerOption, PickerStyleValue, ProgressStyleValue,
-    ScrollAxis, ShadowValue, ShapeValue, StackAlign, TextContent, UrlValue, VerticalAlign,
+    DialogValue, FontStyleValue, FontWeightValue, HorizontalAlign, JsAction, PaddingValue,
+    PickerOption, PickerStyleValue, ProgressStyleValue, ScrollAxis, ShadowValue, ShapeValue,
+    StackAlign, TextContent, UrlValue, VerticalAlign,
 };
 
 /// `<VStack>`: children stacked top to bottom.
@@ -148,13 +149,73 @@ pub struct DividerAttributes {}
 /// `<Text>`: semantic text.
 #[derive(Debug, TsType)]
 #[non_exhaustive]
-pub struct TextAttributes {}
+pub struct TextAttributes {
+    /// Semantic font style (`body`, `title`, `headline`, `subheadline`,
+    /// `caption`, `footnote`).
+    font: Option<Computed<FontStyleValue>>,
+    /// Font weight (`thin` through `black`).
+    weight: Option<Computed<FontWeightValue>>,
+    /// Maximum number of lines before truncating (`null` removes any cap).
+    line_limit: Option<Computed<Option<u32>>>,
+}
+
+/// The fields of [`TextAttributes`] in declaration order: `font`, `weight`
+/// and `line_limit`.
+pub type TextAttributesParts = (
+    Option<Computed<FontStyleValue>>,
+    Option<Computed<FontWeightValue>>,
+    Option<Computed<Option<u32>>>,
+);
+
+impl TextAttributes {
+    /// Semantic font style (`body`, `title`, `headline`, `subheadline`,
+    /// `caption`, `footnote`).
+    #[must_use]
+    pub const fn font(&self) -> Option<&Computed<FontStyleValue>> {
+        self.font.as_ref()
+    }
+
+    /// Font weight (`thin` through `black`).
+    #[must_use]
+    pub const fn weight(&self) -> Option<&Computed<FontWeightValue>> {
+        self.weight.as_ref()
+    }
+
+    /// Maximum number of lines before truncating (`null` removes any cap).
+    #[must_use]
+    pub const fn line_limit(&self) -> Option<&Computed<Option<u32>>> {
+        self.line_limit.as_ref()
+    }
+
+    /// Takes the value apart into its fields, in declaration order.
+    #[must_use]
+    pub fn into_parts(self) -> TextAttributesParts {
+        (self.font, self.weight, self.line_limit)
+    }
+}
 
 /// `<Label>`: text with an optional icon, and the explicit form of every
 /// control's label slot.
 #[derive(Debug, TsType)]
 #[non_exhaustive]
-pub struct LabelAttributes {}
+pub struct LabelAttributes {
+    /// An optional icon view rendered beside the label's text.
+    icon: Option<JsViewBuilder>,
+}
+
+impl LabelAttributes {
+    /// The optional icon builder rendered beside the label's text.
+    #[must_use]
+    pub const fn icon(&self) -> Option<&JsViewBuilder> {
+        self.icon.as_ref()
+    }
+
+    /// Consumes the attributes and returns the optional icon builder.
+    #[must_use]
+    pub fn into_icon(self) -> Option<JsViewBuilder> {
+        self.icon
+    }
+}
 
 /// `<Button>`: a control that performs an action.
 #[derive(Debug, TsType)]
@@ -244,15 +305,40 @@ impl ToggleAttributes {
 pub struct SliderAttributes {
     /// The value the slider reads and writes.
     value: Binding<f64>,
+    /// Inclusive `[min, max]` bounds for the slider's value.
+    range: Option<Computed<[f64; 2]>>,
+    /// Snap increment along the track, in value units.
+    step: Option<Computed<f64>>,
     /// The label, when it is not the children.
     label: Option<AnyView>,
 }
+
+/// The fields of [`SliderAttributes`] in declaration order: `value`, `range`,
+/// `step` and `label`.
+pub type SliderAttributesParts = (
+    Binding<f64>,
+    Option<Computed<[f64; 2]>>,
+    Option<Computed<f64>>,
+    Option<AnyView>,
+);
 
 impl SliderAttributes {
     /// The value the slider reads and writes.
     #[must_use]
     pub const fn value(&self) -> &Binding<f64> {
         &self.value
+    }
+
+    /// Inclusive `[min, max]` bounds for the slider's value.
+    #[must_use]
+    pub const fn range(&self) -> Option<&Computed<[f64; 2]>> {
+        self.range.as_ref()
+    }
+
+    /// Snap increment along the track, in value units.
+    #[must_use]
+    pub const fn step(&self) -> Option<&Computed<f64>> {
+        self.step.as_ref()
     }
 
     /// The label, when it is not the children.
@@ -265,6 +351,12 @@ impl SliderAttributes {
     pub const fn take_label(&mut self) -> Option<AnyView> {
         self.label.take()
     }
+
+    /// Takes the value apart into its fields, in declaration order.
+    #[must_use]
+    pub fn into_parts(self) -> SliderAttributesParts {
+        (self.value, self.range, self.step, self.label)
+    }
 }
 
 /// `<Stepper>`: a control that increments and decrements a whole number.
@@ -273,17 +365,34 @@ impl SliderAttributes {
 pub struct StepperAttributes {
     /// The value the stepper reads and writes.
     value: Binding<i32>,
+    /// Inclusive `[min, max]` bounds the stepper clamps within.
+    range: Option<Computed<[i32; 2]>>,
     /// How much one step changes the value.
     step: Option<Computed<i32>>,
     /// The label, when it is not the children.
     label: Option<AnyView>,
 }
 
+/// The fields of [`StepperAttributes`] in declaration order: `value`,
+/// `range`, `step` and `label`.
+pub type StepperAttributesParts = (
+    Binding<i32>,
+    Option<Computed<[i32; 2]>>,
+    Option<Computed<i32>>,
+    Option<AnyView>,
+);
+
 impl StepperAttributes {
     /// The value the stepper reads and writes.
     #[must_use]
     pub const fn value(&self) -> &Binding<i32> {
         &self.value
+    }
+
+    /// Inclusive `[min, max]` bounds the stepper clamps within.
+    #[must_use]
+    pub const fn range(&self) -> Option<&Computed<[i32; 2]>> {
+        self.range.as_ref()
     }
 
     /// How much one step changes the value.
@@ -305,8 +414,8 @@ impl StepperAttributes {
 
     /// Takes the value apart into its fields, in declaration order.
     #[must_use]
-    pub fn into_parts(self) -> (Binding<i32>, Option<Computed<i32>>, Option<AnyView>) {
-        (self.value, self.step, self.label)
+    pub fn into_parts(self) -> StepperAttributesParts {
+        (self.value, self.range, self.step, self.label)
     }
 }
 
@@ -324,6 +433,49 @@ pub struct TextFieldAttributes {
 
 impl TextFieldAttributes {
     /// The text the field reads and writes.
+    #[must_use]
+    pub const fn value(&self) -> &Binding<Str> {
+        &self.value
+    }
+
+    /// The placeholder shown while the field is empty.
+    #[must_use]
+    pub const fn prompt(&self) -> Option<&Computed<TextContent>> {
+        self.prompt.as_ref()
+    }
+
+    /// The label, when it is not the children.
+    #[must_use]
+    pub const fn label(&self) -> Option<&AnyView> {
+        self.label.as_ref()
+    }
+
+    /// Takes the label out, leaving none behind.
+    pub const fn take_label(&mut self) -> Option<AnyView> {
+        self.label.take()
+    }
+
+    /// Takes the value apart into its fields, in declaration order.
+    #[must_use]
+    pub fn into_parts(self) -> (Binding<Str>, Option<Computed<TextContent>>, Option<AnyView>) {
+        (self.value, self.prompt, self.label)
+    }
+}
+
+/// `<SecureField>`: a masked single-line text entry field for secrets.
+#[derive(Debug, TsType)]
+#[non_exhaustive]
+pub struct SecureFieldAttributes {
+    /// The sensitive text the field reads and writes.
+    value: Binding<Str>,
+    /// The placeholder shown while the field is empty.
+    prompt: Option<Computed<TextContent>>,
+    /// The label, when it is not the children.
+    label: Option<AnyView>,
+}
+
+impl SecureFieldAttributes {
+    /// The sensitive text the field reads and writes.
     #[must_use]
     pub const fn value(&self) -> &Binding<Str> {
         &self.value
@@ -395,6 +547,52 @@ impl PickerAttributes {
     /// Takes the label out, leaving none behind.
     pub const fn take_label(&mut self) -> Option<AnyView> {
         self.label.take()
+    }
+}
+
+/// `<Section>`: a grouped section of rows inside a `<List>`.
+#[derive(Debug, TsType)]
+#[non_exhaustive]
+pub struct SectionAttributes {
+    /// Optional header text displayed above the section's rows.
+    title: Option<Computed<TextContent>>,
+    /// Optional footer text displayed below the section's rows.
+    footer: Option<Computed<TextContent>>,
+    /// Makes the section collapsible when bound, controlling whether it is expanded.
+    expanded: Option<Binding<bool>>,
+}
+
+/// The fields of [`SectionAttributes`] in declaration order: `title`, `footer`
+/// and `expanded`.
+pub type SectionAttributesParts = (
+    Option<Computed<TextContent>>,
+    Option<Computed<TextContent>>,
+    Option<Binding<bool>>,
+);
+
+impl SectionAttributes {
+    /// Optional header text displayed above the section's rows.
+    #[must_use]
+    pub const fn title(&self) -> Option<&Computed<TextContent>> {
+        self.title.as_ref()
+    }
+
+    /// Optional footer text displayed below the section's rows.
+    #[must_use]
+    pub const fn footer(&self) -> Option<&Computed<TextContent>> {
+        self.footer.as_ref()
+    }
+
+    /// Makes the section collapsible when bound, controlling whether it is expanded.
+    #[must_use]
+    pub const fn expanded(&self) -> Option<&Binding<bool>> {
+        self.expanded.as_ref()
+    }
+
+    /// Takes the value apart into its fields, in declaration order.
+    #[must_use]
+    pub fn into_parts(self) -> SectionAttributesParts {
+        (self.title, self.footer, self.expanded)
     }
 }
 
@@ -897,6 +1095,8 @@ pub struct Modifiers {
     a11y_state: Computed<A11yStateValue>,
     /// Sets the default picker style for pickers in this subtree.
     picker_style: PickerStyleValue,
+    /// Attaches a window-modal confirmation or alert dialog to this view.
+    dialog: DialogValue,
 }
 
 impl Modifiers {
@@ -1040,5 +1240,11 @@ impl Modifiers {
     #[must_use]
     pub const fn picker_style(&self) -> PickerStyleValue {
         self.picker_style
+    }
+
+    /// Attaches a window-modal confirmation or alert dialog to this view.
+    #[must_use]
+    pub const fn dialog(&self) -> &DialogValue {
+        &self.dialog
     }
 }

@@ -24,6 +24,7 @@ use waterui_accessibility::{
     AccessibilityChildren, AccessibilityHidden, AccessibilityIdentifier, AccessibilityLabel,
     AccessibilityRole, AccessibilityState, AccessibilityStateSignal, AccessibilityValue,
 };
+use waterui_controls::dialog::Dialog;
 use waterui_controls::theme::ForegroundOverride;
 use waterui_core::env::Installed;
 use waterui_core::plugin::Plugin;
@@ -44,8 +45,8 @@ use waterui_ts::engine::{JsError, JsValue};
 use waterui_ts::{Bridge, FromJs as _};
 
 use crate::catalog::{
-    A11yChildrenValue, A11yRoleValue, A11yStateValue, BackgroundValue, BorderValue, JsAction,
-    PaddingValue, PickerStyleValue, ShadowValue, ShapeValue, TextContent, color_of,
+    A11yChildrenValue, A11yRoleValue, A11yStateValue, BackgroundValue, BorderValue, DialogValue,
+    JsAction, PaddingValue, PickerStyleValue, ShadowValue, ShapeValue, TextContent, color_of,
 };
 
 struct DisabledScope(Computed<bool>);
@@ -124,6 +125,10 @@ pub fn apply(
                 view,
                 waterui_form::picker::PickerStyle::from(style),
             )))
+        }
+        "dialog" => {
+            let dialog = DialogValue::from_js(value, bridge)?;
+            Ok(AnyView::new(Metadata::new(view, Dialog::from(dialog))))
         }
         other => Err(JsError::conversion(format!(
             "`{other}` is not a view modifier. The catalog's modifiers are: {}",
@@ -325,6 +330,8 @@ mod tests {
     use waterui_accessibility::{
         AccessibilityChildren, AccessibilityRole, AccessibilityState, AccessibilityStateSignal,
     };
+    use waterui_controls::ButtonRole;
+    use waterui_controls::dialog::Dialog;
     use waterui_core::{AnyView, Environment, Metadata};
     use waterui_ts::TsRuntime;
     use waterui_ts::engine::{JsRuntime as _, JsValue};
@@ -470,5 +477,68 @@ mod tests {
             .eval("globalThis.__sel.set(true)", "a11y_state_update")
             .expect("update JS signal");
         assert!(reactive_meta.value.state().snapshot().is_selected());
+    }
+
+    #[test]
+    fn dialog_attaches_metadata_with_reactive_binding_text_and_actions() {
+        let runtime = runtime_with_fixture();
+        let bridge = runtime.bridge();
+        let _scope = bridge.open_scope();
+
+        let value = bridge
+            .engine()
+            .eval(
+                "globalThis.__open = globalThis.__waterui_runtime.createSignal(false); \
+                 globalThis.__title = globalThis.__waterui_runtime.createSignal('Delete item?'); \
+                 globalThis.__picked = null; \
+                 ({ \
+                     presented: globalThis.__open, \
+                     title: globalThis.__title, \
+                     message: 'Cannot be undone.', \
+                     actions: [ \
+                         { label: 'Cancel', role: 'cancel', onTap: () => { globalThis.__picked = 'cancel'; } }, \
+                         { label: 'Delete', role: 'destructive', onTap: () => { globalThis.__picked = 'delete'; } }, \
+                     ], \
+                 })",
+                "dialog_test",
+            )
+            .expect("evaluate dialog config");
+
+        let view = apply(bridge, AnyView::new(()), "dialog", &value).expect("dialog applies");
+        let meta = view
+            .downcast::<Metadata<Dialog, AnyView>>()
+            .expect("wraps view in Dialog metadata");
+
+        assert!(!meta.value.is_presented().snapshot());
+        bridge
+            .engine()
+            .eval("globalThis.__open.set(true)", "dialog_open")
+            .expect("open dialog from JS");
+        assert!(meta.value.is_presented().snapshot());
+
+        meta.value.is_presented().set(false);
+        assert_eq!(
+            bridge
+                .engine()
+                .eval("globalThis.__open()", "dialog_read")
+                .expect("read JS signal"),
+            JsValue::Bool(false)
+        );
+
+        assert_eq!(meta.value.actions().len(), 2);
+        assert_eq!(meta.value.actions()[0].role(), Some(ButtonRole::Cancel));
+        assert_eq!(
+            meta.value.actions()[1].role(),
+            Some(ButtonRole::Destructive)
+        );
+
+        meta.value.actions()[1].action().run(&Environment::new());
+        assert_eq!(
+            bridge
+                .engine()
+                .eval("globalThis.__picked", "dialog_picked")
+                .expect("read picked action"),
+            JsValue::String(String::from("delete"))
+        );
     }
 }

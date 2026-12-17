@@ -15,9 +15,11 @@
 use core::marker::PhantomData;
 use std::collections::BTreeMap;
 
-use nami::{Computed, Signal as _, SignalExt as _, impl_constant};
+use nami::{Binding, Computed, Signal as _, SignalExt as _, impl_constant};
 use suiteki::Str;
 use waterui_accessibility::{AccessibilityChildren, AccessibilityRole, AccessibilityState};
+use waterui_controls::ButtonRole;
+use waterui_controls::dialog::{Dialog, DialogAction};
 use waterui_core::layout::{Alignment, HorizontalAlignment, VerticalAlignment};
 use waterui_core::{AnyView, Environment};
 use waterui_graphics::WorkingColor;
@@ -26,6 +28,7 @@ use waterui_layout::padding::EdgeInsets;
 use waterui_locale::{Locale, TranslationCatalog};
 use waterui_signal::flatten_signal;
 use waterui_text::StyledStr;
+use waterui_text::font::{Body, Caption, Font, FontWeight, Footnote, Headline, Subheadline, Title};
 use waterui_text::text::{Text, TextConfig};
 use waterui_ts::engine::{JsError, JsFunction, JsValue};
 use waterui_ts::schema::{FieldSchema, NumberKind, StructSchema, TsType, TypeSchema};
@@ -1799,20 +1802,243 @@ impl PickerOption {
     }
 }
 
+/// Semantic text style for `<Text font={…}>`, mirroring `WaterUI`'s font
+/// slots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, TsType)]
+#[non_exhaustive]
+pub enum FontStyleValue {
+    /// Default body copy.
+    #[default]
+    Body,
+    /// Large primary title.
+    Title,
+    /// Section or card headline.
+    Headline,
+    /// Secondary subheadline.
+    Subheadline,
+    /// Supporting caption text.
+    Caption,
+    /// Fine-print footnote text.
+    Footnote,
+}
+
+impl From<FontStyleValue> for Font {
+    fn from(value: FontStyleValue) -> Self {
+        match value {
+            FontStyleValue::Body => Self::from(Body),
+            FontStyleValue::Title => Self::from(Title),
+            FontStyleValue::Headline => Self::from(Headline),
+            FontStyleValue::Subheadline => Self::from(Subheadline),
+            FontStyleValue::Caption => Self::from(Caption),
+            FontStyleValue::Footnote => Self::from(Footnote),
+        }
+    }
+}
+
+/// Font weight for `<Text weight={…}>`, mirroring [`FontWeight`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, TsType)]
+#[non_exhaustive]
+pub enum FontWeightValue {
+    /// Hairline / thin weight (100).
+    Thin,
+    /// Ultra-light weight (200).
+    UltraLight,
+    /// Light weight (300).
+    Light,
+    /// Regular / normal weight (400).
+    #[default]
+    Normal,
+    /// Medium weight (500).
+    Medium,
+    /// Semi-bold weight (600).
+    SemiBold,
+    /// Bold weight (700).
+    Bold,
+    /// Ultra-bold weight (800).
+    UltraBold,
+    /// Heavy / black weight (900).
+    Black,
+}
+
+impl From<FontWeightValue> for FontWeight {
+    fn from(value: FontWeightValue) -> Self {
+        match value {
+            FontWeightValue::Thin => Self::Thin,
+            FontWeightValue::UltraLight => Self::UltraLight,
+            FontWeightValue::Light => Self::Light,
+            FontWeightValue::Normal => Self::Normal,
+            FontWeightValue::Medium => Self::Medium,
+            FontWeightValue::SemiBold => Self::SemiBold,
+            FontWeightValue::Bold => Self::Bold,
+            FontWeightValue::UltraBold => Self::UltraBold,
+            FontWeightValue::Black => Self::Black,
+        }
+    }
+}
+
+/// Semantic role of a dialog action button, mirroring [`ButtonRole`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, TsType)]
+#[non_exhaustive]
+pub enum DialogButtonRoleValue {
+    /// Cancels or dismisses the dialog without committing changes.
+    Cancel,
+    /// Performs a destructive operation such as deleting data.
+    Destructive,
+}
+
+impl From<DialogButtonRoleValue> for ButtonRole {
+    fn from(value: DialogButtonRoleValue) -> Self {
+        match value {
+            DialogButtonRoleValue::Cancel => Self::Cancel,
+            DialogButtonRoleValue::Destructive => Self::Destructive,
+        }
+    }
+}
+
+/// One action button in a `dialog` modifier.
+#[derive(Debug, Clone, TsType)]
+#[non_exhaustive]
+pub struct DialogActionValue {
+    /// The button title, localized like any other text.
+    label: Computed<TextContent>,
+    /// Optional semantic role (`cancel` or `destructive`).
+    role: Option<DialogButtonRoleValue>,
+    /// Handler called when the user chooses this action.
+    on_tap: JsAction,
+}
+
+impl DialogActionValue {
+    /// The button title.
+    #[must_use]
+    pub const fn label(&self) -> &Computed<TextContent> {
+        &self.label
+    }
+
+    /// The optional semantic role for platform button placement and styling.
+    #[must_use]
+    pub const fn role(&self) -> Option<DialogButtonRoleValue> {
+        self.role
+    }
+
+    /// The handler invoked when this action is chosen.
+    #[must_use]
+    pub const fn on_tap(&self) -> &JsAction {
+        &self.on_tap
+    }
+
+    /// Takes the value apart into its fields, in declaration order.
+    #[must_use]
+    pub fn into_parts(
+        self,
+    ) -> (
+        Computed<TextContent>,
+        Option<DialogButtonRoleValue>,
+        JsAction,
+    ) {
+        (self.label, self.role, self.on_tap)
+    }
+}
+
+impl From<DialogActionValue> for DialogAction {
+    fn from(value: DialogActionValue) -> Self {
+        let on_tap = value.on_tap;
+        Self::with_role(
+            Text::new(TextContent::flatten_computed(&value.label)),
+            value.role.map(ButtonRole::from),
+            move || {
+                on_tap.call(());
+            },
+        )
+    }
+}
+
+/// Alert / confirmation dialog configuration for the `dialog` modifier,
+/// mirroring [`Dialog`].
+#[derive(Debug, Clone, TsType)]
+#[non_exhaustive]
+pub struct DialogValue {
+    /// Two-way binding controlling whether the dialog is presented.
+    presented: Binding<bool>,
+    /// Headline shown by the dialog.
+    title: Computed<TextContent>,
+    /// Optional supporting message under the title.
+    message: Option<Computed<TextContent>>,
+    /// Buttons presented by the dialog, in declaration order.
+    actions: Vec<DialogActionValue>,
+}
+
+impl DialogValue {
+    /// Two-way binding controlling whether the dialog is presented.
+    #[must_use]
+    pub const fn presented(&self) -> &Binding<bool> {
+        &self.presented
+    }
+
+    /// Headline shown by the dialog.
+    #[must_use]
+    pub const fn title(&self) -> &Computed<TextContent> {
+        &self.title
+    }
+
+    /// Optional supporting message under the title.
+    #[must_use]
+    pub const fn message(&self) -> Option<&Computed<TextContent>> {
+        self.message.as_ref()
+    }
+
+    /// Buttons presented by the dialog, in declaration order.
+    #[must_use]
+    pub fn actions(&self) -> &[DialogActionValue] {
+        &self.actions
+    }
+
+    /// Takes the value apart into its fields, in declaration order.
+    #[must_use]
+    pub fn into_parts(
+        self,
+    ) -> (
+        Binding<bool>,
+        Computed<TextContent>,
+        Option<Computed<TextContent>>,
+        Vec<DialogActionValue>,
+    ) {
+        (self.presented, self.title, self.message, self.actions)
+    }
+}
+
+impl From<DialogValue> for Dialog {
+    fn from(value: DialogValue) -> Self {
+        let mut dialog = Self::new(
+            &value.presented,
+            Text::new(TextContent::flatten_computed(&value.title)),
+        );
+        if let Some(message) = value.message {
+            dialog = dialog.message(Text::new(TextContent::flatten_computed(&message)));
+        }
+        for action in value.actions {
+            dialog = dialog.action(DialogAction::from(action));
+        }
+        dialog
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
 
     use suiteki::Str;
     use waterui_accessibility::AccessibilityState;
+    use waterui_controls::ButtonRole;
     use waterui_graphics::WorkingColor;
     use waterui_graphics::color::Srgb;
-    use waterui_ts::schema::{TsType as _, TypeSchema};
+    use waterui_text::font::{Font, FontWeight};
+    use waterui_ts::schema::{FieldSchema, TsType as _, TypeSchema};
 
     use super::{
         A11yCheckedKeyword, A11yCheckedValue, A11yHeadingRole, A11yInvalidValue, A11yRoleName,
-        A11yRoleValue, A11yStateValue, ColorValue, LOCALIZED_TEXT_SCHEMA, LinearColor, NumberKind,
-        TextContent, interpolate,
+        A11yRoleValue, A11yStateValue, ColorValue, DialogActionValue, DialogButtonRoleValue,
+        DialogValue, FontStyleValue, FontWeightValue, LOCALIZED_TEXT_SCHEMA, LinearColor,
+        NumberKind, TextContent, interpolate,
     };
 
     #[test]
@@ -1934,6 +2160,77 @@ mod tests {
                 .busy(false)
                 .hidden(false)
                 .invalid(Some("Required"))
+        );
+    }
+
+    #[test]
+    fn typography_and_dialog_schemas_match_waterui_contracts() {
+        for style in [
+            FontStyleValue::Body,
+            FontStyleValue::Title,
+            FontStyleValue::Headline,
+            FontStyleValue::Subheadline,
+            FontStyleValue::Caption,
+            FontStyleValue::Footnote,
+        ] {
+            let _font = Font::from(style);
+        }
+
+        assert_eq!(FontWeight::from(FontWeightValue::Thin), FontWeight::Thin);
+        assert_eq!(
+            FontWeight::from(FontWeightValue::UltraLight),
+            FontWeight::UltraLight
+        );
+        assert_eq!(FontWeight::from(FontWeightValue::Light), FontWeight::Light);
+        assert_eq!(
+            FontWeight::from(FontWeightValue::Normal),
+            FontWeight::Normal
+        );
+        assert_eq!(
+            FontWeight::from(FontWeightValue::Medium),
+            FontWeight::Medium
+        );
+        assert_eq!(
+            FontWeight::from(FontWeightValue::SemiBold),
+            FontWeight::SemiBold
+        );
+        assert_eq!(FontWeight::from(FontWeightValue::Bold), FontWeight::Bold);
+        assert_eq!(
+            FontWeight::from(FontWeightValue::UltraBold),
+            FontWeight::UltraBold
+        );
+        assert_eq!(FontWeight::from(FontWeightValue::Black), FontWeight::Black);
+
+        assert_eq!(
+            ButtonRole::from(DialogButtonRoleValue::Cancel),
+            ButtonRole::Cancel
+        );
+        assert_eq!(
+            ButtonRole::from(DialogButtonRoleValue::Destructive),
+            ButtonRole::Destructive
+        );
+
+        let TypeSchema::Struct(action_schema) = DialogActionValue::SCHEMA else {
+            panic!("DialogActionValue must derive a Struct schema");
+        };
+        let action_fields: Vec<&str> = action_schema
+            .fields()
+            .iter()
+            .map(FieldSchema::name)
+            .collect();
+        assert_eq!(action_fields, vec!["label", "role", "onTap"]);
+
+        let TypeSchema::Struct(dialog_schema) = DialogValue::SCHEMA else {
+            panic!("DialogValue must derive a Struct schema");
+        };
+        let dialog_fields: Vec<&str> = dialog_schema
+            .fields()
+            .iter()
+            .map(FieldSchema::name)
+            .collect();
+        assert_eq!(
+            dialog_fields,
+            vec!["presented", "title", "message", "actions"]
         );
     }
 }
