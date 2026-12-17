@@ -33,6 +33,9 @@ pub(super) struct PortState {
     /// it does.
     focus_requested: Cell<bool>,
     occlusion: HostedOcclusion,
+    /// The AccessKit node serving as the hosted `WKWebView`'s accessibility
+    /// parent, held weakly so the view hierarchy never retains the node.
+    accessibility_parent: RefCell<Option<Weak<AnyObject>>>,
 }
 
 define_class!(
@@ -53,6 +56,16 @@ define_class!(
         #[unsafe(method_id(hitTest:))]
         fn hit(&self, point: NSPoint) -> Option<Retained<NSView>> {
             self.hit_test(point)
+        }
+
+        #[unsafe(method(isAccessibilityElement))]
+        fn accessibility_is_element(&self) -> bool {
+            false
+        }
+
+        #[unsafe(method_id(accessibilityParent))]
+        fn accessibility_parent(&self) -> Option<Retained<AnyObject>> {
+            self.resolve_accessibility_parent()
         }
 
         #[unsafe(method(viewWillMoveToWindow:))]
@@ -139,6 +152,7 @@ impl WebPort {
             focused,
             focus_requested: Cell::new(false),
             occlusion,
+            accessibility_parent: RefCell::new(None),
         });
         // SAFETY: `initWithFrame:` is `NSView`'s designated initializer, sent
         // once to the freshly allocated instance on the main thread.
@@ -199,6 +213,42 @@ impl WebPort {
         } else {
             self.ivars().focus_requested.set(true);
         }
+    }
+
+    /// Binds or clears the AccessKit node acting as this hosted web view's
+    /// accessibility parent.
+    pub(super) fn set_accessibility_parent(&self, parent: Option<&AnyObject>) {
+        self.ivars()
+            .accessibility_parent
+            .replace(parent.map(Weak::new));
+    }
+
+    fn resolve_accessibility_parent(&self) -> Option<Retained<AnyObject>> {
+        if let Some(parent) = self
+            .ivars()
+            .accessibility_parent
+            .borrow()
+            .as_ref()
+            .and_then(Weak::load)
+        {
+            return Some(parent);
+        }
+        #[cfg(feature = "accessibility")]
+        if let Some(content_view) = self.window().and_then(|window| window.contentView())
+            && let Some(parent) =
+                crate::renderer::accessibility::resolve_hosted_accessibility_parent(
+                    &content_view,
+                    &self.ivars().web,
+                )
+        {
+            self.ivars()
+                .accessibility_parent
+                .replace(Some(Weak::new(&parent)));
+            return Some(parent);
+        }
+        // SAFETY: forwards AppKit's accessibility parent query to `NSView` on
+        // the main thread when no AccessKit parent is bound.
+        unsafe { msg_send![super(self), accessibilityParent] }
     }
 
     /// Removes the port's first-responder observation, if it holds one, and

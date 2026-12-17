@@ -3,6 +3,13 @@
 use super::*;
 
 mod accessibility_impl;
+#[cfg(all(
+    target_os = "macos",
+    feature = "accessibility",
+    hydrolysis_hosted,
+    hydrolysis_gpu
+))]
+mod macos_hosted;
 #[cfg(feature = "accessibility")]
 mod remap;
 
@@ -39,5 +46,14 @@ impl core::fmt::Display for AccessibilityActivationPointError {
 impl std::error::Error for AccessibilityActivationPointError {}
 
 pub use accessibility_impl::*;
+#[cfg(all(hydrolysis_macos_system_webview, feature = "accessibility"))]
+pub use macos_hosted::resolve_hosted_accessibility_parent;
+#[cfg(all(
+    target_os = "macos",
+    feature = "accessibility",
+    hydrolysis_hosted,
+    hydrolysis_gpu
+))]
+pub use macos_hosted::{HostedAccessibilityRegistration, MacosSubclassingAdapter};
 #[cfg(feature = "accessibility")]
 pub use remap::*;

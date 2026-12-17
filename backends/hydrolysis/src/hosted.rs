@@ -98,6 +98,23 @@ pub trait HostedContent: 'static {
 
     /// Moves platform focus into this content.
     fn request_focus(&self);
+
+    /// The macOS `NSView` whose accessibility subtree this hosted node exposes.
+    ///
+    /// When `Some(view)` is returned, the AccessKit node for this hosted leaf
+    /// delegates its accessibility children, hit-testing, and focus queries to
+    /// `view` on macOS.
+    #[cfg(target_os = "macos")]
+    fn accessibility_element(&self) -> Option<objc2::rc::Retained<objc2_app_kit::NSView>> {
+        None
+    }
+
+    /// Binds or clears the AccessKit accessibility node acting as the parent of
+    /// this hosted content's macOS accessibility subtree, so assistive
+    /// technologies walking out of the hosted view return to Hydrolysis's
+    /// siblings.
+    #[cfg(target_os = "macos")]
+    fn set_accessibility_parent(&self, _parent: Option<&objc2::runtime::AnyObject>) {}
 }
 
 /// A hosted leaf. Wrap it in `Native::new` to insert it into a `WaterUI` tree.
@@ -115,6 +132,35 @@ impl HostedView {
             content: Rc::new(content),
         }
     }
+
+    /// Attaches Hydrolysis's macOS `AccessKit` subclassing adapter to `view`
+    /// for main-thread integration tests and returns a handle that detaches it
+    /// on drop.
+    #[doc(hidden)]
+    #[cfg(all(target_os = "macos", feature = "accessibility", feature = "testing"))]
+    #[must_use]
+    pub fn attach_macos_test_accessibility_adapter(
+        view: &objc2_app_kit::NSView,
+        initial_tree: accesskit::TreeUpdate,
+    ) -> Box<dyn core::any::Any> {
+        struct StaticActivation(Option<accesskit::TreeUpdate>);
+        impl accesskit::ActivationHandler for StaticActivation {
+            fn request_initial_tree(&mut self) -> Option<accesskit::TreeUpdate> {
+                self.0.take()
+            }
+        }
+        struct NoopActions;
+        impl accesskit::ActionHandler for NoopActions {
+            fn do_action(&mut self, _request: accesskit::ActionRequest) {}
+        }
+        Box::new(
+            crate::renderer::accessibility::MacosSubclassingAdapter::new(
+                view,
+                StaticActivation(Some(initial_tree)),
+                NoopActions,
+            ),
+        )
+    }
 }
 
 impl fmt::Debug for HostedView {
@@ -130,6 +176,10 @@ struct HostedNode {
 
 impl Drop for HostedNode {
     fn drop(&mut self) {
+        #[cfg(all(target_os = "macos", feature = "accessibility"))]
+        {
+            self.runtime.accessibility_registration.borrow_mut().take();
+        }
         self.runtime.content.unmount();
     }
 }
@@ -163,7 +213,7 @@ impl HydroProvidedBehavior for HostedNode {
 
     #[cfg(all(feature = "accessibility", hydrolysis_cherenkov))]
     fn emit_accessibility(self: Rc<Self>, host: &mut dyn HydroProvidedA11yHost, env: &Environment) {
-        host.emit_graphics_image_accessibility(env, true);
+        host.emit_hosted_accessibility(&self.runtime, env);
     }
 }
 
@@ -196,6 +246,9 @@ pub struct HostedRuntime {
     pub focused: Computed<bool>,
     pub occlusion: HostedOcclusion,
     pub binding: RefCell<Option<(cherenkov::LayerId, kurbo::Size)>>,
+    #[cfg(all(target_os = "macos", feature = "accessibility"))]
+    pub(crate) accessibility_registration:
+        RefCell<Option<crate::renderer::accessibility::HostedAccessibilityRegistration>>,
 }
 
 impl fmt::Debug for HostedRuntime {
@@ -210,12 +263,20 @@ impl HostedRuntime {
     pub fn new(view: HostedView) -> Rc<Self> {
         let occlusion = HostedOcclusion::default();
         let object = view.content.mount(occlusion.clone());
+        #[cfg(all(target_os = "macos", feature = "accessibility"))]
+        let accessibility_registration = RefCell::new(Some(
+            crate::renderer::accessibility::HostedAccessibilityRegistration::register(
+                &view.content,
+            ),
+        ));
         Rc::new(Self {
             focused: view.content.focused(),
             content: view.content,
             hosted: cherenkov::Hosted::new(object),
             occlusion,
             binding: RefCell::new(None),
+            #[cfg(all(target_os = "macos", feature = "accessibility"))]
+            accessibility_registration,
         })
     }
 }

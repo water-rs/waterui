@@ -942,6 +942,503 @@ mod real {
         drop((runtime, listener));
     }
 
+    /// Creates a hidden offscreen `NSWindow` (never ordered front, never
+    /// taking focus) for verifying `AppKit` `NSAccessibility` wiring.
+    fn hidden_offscreen_window(
+        width: f64,
+        height: f64,
+    ) -> objc2::rc::Retained<objc2_app_kit::NSWindow> {
+        use objc2::{MainThreadMarker, MainThreadOnly as _};
+        use objc2_app_kit::{NSApplication, NSBackingStoreType, NSWindow, NSWindowStyleMask};
+        use objc2_foundation::{NSPoint, NSRect, NSSize};
+
+        let mtm = MainThreadMarker::new().expect("main thread");
+        let _app = NSApplication::sharedApplication(mtm);
+        // SAFETY: allocates a hidden offscreen `NSWindow` on the main thread
+        // without ever ordering it front or activating the application.
+        unsafe {
+            NSWindow::initWithContentRect_styleMask_backing_defer(
+                NSWindow::alloc(mtm),
+                NSRect::new(
+                    NSPoint::new(-10_000.0, -10_000.0),
+                    NSSize::new(width, height),
+                ),
+                NSWindowStyleMask::Titled,
+                NSBackingStoreType::Buffered,
+                false,
+            )
+        }
+    }
+
+    fn accessibility_children_of(
+        object: &objc2::runtime::AnyObject,
+    ) -> Vec<objc2::rc::Retained<objc2::runtime::AnyObject>> {
+        use objc2::msg_send;
+        use objc2::rc::Retained;
+        use objc2::runtime::AnyObject;
+        use objc2_foundation::NSArray;
+
+        // SAFETY: `accessibilityChildren` is a standard `NSAccessibility`
+        // method on live main-thread `NSView` / `NSAccessibilityElement`
+        // instances.
+        let children: Option<Retained<NSArray<AnyObject>>> =
+            unsafe { msg_send![object, accessibilityChildren] };
+        children.map_or_else(Vec::new, |array| array.to_vec())
+    }
+
+    fn accessibility_children_in_nav_order_of(
+        object: &objc2::runtime::AnyObject,
+    ) -> Vec<objc2::rc::Retained<objc2::runtime::AnyObject>> {
+        use objc2::msg_send;
+        use objc2::rc::Retained;
+        use objc2::runtime::AnyObject;
+        use objc2_foundation::NSArray;
+
+        // SAFETY: `accessibilityChildrenInNavigationOrder` is a standard
+        // `NSAccessibility` method on live main-thread elements.
+        let children: Option<Retained<NSArray<AnyObject>>> =
+            unsafe { msg_send![object, accessibilityChildrenInNavigationOrder] };
+        children.map_or_else(Vec::new, |array| array.to_vec())
+    }
+
+    fn accessibility_parent_of(
+        object: &objc2::runtime::AnyObject,
+    ) -> Option<objc2::rc::Retained<objc2::runtime::AnyObject>> {
+        use objc2::msg_send;
+
+        // SAFETY: `accessibilityParent` is a standard `NSAccessibility`
+        // method on live main-thread elements.
+        unsafe { msg_send![object, accessibilityParent] }
+    }
+
+    fn accessibility_role_of(object: &objc2::runtime::AnyObject) -> Option<String> {
+        use objc2::msg_send;
+        use objc2::rc::Retained;
+        use objc2_foundation::NSString;
+
+        // SAFETY: `accessibilityRole` is a standard `NSAccessibility` method
+        // on live main-thread elements.
+        let role: Option<Retained<NSString>> = unsafe { msg_send![object, accessibilityRole] };
+        role.map(|role| role.to_string())
+    }
+
+    fn accessibility_title_of(object: &objc2::runtime::AnyObject) -> Option<String> {
+        use objc2::msg_send;
+        use objc2::rc::Retained;
+        use objc2_foundation::NSString;
+
+        // SAFETY: `accessibilityTitle` is a standard `NSAccessibility` method
+        // on live main-thread elements.
+        let title: Option<Retained<NSString>> = unsafe { msg_send![object, accessibilityTitle] };
+        title.map(|title| title.to_string())
+    }
+
+    fn pump_single_hosted_webview<V: waterui_core::View + 'static>(
+        wrap: impl Fn(hydrolysis::HostedView) -> V + 'static,
+    ) -> accesskit::TreeUpdate {
+        use hydrolysis::{FontFamilyResolution, HostedView, SemanticRuntime};
+        use waterui_core::{AnyView, Environment, handler::AnyViewBuilder};
+
+        let handle = MacSystemWebViewController
+            .open(WebViewConfig::default())
+            .expect("open WKWebView on main thread");
+        let mut runtime = SemanticRuntime::new(
+            Environment::new(),
+            AnyViewBuilder::<AnyView>::new(move || {
+                AnyView::new(wrap(HostedView::new(handle.clone())))
+            }),
+            320,
+            240,
+            FontFamilyResolution::Strict,
+        );
+        runtime
+            .pump()
+            .into_tree_update()
+            .expect("hosted webview emits an accessibility tree")
+    }
+
+    /// A hosted `WKWebView` emits `Role::Group` (never `Role::Image`), honors
+    /// `.a11y_role`, `.a11y_label`, `.a11y_id`, `.a11y_hidden`, and
+    /// suppresses delegation under `.a11y_children(ExcludeDescendants)`.
+    fn hosted_wkwebview_emits_group_role_and_honors_modifiers(_executor: &TestExecutor) {
+        use accesskit::{Action, Role};
+        use waterui::ViewExt as _;
+        use waterui::accessibility::{AccessibilityChildren, AccessibilityRole};
+        use waterui_core::Native;
+
+        // 1. Default modifiers: Group role, focusable, carries delegation token.
+        let default_tree = pump_single_hosted_webview(Native::new);
+        let hosted_nodes: Vec<_> = default_tree
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.role() != Role::Window)
+            .collect();
+        assert_eq!(hosted_nodes.len(), 1);
+        let (_, node) = hosted_nodes[0];
+        assert_eq!(node.role(), Role::Group);
+        assert_ne!(node.role(), Role::Image);
+        assert!(node.supports_action(Action::Focus));
+        assert!(
+            node.html_id().is_some(),
+            "macOS hosted WKWebView node must carry a delegation routing token"
+        );
+
+        // 2. Explicit role, label, and automation identifier stay intact.
+        let configured_tree = pump_single_hosted_webview(|hosted| {
+            Native::new(hosted)
+                .a11y_role(AccessibilityRole::Main)
+                .a11y_label("Docs Page")
+                .a11y_id("docs-webview")
+        });
+        let (_, node) = configured_tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.role() == Role::Main)
+            .expect("explicit role override must win over default Group role");
+        assert_eq!(node.label(), Some("Docs Page"));
+        assert_eq!(node.author_id(), Some("docs-webview"));
+        assert!(node.html_id().is_some());
+
+        // 3. `ExcludeDescendants` suppresses child delegation while keeping the Group node.
+        let excluded_tree = pump_single_hosted_webview(|hosted| {
+            Native::new(hosted).a11y_children(AccessibilityChildren::ExcludeDescendants)
+        });
+        let (_, node) = excluded_tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.role() == Role::Group)
+            .expect("excluded hosted webview still emits a Group node");
+        assert!(
+            node.html_id().is_none(),
+            "ExcludeDescendants must not attach a hosted child delegation token"
+        );
+
+        // 4. `.a11y_hidden(true)` suppresses the hosted node altogether.
+        let hidden_tree =
+            pump_single_hosted_webview(|hosted| Native::new(hosted).a11y_hidden(true));
+        assert!(
+            hidden_tree
+                .nodes
+                .iter()
+                .all(|(_, node)| node.role() == Role::Window),
+            "a11y_hidden(true) must omit the hosted node"
+        );
+    }
+
+    fn assign_hosted_sibling_bounds(update: &mut accesskit::TreeUpdate, scale: f64) {
+        use accesskit::{Rect, Role};
+
+        for (_, node) in &mut update.nodes {
+            match (node.role(), node.label()) {
+                (Role::Window, _) => {
+                    node.set_bounds(Rect::new(0.0, 0.0, 320.0 * scale, 240.0 * scale));
+                }
+                (Role::Button, Some("Before")) => {
+                    node.set_bounds(Rect::new(0.0, 0.0, 320.0 * scale, 40.0 * scale));
+                }
+                (Role::Group, Some("Embedded Page")) => {
+                    node.set_bounds(Rect::new(0.0, 40.0 * scale, 320.0 * scale, 200.0 * scale));
+                }
+                (Role::Button, Some("After")) => {
+                    node.set_bounds(Rect::new(0.0, 200.0 * scale, 320.0 * scale, 240.0 * scale));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn load_inline_html(handle: &hydrolysis::MacSystemWebViewHandle, html: &str) {
+        let server = Server::http("127.0.0.1:0").expect("bind local page server");
+        let address = server
+            .server_addr()
+            .to_ip()
+            .expect("local page server listens on TCP");
+        let page_url: Url = format!("http://{address}/page")
+            .parse()
+            .expect("local server URL parses");
+        let loaded = Rc::new(Cell::new(false));
+        let _guard = handle.watch({
+            let loaded = Rc::clone(&loaded);
+            move |event| {
+                if matches!(event, BackendEvent::Event(WebViewEvent::Loaded)) {
+                    loaded.set(true);
+                }
+            }
+        });
+        handle.go_to(&page_url);
+        let deadline = Instant::now() + TIMEOUT;
+        while !loaded.get() {
+            if let Ok(Some(request)) = server.try_recv() {
+                let header =
+                    Header::from_bytes(&b"Content-Type"[..], &b"text/html; charset=utf-8"[..])
+                        .expect("content-type header");
+                let _ = request.respond(Response::from_string(html).with_header(header));
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for WKWebView accessibility test page to load"
+            );
+            pump_main_run_loop();
+        }
+    }
+
+    fn assert_hosted_hit_test_delegates(
+        window: &objc2_app_kit::NSWindow,
+        content_view: &objc2_app_kit::NSView,
+        before_node: &objc2::rc::Retained<objc2::runtime::AnyObject>,
+        hosted_node: &objc2::rc::Retained<objc2::runtime::AnyObject>,
+    ) {
+        use objc2::msg_send;
+        use objc2::rc::Retained;
+        use objc2::runtime::AnyObject;
+        use objc2_foundation::NSPoint;
+
+        let before_screen = window.convertPointToScreen(
+            content_view.convertPoint_toView(NSPoint::new(160.0, 220.0), None),
+        );
+        // SAFETY: `accessibilityHitTest:` takes screen coordinates on the main thread.
+        let before_hit: Option<Retained<AnyObject>> =
+            unsafe { msg_send![content_view, accessibilityHitTest: before_screen] };
+        assert_eq!(
+            Retained::as_ptr(&before_hit.expect("Before button hit")),
+            Retained::as_ptr(before_node),
+        );
+
+        let web_screen = window.convertPointToScreen(
+            content_view.convertPoint_toView(NSPoint::new(160.0, 120.0), None),
+        );
+        // SAFETY: `accessibilityHitTest:` takes screen coordinates on the main thread.
+        let web_hit: Option<Retained<AnyObject>> =
+            unsafe { msg_send![content_view, accessibilityHitTest: web_screen] };
+        assert_ne!(
+            Retained::as_ptr(&web_hit.expect("hosted WebView hit")),
+            Retained::as_ptr(hosted_node),
+        );
+    }
+
+    fn mount_hosted_siblings(
+        handle: &hydrolysis::MacSystemWebViewHandle,
+        label: &'static str,
+    ) -> (hydrolysis::SemanticRuntime, accesskit::TreeUpdate) {
+        use hydrolysis::{FontFamilyResolution, HostedView, SemanticRuntime};
+        use waterui::ViewExt as _;
+        use waterui::component::{button, vstack};
+        use waterui_core::{AnyView, Environment, Native, handler::AnyViewBuilder};
+
+        let runtime_handle = handle.clone();
+        let mut runtime = SemanticRuntime::new(
+            Environment::new(),
+            AnyViewBuilder::<AnyView>::new(move || {
+                let handle = runtime_handle.clone();
+                AnyView::new(vstack((
+                    button("Before").action(|| {}),
+                    Native::new(HostedView::new(handle)).a11y_label(label),
+                    button("After").action(|| {}),
+                )))
+            }),
+            320,
+            240,
+            FontFamilyResolution::Strict,
+        );
+        let update = runtime
+            .pump()
+            .into_tree_update()
+            .expect("mounted tree emits an accessibility update");
+        (runtime, update)
+    }
+
+    /// Through `MacosSubclassingAdapter`, the AccessKit node for a hosted
+    /// `WKWebView` delegates its children to the `WKWebView` (exposing `WebKit`'s
+    /// remote accessibility subtree), wires `accessibilityParent` back to the
+    /// AccessKit node so `VoiceOver` walks back out to Hydrolysis siblings, masks
+    /// the internal routing token, delegates `accessibilityHitTest:`, and
+    /// cleans up on unmount.
+    fn hosted_wkwebview_accessibility_delegates_children_parent_and_hit_test(
+        _executor: &TestExecutor,
+    ) {
+        use hydrolysis::{HostedContent as _, HostedView};
+        use objc2::msg_send;
+        use objc2::rc::Retained;
+        use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, ns_string};
+
+        let handle = MacSystemWebViewController
+            .open(WebViewConfig::default())
+            .expect("open WKWebView on main thread");
+        let (runtime, mut update) = mount_hosted_siblings(&handle, "Embedded Page");
+
+        let window = hidden_offscreen_window(320.0, 240.0);
+        let content_view = window.contentView().expect("NSWindow has a contentView");
+        assign_hosted_sibling_bounds(&mut update, window.backingScaleFactor());
+
+        let wk_web_view = handle
+            .accessibility_element()
+            .expect("MacSystemWebViewHandle exposes its WKWebView as accessibility_element");
+        // SAFETY: `superview` is read on the main thread on the mounted `WKWebView`.
+        let port = unsafe { wk_web_view.superview() }
+            .expect("mounted WKWebView lives inside its WebPort superview");
+        port.setFrame(NSRect::new(
+            NSPoint::new(0.0, 40.0),
+            NSSize::new(320.0, 160.0),
+        ));
+        content_view.addSubview(&port);
+
+        let _adapter = HostedView::attach_macos_test_accessibility_adapter(&content_view, update);
+
+        load_inline_html(
+            &handle,
+            "<!doctype html><html><body><h1>Page Heading</h1><a href=\"https://example.com\">Docs Link</a><input type=\"text\" aria-label=\"Search\"></body></html>",
+        );
+
+        let root_children = accessibility_children_of(&content_view);
+        assert_eq!(root_children.len(), 1);
+        let root_node = &root_children[0];
+        let siblings = accessibility_children_of(root_node);
+        assert_eq!(siblings.len(), 3);
+        let (before_node, hosted_node, after_node) = (&siblings[0], &siblings[1], &siblings[2]);
+
+        assert_eq!(
+            accessibility_title_of(before_node).as_deref(),
+            Some("Before")
+        );
+        assert_eq!(
+            accessibility_title_of(hosted_node).as_deref(),
+            Some("Embedded Page")
+        );
+        assert_eq!(accessibility_title_of(after_node).as_deref(), Some("After"));
+        assert_eq!(
+            accessibility_role_of(hosted_node).as_deref(),
+            Some("AXGroup")
+        );
+
+        // SAFETY: `accessibilityAttributeValue:` is implemented on `AccessKitNode`.
+        let leaked_dom_id: Option<Retained<NSString>> = unsafe {
+            msg_send![&**hosted_node, accessibilityAttributeValue: ns_string!("AXDOMIdentifier")]
+        };
+        assert!(leaked_dom_id.is_none());
+
+        let delegated_children = accessibility_children_of(hosted_node);
+        assert_eq!(delegated_children.len(), 1);
+        assert_eq!(
+            Retained::as_ptr(&delegated_children[0]).cast::<u8>(),
+            Retained::as_ptr(&wk_web_view).cast::<u8>(),
+        );
+        let delegated_nav_children = accessibility_children_in_nav_order_of(hosted_node);
+        assert_eq!(delegated_nav_children.len(), 1);
+        assert_eq!(
+            Retained::as_ptr(&delegated_nav_children[0]).cast::<u8>(),
+            Retained::as_ptr(&wk_web_view).cast::<u8>(),
+        );
+
+        let ax_deadline = Instant::now() + Duration::from_secs(10);
+        let mut web_children = accessibility_children_of(&wk_web_view);
+        while web_children.is_empty() && Instant::now() < ax_deadline {
+            pump_main_run_loop();
+            web_children = accessibility_children_of(&wk_web_view);
+        }
+        assert!(!web_children.is_empty());
+
+        let web_parent = accessibility_parent_of(&wk_web_view).expect("WKWebView resolves parent");
+        assert_eq!(Retained::as_ptr(&web_parent), Retained::as_ptr(hosted_node));
+        let hosted_parent =
+            accessibility_parent_of(hosted_node).expect("hosted node reports parent");
+        assert_eq!(
+            Retained::as_ptr(&hosted_parent),
+            Retained::as_ptr(root_node)
+        );
+
+        assert_hosted_hit_test_delegates(&window, &content_view, before_node, hosted_node);
+
+        drop(runtime);
+        let parent_after_unmount = accessibility_parent_of(&wk_web_view);
+        assert!(
+            parent_after_unmount
+                .as_ref()
+                .is_none_or(|parent| Retained::as_ptr(parent) != Retained::as_ptr(hosted_node)),
+        );
+    }
+
+    /// Even when an assistive technology enters a focused `WKWebView` directly
+    /// and queries `accessibilityParent` before ever walking top-down through
+    /// `AccessKitNode::accessibilityChildren`, `WebPort` resolves the hosted
+    /// `AccessKitNode` bottom-up so `VoiceOver` still walks out to Hydrolysis
+    /// siblings.
+    fn hosted_wkwebview_resolves_parent_bottom_up_before_top_down_walk(_executor: &TestExecutor) {
+        use hydrolysis::{FontFamilyResolution, HostedContent as _, HostedView, SemanticRuntime};
+        use objc2::rc::Retained;
+        use objc2_foundation::{NSPoint, NSRect, NSSize};
+        use waterui::ViewExt as _;
+        use waterui::component::{button, vstack};
+        use waterui_core::{AnyView, Environment, Native, handler::AnyViewBuilder};
+
+        let handle = MacSystemWebViewController
+            .open(WebViewConfig::default())
+            .expect("open WKWebView on main thread");
+        let runtime_handle = handle.clone();
+        let mut runtime = SemanticRuntime::new(
+            Environment::new(),
+            AnyViewBuilder::<AnyView>::new(move || {
+                let handle = runtime_handle.clone();
+                AnyView::new(vstack((
+                    button("Before").action(|| {}),
+                    Native::new(HostedView::new(handle)).a11y_label("Direct Focus Page"),
+                    button("After").action(|| {}),
+                )))
+            }),
+            320,
+            240,
+            FontFamilyResolution::Strict,
+        );
+        let update = runtime
+            .pump()
+            .into_tree_update()
+            .expect("mounted tree emits an accessibility update");
+
+        let window = hidden_offscreen_window(320.0, 240.0);
+        let content_view = window.contentView().expect("NSWindow has a contentView");
+        let wk_web_view = handle
+            .accessibility_element()
+            .expect("MacSystemWebViewHandle exposes its WKWebView");
+        // SAFETY: `superview` is read on the main thread on the mounted `WKWebView`.
+        let port = unsafe { wk_web_view.superview() }.expect("WKWebView lives inside WebPort");
+        port.setFrame(NSRect::new(
+            NSPoint::new(0.0, 40.0),
+            NSSize::new(320.0, 160.0),
+        ));
+        content_view.addSubview(&port);
+
+        let _adapter = HostedView::attach_macos_test_accessibility_adapter(&content_view, update);
+
+        // Query `accessibilityParent` on `WKWebView` BEFORE any top-down walk.
+        let resolved_parent = accessibility_parent_of(&wk_web_view)
+            .expect("WKWebView must resolve its AccessKit parent bottom-up");
+        assert_eq!(
+            accessibility_role_of(&resolved_parent).as_deref(),
+            Some("AXGroup")
+        );
+        assert_eq!(
+            accessibility_title_of(&resolved_parent).as_deref(),
+            Some("Direct Focus Page")
+        );
+
+        let root_node = accessibility_parent_of(&resolved_parent)
+            .expect("resolved hosted node must link to the AccessKit root");
+        let siblings = accessibility_children_of(&root_node);
+        assert_eq!(siblings.len(), 3);
+        assert_eq!(
+            Retained::as_ptr(&siblings[1]),
+            Retained::as_ptr(&resolved_parent)
+        );
+        assert_eq!(
+            accessibility_title_of(&siblings[0]).as_deref(),
+            Some("Before")
+        );
+        assert_eq!(
+            accessibility_title_of(&siblings[2]).as_deref(),
+            Some("After")
+        );
+        drop(runtime);
+    }
+
     /// A scenario that drives the engine, named by its function.
     macro_rules! engine_scenario {
         ($scenario:ident) => {
@@ -972,6 +1469,9 @@ mod real {
             engine_scenario!(capture_waits_for_real_webview_page_load),
             engine_scenario!(capture_fails_naming_webview_on_real_load_error),
             engine_scenario!(unmounting_real_webview_releases_owed_page_load),
+            engine_scenario!(hosted_wkwebview_emits_group_role_and_honors_modifiers),
+            engine_scenario!(hosted_wkwebview_accessibility_delegates_children_parent_and_hit_test),
+            engine_scenario!(hosted_wkwebview_resolves_parent_bottom_up_before_top_down_walk),
         ];
 
         let hosted = Trial::test(
