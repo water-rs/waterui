@@ -432,6 +432,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSTextStorage",
     "NSTextView",
     "NSTableView",
+    "NSTableViewRowAction",
     "NSTableColumn",
     "NSTableHeaderView",
     "NSTableHeaderCell",

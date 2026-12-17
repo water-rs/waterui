@@ -1227,6 +1227,20 @@ pub fn components_list_item_prose(records: BindingList<Record>) {
 
     let _ = text("a").list_row_deletable(signal.clone());
     let _ = text("a").list_row_insets(EdgeInsets::all(4.0));
+    let _ = text("a")
+        .swipe_actions(
+            SwipeEdge::Leading,
+            swipe_action("Pin", || {}).tint(Color::srgb(245, 158, 11)),
+        )
+        .swipe_actions(
+            SwipeEdge::Trailing,
+            SwipeActions::new([
+                swipe_action("Archive", || {}).enabled(signal.clone()),
+                swipe_action("Delete", || {}).destructive(),
+            ])
+            .allows_full_swipe(false),
+        );
+    let _ = row("Inbox", "12").swipe_actions(SwipeEdge::Trailing, swipe_action("Mute", || {}));
     let _ = text("a").list_min_row_height(0.0);
     let _ = List::for_each(records.clone(), |r: Record| text(r.title))
         .style(ListStyle::Plain)

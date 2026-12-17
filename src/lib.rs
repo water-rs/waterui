@@ -129,7 +129,8 @@ pub mod prelude {
     pub use super::component::link::{Link, link};
     #[cfg(feature = "list")]
     pub use super::component::list::{
-        ForEachExt, List, ListContent, ListMinRowHeight, ListStyle, Row, Section, detail_row,
+        ForEachExt, IntoSwipeActions, List, ListContent, ListMinRowHeight, ListRowSwipeActions,
+        ListStyle, Row, Section, SwipeAction, SwipeActions, SwipeEdge, detail_row, swipe_action,
     };
     #[cfg(feature = "menu")]
     pub use super::component::menu::{Command, CommandExt, Menu, MenuItem, StandardMenu};

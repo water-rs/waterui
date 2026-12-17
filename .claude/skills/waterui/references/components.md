@@ -870,7 +870,15 @@ toggles the binding, hides or reveals its rows and footer without losing row tag
 selection, and reacts to external writes to the binding. A grouped, filtered list is therefore one `List::content`
 with a `Section` per group, each over its own `SignalCollection`; sections do not nest.
 
-Row modifiers: `.list_row_deletable(signal)`, `.list_row_insets(insets)`; `.list_min_row_height(h)` on
+Row modifiers: `.list_row_deletable(signal)`, `.list_row_insets(insets)`, and
+`.swipe_actions(SwipeEdge::Leading | SwipeEdge::Trailing, actions)` (also `Row::swipe_actions`
+on static `Row`s). Build actions with `swipe_action("Archive", handler)` / `SwipeAction::new`
+(`.icon(...)`, `.tint(color)`, `.destructive()`, `.enabled(signal)` / `.disabled(signal)`), and
+pass a single action, array/`Vec`, reactive `Computed<Vec<SwipeAction>>`, or
+`SwipeActions::new(actions).allows_full_swipe(signal)`. Chaining leading and trailing
+`.swipe_actions(...)` combines both edges on the row; custom trailing actions override built-in
+swipe-to-delete for that row, while leading actions leave trailing delete intact, and enabled
+actions are also surfaced as accessibility custom actions on the row. `.list_min_row_height(h)` on
 any ancestor sets the row-height floor for every list inside (`0.0` sizes rows to their
 content). List presentation style is chosen with `.style(ListStyle::...)` on `List` / `ListBuilder`
 or ambiently across a subtree with `.list_style(ListStyle::...)` (`Automatic`, `Plain`, `Inset`,

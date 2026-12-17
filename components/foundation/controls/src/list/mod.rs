@@ -27,6 +27,7 @@ mod edits;
 mod rows;
 mod section;
 mod selection;
+mod swipe;
 
 pub use content::{
     ContentTags, HoldsTag, ListContent, ListRowConfig, ListScope, Row, RowContent, RowLayout,
@@ -41,6 +42,10 @@ pub use rows::{
 pub use section::Section;
 use selection::RowTags;
 pub use selection::{ListRowTags, ListSelection, ListTagId, SelectableRows};
+pub use swipe::{
+    IntoSwipeActions, ListRowSwipeActions, SwipeAction, SwipeActions, SwipeActionsModifier,
+    SwipeEdge, swipe_action,
+};
 
 /// Erased identity-keyed scroll controller delivered to list backends inside [`ListConfig`].
 ///
