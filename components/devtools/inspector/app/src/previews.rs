@@ -39,6 +39,12 @@ pub fn tree() -> impl View {
     preview_pane(Section::Tree)
 }
 
+/// Standalone preview of the Accessibility audit pane.
+#[preview]
+pub fn audit() -> impl View {
+    preview_pane(Section::Audit)
+}
+
 /// Standalone preview of the Tasks pane.
 #[preview]
 pub fn tasks() -> impl View {
@@ -68,9 +74,10 @@ mod tests {
         let _ = overview().body(&env);
         let _ = frames().body(&env);
         let _ = tree().body(&env);
+        let _ = audit().body(&env);
         let _ = tasks().body(&env);
         let _ = logs().body(&env);
         let _ = signals().body(&env);
-        assert_eq!(Section::ALL.len(), 6);
+        assert_eq!(Section::ALL.len(), 7);
     }
 }
