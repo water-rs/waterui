@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use cocoa_ui::{MainThreadMarker, PlatformView};
 use objc2::MainThreadOnly as _;
+use objc2::Message as _;
 use objc2::rc::{Retained, Weak};
 use objc2_core_graphics::CGColor;
 use objc2_quartz_core::CALayer;
@@ -108,6 +109,10 @@ fn ensure_layer(view: &PlatformView) -> Option<Retained<CALayer>> {
 }
 
 #[cfg(target_os = "ios")]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "matches the macOS ensure_layer signature where NSView::layer is optional"
+)]
 fn ensure_layer(view: &PlatformView) -> Option<Retained<CALayer>> {
     Some(view.layer())
 }
