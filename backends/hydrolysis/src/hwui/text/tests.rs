@@ -795,6 +795,7 @@ fn canvas_text_registers_the_platform_layout_it_leases() {
         Box::new(crate::hwui::platform::tests::Fake::default()),
         surface.encoder().registry().clone(),
         surface.encoder().effects().clone(),
+        surface.encoder().backdrops().clone(),
     ));
     let host = HwuiHost::new(
         backend,

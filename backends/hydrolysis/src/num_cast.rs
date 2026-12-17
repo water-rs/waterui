@@ -139,8 +139,7 @@ pub const fn f64_as_usize(v: f64) -> usize {
 #[cfg(any(
     test,
     all(not(target_arch = "wasm32"), hydrolysis_cherenkov),
-    all(feature = "accessibility", target_os = "android"),
-    all(target_os = "android", not(hydrolysis_hwui)),
+    target_os = "android",
     hydrolysis_win32
 ))]
 pub const fn f64_as_i32(v: f64) -> i32 {

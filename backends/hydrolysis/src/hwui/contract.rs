@@ -487,6 +487,19 @@ fn direct_scene() -> Result<Scene, HwuiError> {
         Field::F("v9", 0.0),
         Field::F("v10", 1.0),
         Field::F("v11", 0.0),
+        Field::U("kind", effect_kind::LUMA_CURVE),
+        Field::F("v0", 0.9),
+        Field::F("v1", 0.83),
+        Field::F("v2", 0.925),
+        Field::F("v3", 0.815),
+        Field::F("v4", 0.75),
+        Field::F("v5", 0.375),
+        Field::F("v6", 0.1),
+        Field::F("v7", 0.0),
+        Field::F("v8", 0.0),
+        Field::F("v9", 0.0),
+        Field::F("v10", 0.0),
+        Field::F("v11", 0.0),
     ];
     let _ = &stages; // kept: the extend below reads it
     let mut buffer = CommandBuffer::new();
@@ -506,7 +519,7 @@ fn direct_scene() -> Result<Scene, HwuiError> {
         layer: 0,
         density: 1.0,
     };
-    let mut define = vec![Field::U("effect", 0), Field::U("stages", 2)];
+    let mut define = vec![Field::U("effect", 0), Field::U("stages", 3)];
     define.extend_from_slice(&stages);
     lower.buffer.op(Op::DefineEffect, &define)?;
     let node = lower.create_node()?;
@@ -2239,6 +2252,7 @@ fn the_hwui_mount_commits_and_reuses_its_nodes() {
         Box::new(crate::hwui::platform::tests::Fake::default()),
         surface.encoder().registry().clone(),
         surface.encoder().effects().clone(),
+        surface.encoder().backdrops().clone(),
     ));
     let host = HwuiHost::new(
         backend,
@@ -2449,5 +2463,733 @@ fn platform_view_node_keeps_parent_composition() {
             .iter()
             .any(|line| line.starts_with("BindPlatformView ")),
         "{removed:?}"
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end mount + frame assertion across all six level/scheme combinations"
+)]
+fn within_window_materials_mount_and_emit_luma_curve_then_blur() {
+    use crate::renderer::material::{CAPTURE_SCALE, MaterialRuntime, WithinWindowLevel};
+    use crate::renderer::mount::{MaterialRequest, Mount, hwui::HwuiHost};
+    use waterui_controls::theme::ColorScheme;
+
+    let levels = [
+        (WithinWindowLevel::Regular, ColorScheme::Light),
+        (WithinWindowLevel::Regular, ColorScheme::Dark),
+        (WithinWindowLevel::Thick, ColorScheme::Light),
+        (WithinWindowLevel::Thick, ColorScheme::Dark),
+        (WithinWindowLevel::UltraThick, ColorScheme::Light),
+        (WithinWindowLevel::UltraThick, ColorScheme::Dark),
+    ];
+
+    for (level, scheme) in levels {
+        let mut surface = HwuiSurface::new(SurfaceId::new(10), || {}).unwrap();
+        let registry = std::rc::Rc::new(cherenkov_record::MaterialRegistry::default());
+        let backend = std::rc::Rc::new(crate::hwui::HwuiResources::new(
+            Box::new(crate::hwui::platform::tests::Fake::default()),
+            surface.encoder().registry().clone(),
+            surface.encoder().effects().clone(),
+            surface.encoder().backdrops().clone(),
+        ));
+        let host = HwuiHost::new(
+            backend,
+            std::rc::Rc::clone(&registry),
+            std::sync::Arc::new(|| {}),
+        );
+        let mut mount = Mount::<HwuiTarget, crate::text::ParleyEngine>::new(
+            std::rc::Rc::clone(surface.shared()),
+            &registry,
+        );
+
+        let bg = crate::renderer::mount::NodeCore::<crate::text::ParleyEngine>::detached();
+        let mut bg_prog = crate::renderer::mount::ProgramBuilder::new(std::rc::Rc::clone(&bg.cell));
+        bg_prog.run().fill(
+            peniko::Fill::NonZero,
+            kurbo::Affine::IDENTITY,
+            &peniko::Brush::Solid(peniko::Color::from_rgb8(230, 38, 38)),
+            None,
+            &kurbo::Rect::new(0.0, 0.0, 160.0, 120.0),
+        );
+        bg.retained.stage(bg_prog.finish());
+
+        let mat = crate::renderer::mount::NodeCore::<crate::text::ParleyEngine>::detached();
+        let mut mat_prog =
+            crate::renderer::mount::ProgramBuilder::new(std::rc::Rc::clone(&mat.cell));
+        mat_prog.program_mut().clip = Some(ShapeData::Rect(Rect::new(0.0, 0.0, 160.0, 120.0)));
+        mat_prog.program_mut().material = Some(MaterialRequest {
+            scope: None,
+            level,
+            scheme,
+            bounds: Rect::new(0.0, 0.0, 160.0, 120.0),
+            visible: true,
+        });
+        mat.retained.stage(mat_prog.finish());
+
+        let roots = [std::rc::Rc::clone(&bg.cell), std::rc::Rc::clone(&mat.cell)];
+        surface
+            .shared()
+            .borrow_mut()
+            .set_clear(color(1.0, 1.0, 1.0, 1.0));
+        let mut wakes = |_cell: &std::rc::Rc<
+            crate::renderer::mount::NodeCell<crate::text::ParleyEngine>,
+        >| { unreachable!("no mounted root carries a producer") };
+        let mut scene_frames = crate::renderer::mount::SceneFrames::default();
+        mount.commit(
+            &host,
+            Affine::IDENTITY,
+            2.0,
+            &roots,
+            crate::renderer::mount::CommitReports {
+                wakes: &mut wakes,
+                scene_frames: &mut scene_frames,
+            },
+            None,
+        );
+
+        surface.frame(Instant::now(), 2.0).unwrap();
+        let log = surface.take_log();
+
+        let runtime = MaterialRuntime::new(level, scheme);
+        let tone = runtime.tone();
+        let expected_sigma = f64::from(runtime.sigma()) * 2.0 * f64::from(CAPTURE_SCALE);
+        let expected_radius =
+            super::geometry::narrow(((expected_sigma - 0.5) / 0.577_35).max(1e-3));
+
+        // Verify colour-then-blur DefineEffect (stage 0 = LUMA_CURVE, stage 1 = BLUR).
+        let define = log
+            .iter()
+            .find(|line| line.starts_with("DefineEffect "))
+            .unwrap_or_else(|| panic!("expected DefineEffect for {level:?}/{scheme:?}: {log:?}"));
+        assert!(
+            define.contains(&format!(
+                "stages=2 kind={} v0={:08x} v1={:08x} v2={:08x} v3={:08x} v4={:08x} v5={:08x} v6={:08x}",
+                effect_kind::LUMA_CURVE,
+                tone.curve[0].to_bits(),
+                tone.curve[1].to_bits(),
+                tone.curve[2].to_bits(),
+                tone.curve[3].to_bits(),
+                tone.amount.to_bits(),
+                tone.chroma.to_bits(),
+                tone.offset.to_bits(),
+            )),
+            "luma-curve stage mismatch for {level:?}/{scheme:?}: {define}"
+        );
+        assert!(
+            define.contains(&format!(
+                "kind={} v0={:08x}",
+                effect_kind::BLUR,
+                expected_radius.to_bits()
+            )),
+            "blur stage mismatch for {level:?}/{scheme:?}: {define}"
+        );
+
+        // Capture node is sized at quarter of 320x240 device px = 80x60.
+        let set_effect = log
+            .iter()
+            .find(|line| line.starts_with("SetEffect ") && !line.contains("effect=4294967295"))
+            .unwrap_or_else(|| panic!("expected capture node SetEffect: {log:?}"));
+        let capture_node: u32 = set_effect
+            .split_whitespace()
+            .find_map(|tok| tok.strip_prefix("node="))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(
+            log.iter().any(|line| {
+                line == &format!(
+                    "SetPosition node={capture_node} left=0 top=0 right=80 bottom=60 clip=0"
+                )
+            }),
+            "capture node should span 80x60 quarter-res px: {log:?}"
+        );
+        assert!(
+            log.iter()
+                .any(|line| line == &format!("DrawNode node={capture_node}")),
+            "material layer should draw the capture node: {log:?}"
+        );
+    }
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "multi-frame lifecycle test covering shared capture, idle reuse, overlay isolation, and ordered release"
+)]
+fn material_group_shares_one_capture_stops_at_anchor_and_releases_in_order() {
+    use crate::hwui::MaterialBackdropSpec;
+    use cherenkov_record::BackdropSample;
+
+    let mut encoder = Encoder::new().unwrap();
+    let root = encoder.tree().root();
+    let bg = LayerId::new(301);
+    let anchor = LayerId::new(302);
+    let card_a = LayerId::new(303);
+    let card_b = LayerId::new(304);
+    let overlay = LayerId::new(305);
+
+    let group = encoder
+        .backdrops()
+        .register(MaterialBackdropSpec {
+            curve: [0.9, 0.83, 0.925, 0.815],
+            amount: 0.75,
+            chroma: 0.375,
+            offset: 0.1,
+            sigma_pt: 29.5,
+            capture_scale: 0.25,
+            display_scale: 2.0,
+            canvas: None,
+            anchor: Some(anchor),
+        })
+        .unwrap();
+
+    let solid = |r: f32, g: f32, b: f32, w: f64, h: f64| {
+        Picture::record(|rec| {
+            rec.fill(Rect::new(0.0, 0.0, w, h), Paint::Solid(color(r, g, b, 1.0)));
+        })
+    };
+
+    encoder
+        .commit(changes(vec![
+            layer(LayerOp::Create(bg)),
+            layer(LayerOp::Push {
+                parent: root,
+                child: bg,
+            }),
+            layer(LayerOp::Content(
+                bg,
+                Some(ContentOp::Replace(solid(0.8, 0.2, 0.2, 200.0, 200.0))),
+            )),
+            layer(LayerOp::Create(anchor)),
+            layer(LayerOp::Push {
+                parent: root,
+                child: anchor,
+            }),
+            layer(LayerOp::Create(card_a)),
+            layer(LayerOp::Push {
+                parent: root,
+                child: card_a,
+            }),
+            layer(LayerOp::Translation(card_a, prop(Vec2::new(20.0, 20.0)))),
+            layer(clip(
+                card_a,
+                ShapeData::Rect(Rect::new(0.0, 0.0, 60.0, 40.0)),
+            )),
+            layer(LayerOp::Backdrop(
+                card_a,
+                Some(Retarget {
+                    target: BackdropSample::new(group.id()),
+                    animation: None,
+                    start: None,
+                }),
+            )),
+            layer(LayerOp::Create(card_b)),
+            layer(LayerOp::Push {
+                parent: root,
+                child: card_b,
+            }),
+            layer(LayerOp::Translation(card_b, prop(Vec2::new(50.0, 40.0)))),
+            layer(clip(
+                card_b,
+                ShapeData::Rect(Rect::new(0.0, 0.0, 60.0, 40.0)),
+            )),
+            layer(LayerOp::Backdrop(
+                card_b,
+                Some(Retarget {
+                    target: BackdropSample::new(group.id()),
+                    animation: None,
+                    start: None,
+                }),
+            )),
+            layer(LayerOp::Create(overlay)),
+            layer(LayerOp::Push {
+                parent: root,
+                child: overlay,
+            }),
+            layer(LayerOp::Content(
+                overlay,
+                Some(ContentOp::Replace(solid(0.0, 0.0, 1.0, 10.0, 10.0))),
+            )),
+        ]))
+        .unwrap();
+
+    let now = Instant::now();
+    encoder.frame(now, 2.0).unwrap();
+    let first = encoder.take_log();
+
+    let bg_node = encoder.node(bg).unwrap();
+    let first_card_node = encoder.node(card_a).unwrap();
+    let second_card_node = encoder.node(card_b).unwrap();
+    let overlay_node = encoder.node(overlay).unwrap();
+
+    // Exactly one DefineEffect and one capture node shared by both cards.
+    assert_eq!(
+        first
+            .iter()
+            .filter(|line| line.starts_with("DefineEffect "))
+            .count(),
+        1,
+        "{first:?}"
+    );
+    let capture_node: u32 = first
+        .iter()
+        .find(|line| line.starts_with("SetEffect "))
+        .unwrap()
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix("node="))
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    // Capture node draws `bg_node`, and draws neither `card_a`, `card_b`, nor `overlay`.
+    let cap_start = first
+        .iter()
+        .position(|line| line.starts_with(&format!("Record node={capture_node} ")))
+        .expect("capture node was recorded");
+    let cap_end = cap_start
+        + first[cap_start..]
+            .iter()
+            .position(|line| line == "EndRecord")
+            .unwrap();
+    let cap_ops = &first[cap_start..=cap_end];
+    assert!(
+        cap_ops
+            .iter()
+            .any(|line| line == &format!("DrawNode node={bg_node}")),
+        "capture should draw preceding bg: {cap_ops:?}"
+    );
+    for forbidden in [first_card_node, second_card_node, overlay_node] {
+        assert!(
+            !cap_ops
+                .iter()
+                .any(|line| line == &format!("DrawNode node={forbidden}")),
+            "capture must not draw layer node {forbidden}: {cap_ops:?}"
+        );
+    }
+
+    // Both card_a and card_b draw the shared capture node.
+    assert_eq!(
+        first
+            .iter()
+            .filter(|line| *line == &format!("DrawNode node={capture_node}"))
+            .count(),
+        2,
+        "{first:?}"
+    );
+
+    // Idle frame re-records nothing.
+    encoder.frame(now, 2.0).unwrap();
+    let idle = encoder.take_log();
+    assert!(
+        !idle.iter().any(|line| line.starts_with("Record ")),
+        "idle frame should not re-record: {idle:?}"
+    );
+
+    // Changing overlay (after cards) does not re-record the capture node.
+    encoder
+        .commit(changes(vec![layer(LayerOp::Content(
+            overlay,
+            Some(ContentOp::Replace(solid(0.0, 1.0, 0.0, 10.0, 10.0))),
+        ))]))
+        .unwrap();
+    encoder.frame(now, 2.0).unwrap();
+    let after_overlay = encoder.take_log();
+    assert!(
+        !after_overlay
+            .iter()
+            .any(|line| line.starts_with(&format!("Record node={capture_node} "))),
+        "overlay change must not re-record capture node: {after_overlay:?}"
+    );
+
+    // Clearing both cards and dropping the group emits ReleaseNode before ReleaseEffect.
+    encoder
+        .commit(changes(vec![
+            layer(LayerOp::Backdrop(card_a, None)),
+            layer(LayerOp::Backdrop(card_b, None)),
+        ]))
+        .unwrap();
+    drop(group);
+    encoder.frame(now, 2.0).unwrap();
+    let released = encoder.take_log();
+    let release_node_pos = released
+        .iter()
+        .position(|line| line == &format!("ReleaseNode node={capture_node}"))
+        .unwrap_or_else(|| panic!("expected ReleaseNode for capture: {released:?}"));
+    let release_effect_pos = released
+        .iter()
+        .position(|line| line.starts_with("ReleaseEffect "))
+        .unwrap_or_else(|| panic!("expected ReleaseEffect for backdrop effect: {released:?}"));
+    assert!(
+        release_node_pos < release_effect_pos,
+        "ReleaseNode must precede ReleaseEffect: {released:?}"
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "table of five explicit refusal scenarios for unsupported HWUI backdrop inputs"
+)]
+fn unsupported_backdrop_configurations_are_refused_honestly() {
+    use crate::hwui::MaterialBackdropSpec;
+    use cherenkov_record::{BackdropId, BackdropOuter, BackdropSample, Projective, Refraction};
+
+    let spec = |anchor| MaterialBackdropSpec {
+        curve: [0.9, 0.83, 0.925, 0.815],
+        amount: 0.75,
+        chroma: 0.375,
+        offset: 0.1,
+        sigma_pt: 29.5,
+        capture_scale: 0.25,
+        display_scale: 1.0,
+        canvas: None,
+        anchor,
+    };
+
+    // 1. Missing clip shape.
+    {
+        let mut encoder = Encoder::new().unwrap();
+        let root = encoder.tree().root();
+        let mat = LayerId::new(401);
+        let group = encoder.backdrops().register(spec(None)).unwrap();
+        encoder
+            .commit(changes(vec![
+                layer(LayerOp::Create(mat)),
+                layer(LayerOp::Push {
+                    parent: root,
+                    child: mat,
+                }),
+                layer(LayerOp::Backdrop(
+                    mat,
+                    Some(Retarget {
+                        target: BackdropSample::new(group.id()),
+                        animation: None,
+                        start: None,
+                    }),
+                )),
+            ]))
+            .unwrap();
+        let err = encoder.frame(Instant::now(), 1.0).unwrap_err();
+        assert!(
+            matches!(err, HwuiError::Unsupported { layer: 401, .. })
+                && err.to_string().contains("clip"),
+            "{err}"
+        );
+    }
+
+    // 2. Per-member backdrop effect.
+    {
+        let mut encoder = Encoder::new().unwrap();
+        let root = encoder.tree().root();
+        let mat = LayerId::new(402);
+        let group = encoder.backdrops().register(spec(None)).unwrap();
+        let refraction = Refraction {
+            depth: 10.0,
+            strength: 20.0,
+        };
+        encoder
+            .commit(changes(vec![
+                layer(LayerOp::Create(mat)),
+                layer(LayerOp::Push {
+                    parent: root,
+                    child: mat,
+                }),
+                layer(clip(mat, ShapeData::Rect(Rect::new(0.0, 0.0, 40.0, 40.0)))),
+                layer(LayerOp::Backdrop(
+                    mat,
+                    Some(Retarget {
+                        target: BackdropSample::with_effect(group.id(), refraction),
+                        animation: None,
+                        start: None,
+                    }),
+                )),
+            ]))
+            .unwrap();
+        let err = encoder.frame(Instant::now(), 1.0).unwrap_err();
+        assert!(
+            matches!(err, HwuiError::Unsupported { layer: 402, .. }),
+            "{err}"
+        );
+    }
+
+    // 3. Non-zero outer extent.
+    {
+        let mut encoder = Encoder::new().unwrap();
+        let root = encoder.tree().root();
+        let mat = LayerId::new(403);
+        let group = encoder.backdrops().register(spec(None)).unwrap();
+        encoder
+            .commit(changes(vec![
+                layer(LayerOp::Create(mat)),
+                layer(LayerOp::Push {
+                    parent: root,
+                    child: mat,
+                }),
+                layer(clip(mat, ShapeData::Rect(Rect::new(0.0, 0.0, 40.0, 40.0)))),
+                layer(LayerOp::Backdrop(
+                    mat,
+                    Some(Retarget {
+                        target: BackdropSample::new(group.id())
+                            .outer(BackdropOuter::new(8.0).unwrap()),
+                        animation: None,
+                        start: None,
+                    }),
+                )),
+            ]))
+            .unwrap();
+        let err = encoder.frame(Instant::now(), 1.0).unwrap_err();
+        assert!(
+            matches!(err, HwuiError::Unsupported { layer: 403, .. }),
+            "{err}"
+        );
+    }
+
+    // 4. Unregistered backdrop id.
+    {
+        let mut encoder = Encoder::new().unwrap();
+        let root = encoder.tree().root();
+        let mat = LayerId::new(404);
+        encoder
+            .commit(changes(vec![
+                layer(LayerOp::Create(mat)),
+                layer(LayerOp::Push {
+                    parent: root,
+                    child: mat,
+                }),
+                layer(clip(mat, ShapeData::Rect(Rect::new(0.0, 0.0, 40.0, 40.0)))),
+                layer(LayerOp::Backdrop(
+                    mat,
+                    Some(Retarget {
+                        target: BackdropSample::new(BackdropId::new(999)),
+                        animation: None,
+                        start: None,
+                    }),
+                )),
+            ]))
+            .unwrap();
+        let err = encoder.frame(Instant::now(), 1.0).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                HwuiError::Unregistered {
+                    layer: 404,
+                    kind: "backdrop",
+                    id: 999
+                }
+            ),
+            "{err}"
+        );
+    }
+
+    // 5. Projective (3D perspective) transform on material member.
+    {
+        let mut encoder = Encoder::new().unwrap();
+        let root = encoder.tree().root();
+        let mat = LayerId::new(405);
+        let group = encoder.backdrops().register(spec(None)).unwrap();
+        let perspective = Projective::perspective(400.0).unwrap();
+        encoder
+            .commit(changes(vec![
+                layer(LayerOp::Create(mat)),
+                layer(LayerOp::Push {
+                    parent: root,
+                    child: mat,
+                }),
+                layer(LayerOp::Projection(mat, perspective)),
+                layer(LayerOp::Tilt(mat, prop(Vec2::new(0.4, 0.0)))),
+                layer(clip(mat, ShapeData::Rect(Rect::new(0.0, 0.0, 40.0, 40.0)))),
+                layer(LayerOp::Backdrop(
+                    mat,
+                    Some(Retarget {
+                        target: BackdropSample::new(group.id()),
+                        animation: None,
+                        start: None,
+                    }),
+                )),
+            ]))
+            .unwrap();
+        let err = encoder.frame(Instant::now(), 1.0).unwrap_err();
+        assert!(
+            matches!(err, HwuiError::Unsupported { layer: 405, .. })
+                && err.to_string().contains("projective"),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn spine_ancestor_with_opacity_isolates_backdrop_prefix() {
+    use crate::hwui::MaterialBackdropSpec;
+    use cherenkov_record::BackdropSample;
+
+    let mut encoder = Encoder::new().unwrap();
+    let root = encoder.tree().root();
+    let container = LayerId::new(501);
+    let inner_bg = LayerId::new(502);
+    let mat = LayerId::new(503);
+
+    let group = encoder
+        .backdrops()
+        .register(MaterialBackdropSpec {
+            curve: [0.9, 0.83, 0.925, 0.815],
+            amount: 0.75,
+            chroma: 0.375,
+            offset: 0.1,
+            sigma_pt: 22.5,
+            capture_scale: 0.25,
+            display_scale: 1.0,
+            canvas: None,
+            anchor: None,
+        })
+        .unwrap();
+
+    encoder
+        .commit(changes(vec![
+            layer(LayerOp::Create(container)),
+            layer(LayerOp::Push {
+                parent: root,
+                child: container,
+            }),
+            layer(LayerOp::Opacity(container, prop(0.5))),
+            layer(LayerOp::Create(inner_bg)),
+            layer(LayerOp::Push {
+                parent: container,
+                child: inner_bg,
+            }),
+            layer(LayerOp::Content(
+                inner_bg,
+                Some(ContentOp::Replace(plain_picture())),
+            )),
+            layer(LayerOp::Create(mat)),
+            layer(LayerOp::Push {
+                parent: container,
+                child: mat,
+            }),
+            layer(clip(mat, ShapeData::Rect(Rect::new(0.0, 0.0, 20.0, 20.0)))),
+            layer(LayerOp::Backdrop(
+                mat,
+                Some(Retarget {
+                    target: BackdropSample::new(group.id()),
+                    animation: None,
+                    start: None,
+                }),
+            )),
+        ]))
+        .unwrap();
+
+    encoder.frame(Instant::now(), 1.0).unwrap();
+    let log = encoder.take_log();
+
+    // Isolated helper node for `container`'s opacity prefix carries `alpha=0.5`.
+    assert!(
+        log.iter()
+            .filter(|line| {
+                line.starts_with("SetAlpha ")
+                    && line.contains(&format!("alpha={:08x}", 0.5_f32.to_bits()))
+            })
+            .count()
+            >= 2,
+        "both container and its backdrop isolation helper should set alpha=0.5: {log:?}"
+    );
+    // Record / EndRecord must balance.
+    let records = log.iter().filter(|l| l.starts_with("Record ")).count();
+    let ends = log.iter().filter(|l| *l == "EndRecord").count();
+    assert_eq!(records, ends, "{log:?}");
+}
+
+#[test]
+fn window_material_samples_window_clear_color_on_hwui() {
+    use crate::renderer::material::WithinWindowLevel;
+    use crate::renderer::mount::{MaterialRequest, Mount, hwui::HwuiHost};
+    use waterui_controls::theme::ColorScheme;
+
+    let mut surface = HwuiSurface::new(SurfaceId::new(11), || {}).unwrap();
+    let registry = std::rc::Rc::new(cherenkov_record::MaterialRegistry::default());
+    let backend = std::rc::Rc::new(crate::hwui::HwuiResources::new(
+        Box::new(crate::hwui::platform::tests::Fake::default()),
+        surface.encoder().registry().clone(),
+        surface.encoder().effects().clone(),
+        surface.encoder().backdrops().clone(),
+    ));
+    let host = HwuiHost::new(
+        backend,
+        std::rc::Rc::clone(&registry),
+        std::sync::Arc::new(|| {}),
+    );
+    let mut mount = Mount::<HwuiTarget, crate::text::ParleyEngine>::new(
+        std::rc::Rc::clone(surface.shared()),
+        &registry,
+    );
+
+    let content = crate::renderer::mount::NodeCore::<crate::text::ParleyEngine>::detached();
+    let mut content_prog =
+        crate::renderer::mount::ProgramBuilder::new(std::rc::Rc::clone(&content.cell));
+    content_prog.run().fill(
+        peniko::Fill::NonZero,
+        kurbo::Affine::IDENTITY,
+        &peniko::Brush::Solid(peniko::Color::from_rgb8(255, 0, 0)),
+        None,
+        &kurbo::Rect::new(0.0, 0.0, 40.0, 40.0),
+    );
+    content.retained.stage(content_prog.finish());
+
+    surface
+        .shared()
+        .borrow_mut()
+        .set_clear(color(0.95, 0.95, 0.95, 1.0));
+    let window_material = MaterialRequest {
+        scope: None,
+        level: WithinWindowLevel::Regular,
+        scheme: ColorScheme::Light,
+        bounds: Rect::new(0.0, 0.0, 160.0, 120.0),
+        visible: true,
+    };
+    let mut wakes = |_cell: &std::rc::Rc<
+        crate::renderer::mount::NodeCell<crate::text::ParleyEngine>,
+    >| { unreachable!("no mounted root carries a producer") };
+    let mut scene_frames = crate::renderer::mount::SceneFrames::default();
+    mount.commit(
+        &host,
+        Affine::IDENTITY,
+        2.0,
+        std::slice::from_ref(&content.cell),
+        crate::renderer::mount::CommitReports {
+            wakes: &mut wakes,
+            scene_frames: &mut scene_frames,
+        },
+        Some(&window_material),
+    );
+
+    surface.frame(Instant::now(), 2.0).unwrap();
+    let log = surface.take_log();
+    let capture_node: u32 = log
+        .iter()
+        .find(|line| line.starts_with("SetEffect ") && !line.contains("effect=4294967295"))
+        .expect("window material created a filtered capture node")
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix("node="))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let cap_start = log
+        .iter()
+        .position(|line| line.starts_with(&format!("Record node={capture_node} ")))
+        .expect("capture node was recorded");
+    let cap_end = cap_start
+        + log[cap_start..]
+            .iter()
+            .position(|line| line == "EndRecord")
+            .unwrap();
+    let cap_ops = &log[cap_start..=cap_end];
+    assert!(
+        cap_ops.iter().any(|line| line.starts_with("Fill ")),
+        "window material capture should fill with window clear colour: {cap_ops:?}"
+    );
+    assert!(
+        log.iter()
+            .any(|line| line == &format!("DrawNode node={capture_node}")),
+        "window layer should draw capture node underneath content: {log:?}"
     );
 }

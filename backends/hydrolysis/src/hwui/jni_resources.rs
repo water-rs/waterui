@@ -58,6 +58,7 @@ impl HwuiResources {
             Box::new(platform),
             encoder.registry().clone(),
             encoder.effects().clone(),
+            encoder.backdrops().clone(),
         ))
     }
 }

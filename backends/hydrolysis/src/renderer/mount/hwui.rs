@@ -1,9 +1,12 @@
 //! The HWUI layer target: the mount's commit seam for the Android
 //! `RenderNode` backend. Primitive, text and picture recording are fully
-//! supported, and `FilteredView` and the overscroll stretch lower to native
-//! `RenderEffect` chains; GPU-content and material capabilities are named
-//! refusals at install, matching `Encoder::refuse`'s policy — the issues
-//! that carry each capability are named in the contract violation.
+//! supported, `FilteredView` and the overscroll stretch lower to native
+//! `RenderEffect` chains, and within-window `Material` (`Regular`, `Thick`,
+//! `UltraThick`) lowers to quarter-resolution `RenderNode` backdrop captures
+//! filtered by the colour-then-blur `RenderEffect` chain
+//! (`luma_curve.agsl` + `createBlurEffect`, matching water-rs/waterui#1854).
+//! Custom WGSL backdrop shaders (`ChromeMaterial`) have no HWUI pipeline and
+//! remain explicit contract refusals.
 
 use std::convert::Infallible;
 use std::rc::Rc;
@@ -28,7 +31,7 @@ use crate::renderer::ProducerWake;
 use crate::renderer::effects::FilteredRuntime;
 use crate::renderer::mount::backdrop::{
     BackdropGroupKey, ChromeBackdropGroups, ChromeGroupKey, ChromeMemberPayload, ChromeParams,
-    MaterialBackdropGroups, MaterialMembership, MemberBind,
+    MaterialBackdropGroups, MaterialMembership, MemberBind, MemberJoin, Unbound,
 };
 use crate::renderer::mount::target::{FilterHandle, LayerTarget, MaterialTerms};
 use crate::renderer::recording::SceneResources;
@@ -111,7 +114,7 @@ impl<E: crate::text::TextEngine> TextBackend for HwuiText<E> {
 
 impl<E: crate::text::TextEngine> LayerTarget<E> for HwuiTarget {
     type Host = HwuiHost;
-    type Group = Infallible;
+    type Group = crate::hwui::HwuiBackdropGroup;
     type Shader = Infallible;
     type ContentShader = Infallible;
 
@@ -230,19 +233,65 @@ impl<E: crate::text::TextEngine> LayerTarget<E> for HwuiTarget {
     }
 
     fn mount_material(
-        _host: &Self::Host,
-        _tx: &mut Transaction<'_, Self>,
-        _groups: &mut MaterialBackdropGroups<Self::Group, E>,
-        _layer: &Layer,
-        _key: BackdropGroupKey,
-        _display_scale: f64,
-        _membership: &MaterialMembership<E>,
-        _bind: MemberBind,
+        host: &Self::Host,
+        tx: &mut Transaction<'_, Self>,
+        groups: &mut MaterialBackdropGroups<Self::Group, E>,
+        layer: &Layer,
+        key: BackdropGroupKey,
+        display_scale: f64,
+        membership: &MaterialMembership<E>,
+        bind: MemberBind,
     ) {
-        contract_violation!(
-            "hydrolysis HWUI: Material requires the HWUI backdrop realization \
-             (water-rs/waterui#1899); the layer joins no backdrop group"
+        groups.join(
+            tx,
+            key,
+            key.runtime(),
+            display_scale,
+            MemberJoin {
+                layer,
+                membership,
+                payload: || (),
+                resolve: super::layers::NodeLayers::frame_layer,
+            },
+            (
+                |runtime: &crate::renderer::material::MaterialRuntime, scale| {
+                    let tone = runtime.tone();
+                    let spec = crate::hwui::MaterialBackdropSpec {
+                        curve: tone.curve,
+                        amount: tone.amount,
+                        chroma: tone.chroma,
+                        offset: tone.offset,
+                        sigma_pt: runtime.sigma(),
+                        capture_scale: crate::renderer::material::CAPTURE_SCALE,
+                        display_scale: scale,
+                        canvas: key.canvas,
+                        anchor: key.anchor,
+                    };
+                    host.backend
+                        .register_material_backdrop(spec)
+                        .map_err(|error| {
+                            contract_violation!(
+                                "hydrolysis HWUI: within-window Material backdrop group failed to \
+                                 register ({error}); the layer joins no backdrop group"
+                            );
+                            Unbound
+                        })
+                },
+                |tx: &mut Transaction<'_, Self>,
+                 member: &Layer,
+                 _payload: &(),
+                 group: &Self::Group,
+                 _scale: f64| {
+                    tx[member].backdrop(group.sample());
+                    Ok(())
+                },
+            ),
+            bind,
         );
+    }
+
+    fn clear_material(tx: &mut Transaction<'_, Self>, layer: &Layer) {
+        tx[layer].clear_backdrop();
     }
 
     fn material_terms(host: &Self::Host) -> &MaterialTerms<Self::Shader, Self::ContentShader> {
@@ -262,8 +311,8 @@ impl<E: crate::text::TextEngine> LayerTarget<E> for HwuiTarget {
         _bind: MemberBind,
     ) {
         contract_violation!(
-            "hydrolysis HWUI: material chrome requires HWUI backdrop shaders \
-             (water-rs/waterui#1899); the layer joins no chrome group"
+            "hydrolysis HWUI: ChromeMaterial backdrop shaders are not supported by the Android \
+             HWUI RenderNode target; the layer joins no chrome group"
         );
     }
 }
