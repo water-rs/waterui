@@ -35,6 +35,7 @@ members = [
     # The Android debug app's Rust half is a package nested inside the
     # backend's directory, so it joins the workspace explicitly.
     "backends/hydrolysis/android/test-app/rust",
+    "backends/hydrolysis/scripts/smoke",
     # The engine family under `graphics/` (#1449): the `cherenkov` crates in
     # `graphics/cherenkov/` and the `filtrate` family in `graphics/filtrate/`.
     # The iOS bench project under `graphics/cherenkov/bench/ios/` carries
@@ -421,7 +422,7 @@ erased-serde = { version = "0.4.10", default-features = false, features = ["allo
 # creates a GPU instance enables its target's one native backend (`dx12` on
 # Windows, `metal` on Apple, `vulkan` on Linux and Android) in a target table.
 wgpu = { version = "31.0.1", default-features = false, features = ["std", "wgsl", "webgpu"] }
-parley = { version = "0.12", default-features = false }
+parley = { version = "0.14", default-features = false }
 kurbo = "0.13"
 skrifa = "0.48.0"
 toml = "1.1.8"

@@ -1,18 +1,24 @@
 //! Git-owned channel facts, read from one fetched object database.
 
+use std::path::Path;
+
 use eyre::{Result, WrapErr as _, bail, eyre};
 
 use crate::toolchain::{Host, git};
 
 #[derive(Debug)]
-pub(super) struct FrameworkTree {
+pub(in crate::project_model) struct FrameworkTree {
     directory: tempfile::TempDir,
     repository: String,
-    pub(super) revision: String,
+    pub(in crate::project_model) revision: String,
 }
 
 impl FrameworkTree {
-    pub(super) async fn fetch(host: &Host, repository: &str, revision: &str) -> Result<Self> {
+    pub(in crate::project_model) async fn fetch(
+        host: &Host,
+        repository: &str,
+        revision: &str,
+    ) -> Result<Self> {
         super::validate_rev(revision)?;
         let directory = tempfile::Builder::new()
             .prefix("waterui-framework-")
@@ -255,6 +261,60 @@ impl FrameworkTree {
             .await?
             .and_then(|(kind, object)| (kind == "commit").then_some(object)))
     }
+
+    /// Materializes `repo_rel` at `self.revision` into `dest_work_tree`
+    /// without mutating this object-store repository's working tree or index.
+    ///
+    /// Returns `Ok(false)` when `repo_rel` does not exist at `self.revision`.
+    ///
+    /// # Errors
+    /// Returns an error if `repo_rel` is not a git tree entry or `git checkout` fails.
+    pub(in crate::project_model) async fn extract_dir(
+        &self,
+        host: &Host,
+        repo_rel: &str,
+        dest_work_tree: &Path,
+    ) -> Result<bool> {
+        match self.entry(host, repo_rel).await? {
+            None => return Ok(false),
+            Some((kind, _)) if kind == "tree" => {}
+            Some((kind, _)) => {
+                bail!(
+                    "expected a directory at {repo_rel} at {}, found a git {kind}",
+                    self.revision
+                );
+            }
+        }
+        smol::fs::create_dir_all(dest_work_tree).await?;
+        let index_dir = tempfile::Builder::new()
+            .prefix("waterui-skill-index-")
+            .tempdir_in(host.temp_dir())?;
+        let index_file = index_dir.path().join("index");
+        let work_tree = dest_work_tree.to_string_lossy().into_owned();
+        let repo_host = host
+            .clone()
+            .with_cwd(self.directory.path())
+            .with_env("GIT_INDEX_FILE", &index_file);
+        git::run(
+            &repo_host,
+            [
+                "--work-tree",
+                work_tree.as_str(),
+                "checkout",
+                self.revision.as_str(),
+                "--",
+                repo_rel,
+            ],
+        )
+        .await
+        .wrap_err_with(|| {
+            format!(
+                "failed to check out {repo_rel} at {} from {}",
+                self.revision, self.repository
+            )
+        })?;
+        Ok(true)
+    }
 }
 
 #[cfg(test)]
@@ -343,5 +403,79 @@ mod tests {
             Ok::<_, eyre::Report>(())
         })
         .expect("real git ancestry verification should succeed");
+    }
+
+    #[test]
+    fn extract_dir_checks_out_subtree_at_pinned_revision() {
+        let host = Host::current();
+        let (origin, _historical, tip, _unrelated) = init_origin_repo(&host);
+        let repo = host
+            .clone()
+            .with_cwd(origin.path())
+            .with_env("GIT_AUTHOR_NAME", "Test")
+            .with_env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .with_env("GIT_COMMITTER_NAME", "Test")
+            .with_env("GIT_COMMITTER_EMAIL", "test@example.com");
+        let rev = smol::block_on(async {
+            smol::fs::create_dir_all(origin.path().join(".claude/skills/waterui/references"))
+                .await?;
+            smol::fs::write(
+                origin.path().join(".claude/skills/waterui/SKILL.md"),
+                "v1\n",
+            )
+            .await?;
+            smol::fs::write(
+                origin
+                    .path()
+                    .join(".claude/skills/waterui/references/project.md"),
+                "ref\n",
+            )
+            .await?;
+            git::run(&repo, ["add", ".claude/skills/waterui"]).await?;
+            let tree = git::run(&repo, ["write-tree"]).await?.trim().to_owned();
+            let sha = git::run(&repo, ["commit-tree", &tree, "-p", &tip, "-m", "add skill"])
+                .await?
+                .trim()
+                .to_owned();
+            git::run(&repo, ["update-ref", "refs/heads/main", &sha]).await?;
+            Ok::<_, eyre::Report>(sha)
+        })
+        .expect("commit skill directory");
+
+        let url = url::Url::from_directory_path(origin.path())
+            .expect("origin path converts to file URL")
+            .to_string();
+        smol::block_on(async {
+            let fetched = FrameworkTree::fetch(&host, &url, &rev).await?;
+            let missing_stage = tempfile::tempdir_in(host.temp_dir())?;
+            assert!(
+                !fetched
+                    .extract_dir(&host, ".claude/skills/missing", missing_stage.path())
+                    .await?
+            );
+
+            let stage = tempfile::tempdir_in(host.temp_dir())?;
+            assert!(
+                fetched
+                    .extract_dir(&host, ".claude/skills/waterui", stage.path())
+                    .await?
+            );
+            assert_eq!(
+                smol::fs::read_to_string(stage.path().join(".claude/skills/waterui/SKILL.md"))
+                    .await?,
+                "v1\n"
+            );
+            assert_eq!(
+                smol::fs::read_to_string(
+                    stage
+                        .path()
+                        .join(".claude/skills/waterui/references/project.md")
+                )
+                .await?,
+                "ref\n"
+            );
+            Ok::<_, eyre::Report>(())
+        })
+        .expect("extract_dir should materialize subtree");
     }
 }

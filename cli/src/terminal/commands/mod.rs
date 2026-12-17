@@ -229,6 +229,7 @@ pub mod mcp;
 pub mod package;
 pub mod preview;
 pub mod run;
+pub mod skill;
 #[cfg(target_os = "macos")]
 pub mod test_runner;
 pub mod update;

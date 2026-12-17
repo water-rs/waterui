@@ -13,9 +13,10 @@ use aither_mcp::protocol::{
 };
 use aither_mcp::transport::{DuplexTransport, Transport};
 use futures_lite::future::block_on;
-use waterui::component::{button, field, toggle, vstack};
+use waterui::component::{button, field, spacer, toggle, vstack};
 use waterui::text;
-use waterui::{Binding, Signal as _, Str};
+use waterui::{Binding, Signal as _, Str, ViewExt as _};
+use waterui_controls::CommandExt as _;
 use waterui_mcp::{ServerInfo, serve};
 use waterui_testing::{OffscreenApp, ui};
 
@@ -416,4 +417,152 @@ fn inverted_wait(client: &mut DuplexTransport) {
         "inverted wait: {}",
         tool_text(&forbidden)
     );
+}
+
+/// Decodes standard base64 (with optional `=` padding) for PNG image assertions.
+fn decode_base64(input: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf = 0_u32;
+    let mut bits = 0_u8;
+    for byte in input.bytes() {
+        let val = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\n' | b'\r' | b' ' => continue,
+            other => panic!("unexpected base64 byte {other}"),
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    out
+}
+
+fn screenshot_rgba(
+    client: &mut DuplexTransport,
+    tool: &str,
+    args: serde_json::Value,
+) -> image::RgbaImage {
+    let result = call_tool(client, tool, args);
+    assert!(!result.is_error, "{tool} failed: {:?}", result.content);
+    let [Content::Image(img)] = result.content.as_slice() else {
+        panic!(
+            "expected image content from {tool}, got {:?}",
+            result.content
+        );
+    };
+    assert_eq!(img.mime_type, "image/png");
+    let png = decode_base64(&img.data);
+    image::load_from_memory(&png)
+        .expect("screenshot must be valid PNG")
+        .to_rgba8()
+}
+
+/// water-rs/waterui#1863 repro: a context menu opened near the main window's
+/// bottom edge extends below the main window. `screenshot` (and
+/// `advance(screenshot: true)`) must expand to include the popup rather than
+/// clipping it to the main window's bounds, and return to the main window's
+/// dimensions once dismissed.
+#[test]
+fn mcp_screenshot_includes_overflowing_popup_window() {
+    let mount_popup = || {
+        ui().theme(hydrolysis_m3::Material3::defaults())
+            .viewport(240, 140)
+            .mount_offscreen(|| {
+                vstack((
+                    spacer(),
+                    button("Bottom Row").action(|| {}).context_menu(vec![
+                        "Command 1".action(|| {}),
+                        "Command 2".action(|| {}),
+                        "Command 3".action(|| {}),
+                        "Command 4".action(|| {}),
+                        "Command 5".action(|| {}),
+                        "Command 6".action(|| {}),
+                        "Command 7".action(|| {}),
+                        "Command 8".action(|| {}),
+                    ]),
+                ))
+            })
+    };
+
+    let (mut client, server) = DuplexTransport::pair();
+    let info = ServerInfo {
+        name: "waterui-mcp-1863".to_owned(),
+        version: Some("0.0.0".to_owned()),
+    };
+    let server_thread = std::thread::spawn(move || serve(server, mount_popup, info));
+
+    initialize(&mut client);
+
+    // Baseline: no popup open, screenshot matches the 240x140 main window.
+    let before = screenshot_rgba(&mut client, "screenshot", serde_json::json!({}));
+    assert_eq!(before.dimensions(), (240, 140));
+
+    // Secondary-click the row near the bottom edge to open the tall context menu.
+    let row = call_tool(
+        &mut client,
+        "find",
+        serde_json::json!({"label": "Bottom Row"}),
+    );
+    let row_id = first_node_id(tool_text(&row));
+    let opened = call_tool(
+        &mut client,
+        "pointer",
+        serde_json::json!({"kind": "secondary_click", "node": row_id, "x": 0.5, "y": 0.5}),
+    );
+    assert!(
+        !opened.is_error,
+        "secondary_click failed: {}",
+        tool_text(&opened)
+    );
+
+    // Screenshot must expand below y=140 to capture the overflowing popup.
+    let with_popup = screenshot_rgba(&mut client, "screenshot", serde_json::json!({}));
+    assert!(
+        with_popup.height() > 140,
+        "expected screenshot height > 140 when popup extends past bottom edge, got {}x{}",
+        with_popup.width(),
+        with_popup.height()
+    );
+    let has_popup_pixels_below_main = (140..with_popup.height()).any(|y| {
+        (0..with_popup.width()).any(|x| {
+            let px = with_popup.get_pixel(x, y).0;
+            px[0] < 250 || px[1] < 250 || px[2] < 250
+        })
+    });
+    assert!(
+        has_popup_pixels_below_main,
+        "expected rendered popup pixels in the extended region below y=140"
+    );
+
+    // `advance(screenshot: true)` goes through the same path.
+    let advanced = screenshot_rgba(
+        &mut client,
+        "advance",
+        serde_json::json!({"duration_ms": 16, "screenshot": true}),
+    );
+    assert_eq!(advanced.dimensions(), with_popup.dimensions());
+
+    // Clicking outside the popup dismisses it and restores the main window's
+    // screenshot dimensions.
+    let dismissed = call_tool(
+        &mut client,
+        "pointer",
+        serde_json::json!({"kind": "tap", "x": 10.0, "y": 10.0}),
+    );
+    assert!(!dismissed.is_error);
+    let after = screenshot_rgba(&mut client, "screenshot", serde_json::json!({}));
+    assert_eq!(after.dimensions(), (240, 140));
+
+    block_on(client.close()).expect("close transport");
+    server_thread
+        .join()
+        .expect("server thread panicked")
+        .expect("serve returned an error");
 }

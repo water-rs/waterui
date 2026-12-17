@@ -278,41 +278,27 @@ impl Project {
             return Manifest::open(direct_water).await.map_err(Into::into);
         }
         let layout = resolve_channel_workspace(host, path).await?;
-        let mut manifests = Vec::with_capacity(layout.waterui_members.len());
-        for member in &layout.waterui_members {
-            let manifest = Manifest::open(member.join("Water.toml")).await?;
-            let fingerprint = channel_selection_fingerprint(&manifest)?;
-            let summary = channel_selection_summary(&manifest);
-            manifests.push((member.as_path(), manifest, fingerprint, summary));
-        }
-        let first_fingerprint = &manifests[0].2;
-        if manifests
-            .iter()
-            .any(|(_, _, fingerprint, _)| fingerprint != first_fingerprint)
-        {
-            let details = manifests
-                .iter()
-                .map(|(member, _, _, summary)| {
-                    let label = member
-                        .strip_prefix(&layout.workspace_root)
-                        .unwrap_or(member);
-                    format!("{}: {summary}", label.display())
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            eyre::bail!(
-                "WaterUI members in the Cargo workspace at {} disagree on their framework \
-                 selection ({details}); run `water channel <channel>` to synchronize them",
-                layout.workspace_root.display()
-            );
-        }
-        let Some((_, manifest, _, _)) = manifests.into_iter().next() else {
-            eyre::bail!(
-                "no Water.toml found in Cargo workspace at {}",
-                layout.workspace_root.display()
-            );
-        };
+        let (_, manifest) = inspect_workspace_channel_manifest(&layout).await?;
         Ok(manifest)
+    }
+
+    pub(in crate::project_model) async fn resolve_skill_target(
+        host: &Host,
+        path: &Path,
+    ) -> eyre::Result<(PathBuf, ResolvedFramework)> {
+        let direct_water = path.join("Water.toml");
+        let (install_root, manifest_dir, manifest) =
+            if smol::fs::metadata(&direct_water).await.is_ok() {
+                let project_root = canonicalize_dir(path).await?;
+                let manifest = Manifest::open(project_root.join("Water.toml")).await?;
+                (project_root.clone(), project_root, manifest)
+            } else {
+                let layout = resolve_channel_workspace(host, path).await?;
+                let (member_dir, manifest) = inspect_workspace_channel_manifest(&layout).await?;
+                (layout.workspace_root, member_dir, manifest)
+            };
+        let framework = resolve_manifest_framework(host, &manifest, &manifest_dir).await?;
+        Ok((install_root, framework))
     }
 
     pub(crate) async fn apply_resolved_channel(
@@ -2537,6 +2523,7 @@ impl Project {
     ) -> Result<Self, FailToCreateProject> {
         // Derive crate name from display name
         let crate_name = options.crate_name()?;
+        let has_explicit_framework = options.framework.is_some();
         let (framework, lockfile) = options
             .resolve_framework(host)
             .await
@@ -2600,6 +2587,18 @@ impl Project {
         crate::mcp::ensure_mcp_json(&path)
             .await
             .map_err(FailToCreateProject::Scaffold)?;
+        // `.claude/skills/waterui/` pairs with `.mcp.json` so agent clients
+        // start with documentation matching the project's framework revision.
+        if !has_explicit_framework
+            || ctx.framework.local_checkout_root().is_some()
+            || crate::project_model::skill::is_cached_for(host, &ctx.framework)
+                .await
+                .map_err(|error| FailToCreateProject::Scaffold(std::io::Error::other(error)))?
+        {
+            crate::project_model::skill::ensure_project_skill(host, &path, &ctx.framework)
+                .await
+                .map_err(|error| FailToCreateProject::Scaffold(std::io::Error::other(error)))?;
+        }
         Self::write_scaffold_lockfiles(&path, &ctx.framework, &options, lockfile).await?;
 
         let manifest = Self::scaffold_manifest(&options, framework, assets_path, apple);
@@ -3356,6 +3355,76 @@ async fn resolve_channel_workspace(host: &Host, path: &Path) -> eyre::Result<Cha
         waterui_members,
         primary_member,
     })
+}
+
+async fn inspect_workspace_channel_manifest(
+    layout: &ChannelWorkspace,
+) -> eyre::Result<(PathBuf, Manifest)> {
+    let mut manifests = Vec::with_capacity(layout.waterui_members.len());
+    for member in &layout.waterui_members {
+        let manifest = Manifest::open(member.join("Water.toml")).await?;
+        let fingerprint = channel_selection_fingerprint(&manifest)?;
+        let summary = channel_selection_summary(&manifest);
+        manifests.push((member.clone(), manifest, fingerprint, summary));
+    }
+    let Some(first) = manifests.first() else {
+        eyre::bail!(
+            "no Water.toml found in Cargo workspace at {}",
+            layout.workspace_root.display()
+        );
+    };
+    let first_fingerprint = &first.2;
+    if manifests
+        .iter()
+        .any(|(_, _, fingerprint, _)| fingerprint != first_fingerprint)
+    {
+        let details = manifests
+            .iter()
+            .map(|(member, _, _, summary)| {
+                let label = member
+                    .strip_prefix(&layout.workspace_root)
+                    .unwrap_or(member);
+                format!("{}: {summary}", label.display())
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        eyre::bail!(
+            "WaterUI members in the Cargo workspace at {} disagree on their framework \
+             selection ({details}); run `water channel <channel>` to synchronize them",
+            layout.workspace_root.display()
+        );
+    }
+    let (member_dir, manifest, _, _) = manifests
+        .into_iter()
+        .next()
+        .expect("checked non-empty above");
+    Ok((member_dir, manifest))
+}
+
+async fn resolve_manifest_framework(
+    host: &Host,
+    manifest: &Manifest,
+    manifest_dir: &Path,
+) -> eyre::Result<ResolvedFramework> {
+    if let Some(framework) = manifest.framework() {
+        let framework = framework.clone().validated().map_err(|error| {
+            eyre::eyre!(
+                "Water.toml records a framework selection waterui-cli {} cannot scaffold: {error:#}",
+                env!("CARGO_PKG_VERSION")
+            )
+        })?;
+        framework.validate_cli(host)?;
+        return Ok(framework);
+    }
+    let Some(waterui_path) = manifest.waterui_path() else {
+        eyre::bail!(
+            "the project records no framework selection; run `water channel` \
+             to select one or point `waterui_path` at a checkout"
+        );
+    };
+    let joined = manifest_dir.join(waterui_path);
+    let root = unblock(move || dunce::canonicalize(joined)).await?;
+    ResolvedFramework::for_local_checkout(host, &root).await
 }
 
 #[cfg(test)]
@@ -4752,6 +4821,11 @@ impl Manifest {
     #[must_use]
     pub fn waterui_path(&self) -> Option<&str> {
         self.waterui_path.as_deref()
+    }
+
+    /// Update the local `WaterUI` repository path.
+    pub fn set_waterui_path(&mut self, waterui_path: Option<String>) {
+        self.waterui_path = waterui_path;
     }
 
     /// The `[patch]` entries the CLI last copied from the `waterui_path`

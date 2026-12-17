@@ -1,6 +1,10 @@
 use std::path::{Path, PathBuf};
 
 use crate::Snapshot;
+use crate::error::VisualDiffError;
+use crate::golden::{
+    GoldenReport, GoldenThreshold, assert_golden_baseline, compare_golden_baseline,
+};
 
 /// Snapshot captured to `WaterUI`'s canonical test artifact layout.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,6 +99,58 @@ impl TestArtifacts {
         self.capture_snapshot(case, stage, snapshot.clone())
             .into_parts()
             .1
+    }
+
+    /// Compares `candidate` against a golden baseline PNG stored at
+    /// `<baseline_dir>/<case>/<stage>.png`, writing any failure artifacts into
+    /// this suite's `<case>` artifact directory.
+    ///
+    /// Respects `WATERUI_UPDATE_GOLDENS=1` to record or update the baseline.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VisualDiffError`] on I/O, image decoding/encoding, missing
+    /// baseline, or invalid configuration errors.
+    pub fn compare_snapshot(
+        &self,
+        case: impl AsRef<str>,
+        stage: impl AsRef<str>,
+        baseline_dir: impl AsRef<Path>,
+        candidate: &Snapshot,
+        threshold: GoldenThreshold,
+    ) -> Result<GoldenReport, VisualDiffError> {
+        let baseline_path = baseline_dir
+            .as_ref()
+            .join(case.as_ref())
+            .join(format!("{}.png", stage.as_ref()));
+        let diff_dir = self.case_dir(case.as_ref());
+        compare_golden_baseline(&baseline_path, &diff_dir, candidate, threshold, None)
+    }
+
+    /// Asserts that `candidate` matches the golden baseline PNG stored at
+    /// `<baseline_dir>/<case>/<stage>.png` under `threshold` (or updates it
+    /// when `WATERUI_UPDATE_GOLDENS=1`), writing failure artifacts into this
+    /// suite's `<case>` artifact directory and panicking on mismatch.
+    ///
+    /// # Panics
+    ///
+    /// Panics if comparison fails with an error or if any configured threshold
+    /// is exceeded.
+    #[track_caller]
+    pub fn assert_snapshot(
+        &self,
+        case: impl AsRef<str>,
+        stage: impl AsRef<str>,
+        baseline_dir: impl AsRef<Path>,
+        candidate: &Snapshot,
+        threshold: GoldenThreshold,
+    ) -> GoldenReport {
+        let baseline_path = baseline_dir
+            .as_ref()
+            .join(case.as_ref())
+            .join(format!("{}.png", stage.as_ref()));
+        let diff_dir = self.case_dir(case.as_ref());
+        assert_golden_baseline(&baseline_path, &diff_dir, candidate, threshold, None)
     }
 }
 
