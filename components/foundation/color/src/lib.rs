@@ -1093,9 +1093,16 @@ mod tests {
             f32::INFINITY,
             f32::NEG_INFINITY,
         ] {
-            let resolved = base.clone().with_headroom(headroom).resolve(&env).snapshot();
+            let resolved = base
+                .clone()
+                .with_headroom(headroom)
+                .resolve(&env)
+                .snapshot();
             for (actual, expected) in resolved.components.iter().zip(baseline.components) {
-                assert!(actual.is_finite(), "channel must be finite for {headroom:?}");
+                assert!(
+                    actual.is_finite(),
+                    "channel must be finite for {headroom:?}"
+                );
                 assert!(
                     approx_eq(*actual, expected, EPSILON),
                     "headroom {headroom:?} altered component: {actual} vs {expected}"
