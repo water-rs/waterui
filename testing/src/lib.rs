@@ -211,6 +211,9 @@ pub use semantics::{CheckedState, NodeBounds, NodeId, NodeSnapshot, Role, TreeSn
 pub use snapshot::{HdrSnapshot, Snapshot};
 #[cfg(feature = "session")]
 pub use wait::{Expectation, WaitOptions, WaitResult};
+/// Scroll axis vocabulary used by `Query::scroll_by` and `ElementRef::scroll_by`.
+#[cfg(feature = "harness")]
+pub use waterui::layout::scroll::Axis;
 #[cfg(feature = "session")]
 pub use waterui_backend_core::input::{KeyCode, Modifiers, PointerKind};
 #[cfg(feature = "session")]

@@ -696,18 +696,27 @@ pub fn format_candidate(node: &NodeSnapshot) -> String {
 
 /// The semantic surface every element handle exposes: accessibility actions.
 impl<R: OffscreenSession> ElementRef<R> {
+    #[track_caller]
+    fn perform_simple_action(
+        &self,
+        app: &mut SemanticApp<R>,
+        context: &str,
+        action: AccessibilityAction,
+    ) {
+        app.assert_current_element(self, context);
+        app.perform_action_expect(self.node_id, action, None);
+    }
+
     /// Performs a click/tap action.
     #[track_caller]
     pub fn tap(&self, app: &mut SemanticApp<R>) {
-        app.assert_current_element(self, "tap");
-        app.perform_action_expect(self.node_id, AccessibilityAction::Click, None);
+        self.perform_simple_action(app, "tap", AccessibilityAction::Click);
     }
 
     /// Requests accessibility focus on the element.
     #[track_caller]
     pub fn focus(&self, app: &mut SemanticApp<R>) {
-        app.assert_current_element(self, "focus");
-        app.perform_action_expect(self.node_id, AccessibilityAction::Focus, None);
+        self.perform_simple_action(app, "focus", AccessibilityAction::Focus);
     }
 
     /// Sets textual value on editable controls.
@@ -726,36 +735,74 @@ impl<R: OffscreenSession> ElementRef<R> {
     /// Increments current value for slider/stepper-like controls.
     #[track_caller]
     pub fn increment(&self, app: &mut SemanticApp<R>) {
-        app.assert_current_element(self, "increment");
-        app.perform_action_expect(self.node_id, AccessibilityAction::Increment, None);
+        self.perform_simple_action(app, "increment", AccessibilityAction::Increment);
     }
 
     /// Decrements current value for slider/stepper-like controls.
     #[track_caller]
     pub fn decrement(&self, app: &mut SemanticApp<R>) {
-        app.assert_current_element(self, "decrement");
-        app.perform_action_expect(self.node_id, AccessibilityAction::Decrement, None);
+        self.perform_simple_action(app, "decrement", AccessibilityAction::Decrement);
     }
 
     /// Scrolls down when supported by the node.
     #[track_caller]
     pub fn scroll_down(&self, app: &mut SemanticApp<R>) {
-        app.assert_current_element(self, "scroll_down");
-        app.perform_action_expect(self.node_id, AccessibilityAction::ScrollDown, None);
+        self.perform_simple_action(app, "scroll_down", AccessibilityAction::ScrollDown);
+    }
+
+    /// Scrolls up when supported by the node.
+    #[track_caller]
+    pub fn scroll_up(&self, app: &mut SemanticApp<R>) {
+        self.perform_simple_action(app, "scroll_up", AccessibilityAction::ScrollUp);
+    }
+
+    /// Scrolls left when supported by the node.
+    #[track_caller]
+    pub fn scroll_left(&self, app: &mut SemanticApp<R>) {
+        self.perform_simple_action(app, "scroll_left", AccessibilityAction::ScrollLeft);
+    }
+
+    /// Scrolls right when supported by the node.
+    #[track_caller]
+    pub fn scroll_right(&self, app: &mut SemanticApp<R>) {
+        self.perform_simple_action(app, "scroll_right", AccessibilityAction::ScrollRight);
+    }
+
+    /// Scrolls enclosing containers to bring this element into view.
+    #[track_caller]
+    pub fn scroll_into_view(&self, app: &mut SemanticApp<R>) {
+        self.perform_simple_action(app, "scroll_into_view", AccessibilityAction::ScrollIntoView);
     }
 
     /// Expands a collapsible node.
     #[track_caller]
     pub fn expand(&self, app: &mut SemanticApp<R>) {
-        app.assert_current_element(self, "expand");
-        app.perform_action_expect(self.node_id, AccessibilityAction::Expand, None);
+        self.perform_simple_action(app, "expand", AccessibilityAction::Expand);
     }
 
     /// Collapses an expanded node.
     #[track_caller]
     pub fn collapse(&self, app: &mut SemanticApp<R>) {
-        app.assert_current_element(self, "collapse");
-        app.perform_action_expect(self.node_id, AccessibilityAction::Collapse, None);
+        self.perform_simple_action(app, "collapse", AccessibilityAction::Collapse);
+    }
+}
+
+/// Converts a single-axis scroll distance (positive = forward along the axis)
+/// into the wheel delta `(dx, dy)` consumed by `SemanticApp::scroll_at`.
+#[cfg(feature = "harness")]
+#[track_caller]
+pub fn scroll_delta_for_axis(axis: waterui::layout::scroll::Axis, delta: f32) -> (f32, f32) {
+    assert!(
+        delta.is_finite(),
+        "waterui-testing scroll_by delta must be finite, got {delta}"
+    );
+    match axis {
+        waterui::layout::scroll::Axis::Horizontal => (-delta, 0.0),
+        waterui::layout::scroll::Axis::Vertical => (0.0, -delta),
+        waterui::layout::scroll::Axis::All => panic!(
+            "waterui-testing scroll_by requires Axis::Horizontal or Axis::Vertical, got Axis::All"
+        ),
+        other => panic!("waterui-testing scroll_by does not support scroll axis {other:?}"),
     }
 }
 
@@ -976,6 +1023,27 @@ impl ElementRef<HeadlessRuntime> {
         app.assert_current_element(self, "magnify");
         let (x, y) = self.pointer_point(app, "magnify", 0.5, 0.5);
         app.magnify_at(x, y, factor);
+    }
+
+    /// Scrolls the element at its reachable center along `axis` by `delta`
+    /// logical points (positive scrolls forward along the axis; negative
+    /// scrolls backward) and settles.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `delta` is non-finite, `axis` is [`Axis::All`](waterui::layout::scroll::Axis::All),
+    /// or the element has no pointer-reachable visible fragment.
+    #[track_caller]
+    pub fn scroll_by(
+        &self,
+        app: &mut SemanticApp<HeadlessRuntime>,
+        axis: waterui::layout::scroll::Axis,
+        delta: f32,
+    ) {
+        app.assert_current_element(self, "scroll_by");
+        let (dx, dy) = scroll_delta_for_axis(axis, delta);
+        let (x, y) = self.pointer_point(app, "scroll_by", 0.5, 0.5);
+        app.scroll_at(x, y, dx, dy, false);
     }
 }
 

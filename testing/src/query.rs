@@ -181,6 +181,15 @@ pub trait RenderedQueryMode: QueryMode {
     );
     #[doc(hidden)]
     fn magnify_at(app: &mut SemanticApp<HeadlessRuntime>, x: f32, y: f32, factor: f32);
+    #[doc(hidden)]
+    fn scroll_at(
+        app: &mut SemanticApp<HeadlessRuntime>,
+        x: f32,
+        y: f32,
+        dx: f32,
+        dy: f32,
+        is_line_delta: bool,
+    );
 }
 
 #[cfg(feature = "harness")]
@@ -218,6 +227,17 @@ impl RenderedQueryMode for Settled {
 
     fn magnify_at(app: &mut SemanticApp<HeadlessRuntime>, x: f32, y: f32, factor: f32) {
         app.magnify_at(x, y, factor);
+    }
+
+    fn scroll_at(
+        app: &mut SemanticApp<HeadlessRuntime>,
+        x: f32,
+        y: f32,
+        dx: f32,
+        dy: f32,
+        is_line_delta: bool,
+    ) {
+        app.scroll_at(x, y, dx, dy, is_line_delta);
     }
 }
 
@@ -260,6 +280,17 @@ impl RenderedQueryMode for Queued {
 
     fn magnify_at(app: &mut SemanticApp<HeadlessRuntime>, x: f32, y: f32, factor: f32) {
         app.queue_magnify_at(x, y, factor);
+    }
+
+    fn scroll_at(
+        app: &mut SemanticApp<HeadlessRuntime>,
+        x: f32,
+        y: f32,
+        dx: f32,
+        dy: f32,
+        is_line_delta: bool,
+    ) {
+        app.queue_scroll_at(x, y, dx, dy, is_line_delta);
     }
 }
 
@@ -373,6 +404,12 @@ impl<R: OffscreenSession, M: QueryMode> Query<'_, R, M> {
         M::assert_ui_focus(self.app, &self.selector);
     }
 
+    #[track_caller]
+    fn dispatch_simple_action(self, action: AccessibilityAction) {
+        let element = M::resolve_single(self.app, &self.selector);
+        M::dispatch_action(self.app, element.id(), action, None);
+    }
+
     /// Performs a tap on the matching element.
     ///
     /// # Panics
@@ -380,8 +417,7 @@ impl<R: OffscreenSession, M: QueryMode> Query<'_, R, M> {
     /// Panics if the element does not handle the click action.
     #[track_caller]
     pub fn tap(self) {
-        let element = M::resolve_single(self.app, &self.selector);
-        M::dispatch_action(self.app, element.id(), AccessibilityAction::Click, None);
+        self.dispatch_simple_action(AccessibilityAction::Click);
     }
 
     /// Requests accessibility focus on the matching element.
@@ -391,8 +427,7 @@ impl<R: OffscreenSession, M: QueryMode> Query<'_, R, M> {
     /// Panics if the element does not handle the focus action.
     #[track_caller]
     pub fn focus(self) {
-        let element = M::resolve_single(self.app, &self.selector);
-        M::dispatch_action(self.app, element.id(), AccessibilityAction::Focus, None);
+        self.dispatch_simple_action(AccessibilityAction::Focus);
     }
 
     /// Sets text on the matching editable element.
@@ -420,8 +455,7 @@ impl<R: OffscreenSession, M: QueryMode> Query<'_, R, M> {
     /// Panics if the element does not handle the increment action.
     #[track_caller]
     pub fn increment(self) {
-        let element = M::resolve_single(self.app, &self.selector);
-        M::dispatch_action(self.app, element.id(), AccessibilityAction::Increment, None);
+        self.dispatch_simple_action(AccessibilityAction::Increment);
     }
 
     /// Performs a decrement action on the matching element.
@@ -431,8 +465,7 @@ impl<R: OffscreenSession, M: QueryMode> Query<'_, R, M> {
     /// Panics if the element does not handle the decrement action.
     #[track_caller]
     pub fn decrement(self) {
-        let element = M::resolve_single(self.app, &self.selector);
-        M::dispatch_action(self.app, element.id(), AccessibilityAction::Decrement, None);
+        self.dispatch_simple_action(AccessibilityAction::Decrement);
     }
 
     /// Performs a scroll-down action on the matching element.
@@ -442,13 +475,48 @@ impl<R: OffscreenSession, M: QueryMode> Query<'_, R, M> {
     /// Panics if the element does not handle the scroll-down action.
     #[track_caller]
     pub fn scroll_down(self) {
-        let element = M::resolve_single(self.app, &self.selector);
-        M::dispatch_action(
-            self.app,
-            element.id(),
-            AccessibilityAction::ScrollDown,
-            None,
-        );
+        self.dispatch_simple_action(AccessibilityAction::ScrollDown);
+    }
+
+    /// Performs a scroll-up action on the matching element.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the element does not handle the scroll-up action.
+    #[track_caller]
+    pub fn scroll_up(self) {
+        self.dispatch_simple_action(AccessibilityAction::ScrollUp);
+    }
+
+    /// Performs a scroll-left action on the matching element.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the element does not handle the scroll-left action.
+    #[track_caller]
+    pub fn scroll_left(self) {
+        self.dispatch_simple_action(AccessibilityAction::ScrollLeft);
+    }
+
+    /// Performs a scroll-right action on the matching element.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the element does not handle the scroll-right action.
+    #[track_caller]
+    pub fn scroll_right(self) {
+        self.dispatch_simple_action(AccessibilityAction::ScrollRight);
+    }
+
+    /// Scrolls enclosing scrollable containers to bring the matching element
+    /// into view.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the element does not handle the scroll-into-view action.
+    #[track_caller]
+    pub fn scroll_into_view(self) {
+        self.dispatch_simple_action(AccessibilityAction::ScrollIntoView);
     }
 
     /// Expands the matching collapsible element.
@@ -458,8 +526,7 @@ impl<R: OffscreenSession, M: QueryMode> Query<'_, R, M> {
     /// Panics if the element does not handle the expand action.
     #[track_caller]
     pub fn expand(self) {
-        let element = M::resolve_single(self.app, &self.selector);
-        M::dispatch_action(self.app, element.id(), AccessibilityAction::Expand, None);
+        self.dispatch_simple_action(AccessibilityAction::Expand);
     }
 
     /// Collapses the matching expanded element.
@@ -469,8 +536,7 @@ impl<R: OffscreenSession, M: QueryMode> Query<'_, R, M> {
     /// Panics if the element does not handle the collapse action.
     #[track_caller]
     pub fn collapse(self) {
-        let element = M::resolve_single(self.app, &self.selector);
-        M::dispatch_action(self.app, element.id(), AccessibilityAction::Collapse, None);
+        self.dispatch_simple_action(AccessibilityAction::Collapse);
     }
 }
 
@@ -793,5 +859,21 @@ impl<M: RenderedQueryMode> Query<'_, HeadlessRuntime, M> {
         let element = M::resolve_single(self.app, &self.selector);
         let (x, y) = M::pointer_point(&element, self.app, "magnify", 0.5, 0.5);
         M::magnify_at(self.app, x, y, factor);
+    }
+
+    /// Scrolls the matching element at its reachable center along `axis` by
+    /// `delta` logical points (positive scrolls forward along the axis;
+    /// negative scrolls backward).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `delta` is non-finite, `axis` is [`Axis::All`](waterui::layout::scroll::Axis::All),
+    /// or the element has no pointer-reachable visible fragment.
+    #[track_caller]
+    pub fn scroll_by(self, axis: waterui::layout::scroll::Axis, delta: f32) {
+        let (dx, dy) = crate::selector::scroll_delta_for_axis(axis, delta);
+        let element = M::resolve_single(self.app, &self.selector);
+        let (x, y) = M::pointer_point(&element, self.app, "scroll_by", 0.5, 0.5);
+        M::scroll_at(self.app, x, y, dx, dy, false);
     }
 }
