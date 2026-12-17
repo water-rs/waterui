@@ -63,10 +63,11 @@ pub use attributes::{
 pub(crate) use values::ResolvedTextPart;
 pub use values::color_of;
 pub use values::{
-    A11yChildrenValue, ActionArguments, BackgroundValue, BorderValue, ColorValue, EdgeValues,
-    HorizontalAlign, JsAction, LocalizedArgs, PaddingValue, PickerOption, PickerStyleValue,
-    ProgressStyleValue, RoundedShape, ScrollAxis, ShadowValue, ShapeName, ShapeValue, StackAlign,
-    TextContent, UrlValue, VerticalAlign,
+    A11yCheckedKeyword, A11yCheckedValue, A11yChildrenValue, A11yHeadingRole, A11yInvalidValue,
+    A11yRoleName, A11yRoleValue, A11yStateValue, ActionArguments, BackgroundValue, BorderValue,
+    ColorValue, EdgeValues, HorizontalAlign, JsAction, LocalizedArgs, PaddingValue, PickerOption,
+    PickerStyleValue, ProgressStyleValue, RoundedShape, ScrollAxis, ShadowValue, ShapeName,
+    ShapeValue, StackAlign, TextContent, UrlValue, VerticalAlign,
 };
 
 /// The whole vocabulary.
@@ -240,7 +241,7 @@ const fn with(extra: ComponentSchema) -> [ComponentSchema; CORE.len() + 1] {
 }
 
 /// The modifiers, which apply to every component because `ViewExt` does.
-const MODIFIERS: [ModifierSchema; 21] = [
+const MODIFIERS: [ModifierSchema; 23] = [
     modifier(
         "padding",
         "Insets the view, in written order with the rest of the chain.",
@@ -266,6 +267,14 @@ const MODIFIERS: [ModifierSchema; 21] = [
     modifier(
         "a11yChildren",
         "Controls how descendant views contribute to accessibility.",
+    ),
+    modifier(
+        "a11yRole",
+        "Sets the semantic accessibility role for the view.",
+    ),
+    modifier(
+        "a11yState",
+        "Sets static or reactive accessibility state flags on the view.",
     ),
     modifier(
         "pickerStyle",
