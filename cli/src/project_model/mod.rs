@@ -13,6 +13,7 @@ pub mod patch_tables;
 pub mod platforms;
 pub mod project;
 pub mod project_types;
+pub mod skill;
 pub mod support_app;
 pub mod templates;
 pub mod water_dir;

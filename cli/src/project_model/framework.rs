@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zenwave::StatusCode;
 
-mod git_tree;
+pub(in crate::project_model) mod git_tree;
 use git_tree::FrameworkTree;
 
 /// A framework distribution channel, independent of the Rust toolchain.
@@ -845,7 +845,7 @@ impl ResolvedFramework {
     /// # Errors
     /// Returns an error when a `stable` selection predates release
     /// provenance.
-    fn git_coordinates(&self) -> Result<Option<(&str, &str)>> {
+    pub(in crate::project_model) fn git_coordinates(&self) -> Result<Option<(&str, &str)>> {
         match &self.source {
             Source::Stable { release, .. } => {
                 let Some(release) = release else {
@@ -2417,21 +2417,20 @@ impl ResolvedFramework {
                 (packages, patches, Some(lockfile))
             }
         };
-        Ok((
-            Self {
-                source,
-                minimum_cli_version,
-                rust_version,
-                metadata,
-                scaffold,
-                experimental_packages,
-                packages,
-                patches,
-                locked_versions,
-            }
-            .validated()?,
-            lockfile,
-        ))
+        let resolved = Self {
+            source,
+            minimum_cli_version,
+            rust_version,
+            metadata,
+            scaffold,
+            experimental_packages,
+            packages,
+            patches,
+            locked_versions,
+        }
+        .validated()?;
+        super::skill::warm_cache_from_tree_best_effort(host, tree, repository).await;
+        Ok((resolved, lockfile))
     }
 }
 
@@ -4256,6 +4255,24 @@ pub(crate) mod test_fixtures {
         std::fs::write(root.join("Cargo.toml"), local_checkout_manifest()).expect("manifest");
         let lock = test_lock();
         std::fs::write(root.join("Cargo.lock"), lock.to_string()).expect("lockfile");
+        let skill_root = root.join(".claude/skills/waterui");
+        std::fs::create_dir_all(skill_root.join("references")).expect("skill references dir");
+        std::fs::create_dir_all(skill_root.join("skill_snippets")).expect("skill snippets dir");
+        std::fs::write(
+            skill_root.join("SKILL.md"),
+            "# Building apps with WaterUI\n",
+        )
+        .expect("skill doc");
+        std::fs::write(
+            skill_root.join("references/project.md"),
+            "# Project CLI reference\n",
+        )
+        .expect("skill reference");
+        std::fs::write(
+            skill_root.join("skill_snippets/Cargo.toml"),
+            "[package]\nname = \"skill_snippets\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .expect("skill snippets manifest");
         let status = git::std_command(&crate::toolchain::Host::current())?
             .arg("-C")
             .arg(root)

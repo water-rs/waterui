@@ -75,13 +75,17 @@ A project pins its framework exactly, separately from the CLI. Three channels:
 water channel                     # show the current selection
 water channel nightly             # select, or update to the channel's newest revision
 water channel dev --rev <sha>     # pin dev to one commit (--rev is valid only with dev)
+water skill                       # install or refresh .claude/skills/waterui/ for the selection
 ```
 
 The CLI owns the `[framework]` table in `Water.toml` and the project's `Water.lock`; never
 edit either by hand and never re-pin git revisions in `Cargo.toml` yourself. A
 framework-revision or lock-mismatch error names the `water channel` command that
-reconciles the project: run exactly that. A project built against a local checkout
-(`waterui_path`) has no channel; `water channel` then reports the local path.
+reconciles the project: run exactly that. Run `water skill` after `water channel` to
+replace `.claude/skills/waterui/` with the skill matching the new revision; `water create`
+writes the initial copy without overwriting an existing directory. A project built against a
+local checkout (`waterui_path`) has no channel; `water channel` then reports the local path
+and `water skill` copies from that checkout.
 
 ## Project shape
 
@@ -90,6 +94,9 @@ my-app/
 ├── Water.toml           # WaterUI project manifest
 ├── Water.lock           # CLI-managed with Water.toml's [framework]; never hand-edited
 ├── .mcp.json            # lets an MCP client find `water mcp` (references/mcp.md)
+├── .claude/
+│   └── skills/
+│       └── waterui/     # WaterUI agent skill matching the selected framework (`water skill`)
 ├── Cargo.toml
 ├── assets/
 │   ├── Icon.svg         # single source for every platform icon
@@ -456,11 +463,12 @@ water clean                            # --backend, --recursive, --global-cache
 water gc build-cache                   # garbage-collect stale build caches; --dry-run reports only
 water gc build-cache --shared-target   # instead remove the shared Cargo target dir (~/.water/build_cache/target) now
 water inspector                        # launch the inspector app
+water skill                            # install or refresh .claude/skills/waterui/ for the project
 water completions fish                 # shell completion script
 ```
 
-`--offline` (build, run, package, preview, mcp, inspector) fails on a declared font missing
-from the cache instead of fetching it. `-y` skips the confirmation the experimental backends
+`--offline` (build, run, package, preview, mcp, inspector, skill) fails on uncached assets
+or skills instead of fetching them. `-y` skips the confirmation the experimental backends
 (`gtk4`, `winui`) require; a non-interactive run needs it. The global
 `--json` flag prints machine-readable output. Previews, tests, benchmarks and the agent session are
 `water preview` and `water preview test` (`references/testing.md`), `water bench`
