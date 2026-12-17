@@ -1,0 +1,31 @@
+[package]
+name = "hydrolysis-smoke"
+version = "0.1.0"
+edition = "2024"
+authors = ["Lexo Liu"]
+rust-version = "1.100"
+license = "Apache-2.0 OR MIT"
+repository = "https://github.com/water-rs/waterui"
+description = "Headless Weston/Wayland smoke runner baked into the Hydrolysis smoke Docker image"
+publish = false
+
+[lints.cargo]
+unused_dependencies = "deny"
+
+[lints.rust]
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+all = "warn"
+style = "warn"
+correctness = "warn"
+complexity = "warn"
+suspicious = "warn"
+perf = "warn"
+pedantic = "warn"
+nursery = "warn"
+cargo = "warn"
+undocumented_unsafe_blocks = "warn"
+exhaustive_enums = "warn"
+multiple_crate_versions = { level = "allow", priority = 1 }

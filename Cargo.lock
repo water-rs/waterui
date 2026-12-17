@@ -4581,6 +4581,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "hydrolysis-smoke"
+version = "0.1.0"
+
+[[package]]
 name = "hydrolysis-style"
 version = "0.7.0"
 dependencies = [
