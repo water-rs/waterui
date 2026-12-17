@@ -17,6 +17,8 @@ use waterui_inspector_protocol::{
     StallSample, TargetInfo, TaskWindow, TreeNode, TreeUpdate,
 };
 
+use crate::audit::{AuditFinding, audit_tree};
+
 /// How many frames the timeline keeps.
 ///
 /// At 120 Hz this is about two and a half seconds — long enough to see a hitch
@@ -48,6 +50,8 @@ pub enum Section {
     Frames,
     /// Accessibility tree.
     Tree,
+    /// Accessibility audit findings derived from the tree.
+    Audit,
     /// Main-thread task occupancy.
     Tasks,
     /// Application logs.
@@ -58,10 +62,11 @@ pub enum Section {
 
 impl Section {
     /// Every section, in sidebar order.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Overview,
         Self::Frames,
         Self::Tree,
+        Self::Audit,
         Self::Tasks,
         Self::Logs,
         Self::Signals,
@@ -74,6 +79,7 @@ impl Section {
             Self::Overview => "Overview",
             Self::Frames => "Frames",
             Self::Tree => "View tree",
+            Self::Audit => "Audit",
             Self::Tasks => "Tasks",
             Self::Logs => "Logs",
             Self::Signals => "Signals",
@@ -86,7 +92,7 @@ impl Section {
         match self {
             Self::Overview => None,
             Self::Frames => Some(Channel::Frames),
-            Self::Tree => Some(Channel::Tree),
+            Self::Tree | Self::Audit => Some(Channel::Tree),
             Self::Tasks => Some(Channel::Tasks),
             Self::Logs => Some(Channel::Logs),
             Self::Signals => Some(Channel::Signals),
@@ -475,6 +481,8 @@ pub struct Model {
 
     /// Flattened accessibility tree.
     pub tree: Binding<Vec<TreeRow>>,
+    /// Accessibility audit findings derived from the live tree.
+    pub audit: Binding<Vec<AuditFinding>>,
     /// Task occupancy for the last window.
     pub tasks: Binding<Vec<TaskRow>>,
     /// Recent log lines, newest last.
@@ -527,6 +535,7 @@ impl Model {
             frame_budget_us: Binding::u32(0),
             frames_seen: Binding::u64(0),
             tree: Binding::container(Vec::new()),
+            audit: Binding::container(Vec::new()),
             tasks: Binding::container(Vec::new()),
             logs: Binding::container(Vec::new()),
             signals: Binding::container(Vec::new()),
@@ -595,6 +604,13 @@ impl Model {
         // `replace` notifies once; the collection then diffs by id, so an
         // unchanged row keeps its view rather than being rebuilt.
         self.tree.set(self.flatten_tree());
+        let target = self.target.snapshot();
+        let tracking = self.tracking.borrow();
+        self.audit.set(audit_tree(
+            &tracking.tree_nodes,
+            tracking.tree_root,
+            target.as_ref(),
+        ));
     }
 
     /// Walks the tree depth-first into indented display rows.
@@ -754,6 +770,7 @@ impl Model {
     pub fn reset_stream(&self) {
         *self.tracking.borrow_mut() = Tracking::default();
         self.tree.set(Vec::new());
+        self.audit.set(Vec::new());
         self.tasks.set(Vec::new());
         self.signals.set(Vec::new());
         self.stalls.set(Vec::new());

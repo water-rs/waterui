@@ -51,6 +51,7 @@ pub fn count_badge(section: Section, model: &Model) -> impl View + use<> {
             .computed(),
         Section::Frames => model.frames_seen.clone().map(count_label).computed(),
         Section::Tree => model.tree.clone().map(row_count).computed(),
+        Section::Audit => model.audit.clone().map(row_count).computed(),
         Section::Tasks => model.tasks.clone().map(row_count).computed(),
         Section::Logs => model.logs.clone().map(row_count).computed(),
         Section::Signals => model.signals.clone().map(row_count).computed(),
