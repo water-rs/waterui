@@ -50,6 +50,8 @@ struct TwinRoot: View {
     switch example {
     case "animation": AnimationTwin()
     case "drag_drop": DragDropTwin()
+    case "edge_complex_list": EdgeComplexListTwin()
+    case "edge_empty": EdgeEmptyTwin()
     case "edge_layout": EdgeLayoutTwin()
     case "edge_list": EdgeListTwin()
     case "edge_text": EdgeTextTwin()

@@ -3009,6 +3009,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "edge-complex-list-example"
+version = "0.1.0"
+dependencies = [
+ "waterui",
+ "waterui-image",
+ "waterui-testing",
+]
+
+[[package]]
+name = "edge-empty-example"
+version = "0.1.0"
+dependencies = [
+ "waterui",
+ "waterui-testing",
+]
+
+[[package]]
 name = "edge-layout-example"
 version = "0.1.0"
 dependencies = [

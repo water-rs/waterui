@@ -1,0 +1,22 @@
+[package]
+name = "edge-empty-example"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "WaterUI edge_empty edge-case example"
+publish = false
+
+[lib]
+crate-type = ["lib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+waterui = { workspace = true, features = ["gpu", "assets", "snackbar", "highlight", "locale-datetime", "locale-list", "list"] }
+
+[dev-dependencies]
+waterui-testing.workspace = true
