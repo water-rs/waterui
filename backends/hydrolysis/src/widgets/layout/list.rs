@@ -34,8 +34,9 @@ use waterui_accessibility::{AccessibilityHidden, AccessibilityStateSignal};
 use waterui_animation::animation::Animation;
 use waterui_backend_core::scroll::{ScrollPositionReport, animated_row_scroll_approach};
 use waterui_controls::list::{
-    ListConfig, ListRowDeletable, ListRowInsets, ListRowTags, ListScrollController, ListSection,
-    ListSectionSpan, ListSelection, ListStyle, ListTagId,
+    ListConfig, ListRowDeletable, ListRowInsets, ListRowSwipeActions, ListRowTags,
+    ListScrollController, ListSection, ListSectionSpan, ListSelection, ListStyle, ListTagId,
+    SwipeAction, SwipeEdge,
 };
 use waterui_core::Environment;
 use waterui_core::contract_violation;
@@ -676,6 +677,8 @@ impl RowSectionChrome {
 struct RealizedRow {
     deletable: waterui_core::Computed<bool>,
     insets: Option<waterui_layout::padding::EdgeInsets>,
+    /// Custom row-level swipe actions installed on the row's environment.
+    swipe_actions: Option<ListRowSwipeActions>,
     /// The row's environment with its content's accessibility naming hoisted
     /// onto it: the row node, its chrome and its controls resolve under it.
     env: Environment,
@@ -742,6 +745,7 @@ fn list_row_environment(env: &Environment) -> Environment {
     let mut row_env = env.clone();
     row_env.remove::<ListRowDeletable>();
     row_env.remove::<ListRowInsets>();
+    row_env.remove::<ListRowSwipeActions>();
     row_env.insert(waterui_controls::button::ButtonStyle::Plain);
     row_env.insert(crate::widgets::controls::button::ListRowChrome);
     row_env
@@ -1125,6 +1129,7 @@ impl<E: crate::text::TextEngine> ListRenderState<E> {
         let insets = resolved_env
             .get::<ListRowInsets>()
             .map(|entry| entry.0.clone());
+        let swipe_actions = resolved_env.get::<ListRowSwipeActions>().cloned();
         let disabled = crate::widgets::util::widget_disabled(scope_env.unwrap_or(&row_env));
         // The row's `ListItem` node claims the naming scope its content
         // opens with, or the first leaf inside the subtree would claim the
@@ -1143,6 +1148,7 @@ impl<E: crate::text::TextEngine> ListRenderState<E> {
             RealizedRow {
                 deletable,
                 insets,
+                swipe_actions,
                 env: row_env,
                 disabled,
                 subtree_env,
@@ -2124,7 +2130,14 @@ fn list_accessibility<E: crate::text::TextEngine>(
                 continue;
             };
             state.realize_row(&rows_snapshot, index, row_id, env, &mut renderer);
-            let (row_a11y_env, row_deletable, row_insets, row_disabled_signal, subtree_env) = {
+            let (
+                mut row_a11y_env,
+                row_deletable,
+                row_insets,
+                row_disabled_signal,
+                row_swipe_actions,
+                subtree_env,
+            ) = {
                 let rows = state.realized_rows.borrow();
                 let row = &rows[&row_id];
                 (
@@ -2132,6 +2145,7 @@ fn list_accessibility<E: crate::text::TextEngine>(
                     row.deletable.clone(),
                     row.insets.clone(),
                     row.disabled.clone(),
+                    row.swipe_actions.clone(),
                     row.subtree_env.clone(),
                 )
             };
@@ -2245,6 +2259,40 @@ fn list_accessibility<E: crate::text::TextEngine>(
             // a `.disabled` row keeps its label and reports disabled but is
             // inert to selection.
             let row_disabled = renderer.read_signal(&row_disabled_signal);
+            if !row_disabled && let Some(swipe_actions) = row_swipe_actions.as_ref() {
+                let mut custom_actions = waterui_accessibility::AccessibilityCustomActions::new();
+                for edge in [SwipeEdge::Leading, SwipeEdge::Trailing] {
+                    if let Some((actions, _)) =
+                        resolve_swipe_edge_actions(swipe_actions, edge, &mut renderer)
+                    {
+                        for action in actions {
+                            let label = renderer
+                                .read_signal(
+                                    &action
+                                        .label()
+                                        .semantic_text()
+                                        .resolve(&subtree_env)
+                                        .content(),
+                                )
+                                .to_plain();
+                            let handler = action.action().clone();
+                            let action_env = subtree_env.clone();
+                            custom_actions = custom_actions.with_action(
+                                waterui_accessibility::AccessibilityCustomAction::new(
+                                    label,
+                                    move || handler.run(&action_env),
+                                ),
+                            );
+                        }
+                    }
+                }
+                if !custom_actions.actions().is_empty() {
+                    waterui_accessibility::AccessibilityCustomActions::install(
+                        &mut row_a11y_env,
+                        &custom_actions,
+                    );
+                }
+            }
             // A hidden row vanishes whole — node and content — matching the
             // naming container's treatment of `accessibilityHidden`.
             let hidden_prop = renderer.is_accessibility_hidden(&row_a11y_env);
@@ -3064,7 +3112,14 @@ pub fn render_list_parts<E: crate::text::TextEngine>(
         // selection as `Selected`, so the row's press target reports SELECTED
         // — claims are owner-scoped, so nested controls inside the row do not
         // pick it up.
-        let (row_env, row_deletable, row_insets, row_disabled_signal, subtree_env) = {
+        let (
+            row_env,
+            row_deletable,
+            row_insets,
+            row_disabled_signal,
+            row_swipe_actions,
+            subtree_env,
+        ) = {
             let state_ref = state.borrow();
             let rows = state_ref.realized_rows.borrow();
             let row = &rows[&row_id];
@@ -3081,6 +3136,7 @@ pub fn render_list_parts<E: crate::text::TextEngine>(
                 row.deletable.clone(),
                 row.insets.clone(),
                 row.disabled.clone(),
+                row.swipe_actions.clone(),
                 row.subtree_env.clone(),
             )
         };
@@ -3139,10 +3195,59 @@ pub fn render_list_parts<E: crate::text::TextEngine>(
                 movable_end,
             },
         );
+        let layout_direction = ctx
+            .renderer_mut()
+            .read_signal(&waterui_layout::layout_direction(&row_env));
+        let leading_swipe = row_swipe_actions.as_ref().and_then(|swipe| {
+            resolve_swipe_edge_actions(swipe, SwipeEdge::Leading, ctx.renderer_mut())
+        });
+        let trailing_swipe = row_swipe_actions.as_ref().and_then(|swipe| {
+            resolve_swipe_edge_actions(swipe, SwipeEdge::Trailing, ctx.renderer_mut())
+        });
+        let has_leading_actions = leading_swipe
+            .as_ref()
+            .is_some_and(|(actions, _)| !actions.is_empty());
+        let has_trailing_actions = trailing_swipe
+            .as_ref()
+            .is_some_and(|(actions, _)| !actions.is_empty());
+        if let Some(revealed) = motion.revealed_edge() {
+            let still_available = match revealed {
+                SwipeEdge::Leading => has_leading_actions,
+                SwipeEdge::Trailing => has_trailing_actions,
+                _ => false,
+            };
+            if !still_available {
+                motion.rest();
+            }
+        }
+        let active_swipe_edge = motion.revealed_edge().or_else(|| {
+            if !motion.swiping() {
+                return None;
+            }
+            let offset = motion.current_offset();
+            if offset == 0.0 {
+                return None;
+            }
+            Some(swipe_edge_for_offset(offset, layout_direction))
+        });
+        let active_custom_actions = active_swipe_edge.and_then(|edge| match edge {
+            SwipeEdge::Leading => leading_swipe
+                .as_ref()
+                .filter(|(actions, _)| !actions.is_empty())
+                .map(|(actions, _)| (edge, actions)),
+            SwipeEdge::Trailing => trailing_swipe
+                .as_ref()
+                .filter(|(actions, _)| !actions.is_empty())
+                .map(|(actions, _)| (edge, actions)),
+            _ => None,
+        });
         // The background a swipe uncovers stays anchored to the slot, beneath
-        // the row, from the swipe's first frame: its one value is the swipe's
-        // progress, a live operand the swipe moves with no re-record.
-        if motion.swiping()
+        // the row, from the swipe's first frame: custom swipe actions paint
+        // their tinted button tray; otherwise swipe-to-dismiss paints the
+        // theme's dismiss background.
+        if let Some((edge, actions)) = active_custom_actions {
+            draw_swipe_action_tray(ctx, row_rect, edge, layout_direction, actions, &subtree_env);
+        } else if motion.swiping()
             && let Some(part) = look.dismiss_part()
         {
             let source = motion.dismiss_source(part, row_rect);
@@ -3318,10 +3423,25 @@ pub fn render_list_parts<E: crate::text::TextEngine>(
             }
         }
 
-        // Swipe-to-dismiss covers the whole row and is available whenever this
-        // row can be deleted, matching Material's `SwipeToDismissBox` rather
-        // than being gated behind edit mode.
-        if deletable {
+        // Swipe gesture covers the whole row whenever custom swipe actions are
+        // enabled on either edge, or when the row is deletable (Material
+        // `SwipeToDismissBox`).
+        if !row_disabled && (has_leading_actions || has_trailing_actions) {
+            register_row_swipe_actions_gesture(
+                ctx,
+                state,
+                gesture_group,
+                row_id,
+                RowDrag {
+                    binding: Rc::clone(&row_binding),
+                    motion: Rc::clone(&motion),
+                    slop: look.gestures().slop,
+                },
+                slot_rect,
+                &subtree_env,
+                deletable && !has_trailing_actions,
+            );
+        } else if !row_disabled && deletable {
             register_row_swipe_gesture(
                 ctx,
                 state,
@@ -3579,6 +3699,58 @@ pub fn render_list_parts<E: crate::text::TextEngine>(
             });
         }
         ctx.close_scope();
+        if let Some(edge) = motion.revealed_edge()
+            && let Some((_, actions)) = active_custom_actions
+        {
+            let (rects, signed_offset) =
+                swipe_action_rects(row_rect, edge, layout_direction, actions.len());
+            for (action, button_rect) in actions.iter().zip(rects) {
+                let handler = action.action().clone();
+                let action_env = subtree_env.clone();
+                let owner = Rc::clone(state);
+                let motion = Rc::clone(&motion);
+                ctx.renderer_mut().register_pointer_click_target(
+                    button_rect,
+                    move |_renderer, _point, _env| {
+                        let gestures = owner.borrow().gestures();
+                        motion.close_actions(&gestures.settle);
+                        owner.borrow().mark_rows_relisted();
+                        handler.run(&action_env);
+                        true
+                    },
+                );
+            }
+            // Tapping the shifted row body while the swipe tray is open closes
+            // the tray instead of activating the row underneath.
+            let body_rect = if signed_offset >= 0.0 {
+                kurbo::Rect::new(
+                    (row_rect.x0 + signed_offset).min(row_rect.x1),
+                    row_rect.y0,
+                    row_rect.x1,
+                    row_rect.y1,
+                )
+            } else {
+                kurbo::Rect::new(
+                    row_rect.x0,
+                    row_rect.y0,
+                    (row_rect.x1 + signed_offset).max(row_rect.x0),
+                    row_rect.y1,
+                )
+            };
+            if body_rect.width() > 0.0 {
+                let owner = Rc::clone(state);
+                let motion = Rc::clone(&motion);
+                ctx.renderer_mut().register_pointer_click_target(
+                    body_rect,
+                    move |_renderer, _point, _env| {
+                        let gestures = owner.borrow().gestures();
+                        motion.close_actions(&gestures.settle);
+                        owner.borrow().mark_rows_relisted();
+                        true
+                    },
+                );
+            }
+        }
     }
     // Evict content sub-views for rows no longer in the visible window, with
     // their transition state.
@@ -3969,6 +4141,367 @@ fn run_row_move<E: crate::text::TextEngine>(
         state.borrow().preserve_anchor_index_once.set(false);
     }
     true
+}
+
+/// Default width of one revealed swipe-action button in Hydrolysis.
+const SWIPE_ACTION_BUTTON_WIDTH: f64 = 76.0;
+
+/// Maps a physical horizontal drag offset to the logical [`SwipeEdge`] it
+/// uncovers under `direction`.
+const fn swipe_edge_for_offset(
+    offset: f64,
+    direction: waterui_core::layout::LayoutDirection,
+) -> SwipeEdge {
+    let swiped_right = offset > 0.0;
+    match (direction, swiped_right) {
+        (waterui_core::layout::LayoutDirection::LeftToRight, true)
+        | (waterui_core::layout::LayoutDirection::RightToLeft, false) => SwipeEdge::Leading,
+        (waterui_core::layout::LayoutDirection::LeftToRight, false)
+        | (waterui_core::layout::LayoutDirection::RightToLeft, true) => SwipeEdge::Trailing,
+    }
+}
+
+/// Whether `edge` sits on the physical left side of the row under `direction`.
+const fn swipe_edge_is_physical_left(
+    edge: SwipeEdge,
+    direction: waterui_core::layout::LayoutDirection,
+) -> bool {
+    matches!(
+        (edge, direction),
+        (
+            SwipeEdge::Leading,
+            waterui_core::layout::LayoutDirection::LeftToRight
+        ) | (
+            SwipeEdge::Trailing,
+            waterui_core::layout::LayoutDirection::RightToLeft
+        )
+    )
+}
+
+/// Reads the enabled [`SwipeAction`]s and `allows_full_swipe` flag for `edge`
+/// through `renderer`, registering reactive dependencies on every signal.
+fn resolve_swipe_edge_actions<E: crate::text::TextEngine>(
+    swipe: &ListRowSwipeActions,
+    edge: SwipeEdge,
+    renderer: &mut crate::renderer::SemanticCore<E>,
+) -> Option<(Vec<SwipeAction>, bool)> {
+    let cfg = swipe.for_edge(edge)?;
+    let full_swipe = renderer.read_signal(cfg.full_swipe_enabled());
+    let enabled = renderer
+        .read_signal(cfg.actions())
+        .into_iter()
+        .filter(|action| renderer.read_signal(action.is_enabled()))
+        .collect();
+    Some((enabled, full_swipe))
+}
+
+/// Snapshots the enabled [`SwipeAction`]s and `allows_full_swipe` flag for
+/// `edge` outside a render pass (inside a drag gesture callback).
+fn snapshot_swipe_edge_actions(
+    swipe: &ListRowSwipeActions,
+    edge: SwipeEdge,
+) -> Option<(Vec<SwipeAction>, bool)> {
+    let cfg = swipe.for_edge(edge)?;
+    let full_swipe = cfg.full_swipe_enabled().snapshot();
+    let enabled = cfg
+        .actions()
+        .snapshot()
+        .into_iter()
+        .filter(|action| action.is_enabled().snapshot())
+        .collect();
+    Some((enabled, full_swipe))
+}
+
+/// Computes the button rectangles and signed tray reveal offset for `count`
+/// swipe actions on `edge` inside `row_rect`.
+///
+/// `rects[0]` is placed closest to the swiped edge (the full-swipe default
+/// action), with subsequent buttons stepping inward.
+fn swipe_action_rects(
+    row_rect: kurbo::Rect,
+    edge: SwipeEdge,
+    direction: waterui_core::layout::LayoutDirection,
+    count: usize,
+) -> (Vec<kurbo::Rect>, f64) {
+    if count == 0 || row_rect.width() <= 0.0 {
+        return (Vec::new(), 0.0);
+    }
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a row carries at most a handful of swipe actions"
+    )]
+    let count_f = count as f64;
+    let button_width = SWIPE_ACTION_BUTTON_WIDTH.min((row_rect.width() * 0.75) / count_f);
+    let tray_width = button_width * count_f;
+    let on_left = swipe_edge_is_physical_left(edge, direction);
+    let mut rects = Vec::with_capacity(count);
+    for index in 0..count {
+        #[expect(clippy::cast_precision_loss, reason = "swipe action index is tiny")]
+        let idx = index as f64;
+        let rect = if on_left {
+            let x0 = idx.mul_add(button_width, row_rect.x0);
+            kurbo::Rect::new(x0, row_rect.y0, x0 + button_width, row_rect.y1)
+        } else {
+            let x1 = idx.mul_add(-button_width, row_rect.x1);
+            kurbo::Rect::new(x1 - button_width, row_rect.y0, x1, row_rect.y1)
+        };
+        rects.push(rect);
+    }
+    let signed_offset = if on_left { tray_width } else { -tray_width };
+    (rects, signed_offset)
+}
+
+/// Paints the revealed swipe-action buttons in `row_rect` behind the sliding
+/// row layer.
+fn draw_swipe_action_tray<E: crate::text::TextEngine>(
+    ctx: &mut WidgetRenderContext<'_, E>,
+    row_rect: kurbo::Rect,
+    edge: SwipeEdge,
+    direction: waterui_core::layout::LayoutDirection,
+    actions: &[SwipeAction],
+    env: &Environment,
+) {
+    let (rects, _) = swipe_action_rects(row_rect, edge, direction, actions.len());
+    for (action, rect) in actions.iter().zip(rects) {
+        let (bg, fg) = if let Some(tint) = action.tint_color() {
+            let resolved = ctx
+                .renderer_mut()
+                .read_signal(&tint.resolve(env).computed());
+            let [r, g, b] = waterui_graphics::color::working::to_linear_srgb(resolved);
+            let luminance = 0.0722f32.mul_add(b, 0.7152f32.mul_add(g, 0.2126 * r));
+            let fg = if luminance > 0.35 {
+                waterui_graphics::color::Color::srgb(0, 0, 0)
+            } else {
+                waterui_graphics::color::Color::srgb(255, 255, 255)
+            };
+            (resolved, fg)
+        } else if action.is_destructive() {
+            let bg = ctx
+                .renderer_mut()
+                .read_signal(&color::Error.resolve(env).computed());
+            (
+                bg,
+                waterui_graphics::color::Color::new(color::ErrorForeground),
+            )
+        } else {
+            let bg = ctx
+                .renderer_mut()
+                .read_signal(&color::Accent.resolve(env).computed());
+            (
+                bg,
+                waterui_graphics::color::Color::new(color::AccentForeground),
+            )
+        };
+        ctx.draw_context(|draw| {
+            draw.fill(rect, bg);
+        });
+        let title = ctx
+            .renderer_mut()
+            .read_signal(&action.label().semantic_text().resolve(env).content())
+            .to_plain();
+        if !title.is_empty() {
+            let styled = waterui_text::styled::StyledStr::plain(title).foreground(fg);
+            let measured = crate::renderer::HydrolysisRenderer::measure_text_dimensions(
+                ctx.state_mut(),
+                styled.clone(),
+                waterui_layout::stack::HorizontalAlignment::Center,
+                env,
+                Some(crate::num_cast::f64_as_f32((rect.width() - 8.0).max(1.0))),
+                Some(1),
+            )
+            .size;
+            let text_h = f64::from(measured.height).min(rect.height());
+            let y0 = rect.y0 + ((rect.height() - text_h) * 0.5).max(0.0);
+            let text_rect = kurbo::Rect::new(rect.x0 + 4.0, y0, rect.x1 - 4.0, y0 + text_h);
+            ctx.render_styled_text_limited(
+                styled,
+                waterui_layout::stack::HorizontalAlignment::Center,
+                env,
+                text_rect,
+                Some(1),
+                None,
+            );
+        }
+    }
+}
+
+/// Horizontal swipe gesture for a row carrying custom [`ListRowSwipeActions`].
+///
+/// Supports revealing multiple action buttons on either edge, firing the first
+/// enabled action on a full swipe when `allows_full_swipe` is `true`, and
+/// optionally falling back to swipe-to-dismiss on the trailing edge when only
+/// leading custom actions are configured.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches register_row_swipe_gesture plus the trailing-dismiss fallback flag"
+)]
+fn register_row_swipe_actions_gesture<E: crate::text::TextEngine>(
+    ctx: &mut WidgetRenderContext<'_, E>,
+    state: &Rc<RefCell<ListRenderState<E>>>,
+    group: usize,
+    row_id: ListItemId,
+    drag: RowDrag,
+    bounds: kurbo::Rect,
+    row_env: &Environment,
+    fallback_trailing_delete: bool,
+) {
+    let owner = Rc::clone(state);
+    let action_env = row_env.clone();
+    let RowDrag {
+        binding,
+        motion,
+        slop,
+    } = drag;
+    register_row_gesture(
+        ctx,
+        state,
+        group,
+        row_id,
+        bounds,
+        RowGestureSlot::Swipe,
+        || {
+            let action: BoxedAction<()> = boxed_action(move |env: Environment| {
+                let Some(event) = drag_event(&env) else {
+                    return;
+                };
+                let row = binding.get();
+                let (gestures, edits, swipe_opt, direction) = {
+                    let list = owner.borrow();
+                    let realized = list.realized_rows.borrow();
+                    let swipe = realized.get(&row_id).and_then(|r| r.swipe_actions.clone());
+                    let dir = realized
+                        .get(&row_id)
+                        .map_or(waterui_core::layout::LayoutDirection::LeftToRight, |r| {
+                            waterui_layout::layout_direction(&r.env).snapshot()
+                        });
+                    (list.gestures(), list.config.edits().clone(), swipe, dir)
+                };
+                let leading = swipe_opt
+                    .as_ref()
+                    .and_then(|s| snapshot_swipe_edge_actions(s, SwipeEdge::Leading))
+                    .filter(|(actions, _)| !actions.is_empty());
+                let trailing = swipe_opt
+                    .as_ref()
+                    .and_then(|s| snapshot_swipe_edge_actions(s, SwipeEdge::Trailing))
+                    .filter(|(actions, _)| !actions.is_empty());
+
+                let base = motion.revealed_offset();
+                let raw_offset = base + f64::from(event.translation().x);
+                let allows_positive = match direction {
+                    waterui_core::layout::LayoutDirection::LeftToRight => leading.is_some(),
+                    waterui_core::layout::LayoutDirection::RightToLeft => {
+                        trailing.is_some() || fallback_trailing_delete
+                    }
+                };
+                let allows_negative = match direction {
+                    waterui_core::layout::LayoutDirection::LeftToRight => {
+                        trailing.is_some() || fallback_trailing_delete
+                    }
+                    waterui_core::layout::LayoutDirection::RightToLeft => leading.is_some(),
+                };
+                let offset = if (raw_offset > 0.0 && !allows_positive)
+                    || (raw_offset < 0.0 && !allows_negative)
+                {
+                    0.0
+                } else {
+                    raw_offset
+                };
+
+                match event.phase() {
+                    GesturePhase::Started | GesturePhase::Updated => {
+                        if motion.track_swipe(
+                            offset,
+                            row.width,
+                            f64::from(gestures.swipe_threshold),
+                        ) {
+                            owner.borrow().mark_rows_relisted();
+                        }
+                    }
+                    GesturePhase::Ended => {
+                        finish_row_swipe_actions_gesture(
+                            &owner,
+                            &motion,
+                            &gestures,
+                            &edits,
+                            &action_env,
+                            row_id,
+                            row,
+                            offset,
+                            direction,
+                            leading.as_ref(),
+                            trailing.as_ref(),
+                            fallback_trailing_delete,
+                        );
+                    }
+                    GesturePhase::Cancelled => {
+                        motion.close_actions(&gestures.settle);
+                        owner.borrow().mark_rows_relisted();
+                    }
+                }
+            });
+            (Gesture::Drag(DragGesture::new(slop)), action)
+        },
+    );
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "settles a completed swipe-action drag from its resolved row/edge state"
+)]
+fn finish_row_swipe_actions_gesture<E: crate::text::TextEngine>(
+    owner: &Rc<RefCell<ListRenderState<E>>>,
+    motion: &RowMotion,
+    gestures: &crate::theme::ListGestures,
+    edits: &waterui_controls::list::ListEdits,
+    action_env: &Environment,
+    row_id: ListItemId,
+    row: RowBinding,
+    offset: f64,
+    direction: waterui_core::layout::LayoutDirection,
+    leading: Option<&(Vec<SwipeAction>, bool)>,
+    trailing: Option<&(Vec<SwipeAction>, bool)>,
+    fallback_trailing_delete: bool,
+) {
+    if offset == 0.0 {
+        motion.close_actions(&gestures.settle);
+        owner.borrow().mark_rows_relisted();
+        return;
+    }
+    let edge = swipe_edge_for_offset(offset, direction);
+    let edge_data = match edge {
+        SwipeEdge::Leading => leading,
+        SwipeEdge::Trailing => trailing,
+        _ => None,
+    };
+    if let Some((actions, allows_full_swipe)) = edge_data {
+        let full_threshold = row.width * f64::from(gestures.swipe_threshold);
+        if *allows_full_swipe && row.width > 0.0 && offset.abs() >= full_threshold {
+            motion.close_actions(&gestures.settle);
+            owner.borrow().mark_rows_relisted();
+            actions[0].action().run(action_env);
+        } else {
+            let row_rect = kurbo::Rect::new(0.0, 0.0, row.width, row.height);
+            let (_, signed_tray) = swipe_action_rects(row_rect, edge, direction, actions.len());
+            let reveal_threshold = (signed_tray.abs() * 0.45).min(row.width * 0.25);
+            if offset.abs() >= reveal_threshold {
+                motion.reveal_actions(edge, signed_tray, &gestures.settle);
+            } else {
+                motion.close_actions(&gestures.settle);
+            }
+            owner.borrow().mark_rows_relisted();
+        }
+    } else if fallback_trailing_delete
+        && edge == SwipeEdge::Trailing
+        && offset.abs() >= row.width * f64::from(gestures.swipe_threshold)
+    {
+        motion.rest();
+        if edits.can_delete(row_id) {
+            edits.delete(action_env, row_id);
+        }
+    } else {
+        motion.close_actions(&gestures.settle);
+        owner.borrow().mark_rows_relisted();
+    }
 }
 
 /// Swipe-to-dismiss across a whole row, committing `on_delete` once the row

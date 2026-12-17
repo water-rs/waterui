@@ -131,7 +131,8 @@ pub mod table;
 pub use crate::geometry::IndexPath;
 pub use stepper::Stepper;
 pub use table::{
-    SectionKind, TableCell, TableHeaderFooterView, TableSource, TableStyle, TableView,
+    SectionKind, SwipeActionItem, SwipeActionsConfig, SwipeEdge, TableCell, TableHeaderFooterView,
+    TableSource, TableStyle, TableView,
 };
 pub use tabs::{TabContentController, TabSpec, TabsController};
 pub use text_field::{SecureField, TextField};

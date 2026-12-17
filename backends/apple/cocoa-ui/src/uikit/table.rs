@@ -43,7 +43,7 @@ use objc2_foundation::{NSArray, NSIndexPath, NSInteger, NSObjectProtocol, NSStri
 use objc2_ui_kit::{
     NSDirectionalEdgeInsets, NSIndexPathUIKitAdditions, NSLayoutConstraint,
     NSObjectUIAccessibility, UIAccessibilityTraitSelected, UIColor, UIContextualAction,
-    UIContextualActionStyle, UIEdgeInsets, UIListContentConfiguration, UIScrollView,
+    UIContextualActionStyle, UIEdgeInsets, UIImage, UIListContentConfiguration, UIScrollView,
     UIScrollViewDelegate, UISwipeActionsConfiguration, UITableView, UITableViewAutomaticDimension,
     UITableViewCell, UITableViewCellAccessoryType, UITableViewCellEditingStyle,
     UITableViewCellSelectionStyle, UITableViewCellSeparatorStyle, UITableViewCellStyle,
@@ -105,6 +105,50 @@ pub enum SectionKind {
     Footer,
 }
 
+/// Logical horizontal edge of a row that reveals swipe actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwipeEdge {
+    /// Leading edge (revealed by swiping right in LTR).
+    Leading,
+    /// Trailing edge (revealed by swiping left in LTR).
+    Trailing,
+}
+
+/// One swipe action item presented through `UISwipeActionsConfiguration`.
+pub struct SwipeActionItem {
+    /// Button title displayed for the action.
+    pub title: String,
+    /// Optional icon image (SF Symbol or rendered template image).
+    pub image: Option<Retained<UIImage>>,
+    /// Optional background tint colour; `None` keeps `UIKit`'s default for the style.
+    pub background_color: Option<Retained<UIColor>>,
+    /// Whether the action uses `UIContextualActionStyle::Destructive`.
+    pub destructive: bool,
+    /// Invoked when the user taps or full-swipes this action.
+    pub handler: Rc<dyn Fn()>,
+}
+
+impl fmt::Debug for SwipeActionItem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SwipeActionItem")
+            .field("title", &self.title)
+            .field("has_image", &self.image.is_some())
+            .field("has_background_color", &self.background_color.is_some())
+            .field("destructive", &self.destructive)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Swipe actions configuration returned by [`TableSource::swipe_actions`].
+#[derive(Debug)]
+pub struct SwipeActionsConfig {
+    /// Ordered actions starting closest to the swiped edge (`actions[0]` is
+    /// the full-swipe default when `allows_full_swipe` is `true`).
+    pub actions: Vec<SwipeActionItem>,
+    /// Whether swiping past the full-swipe threshold fires `actions[0]`.
+    pub allows_full_swipe: bool,
+}
+
 /// The data source and delegate a [`TableView`] forwards `UIKit` callbacks
 /// into.
 ///
@@ -158,6 +202,19 @@ pub trait TableSource: 'static {
     /// `index`'s row was deleted through editing or the swipe affordance.
     fn delete_row(&self, table: &TableView, index: IndexPath) {
         let _ = (table, index);
+    }
+
+    /// Custom swipe actions for `index`'s row on `edge`. Returning `None` lets
+    /// `TableView` fall back to `is_row_deletable` on [`SwipeEdge::Trailing`]
+    /// and disables swiping on [`SwipeEdge::Leading`].
+    fn swipe_actions(
+        &self,
+        table: &TableView,
+        index: IndexPath,
+        edge: SwipeEdge,
+    ) -> Option<SwipeActionsConfig> {
+        let _ = (table, index, edge);
+        None
     }
 
     /// Whether `index`'s row participates in move reordering. The default
@@ -500,22 +557,44 @@ define_class!(
             }
         }
 
+        #[unsafe(method_id(tableView:leadingSwipeActionsConfigurationForRowAtIndexPath:))]
+        fn leading_swipe_actions(
+            &self,
+            _table_view: &UITableView,
+            index_path: &NSIndexPath,
+        ) -> Option<Retained<UISwipeActionsConfiguration>> {
+            let idx = table_index(index_path);
+            let config = guarded("uikit::table::source.swipe_actions(leading)", || {
+                self.ivars()
+                    .source()
+                    .and_then(|source| source.swipe_actions(self, idx, SwipeEdge::Leading))
+            });
+            config.and_then(|cfg| self.build_swipe_configuration(cfg))
+        }
+
         #[unsafe(method_id(tableView:trailingSwipeActionsConfigurationForRowAtIndexPath:))]
         fn trailing_swipe_actions(
             &self,
             _table_view: &UITableView,
             index_path: &NSIndexPath,
         ) -> Option<Retained<UISwipeActionsConfiguration>> {
-            let deletable = guarded("uikit::table::source.is_row_deletable", || {
+            let idx = table_index(index_path);
+            let custom = guarded("uikit::table::source.swipe_actions(trailing)", || {
                 self.ivars()
                     .source()
-                    .is_some_and(|source| source.is_row_deletable(self, table_index(index_path)))
+                    .and_then(|source| source.swipe_actions(self, idx, SwipeEdge::Trailing))
             });
-            if deletable {
-                Some(self.swipe_configuration(table_index(index_path)))
-            } else {
-                None
-            }
+            custom.map_or_else(
+                || {
+                    let deletable = guarded("uikit::table::source.is_row_deletable", || {
+                        self.ivars()
+                            .source()
+                            .is_some_and(|source| source.is_row_deletable(self, idx))
+                    });
+                    deletable.then(|| self.swipe_configuration(idx))
+                },
+                |cfg| self.build_swipe_configuration(cfg),
+            )
         }
 
         #[unsafe(method_id(tableView:targetIndexPathForMoveFromRowAtIndexPath:toProposedIndexPath:))]
@@ -1088,6 +1167,59 @@ impl TableView {
             })
         });
         shown.then_some(view)
+    }
+
+    fn build_swipe_configuration(
+        &self,
+        cfg: SwipeActionsConfig,
+    ) -> Option<Retained<UISwipeActionsConfiguration>> {
+        if cfg.actions.is_empty() {
+            return None;
+        }
+        let mtm = self.mtm();
+        let mut actions = Vec::with_capacity(cfg.actions.len());
+        for item in cfg.actions {
+            let handler = Rc::clone(&item.handler);
+            let block = RcBlock::new(
+                move |_action: NonNull<UIContextualAction>,
+                      _view: NonNull<UIView>,
+                      completion: NonNull<block2::DynBlock<dyn Fn(Bool)>>| {
+                    guarded("uikit::table::swipe_action", || {
+                        handler();
+                    });
+                    // SAFETY: `completion` is a live block `UIKit` handed the
+                    // action; it stays valid for this call.
+                    unsafe { completion.as_ref() }.call((Bool::YES,));
+                },
+            );
+            let style = if item.destructive {
+                UIContextualActionStyle::Destructive
+            } else {
+                UIContextualActionStyle::Normal
+            };
+            let title = (!item.title.is_empty()).then(|| NSString::from_str(&item.title));
+            // SAFETY: `handler` takes a block the call copies, so the stack
+            // block may be dropped once the call returns.
+            let action = unsafe {
+                UIContextualAction::contextualActionWithStyle_title_handler(
+                    style,
+                    title.as_deref(),
+                    RcBlock::as_ptr(&block).cast(),
+                    mtm,
+                )
+            };
+            if let Some(image) = item.image {
+                action.setImage(Some(&image));
+            }
+            if let Some(color) = item.background_color {
+                action.setBackgroundColor(Some(&color));
+            }
+            actions.push(action);
+        }
+        let array = NSArray::from_retained_slice(&actions);
+        let configuration = UISwipeActionsConfiguration::configurationWithActions(&array, mtm);
+        configuration.setPerformsFirstActionWithFullSwipe(cfg.allows_full_swipe);
+        Some(configuration)
     }
 
     fn swipe_configuration(&self, index: IndexPath) -> Retained<UISwipeActionsConfiguration> {

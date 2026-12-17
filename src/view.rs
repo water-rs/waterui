@@ -52,7 +52,10 @@ use waterui_layout::{
 use waterui_navigation::NavigationView;
 
 #[cfg(feature = "list")]
-use crate::component::list::{ListMinRowHeight, ListRowDeletable, ListRowInsets, ListStyle};
+use crate::component::list::{
+    IntoSwipeActions, ListMinRowHeight, ListRowDeletable, ListRowInsets, ListStyle,
+    SwipeActionsModifier, SwipeEdge,
+};
 #[cfg(feature = "haptics")]
 use crate::haptic::Feedback;
 use crate::{
@@ -1769,6 +1772,24 @@ pub trait ViewExt: View + Sized {
     #[cfg(feature = "list")]
     fn list_row_insets(self, insets: EdgeInsets) -> With<Self, ListRowInsets> {
         self.with(ListRowInsets(insets))
+    }
+
+    /// Attaches row-level swipe actions to `edge` of this list row.
+    ///
+    /// Actions are semantic label + handler pairs
+    /// ([`SwipeAction`](crate::component::list::SwipeAction)) with optional
+    /// icons, tint colours, semantic roles, reactive enablement, and an
+    /// optional full-swipe default action via
+    /// [`SwipeActions`](crate::component::list::SwipeActions). Chain multiple
+    /// `.swipe_actions(...)` calls to attach actions to both
+    /// [`SwipeEdge::Leading`] and [`SwipeEdge::Trailing`].
+    #[cfg(feature = "list")]
+    fn swipe_actions(
+        self,
+        edge: SwipeEdge,
+        actions: impl IntoSwipeActions,
+    ) -> SwipeActionsModifier<Self> {
+        SwipeActionsModifier::new(self, edge, actions)
     }
 
     /// Extends this view's bounds to ignore safe area insets on the specified
