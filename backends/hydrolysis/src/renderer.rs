@@ -523,6 +523,9 @@ pub struct PresentationHosts<E: crate::text::TextEngine> {
     pub(crate) dialog: NodeCore<E>,
     /// The window-level pixel-transition overlay's host (`captures_content`).
     pub(crate) pixel_transitions: NodeCore<E>,
+    /// The inspector node-highlight overlay's host (`water-rs/waterui#661`).
+    #[cfg(all(hydrolysis_inspector, feature = "accessibility"))]
+    pub(crate) inspector_highlight: NodeCore<E>,
 }
 
 impl<E: crate::text::TextEngine> PresentationHosts<E> {
@@ -540,6 +543,8 @@ impl<E: crate::text::TextEngine> PresentationHosts<E> {
         #[cfg(waterui_feature = "dialog")]
         self.dialog.cell.unmount_subtree();
         self.pixel_transitions.cell.unmount_subtree();
+        #[cfg(all(hydrolysis_inspector, feature = "accessibility"))]
+        self.inspector_highlight.cell.unmount_subtree();
     }
 }
 
@@ -1050,6 +1055,8 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
             #[cfg(waterui_feature = "dialog")]
             dialog: host(),
             pixel_transitions: host(),
+            #[cfg(all(hydrolysis_inspector, feature = "accessibility"))]
+            inspector_highlight: host(),
         }
     }
 

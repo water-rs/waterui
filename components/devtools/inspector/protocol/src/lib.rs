@@ -88,6 +88,12 @@ pub enum InspectorClientMessage {
         /// The channels that should be active from now on.
         channels: ChannelSet,
     },
+    /// Highlight `node` inside the running application, or clear the highlight
+    /// when `None`.
+    Highlight {
+        /// The node to outline, in the same id space as the tree channel.
+        node: Option<NodeId>,
+    },
     /// Liveness probe.
     Ping,
 }
@@ -109,6 +115,7 @@ impl std::fmt::Debug for InspectorClientMessage {
                 .debug_struct("Subscribe")
                 .field("channels", channels)
                 .finish(),
+            Self::Highlight { node } => f.debug_struct("Highlight").field("node", node).finish(),
             Self::Ping => f.write_str("Ping"),
         }
     }
@@ -256,5 +263,23 @@ mod tests {
         };
         assert!(!foreign.is_compatible());
         assert!(super::protocol_info().is_compatible());
+    }
+
+    #[test]
+    fn highlight_command_round_trips_through_the_transport() {
+        for expected in [Some(super::NodeId(42)), None] {
+            let mut bytes = Vec::new();
+            transport::write_frame_blocking(
+                &mut bytes,
+                &InspectorClientMessage::Highlight { node: expected },
+            )
+            .unwrap();
+            let received: InspectorClientMessage =
+                transport::read_frame_blocking(&mut bytes.as_slice()).unwrap();
+            match received {
+                InspectorClientMessage::Highlight { node } => assert_eq!(node, expected),
+                other => panic!("unexpected message: {other:?}"),
+            }
+        }
     }
 }

@@ -10,11 +10,13 @@
 //! outruns its socket must say so; a counter that silently means "events that
 //! happened to fit" is wrong exactly when the system is interesting.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use waterui_inspector_protocol::{Channel, ChannelSet, InspectorEvent, InspectorEventEnvelope};
+use waterui_inspector_protocol::{
+    Channel, ChannelSet, InspectorEvent, InspectorEventEnvelope, NodeId,
+};
 
 /// Capacity of the publish channel, in events.
 ///
@@ -64,8 +66,10 @@ pub enum Dispatch {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ClientId(pub u64);
 
+/// Callback notified when an inspector changes the highlighted node.
+type HighlightCallback = Arc<dyn Fn(Option<NodeId>) + Send + Sync>;
+
 /// Shared publishing endpoint held by every producer.
-#[derive(Debug)]
 pub struct EventHub {
     seq: AtomicU64,
     next_client: AtomicU64,
@@ -80,7 +84,20 @@ pub struct EventHub {
     /// Read to decide whether asking to inspect an element should also launch
     /// an inspector, so it must not block either.
     clients: AtomicUsize,
+    /// Node currently highlighted inside the running app, if any.
+    highlighted: Mutex<Option<NodeId>>,
+    /// Backend listeners notified whenever [`Self::highlighted`] changes.
+    highlight_callbacks: Mutex<Vec<HighlightCallback>>,
     sender: async_channel::Sender<Dispatch>,
+}
+
+impl std::fmt::Debug for EventHub {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EventHub")
+            .field("clients", &self.clients.load(Ordering::Relaxed))
+            .field("highlighted", &self.highlighted_node())
+            .finish_non_exhaustive()
+    }
 }
 
 impl EventHub {
@@ -93,6 +110,8 @@ impl EventHub {
             subscribed: AtomicU16::new(ChannelSet::empty().bits()),
             dropped: [const { AtomicU64::new(0) }; Channel::ALL.len()],
             clients: AtomicUsize::new(0),
+            highlighted: Mutex::new(None),
+            highlight_callbacks: Mutex::new(Vec::new()),
             sender,
         });
         (hub, receiver)
@@ -174,6 +193,47 @@ impl EventHub {
     /// Replaces the union of client subscriptions.
     pub fn set_subscribed(&self, channels: ChannelSet) {
         self.subscribed.store(channels.bits(), Ordering::Relaxed);
+    }
+
+    /// The node currently highlighted inside the running application, if any.
+    #[must_use]
+    pub fn highlighted_node(&self) -> Option<NodeId> {
+        *self
+            .highlighted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Updates the highlighted node and notifies all registered backend
+    /// listeners when the value changes.
+    pub fn set_highlighted_node(&self, node: Option<NodeId>) {
+        {
+            let mut slot = self
+                .highlighted
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *slot == node {
+                return;
+            }
+            *slot = node;
+        }
+        let callbacks = self
+            .highlight_callbacks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        for callback in callbacks {
+            callback(node);
+        }
+    }
+
+    /// Registers a callback invoked whenever an attached inspector changes the
+    /// highlighted node (or clears it on disconnect).
+    pub fn on_highlight(&self, callback: impl Fn(Option<NodeId>) + Send + Sync + 'static) {
+        self.highlight_callbacks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(Arc::new(callback));
     }
 }
 

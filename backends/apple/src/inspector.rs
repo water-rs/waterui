@@ -1,9 +1,15 @@
 //! Native inspection gestures and accessibility-tree publication.
 
+use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 
-use cocoa_ui::PlatformView;
-use objc2::rc::Weak;
+use cocoa_ui::{MainThreadMarker, PlatformView};
+use objc2::MainThreadOnly as _;
+use objc2::Message as _;
+use objc2::rc::{Retained, Weak};
+use objc2_core_graphics::CGColor;
+use objc2_quartz_core::CALayer;
 use waterui_backend_core::inspector::{
     InspectorRuntime, TreeRecorder,
     protocol::{Bounds, NodeId, NodeState, TreeNode},
@@ -11,6 +17,7 @@ use waterui_backend_core::inspector::{
 use waterui_core::Environment;
 
 use crate::contract::KeepAlive;
+use crate::main_queue_owned::MainQueueOwned;
 
 #[cfg(target_os = "macos")]
 use cocoa_ui::appkit::HostView;
@@ -20,8 +27,9 @@ use cocoa_ui::uikit::HostView;
 struct Inspection {
     env: Environment,
     root: Weak<PlatformView>,
+    highlight_layer: RefCell<Option<Retained<CALayer>>>,
     #[cfg(target_os = "ios")]
-    gesture: std::cell::RefCell<Option<cocoa_ui::uikit::gesture::GestureAttachment>>,
+    gesture: RefCell<Option<cocoa_ui::uikit::gesture::GestureAttachment>>,
 }
 
 fn identifier(view: &PlatformView) -> NodeId {
@@ -49,6 +57,81 @@ impl Inspection {
             .expect("`install` creates an `Inspection` only when the environment has the runtime")
             .inspect_node(identifier(view));
     }
+
+    fn apply_highlight(&self, node: Option<NodeId>) {
+        if let Some(existing) = self.highlight_layer.borrow_mut().take() {
+            existing.removeFromSuperlayer();
+        }
+        let Some(node_id) = node else {
+            return;
+        };
+        let Some(host) = self.root.load() else {
+            return;
+        };
+        let root = overlay_root(&host);
+        let Some(target) = find_view(&root, node_id) else {
+            return;
+        };
+        let rect = root.convertRect_fromView(target.bounds(), Some(&target));
+        let Some(root_layer) = ensure_layer(&root) else {
+            return;
+        };
+
+        let layer = CALayer::layer();
+        layer.setFrame(rect);
+        layer.setBorderWidth(2.0);
+        layer.setZPosition(10_000.0);
+        let stroke = CGColor::new_srgb(0.18, 0.52, 0.98, 0.95);
+        let fill = CGColor::new_srgb(0.18, 0.52, 0.98, 0.16);
+        layer.setBorderColor(Some(&stroke));
+        layer.setBackgroundColor(Some(&fill));
+        root_layer.addSublayer(&layer);
+        *self.highlight_layer.borrow_mut() = Some(layer);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn overlay_root(host: &PlatformView) -> Retained<PlatformView> {
+    host.window()
+        .and_then(|window| window.contentView())
+        .unwrap_or_else(|| host.retain())
+}
+
+#[cfg(target_os = "ios")]
+fn overlay_root(host: &PlatformView) -> Retained<PlatformView> {
+    host.retain()
+}
+
+#[cfg(target_os = "macos")]
+fn ensure_layer(view: &PlatformView) -> Option<Retained<CALayer>> {
+    view.setWantsLayer(true);
+    view.layer()
+}
+
+#[cfg(target_os = "ios")]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "matches the macOS ensure_layer signature where NSView::layer is optional"
+)]
+fn ensure_layer(view: &PlatformView) -> Option<Retained<CALayer>> {
+    Some(view.layer())
+}
+
+fn find_view(view: &PlatformView, target: NodeId) -> Option<Retained<PlatformView>> {
+    if let Some(host) = view.downcast_ref::<HostView>()
+        && host.is_retired()
+    {
+        return None;
+    }
+    if identifier(view) == target {
+        return Some(view.retain());
+    }
+    for child in view.subviews() {
+        if let Some(found) = find_view(&child, target) {
+            return Some(found);
+        }
+    }
+    None
 }
 
 #[expect(
@@ -126,14 +209,26 @@ pub fn recordable_tree(root: &PlatformView) -> Vec<TreeNode> {
 /// Installs interactions for the root's lifetime. Only an inspect action publishes
 /// a tree, using the same root that supplied the selected node.
 pub fn install(root: &HostView, env: &Environment, keepalive: &mut KeepAlive) {
-    if env.get::<InspectorRuntime>().is_none() {
+    let Some(runtime) = env.get::<InspectorRuntime>() else {
         return;
-    }
+    };
     let inspection = Rc::new(Inspection {
         env: env.clone(),
         root: Weak::new(root.as_ref()),
+        highlight_layer: RefCell::new(None),
         #[cfg(target_os = "ios")]
-        gesture: std::cell::RefCell::default(),
+        gesture: RefCell::default(),
+    });
+    let mtm = root.mtm();
+    let weak_owned = Arc::new(MainQueueOwned::new(Rc::downgrade(&inspection), mtm));
+    runtime.on_highlight(move |node| {
+        let weak_owned = Arc::clone(&weak_owned);
+        dispatch2::DispatchQueue::main().exec_async(move || {
+            let mtm = MainThreadMarker::new().expect("running on the main queue");
+            if let Some(inspection) = weak_owned.get(mtm).upgrade() {
+                inspection.apply_highlight(node);
+            }
+        });
     });
     install_interaction(root, &inspection);
     keepalive.keep(inspection);
@@ -231,9 +326,12 @@ fn install_interaction(root: &HostView, inspection: &Rc<Inspection>) {
     *inspection.gesture.borrow_mut() = Some(gesture);
 }
 
-#[cfg(target_os = "ios")]
 impl Drop for Inspection {
     fn drop(&mut self) {
+        if let Some(layer) = self.highlight_layer.borrow_mut().take() {
+            layer.removeFromSuperlayer();
+        }
+        #[cfg(target_os = "ios")]
         if let Some(gesture) = self.gesture.get_mut().take()
             && let (Some(root), Some(recognizer)) = (self.root.load(), gesture.recognizer())
         {

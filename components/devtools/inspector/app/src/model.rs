@@ -548,6 +548,8 @@ pub struct Model {
     pub section: Binding<Option<Section>>,
     /// The node the target last asked to show, highlighted in the tree.
     pub revealed: Binding<Option<u64>>,
+    /// The node the inspector is currently highlighting inside the running app.
+    pub highlighted: Binding<Option<u64>>,
     /// Connection lifecycle.
     pub connection: Binding<Connection>,
     /// Endpoint being inspected.
@@ -639,6 +641,7 @@ impl Model {
             stalls: Binding::container(Vec::new()),
             section: Binding::container(Some(Section::Overview)),
             revealed: Binding::container(None),
+            highlighted: Binding::container(None),
             tracking: Rc::new(RefCell::new(Tracking::default())),
         }
     }
@@ -961,6 +964,7 @@ impl Model {
         self.frames.set(Vec::new());
         self.selected_frame.set(None);
         self.frame_series.set(Vec::new());
+        self.highlighted.set(None);
     }
 }
 

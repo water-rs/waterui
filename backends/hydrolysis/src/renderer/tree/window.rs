@@ -631,6 +631,62 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
                 renderer.program().push_node(Rc::clone(&overlay.cell));
             }
         });
+        // The inspector highlight overlay draws above all content and
+        // presentations when an attached inspector selects a node in its tree.
+        #[cfg(all(hydrolysis_inspector, feature = "accessibility"))]
+        {
+            let host = self.core.presentation_hosts.inspector_highlight.clone();
+            self.record_host(&host, |renderer| {
+                renderer.render_inspector_highlight(env, transform);
+            });
+        }
+    }
+
+    /// Outlines the accessibility node requested by an attached inspector.
+    #[cfg(all(hydrolysis_inspector, feature = "accessibility"))]
+    fn render_inspector_highlight(&mut self, env: &Environment, transform: kurbo::Affine) {
+        let Some(node_id) = env
+            .get::<waterui_backend_core::inspector::InspectorRuntime>()
+            .and_then(waterui_backend_core::inspector::InspectorRuntime::highlighted_node)
+        else {
+            return;
+        };
+        let Some(bounds) = self.accessibility_node_bounds(accesskit::NodeId(node_id.0)) else {
+            return;
+        };
+        if bounds.width() <= 0.0 || bounds.height() <= 0.0 {
+            return;
+        }
+        let fill = peniko::Color::from_rgba8(46, 134, 250, 42);
+        let stroke = peniko::Brush::Solid(peniko::Color::from_rgba8(46, 134, 250, 240));
+        let border = 2.0_f64.min(bounds.width() * 0.5).min(bounds.height() * 0.5);
+        let edges = [
+            kurbo::Rect::new(bounds.x0, bounds.y0, bounds.x1, bounds.y0 + border),
+            kurbo::Rect::new(bounds.x0, bounds.y1 - border, bounds.x1, bounds.y1),
+            kurbo::Rect::new(
+                bounds.x0,
+                bounds.y0 + border,
+                bounds.x0 + border,
+                bounds.y1 - border,
+            ),
+            kurbo::Rect::new(
+                bounds.x1 - border,
+                bounds.y0 + border,
+                bounds.x1,
+                bounds.y1 - border,
+            ),
+        ];
+        let scene = self.scene_mut();
+        scene.fill(
+            peniko::Fill::NonZero,
+            transform,
+            &peniko::Brush::Solid(fill),
+            None,
+            &bounds,
+        );
+        for edge in &edges {
+            scene.fill(peniko::Fill::NonZero, transform, &stroke, None, edge);
+        }
     }
 }
 
