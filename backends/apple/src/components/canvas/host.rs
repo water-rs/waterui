@@ -695,6 +695,8 @@ fn install_input(
     }
     let input = platform_input_view(mtm);
     let translator = crate::gpu_input::Translator::default();
+    #[cfg(target_os = "macos")]
+    let had_surface_cursor = core::cell::Cell::new(false);
     let deliver: Rc<dyn Fn(cocoa_ui::input::SurfaceEvent) -> bool> = {
         let host = Rc::clone(host);
         Rc::new(move |event| {
@@ -702,6 +704,11 @@ fn install_input(
             for event in translator.translate(&event) {
                 handled |= host.scene.borrow().input(&event).is_handled();
             }
+            #[cfg(target_os = "macos")]
+            crate::components::cursor::apply_surface_cursor(
+                &had_surface_cursor,
+                host.scene.borrow().cursor_style(),
+            );
             handled
         })
     };

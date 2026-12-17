@@ -113,6 +113,9 @@ use view::CanvasView;
 pub(crate) type CanvasInputHandler = Rc<dyn Fn(&SurfaceInputEvent) -> SurfaceInputHandling>;
 #[cfg(feature = "input")]
 pub(crate) type CanvasCaretQuery = Rc<dyn Fn() -> Option<Rect>>;
+#[cfg(feature = "input")]
+pub(crate) type CanvasCursorQuery =
+    Rc<dyn Fn() -> Option<waterui_interaction::cursor::CursorStyle>>;
 
 /// A view drawn by vector commands.
 ///
@@ -128,6 +131,8 @@ pub struct Canvas {
     input: Option<CanvasInputHandler>,
     #[cfg(feature = "input")]
     caret: Option<CanvasCaretQuery>,
+    #[cfg(feature = "input")]
+    cursor: Option<CanvasCursorQuery>,
     /// The box in points, set by the mounted canvas as layout moves it.
     size: CanvasSize,
 }
@@ -150,6 +155,8 @@ impl Canvas {
             input: None,
             #[cfg(feature = "input")]
             caret: None,
+            #[cfg(feature = "input")]
+            cursor: None,
             size: CanvasSize::new(),
         }
     }
@@ -177,6 +184,17 @@ impl Canvas {
     #[must_use]
     pub fn on_ime_caret(mut self, query: impl Fn() -> Option<Rect> + 'static) -> Self {
         self.caret = Some(Rc::new(query));
+        self
+    }
+
+    /// Answers which pointer cursor style the canvas wants while hovered.
+    #[cfg(feature = "input")]
+    #[must_use]
+    pub fn on_cursor_style(
+        mut self,
+        query: impl Fn() -> Option<waterui_interaction::cursor::CursorStyle> + 'static,
+    ) -> Self {
+        self.cursor = Some(Rc::new(query));
         self
     }
 

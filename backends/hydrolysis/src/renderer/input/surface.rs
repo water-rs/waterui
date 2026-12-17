@@ -140,6 +140,10 @@ pub trait EmbeddedInputSink {
     /// The surface's own text caret, in logical surface-local coordinates, for
     /// placing the platform's input-method candidate window.
     fn ime_caret(&self) -> Option<kurbo::Rect>;
+    /// The surface's requested pointer cursor style while hovered, if any.
+    fn cursor_style(&self) -> Option<waterui_interaction::cursor::CursorStyle> {
+        None
+    }
 }
 
 pub struct EmbeddedInputTarget<E: crate::text::TextEngine> {
@@ -220,6 +224,10 @@ pub trait SurfaceInputReceiver {
     fn input(&mut self, event: &SurfaceInputEvent);
     /// The receiver's text caret, in logical surface-local coordinates.
     fn ime_caret(&self) -> Option<kurbo::Rect>;
+    /// The receiver's requested pointer cursor style while hovered, if any.
+    fn cursor_style(&self) -> Option<waterui_interaction::cursor::CursorStyle> {
+        None
+    }
 }
 
 #[cfg(hydrolysis_gpu)]
@@ -231,6 +239,10 @@ impl SurfaceInputReceiver for GpuContentRuntime {
     fn ime_caret(&self) -> Option<kurbo::Rect> {
         self.view.ime_caret()
     }
+
+    fn cursor_style(&self) -> Option<waterui_interaction::cursor::CursorStyle> {
+        self.view.cursor_style()
+    }
 }
 
 #[cfg(hydrolysis_gpu)]
@@ -241,6 +253,10 @@ impl SurfaceInputReceiver for ExternalFrameRuntime {
 
     fn ime_caret(&self) -> Option<kurbo::Rect> {
         self.view.ime_caret()
+    }
+
+    fn cursor_style(&self) -> Option<waterui_interaction::cursor::CursorStyle> {
+        self.view.cursor_style()
     }
 }
 
@@ -254,6 +270,10 @@ impl SurfaceInputReceiver for crate::renderer::tree::CanvasRuntime {
 
     fn ime_caret(&self) -> Option<kurbo::Rect> {
         self.view.ime_caret()
+    }
+
+    fn cursor_style(&self) -> Option<waterui_interaction::cursor::CursorStyle> {
+        self.view.cursor_style()
     }
 }
 
@@ -494,6 +514,10 @@ impl<R: SurfaceInputReceiver + 'static> EmbeddedInputSink for SurfaceInputSink<R
 
     fn ime_caret(&self) -> Option<kurbo::Rect> {
         self.receiver.borrow().ime_caret()
+    }
+
+    fn cursor_style(&self) -> Option<waterui_interaction::cursor::CursorStyle> {
+        self.receiver.borrow().cursor_style()
     }
 }
 

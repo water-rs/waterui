@@ -105,6 +105,25 @@ const fn kit_style(style: CursorStyle) -> appkit::Cursor {
     }
 }
 
+/// Applies an input-receiving surface's requested pointer cursor on macOS,
+/// restoring the default arrow only when transitioning back to `None`.
+#[cfg(target_os = "macos")]
+pub fn apply_surface_cursor(
+    had_surface_cursor: &core::cell::Cell<bool>,
+    style: Option<CursorStyle>,
+) {
+    match style {
+        Some(style) => {
+            had_surface_cursor.set(true);
+            kit_style(style).set();
+        }
+        None if had_surface_cursor.replace(false) => {
+            appkit::Cursor::Arrow.set();
+        }
+        None => {}
+    }
+}
+
 /// The `cursor` realization.
 pub fn realize_cursor_metadata(
     metadata: Metadata<Cursor, Held>,

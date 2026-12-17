@@ -137,6 +137,13 @@ impl CanvasView {
     pub fn ime_caret(&self) -> Option<crate::draw::kurbo::Rect> {
         self.scene.ime_caret()
     }
+
+    /// Answers which pointer cursor style the canvas currently requests, if any.
+    #[cfg(feature = "input")]
+    #[must_use]
+    pub fn cursor_style(&self) -> Option<waterui_interaction::cursor::CursorStyle> {
+        self.scene.cursor_style()
+    }
 }
 
 impl NativeView for CanvasView {

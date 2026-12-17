@@ -12983,6 +12983,7 @@ dependencies = [
  "waterui-color",
  "waterui-core",
  "waterui-frame-rate",
+ "waterui-interaction",
  "waterui-layout",
  "waterui-macros",
  "waterui-signal",

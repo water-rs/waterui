@@ -1606,7 +1606,28 @@ impl<E: crate::text::TextEngine> HitTestState<E> {
             .find(|target| target.bounds.contains(point))
             .map_or(CursorStyle::Arrow, |target| target.style)
     }
+}
 
+impl<E: crate::text::TextEngine> SemanticCore<E> {
+    pub(crate) fn cursor_style_at_point(&self, point: kurbo::Point) -> CursorStyle {
+        if let Some(target) = &self.hit_test.active_embedded_target
+            && self.embedded_target_is_modal_live(target)
+            && let Some(style) = target.sink.cursor_style()
+        {
+            return style;
+        }
+        if let Some((index, _)) = self.topmost_embedded_target_at(point)
+            && let Some(style) = self.hit_test.embedded_input_targets[index]
+                .sink
+                .cursor_style()
+        {
+            return style;
+        }
+        self.hit_test.cursor_style_at(point)
+    }
+}
+
+impl<E: crate::text::TextEngine> HitTestState<E> {
     /// Reconciles every hover target with the pointer. `None` means the
     /// pointer left the window: no target contains it, so every active
     /// hover ends and its exit handler runs.
