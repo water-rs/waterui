@@ -65,9 +65,18 @@ pub struct PreviewArgs {
     #[serde(default)]
     pub color_scheme: Option<CliPreviewColorScheme>,
 
+    /// BCP 47 locale tag override (for example `en-US`, `ar`, `ja-JP`).
+    #[serde(default)]
+    pub locale: Option<String>,
+
     /// Display scale factor applied to the captured image (default `2.0`).
     #[serde(default)]
     pub scale: Option<f32>,
+
+    /// Window safe-area inset override as `all`, `vertical,horizontal`, or
+    /// `top,leading,bottom,trailing` logical points.
+    #[serde(default)]
+    pub safe_area: Option<String>,
 
     /// Target platform: `ios`, `macos`, `android`, `linux`, or `windows`.
     /// Defaults to this host's native preview platform.
@@ -124,6 +133,8 @@ impl PreviewArgs {
         let (width, height) = request::parse_frame(frame)?;
         let content_deadline = request::parse_content_timeout(self.content_timeout)?;
         let scale = request::parse_scale(self.scale)?;
+        let locale = request::parse_locale(self.locale.as_deref())?;
+        let safe_area = request::parse_safe_area(self.safe_area.as_deref())?;
         let platform = request::resolve_preview_platform(self.platform)?;
         let backend = request::resolve_preview_backend_with(
             project,
@@ -144,6 +155,8 @@ impl PreviewArgs {
             self.color_scheme.map(Into::into),
             scale,
         )
+        .with_optional_locale(locale)
+        .with_optional_safe_area(safe_area)
         .with_explicit_frame(explicit_frame)
         .with_hdr(self.hdr))
     }
@@ -239,7 +252,9 @@ impl PreviewTool {
                     explicit_frame: request.explicit_frame(),
                     content_deadline: request.content_deadline(),
                     color_scheme: request.color_scheme(),
+                    locale: request.locale().map(str::to_owned),
                     scale: request.scale(),
+                    safe_area: request.safe_area(),
                     hdr: request.hdr(),
                     stow_path: self.stow_path.clone(),
                     // MCP serves JSON-RPC over stdio — there is no
@@ -264,7 +279,9 @@ impl PreviewTool {
                     explicit_frame: request.explicit_frame(),
                     content_deadline: request.content_deadline(),
                     color_scheme: request.color_scheme(),
+                    locale: request.locale().map(str::to_owned),
                     scale: request.scale(),
+                    safe_area: request.safe_area(),
                     hdr: request.hdr(),
                     stow_path: self.stow_path.clone(),
                     // MCP serves JSON-RPC over stdio — there is no
@@ -288,7 +305,9 @@ impl PreviewTool {
                     explicit_frame: request.explicit_frame(),
                     content_deadline: request.content_deadline(),
                     color_scheme: request.color_scheme(),
+                    locale: request.locale().map(str::to_owned),
                     scale: request.scale(),
+                    safe_area: request.safe_area(),
                     hdr: request.hdr(),
                     stow_path: self.stow_path.clone(),
                     progress: None,

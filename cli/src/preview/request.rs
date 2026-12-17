@@ -24,7 +24,7 @@ use crate::preview::{HydrolysisPreviewTheme, PreviewSource};
 use crate::project::Manifest;
 use crate::toolchain_checks;
 pub use waterui_preview_protocol::run::{
-    DEFAULT_CONTENT_DEADLINE, DEFAULT_PREVIEW_SCALE, PreviewColorScheme,
+    DEFAULT_CONTENT_DEADLINE, DEFAULT_PREVIEW_SCALE, PreviewColorScheme, PreviewEdgeInsets,
 };
 
 /// Default frame size shared by `water preview --frame` and the MCP `preview`
@@ -316,6 +316,11 @@ pub struct PreviewRequest {
     scale: f32,
     /// Whether extended-dynamic-range HDR capture is requested (`--hdr`).
     hdr: bool,
+    /// Optional BCP-47 locale override (`None` follows the host default).
+    locale: Option<String>,
+    /// Optional logical safe-area insets override (`None` follows the host
+    /// default).
+    safe_area: Option<PreviewEdgeInsets>,
 }
 impl PreviewRequest {
     /// A `PreviewRequest` carrying each of its fields.
@@ -347,6 +352,8 @@ impl PreviewRequest {
             color_scheme,
             scale,
             hdr: false,
+            locale: None,
+            safe_area: None,
         }
     }
 
@@ -361,6 +368,34 @@ impl PreviewRequest {
     #[must_use]
     pub const fn with_hdr(mut self, hdr: bool) -> Self {
         self.hdr = hdr;
+        self
+    }
+
+    /// Sets the BCP-47 locale override (`--locale`).
+    #[must_use]
+    pub fn with_locale(mut self, locale: impl Into<String>) -> Self {
+        self.locale = Some(locale.into());
+        self
+    }
+
+    /// Sets or clears the BCP-47 locale override (`--locale`).
+    #[must_use]
+    pub fn with_optional_locale(mut self, locale: Option<String>) -> Self {
+        self.locale = locale;
+        self
+    }
+
+    /// Sets the logical safe-area insets override (`--safe-area`).
+    #[must_use]
+    pub const fn with_safe_area(mut self, safe_area: PreviewEdgeInsets) -> Self {
+        self.safe_area = Some(safe_area);
+        self
+    }
+
+    /// Sets or clears the logical safe-area insets override (`--safe-area`).
+    #[must_use]
+    pub const fn with_optional_safe_area(mut self, safe_area: Option<PreviewEdgeInsets>) -> Self {
+        self.safe_area = safe_area;
         self
     }
 
@@ -431,6 +466,88 @@ impl PreviewRequest {
     pub const fn hdr(&self) -> bool {
         self.hdr
     }
+
+    /// Optional BCP-47 locale override (`None` follows the host default).
+    #[must_use]
+    pub fn locale(&self) -> Option<&str> {
+        self.locale.as_deref()
+    }
+
+    /// Optional logical safe-area insets override (`None` follows the host
+    /// default).
+    #[must_use]
+    pub const fn safe_area(&self) -> Option<PreviewEdgeInsets> {
+        self.safe_area
+    }
+}
+
+/// Validate and normalize a BCP-47 locale override for preview rendering.
+///
+/// # Errors
+/// Returns an error when `locale` is empty/whitespace or contains spaces or
+/// characters outside ASCII alphanumeric/`-`/`_`.
+pub fn parse_locale(locale: Option<&str>) -> Result<Option<String>> {
+    let Some(raw) = locale else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("Invalid locale: expected a non-empty BCP-47 tag (e.g., en-US, ja-JP, ar-SA)");
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        bail!(
+            "Invalid locale `{trimmed}`: expected a BCP-47 tag containing ASCII subtags separated by `-`"
+        );
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+/// Parse logical safe-area insets from `ALL`, `VERTICAL,HORIZONTAL`, or
+/// `TOP,LEADING,BOTTOM,TRAILING`.
+///
+/// # Errors
+/// Returns an error when any edge value is negative, non-finite, unparsable,
+/// or the comma-separated part count is not 1, 2, or 4.
+pub fn parse_safe_area(spec: Option<&str>) -> Result<Option<PreviewEdgeInsets>> {
+    let Some(raw) = spec else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!(
+            "Invalid safe area: expected INSET, VERTICAL,HORIZONTAL, or TOP,LEADING,BOTTOM,TRAILING"
+        );
+    }
+    let parse_edge = |part: &str| -> Result<f32> {
+        let value: f32 = part
+            .trim()
+            .parse()
+            .map_err(|_| eyre::eyre!("Invalid safe-area inset `{}`", part.trim()))?;
+        if !value.is_finite() || value < 0.0 {
+            bail!("Invalid safe-area inset `{value}`: must be a finite non-negative number");
+        }
+        Ok(value)
+    };
+    let parts: Vec<&str> = trimmed.split(',').collect();
+    let insets = match parts.as_slice() {
+        [all] => PreviewEdgeInsets::all(parse_edge(all)?),
+        [vertical, horizontal] => {
+            PreviewEdgeInsets::symmetric(parse_edge(vertical)?, parse_edge(horizontal)?)
+        }
+        [top, leading, bottom, trailing] => PreviewEdgeInsets::new(
+            parse_edge(top)?,
+            parse_edge(leading)?,
+            parse_edge(bottom)?,
+            parse_edge(trailing)?,
+        ),
+        _ => bail!(
+            "Invalid safe area `{trimmed}`: expected 1 (`all`), 2 (`vertical,horizontal`), or 4 (`top,leading,bottom,trailing`) numbers"
+        ),
+    };
+    Ok(Some(insets))
 }
 
 /// Parse a display scale factor for preview captures (`DEFAULT_PREVIEW_SCALE`
@@ -1126,5 +1243,36 @@ mod tests {
         assert!(parse_scale(Some(0.0)).is_err());
         assert!(parse_scale(Some(-1.0)).is_err());
         assert!(parse_scale(Some(f32::NAN)).is_err());
+    }
+
+    #[test]
+    fn parse_locale_normalizes_and_rejects_invalid_tags() {
+        assert_eq!(parse_locale(None).unwrap(), None);
+        assert_eq!(
+            parse_locale(Some(" ja-JP ")).unwrap(),
+            Some("ja-JP".to_string())
+        );
+        assert!(parse_locale(Some("")).is_err());
+        assert!(parse_locale(Some("en US")).is_err());
+    }
+
+    #[test]
+    fn parse_safe_area_supports_one_two_and_four_components() {
+        assert_eq!(parse_safe_area(None).unwrap(), None);
+        assert_eq!(
+            parse_safe_area(Some("16")).unwrap(),
+            Some(PreviewEdgeInsets::all(16.0))
+        );
+        assert_eq!(
+            parse_safe_area(Some("44, 12")).unwrap(),
+            Some(PreviewEdgeInsets::symmetric(44.0, 12.0))
+        );
+        assert_eq!(
+            parse_safe_area(Some("59, 0, 34, 0")).unwrap(),
+            Some(PreviewEdgeInsets::new(59.0, 0.0, 34.0, 0.0))
+        );
+        assert!(parse_safe_area(Some("")).is_err());
+        assert!(parse_safe_area(Some("1,2,3")).is_err());
+        assert!(parse_safe_area(Some("-4")).is_err());
     }
 }

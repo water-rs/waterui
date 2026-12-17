@@ -75,6 +75,71 @@ pub enum PreviewColorScheme {
     Dark,
 }
 
+/// Logical safe-area insets override applied to an offscreen preview invocation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct PreviewEdgeInsets {
+    /// Top inset in logical points.
+    top: f32,
+    /// Leading inset in logical points.
+    leading: f32,
+    /// Bottom inset in logical points.
+    bottom: f32,
+    /// Trailing inset in logical points.
+    trailing: f32,
+}
+
+impl PreviewEdgeInsets {
+    /// Creates safe-area insets from `top`, `leading`, `bottom`, and `trailing`
+    /// in logical points.
+    #[must_use]
+    pub const fn new(top: f32, leading: f32, bottom: f32, trailing: f32) -> Self {
+        Self {
+            top,
+            leading,
+            bottom,
+            trailing,
+        }
+    }
+
+    /// Equal safe-area insets on every edge in logical points.
+    #[must_use]
+    pub const fn all(inset: f32) -> Self {
+        Self::new(inset, inset, inset, inset)
+    }
+
+    /// Symmetric vertical (`top`/`bottom`) and horizontal (`leading`/`trailing`)
+    /// safe-area insets in logical points.
+    #[must_use]
+    pub const fn symmetric(vertical: f32, horizontal: f32) -> Self {
+        Self::new(vertical, horizontal, vertical, horizontal)
+    }
+
+    /// Top inset in logical points.
+    #[must_use]
+    pub const fn top(&self) -> f32 {
+        self.top
+    }
+
+    /// Leading inset in logical points.
+    #[must_use]
+    pub const fn leading(&self) -> f32 {
+        self.leading
+    }
+
+    /// Bottom inset in logical points.
+    #[must_use]
+    pub const fn bottom(&self) -> f32 {
+        self.bottom
+    }
+
+    /// Trailing inset in logical points.
+    #[must_use]
+    pub const fn trailing(&self) -> f32 {
+        self.trailing
+    }
+}
+
 /// One offscreen preview invocation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -99,6 +164,13 @@ pub struct PreviewRunConfig {
     /// streams) instead of 8-bit Display P3 SDR.
     #[serde(default, skip_serializing_if = "is_false")]
     hdr: bool,
+    /// Optional BCP-47 locale override (`None` follows the host default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    locale: Option<String>,
+    /// Optional logical safe-area insets override (`None` follows the host
+    /// default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    safe_area: Option<PreviewEdgeInsets>,
 }
 
 #[expect(
@@ -157,6 +229,18 @@ impl PreviewRunConfig {
     #[must_use]
     pub const fn hdr(&self) -> bool {
         self.hdr
+    }
+
+    /// Optional BCP-47 locale override for the preview render.
+    #[must_use]
+    pub fn locale(&self) -> Option<&str> {
+        self.locale.as_deref()
+    }
+
+    /// Optional logical safe-area insets override for the preview render.
+    #[must_use]
+    pub const fn safe_area(&self) -> Option<PreviewEdgeInsets> {
+        self.safe_area
     }
 }
 
@@ -404,6 +488,8 @@ impl PreviewRunConfig {
             color_scheme: None,
             scale: DEFAULT_PREVIEW_SCALE,
             hdr: false,
+            locale: None,
+            safe_area: None,
         }
     }
 
@@ -435,6 +521,35 @@ impl PreviewRunConfig {
     #[must_use]
     pub const fn with_hdr(mut self, hdr: bool) -> Self {
         self.hdr = hdr;
+        self
+    }
+
+    /// Sets the BCP-47 locale override for this preview run.
+    #[must_use]
+    pub fn with_locale(mut self, locale: impl Into<String>) -> Self {
+        self.locale = Some(locale.into());
+        self
+    }
+
+    /// Sets or clears the BCP-47 locale override for this preview run.
+    #[must_use]
+    pub fn with_optional_locale(mut self, locale: Option<String>) -> Self {
+        self.locale = locale;
+        self
+    }
+
+    /// Sets the logical safe-area insets override for this preview run.
+    #[must_use]
+    pub const fn with_safe_area(mut self, safe_area: PreviewEdgeInsets) -> Self {
+        self.safe_area = Some(safe_area);
+        self
+    }
+
+    /// Sets or clears the logical safe-area insets override for this preview
+    /// run.
+    #[must_use]
+    pub const fn with_optional_safe_area(mut self, safe_area: Option<PreviewEdgeInsets>) -> Self {
+        self.safe_area = safe_area;
         self
     }
 
@@ -1614,14 +1729,20 @@ mod tests {
         use core::time::Duration;
         use std::path::PathBuf;
 
-        use super::{DEFAULT_PREVIEW_SCALE, PreviewColorScheme, PreviewRunConfig, PreviewRunMode};
+        use super::{
+            DEFAULT_PREVIEW_SCALE, PreviewColorScheme, PreviewEdgeInsets, PreviewRunConfig,
+            PreviewRunMode,
+        };
 
         let legacy_json = r#"{"width":375.0,"height":667.0,"mode":{"Image":{"output":"out.png"}},"content_deadline_ms":10000}"#;
         let legacy: PreviewRunConfig =
             serde_json::from_str(legacy_json).expect("legacy run config parses");
         assert_eq!(legacy.color_scheme(), None);
         assert!((legacy.scale() - DEFAULT_PREVIEW_SCALE).abs() < f32::EPSILON);
+        assert_eq!(legacy.locale(), None);
+        assert_eq!(legacy.safe_area(), None);
 
+        let safe_area = PreviewEdgeInsets::new(59.0, 0.0, 34.0, 0.0);
         let config = PreviewRunConfig::new(
             220.0,
             80.0,
@@ -1631,12 +1752,16 @@ mod tests {
             Duration::from_secs(5),
         )
         .with_color_scheme(PreviewColorScheme::Dark)
-        .with_scale(3.0);
+        .with_scale(3.0)
+        .with_locale("ar-SA")
+        .with_safe_area(safe_area);
         let serialized = serde_json::to_string(&config).expect("run config serializes");
         let parsed: PreviewRunConfig =
             serde_json::from_str(&serialized).expect("run config deserializes");
         assert_eq!(parsed.color_scheme(), Some(PreviewColorScheme::Dark));
         assert!((parsed.scale() - 3.0).abs() < f32::EPSILON);
+        assert_eq!(parsed.locale(), Some("ar-SA"));
+        assert_eq!(parsed.safe_area(), Some(safe_area));
     }
 
     #[test]

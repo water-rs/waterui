@@ -15,8 +15,8 @@ use eyre::{Context as _, Result};
 use target_lexicon::Triple;
 use waterui_meta::PreviewMeta;
 use waterui_preview_protocol::run::{
-    DEFAULT_CONTENT_DEADLINE, DEFAULT_PREVIEW_SCALE, PreviewColorScheme, PreviewRunConfig,
-    PreviewRunMode, VideoCaptureConfig,
+    DEFAULT_CONTENT_DEADLINE, DEFAULT_PREVIEW_SCALE, PreviewColorScheme, PreviewEdgeInsets,
+    PreviewRunConfig, PreviewRunMode, VideoCaptureConfig,
 };
 
 use crate::artifact_symbols::ArtifactSymbols;
@@ -56,8 +56,12 @@ pub struct GenericPreviewRequest<'a> {
     pub content_deadline: Duration,
     /// Optional color scheme override.
     pub color_scheme: Option<PreviewColorScheme>,
+    /// Optional BCP 47 locale tag override.
+    pub locale: Option<String>,
     /// Display scale factor applied to captures.
     pub scale: f32,
+    /// Optional window safe-area inset override.
+    pub safe_area: Option<PreviewEdgeInsets>,
     /// Capture extended-dynamic-range HDR output.
     pub hdr: bool,
     /// Optional `stow` binary path.
@@ -186,7 +190,9 @@ pub async fn discover_generic_previews(
         explicit_frame: false,
         content_deadline: DEFAULT_CONTENT_DEADLINE,
         color_scheme: None,
+        locale: None,
         scale: DEFAULT_PREVIEW_SCALE,
+        safe_area: None,
         hdr: false,
         stow_path,
         progress,
@@ -219,7 +225,9 @@ pub async fn prepare_generic_batch_preview(
         explicit_frame: false,
         content_deadline: DEFAULT_CONTENT_DEADLINE,
         color_scheme: None,
+        locale: None,
         scale: DEFAULT_PREVIEW_SCALE,
+        safe_area: None,
         hdr: false,
         stow_path: stow_path.clone(),
         progress: progress.clone(),
@@ -257,7 +265,9 @@ pub async fn prepare_generic_batch_preview(
         explicit_frame: false,
         content_deadline: DEFAULT_CONTENT_DEADLINE,
         color_scheme: None,
+        locale: None,
         scale: DEFAULT_PREVIEW_SCALE,
+        safe_area: None,
         hdr: false,
         stow_path,
         progress,
@@ -317,7 +327,9 @@ pub async fn render_preview_with_generic(
     );
     let config = PreviewRunConfig::new(width, height, mode, request.content_deadline)
         .with_optional_color_scheme(request.color_scheme)
+        .with_optional_locale(request.locale.clone())
         .with_scale(request.scale)
+        .with_optional_safe_area(request.safe_area)
         .with_hdr(request.hdr);
     let config_path = write_run_config(&crate_dir, &config).await?;
     let label = format!("{} preview", request.coordinates.name);
@@ -387,7 +399,9 @@ pub async fn test_preview_with_generic(
         request.content_deadline,
     )
     .with_optional_color_scheme(request.color_scheme)
+    .with_optional_locale(request.locale)
     .with_scale(request.scale)
+    .with_optional_safe_area(request.safe_area)
     .with_hdr(request.hdr);
     let config_path = write_run_config(&crate_dir, &config).await?;
     let label = format!("{} preview test", request.coordinates.name);

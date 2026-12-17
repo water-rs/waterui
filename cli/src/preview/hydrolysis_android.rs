@@ -178,7 +178,9 @@ pub async fn render_preview_with_hydrolysis_android(
     let run_config = run_config_json(
         &PreviewRunConfig::new(width, height, mode, request.content_deadline)
             .with_optional_color_scheme(request.color_scheme)
+            .with_optional_locale(request.locale.clone())
             .with_scale(request.scale)
+            .with_optional_safe_area(request.safe_area)
             .with_hdr(request.hdr),
     )?;
 
