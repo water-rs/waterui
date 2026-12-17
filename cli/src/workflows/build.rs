@@ -3032,6 +3032,12 @@ Automatic meson installation failed: {install_err}\n\n{}",
             async {
                 if matches!(crate_name, "waterui-ts" | "waterui-internal") {
                     Ok(false)
+                } else if self
+                    .features
+                    .iter()
+                    .any(|feature| feature == "ts" || feature.ends_with("/ts"))
+                {
+                    Ok(true)
                 } else {
                     project
                         .links_runtime_package(&self.triple, "waterui-ts")
