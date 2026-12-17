@@ -141,6 +141,7 @@ pub mod error;
 mod executor;
 #[cfg(feature = "flip")]
 pub mod flip;
+pub mod golden;
 pub mod image;
 #[cfg(feature = "harness")]
 mod perf;
@@ -183,6 +184,7 @@ pub use flip::{
     ColorGamut, DEFAULT_BLOCK_SIZE, DEFAULT_PPD, FlipConfig, FlipMetrics, FlipResult,
     FlipThresholds, compare_flip, compare_flip_with, magma_heatmap,
 };
+pub use golden::{GoldenReport, GoldenStore, GoldenThreshold, UPDATE_GOLDENS_ENV};
 #[cfg(feature = "harness")]
 pub use hydrolysis::testing::TestStyle;
 #[cfg(feature = "harness")]
@@ -208,7 +210,7 @@ pub use report::{
 pub use selector::{ElementAnchor, ElementRef, ElementSet, Selector};
 #[cfg(feature = "session")]
 pub use semantics::{CheckedState, NodeBounds, NodeId, NodeSnapshot, Role, TreeSnapshot};
-pub use snapshot::{HdrSnapshot, Snapshot};
+pub use snapshot::{ExactDiff, HdrSnapshot, Snapshot};
 #[cfg(feature = "session")]
 pub use wait::{Expectation, WaitOptions, WaitResult};
 /// Scroll axis vocabulary used by `Query::scroll_by` and `ElementRef::scroll_by`.
