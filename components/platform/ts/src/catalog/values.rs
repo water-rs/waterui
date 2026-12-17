@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 
 use nami::{Computed, Signal as _, SignalExt as _, impl_constant};
 use suiteki::Str;
-use waterui_accessibility::AccessibilityChildren;
+use waterui_accessibility::{AccessibilityChildren, AccessibilityRole, AccessibilityState};
 use waterui_core::layout::{Alignment, HorizontalAlignment, VerticalAlignment};
 use waterui_core::{AnyView, Environment};
 use waterui_graphics::WorkingColor;
@@ -1136,6 +1136,494 @@ impl From<A11yChildrenValue> for AccessibilityChildren {
     }
 }
 
+/// Unit accessibility roles accepted as string literals by `a11yRole`,
+/// mirroring Rust's unit [`AccessibilityRole`] variants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, TsType)]
+#[non_exhaustive]
+pub enum A11yRoleName {
+    /// Interactive control that triggers an action.
+    Button,
+    /// Interactive text or element that opens a destination.
+    Link,
+    /// Non-text visual content.
+    Image,
+    /// Plain readable text content.
+    Text,
+    /// Section heading.
+    Header,
+    /// Section footer.
+    Footer,
+    /// Landmark for primary site or app navigation.
+    Navigation,
+    /// Landmark for the main content region.
+    Main,
+    /// Landmark for search controls or results.
+    Search,
+    /// Self-contained article or post content.
+    Article,
+    /// Thematic content section.
+    Section,
+    /// Container for list items.
+    List,
+    /// Item within a list.
+    ListItem,
+    /// Toggleable checkbox control.
+    Checkbox,
+    /// Mutually exclusive radio button control.
+    RadioButton,
+    /// On/off switch control.
+    Switch,
+    /// Adjustable range control.
+    Slider,
+    /// Read-only progress indicator.
+    ProgressBar,
+    /// Individual tab selector.
+    Tab,
+    /// Container that owns a set of tabs.
+    TabList,
+    /// Content region paired with a tab.
+    TabPanel,
+    /// Popup or contextual menu.
+    Menu,
+    /// Action entry inside a menu.
+    MenuItem,
+    /// Horizontal menu bar container.
+    MenuBar,
+    /// Checkbox-style menu item.
+    MenuItemCheckbox,
+    /// Radio-style menu item.
+    MenuItemRadio,
+    /// Editable or pick-list combo box.
+    Combobox,
+    /// Selectable option within a list or combo box.
+    Option,
+    /// Logical grouping container.
+    Group,
+    /// Modal dialog or alert surface.
+    Dialog,
+    /// Non-modal status update region.
+    Status,
+    /// Urgent alert message that interrupts or demands immediate attention.
+    Alert,
+}
+
+/// Document or section heading role with a 1-based outline level (`1..=6`),
+/// written in JSX as `a11yRole={{ heading: 2 }}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, TsType)]
+#[non_exhaustive]
+pub struct A11yHeadingRole {
+    /// 1-based heading outline level (`1..=6`).
+    heading: u8,
+}
+
+impl A11yHeadingRole {
+    /// 1-based heading outline level (`1..=6`).
+    #[must_use]
+    pub const fn heading(&self) -> u8 {
+        self.heading
+    }
+}
+
+/// Semantic role accepted by `a11yRole`, mirroring Rust's [`AccessibilityRole`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum A11yRoleValue {
+    /// Interactive control that triggers an action.
+    Button,
+    /// Interactive text or element that opens a destination.
+    Link,
+    /// Non-text visual content.
+    Image,
+    /// Plain readable text content.
+    Text,
+    /// Section heading.
+    Header,
+    /// Document or section heading with its 1-based outline level (`1..=6`).
+    Heading(u8),
+    /// Section footer.
+    Footer,
+    /// Landmark for primary site or app navigation.
+    Navigation,
+    /// Landmark for the main content region.
+    Main,
+    /// Landmark for search controls or results.
+    Search,
+    /// Self-contained article or post content.
+    Article,
+    /// Thematic content section.
+    Section,
+    /// Container for list items.
+    List,
+    /// Item within a list.
+    ListItem,
+    /// Toggleable checkbox control.
+    Checkbox,
+    /// Mutually exclusive radio button control.
+    RadioButton,
+    /// On/off switch control.
+    Switch,
+    /// Adjustable range control.
+    Slider,
+    /// Read-only progress indicator.
+    ProgressBar,
+    /// Individual tab selector.
+    Tab,
+    /// Container that owns a set of tabs.
+    TabList,
+    /// Content region paired with a tab.
+    TabPanel,
+    /// Popup or contextual menu.
+    Menu,
+    /// Action entry inside a menu.
+    MenuItem,
+    /// Horizontal menu bar container.
+    MenuBar,
+    /// Checkbox-style menu item.
+    MenuItemCheckbox,
+    /// Radio-style menu item.
+    MenuItemRadio,
+    /// Editable or pick-list combo box.
+    Combobox,
+    /// Selectable option within a list or combo box.
+    Option,
+    /// Logical grouping container.
+    Group,
+    /// Modal dialog or alert surface.
+    Dialog,
+    /// Non-modal status update region.
+    Status,
+    /// Urgent alert message that interrupts or demands immediate attention.
+    Alert,
+}
+
+impl TsType for A11yRoleValue {
+    const SCHEMA: TypeSchema = TypeSchema::Union(&[A11yRoleName::SCHEMA, A11yHeadingRole::SCHEMA]);
+}
+
+impl FromJs for A11yRoleValue {
+    fn from_js(value: &JsValue, bridge: &Bridge) -> Result<Self, JsError> {
+        match value {
+            JsValue::String(_) => Ok(match A11yRoleName::from_js(value, bridge)? {
+                A11yRoleName::Button => Self::Button,
+                A11yRoleName::Link => Self::Link,
+                A11yRoleName::Image => Self::Image,
+                A11yRoleName::Text => Self::Text,
+                A11yRoleName::Header => Self::Header,
+                A11yRoleName::Footer => Self::Footer,
+                A11yRoleName::Navigation => Self::Navigation,
+                A11yRoleName::Main => Self::Main,
+                A11yRoleName::Search => Self::Search,
+                A11yRoleName::Article => Self::Article,
+                A11yRoleName::Section => Self::Section,
+                A11yRoleName::List => Self::List,
+                A11yRoleName::ListItem => Self::ListItem,
+                A11yRoleName::Checkbox => Self::Checkbox,
+                A11yRoleName::RadioButton => Self::RadioButton,
+                A11yRoleName::Switch => Self::Switch,
+                A11yRoleName::Slider => Self::Slider,
+                A11yRoleName::ProgressBar => Self::ProgressBar,
+                A11yRoleName::Tab => Self::Tab,
+                A11yRoleName::TabList => Self::TabList,
+                A11yRoleName::TabPanel => Self::TabPanel,
+                A11yRoleName::Menu => Self::Menu,
+                A11yRoleName::MenuItem => Self::MenuItem,
+                A11yRoleName::MenuBar => Self::MenuBar,
+                A11yRoleName::MenuItemCheckbox => Self::MenuItemCheckbox,
+                A11yRoleName::MenuItemRadio => Self::MenuItemRadio,
+                A11yRoleName::Combobox => Self::Combobox,
+                A11yRoleName::Option => Self::Option,
+                A11yRoleName::Group => Self::Group,
+                A11yRoleName::Dialog => Self::Dialog,
+                A11yRoleName::Status => Self::Status,
+                A11yRoleName::Alert => Self::Alert,
+            }),
+            JsValue::Object(_) => {
+                let role = A11yHeadingRole::from_js(value, bridge)?;
+                if !(1..=6).contains(&role.heading) {
+                    return Err(JsError::conversion(format!(
+                        "a11yRole heading level must be in 1..=6, got {}",
+                        role.heading
+                    )));
+                }
+                Ok(Self::Heading(role.heading))
+            }
+            other => Err(expected(
+                "an accessibility role name or `{ heading: 1..=6 }`",
+                other,
+            )),
+        }
+    }
+}
+
+impl IntoJs for A11yRoleValue {
+    fn into_js(self, bridge: &Bridge) -> Result<JsValue, JsError> {
+        match self {
+            Self::Button => A11yRoleName::Button.into_js(bridge),
+            Self::Link => A11yRoleName::Link.into_js(bridge),
+            Self::Image => A11yRoleName::Image.into_js(bridge),
+            Self::Text => A11yRoleName::Text.into_js(bridge),
+            Self::Header => A11yRoleName::Header.into_js(bridge),
+            Self::Heading(heading) => A11yHeadingRole { heading }.into_js(bridge),
+            Self::Footer => A11yRoleName::Footer.into_js(bridge),
+            Self::Navigation => A11yRoleName::Navigation.into_js(bridge),
+            Self::Main => A11yRoleName::Main.into_js(bridge),
+            Self::Search => A11yRoleName::Search.into_js(bridge),
+            Self::Article => A11yRoleName::Article.into_js(bridge),
+            Self::Section => A11yRoleName::Section.into_js(bridge),
+            Self::List => A11yRoleName::List.into_js(bridge),
+            Self::ListItem => A11yRoleName::ListItem.into_js(bridge),
+            Self::Checkbox => A11yRoleName::Checkbox.into_js(bridge),
+            Self::RadioButton => A11yRoleName::RadioButton.into_js(bridge),
+            Self::Switch => A11yRoleName::Switch.into_js(bridge),
+            Self::Slider => A11yRoleName::Slider.into_js(bridge),
+            Self::ProgressBar => A11yRoleName::ProgressBar.into_js(bridge),
+            Self::Tab => A11yRoleName::Tab.into_js(bridge),
+            Self::TabList => A11yRoleName::TabList.into_js(bridge),
+            Self::TabPanel => A11yRoleName::TabPanel.into_js(bridge),
+            Self::Menu => A11yRoleName::Menu.into_js(bridge),
+            Self::MenuItem => A11yRoleName::MenuItem.into_js(bridge),
+            Self::MenuBar => A11yRoleName::MenuBar.into_js(bridge),
+            Self::MenuItemCheckbox => A11yRoleName::MenuItemCheckbox.into_js(bridge),
+            Self::MenuItemRadio => A11yRoleName::MenuItemRadio.into_js(bridge),
+            Self::Combobox => A11yRoleName::Combobox.into_js(bridge),
+            Self::Option => A11yRoleName::Option.into_js(bridge),
+            Self::Group => A11yRoleName::Group.into_js(bridge),
+            Self::Dialog => A11yRoleName::Dialog.into_js(bridge),
+            Self::Status => A11yRoleName::Status.into_js(bridge),
+            Self::Alert => A11yRoleName::Alert.into_js(bridge),
+        }
+    }
+}
+
+impl From<A11yRoleValue> for AccessibilityRole {
+    fn from(value: A11yRoleValue) -> Self {
+        match value {
+            A11yRoleValue::Button => Self::Button,
+            A11yRoleValue::Link => Self::Link,
+            A11yRoleValue::Image => Self::Image,
+            A11yRoleValue::Text => Self::Text,
+            A11yRoleValue::Header => Self::Header,
+            A11yRoleValue::Heading(level) => Self::Heading(level),
+            A11yRoleValue::Footer => Self::Footer,
+            A11yRoleValue::Navigation => Self::Navigation,
+            A11yRoleValue::Main => Self::Main,
+            A11yRoleValue::Search => Self::Search,
+            A11yRoleValue::Article => Self::Article,
+            A11yRoleValue::Section => Self::Section,
+            A11yRoleValue::List => Self::List,
+            A11yRoleValue::ListItem => Self::ListItem,
+            A11yRoleValue::Checkbox => Self::Checkbox,
+            A11yRoleValue::RadioButton => Self::RadioButton,
+            A11yRoleValue::Switch => Self::Switch,
+            A11yRoleValue::Slider => Self::Slider,
+            A11yRoleValue::ProgressBar => Self::ProgressBar,
+            A11yRoleValue::Tab => Self::Tab,
+            A11yRoleValue::TabList => Self::TabList,
+            A11yRoleValue::TabPanel => Self::TabPanel,
+            A11yRoleValue::Menu => Self::Menu,
+            A11yRoleValue::MenuItem => Self::MenuItem,
+            A11yRoleValue::MenuBar => Self::MenuBar,
+            A11yRoleValue::MenuItemCheckbox => Self::MenuItemCheckbox,
+            A11yRoleValue::MenuItemRadio => Self::MenuItemRadio,
+            A11yRoleValue::Combobox => Self::Combobox,
+            A11yRoleValue::Option => Self::Option,
+            A11yRoleValue::Group => Self::Group,
+            A11yRoleValue::Dialog => Self::Dialog,
+            A11yRoleValue::Status => Self::Status,
+            A11yRoleValue::Alert => Self::Alert,
+        }
+    }
+}
+
+/// Indeterminate checked keyword for [`A11yCheckedValue`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, TsType)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "only the \"mixed\" literal supplements boolean checked values"
+)]
+pub enum A11yCheckedKeyword {
+    /// Indeterminate or mixed checked state (`"mixed"`).
+    Mixed,
+}
+
+/// Tri-state checked value accepted by `a11yState.checked`: `boolean | "mixed"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed tri-state mirroring AccessibilityChecked"
+)]
+pub enum A11yCheckedValue {
+    /// Unchecked (`false`).
+    False,
+    /// Checked (`true`).
+    True,
+    /// Indeterminate or mixed (`"mixed"`).
+    Mixed,
+}
+
+impl TsType for A11yCheckedValue {
+    const SCHEMA: TypeSchema = TypeSchema::Union(&[TypeSchema::Bool, A11yCheckedKeyword::SCHEMA]);
+}
+
+impl FromJs for A11yCheckedValue {
+    fn from_js(value: &JsValue, bridge: &Bridge) -> Result<Self, JsError> {
+        match value {
+            JsValue::Bool(false) => Ok(Self::False),
+            JsValue::Bool(true) => Ok(Self::True),
+            JsValue::String(_) => A11yCheckedKeyword::from_js(value, bridge).map(|_| Self::Mixed),
+            other => Err(expected("`true`, `false`, or `\"mixed\"`", other)),
+        }
+    }
+}
+
+impl IntoJs for A11yCheckedValue {
+    fn into_js(self, bridge: &Bridge) -> Result<JsValue, JsError> {
+        match self {
+            Self::False => false.into_js(bridge),
+            Self::True => true.into_js(bridge),
+            Self::Mixed => A11yCheckedKeyword::Mixed.into_js(bridge),
+        }
+    }
+}
+
+/// Validity state accepted by `a11yState.invalid`: `boolean | string`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed validity state: explicitly valid (`false`) or invalid (`true` or error message)"
+)]
+pub enum A11yInvalidValue {
+    /// Explicitly marks the element valid (`false`).
+    Valid,
+    /// Marks the element invalid (`true` or an error message string).
+    Invalid(Str),
+}
+
+impl TsType for A11yInvalidValue {
+    const SCHEMA: TypeSchema = TypeSchema::Union(&[TypeSchema::Bool, TypeSchema::String]);
+}
+
+impl FromJs for A11yInvalidValue {
+    fn from_js(value: &JsValue, _bridge: &Bridge) -> Result<Self, JsError> {
+        match value {
+            JsValue::Bool(false) => Ok(Self::Valid),
+            JsValue::Bool(true) => Ok(Self::Invalid(Str::new())),
+            JsValue::String(message) => Ok(Self::Invalid(Str::from(message.clone()))),
+            other => Err(expected("a boolean or an error message string", other)),
+        }
+    }
+}
+
+impl IntoJs for A11yInvalidValue {
+    fn into_js(self, bridge: &Bridge) -> Result<JsValue, JsError> {
+        match self {
+            Self::Valid => false.into_js(bridge),
+            Self::Invalid(message) if message.is_empty() => true.into_js(bridge),
+            Self::Invalid(message) => message.into_js(bridge),
+        }
+    }
+}
+
+/// Accessibility state overrides accepted by `a11yState`, mirroring Rust's
+/// [`AccessibilityState`]. Omitted fields inherit from enclosing scopes.
+#[derive(Debug, Clone, PartialEq, Eq, Default, TsType)]
+#[non_exhaustive]
+pub struct A11yStateValue {
+    /// Whether the element is disabled.
+    disabled: Option<bool>,
+    /// Whether the element is selected.
+    selected: Option<bool>,
+    /// Checked state (`true`, `false`, or `"mixed"`).
+    checked: Option<A11yCheckedValue>,
+    /// Whether an expandable element is expanded.
+    expanded: Option<bool>,
+    /// Whether the element is busy processing work.
+    busy: Option<bool>,
+    /// Whether the element is hidden from accessibility output.
+    hidden: Option<bool>,
+    /// Whether the element's value is invalid (`false`, `true`, or error text).
+    invalid: Option<A11yInvalidValue>,
+}
+
+impl A11yStateValue {
+    /// Whether the element is disabled.
+    #[must_use]
+    pub const fn disabled(&self) -> Option<bool> {
+        self.disabled
+    }
+
+    /// Whether the element is selected.
+    #[must_use]
+    pub const fn selected(&self) -> Option<bool> {
+        self.selected
+    }
+
+    /// Checked state (`true`, `false`, or `"mixed"`).
+    #[must_use]
+    pub const fn checked(&self) -> Option<A11yCheckedValue> {
+        self.checked
+    }
+
+    /// Whether an expandable element is expanded.
+    #[must_use]
+    pub const fn expanded(&self) -> Option<bool> {
+        self.expanded
+    }
+
+    /// Whether the element is busy processing work.
+    #[must_use]
+    pub const fn busy(&self) -> Option<bool> {
+        self.busy
+    }
+
+    /// Whether the element is hidden from accessibility output.
+    #[must_use]
+    pub const fn hidden(&self) -> Option<bool> {
+        self.hidden
+    }
+
+    /// Whether the element's value is invalid (`false`, `true`, or error text).
+    #[must_use]
+    pub const fn invalid(&self) -> Option<&A11yInvalidValue> {
+        self.invalid.as_ref()
+    }
+}
+
+impl From<A11yStateValue> for AccessibilityState {
+    fn from(value: A11yStateValue) -> Self {
+        let mut state = Self::new();
+        if let Some(disabled) = value.disabled {
+            state = state.disabled(disabled);
+        }
+        if let Some(selected) = value.selected {
+            state = state.selected(selected);
+        }
+        if let Some(checked) = value.checked {
+            state = match checked {
+                A11yCheckedValue::False => state.checked(false),
+                A11yCheckedValue::True => state.checked(true),
+                A11yCheckedValue::Mixed => state.mixed(),
+            };
+        }
+        if let Some(expanded) = value.expanded {
+            state = state.expanded(expanded);
+        }
+        if let Some(busy) = value.busy {
+            state = state.busy(busy);
+        }
+        if let Some(hidden) = value.hidden {
+            state = state.hidden(hidden);
+        }
+        if let Some(invalid) = value.invalid {
+            state = match invalid {
+                A11yInvalidValue::Valid => state.invalid(None::<Str>),
+                A11yInvalidValue::Invalid(message) => state.invalid(Some(message)),
+            };
+        }
+        state
+    }
+}
+
 /// What a [`JsAction`] is called with: the event's values as a tuple, in
 /// declaration order.
 ///
@@ -1316,12 +1804,15 @@ mod tests {
     use std::collections::BTreeMap;
 
     use suiteki::Str;
+    use waterui_accessibility::AccessibilityState;
     use waterui_graphics::WorkingColor;
     use waterui_graphics::color::Srgb;
     use waterui_ts::schema::{TsType as _, TypeSchema};
 
     use super::{
-        ColorValue, LOCALIZED_TEXT_SCHEMA, LinearColor, NumberKind, TextContent, interpolate,
+        A11yCheckedKeyword, A11yCheckedValue, A11yHeadingRole, A11yInvalidValue, A11yRoleName,
+        A11yRoleValue, A11yStateValue, ColorValue, LOCALIZED_TEXT_SCHEMA, LinearColor, NumberKind,
+        TextContent, interpolate,
     };
 
     #[test]
@@ -1392,5 +1883,57 @@ mod tests {
                 "`{bad}` must be rejected as an invalid hex colour"
             );
         }
+    }
+
+    #[test]
+    fn a11y_role_and_state_schemas_match_rust_vocabulary() {
+        assert_eq!(
+            A11yRoleValue::SCHEMA,
+            TypeSchema::Union(&[A11yRoleName::SCHEMA, A11yHeadingRole::SCHEMA])
+        );
+        assert_eq!(
+            A11yCheckedValue::SCHEMA,
+            TypeSchema::Union(&[TypeSchema::Bool, A11yCheckedKeyword::SCHEMA])
+        );
+        assert_eq!(
+            A11yInvalidValue::SCHEMA,
+            TypeSchema::Union(&[TypeSchema::Bool, TypeSchema::String])
+        );
+
+        let TypeSchema::Struct(state_schema) = A11yStateValue::SCHEMA else {
+            panic!("A11yStateValue must derive a Struct schema");
+        };
+        let field_names: Vec<&str> = state_schema
+            .fields()
+            .iter()
+            .map(waterui_ts_schema::FieldSchema::name)
+            .collect();
+        assert_eq!(
+            field_names,
+            vec![
+                "disabled", "selected", "checked", "expanded", "busy", "hidden", "invalid"
+            ]
+        );
+
+        let converted = AccessibilityState::from(A11yStateValue {
+            disabled: Some(false),
+            selected: Some(true),
+            checked: Some(A11yCheckedValue::Mixed),
+            expanded: Some(true),
+            busy: Some(false),
+            hidden: Some(false),
+            invalid: Some(A11yInvalidValue::Invalid(Str::from_static("Required"))),
+        });
+        assert_eq!(
+            converted,
+            AccessibilityState::new()
+                .disabled(false)
+                .selected(true)
+                .mixed()
+                .expanded(true)
+                .busy(false)
+                .hidden(false)
+                .invalid(Some("Required"))
+        );
     }
 }
