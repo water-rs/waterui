@@ -239,8 +239,8 @@ fn build_parley_layout(
     });
 
     let mut layout = builder.build(text);
+    layout.set_alignment(Alignment::Start, AlignmentOptions::default());
     layout.break_all_lines(request.get_max_width());
-    layout.align(Alignment::Start, AlignmentOptions::default());
     layout
 }
 

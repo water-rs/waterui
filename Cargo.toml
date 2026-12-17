@@ -422,7 +422,7 @@ erased-serde = { version = "0.4.10", default-features = false, features = ["allo
 # creates a GPU instance enables its target's one native backend (`dx12` on
 # Windows, `metal` on Apple, `vulkan` on Linux and Android) in a target table.
 wgpu = { version = "31.0.1", default-features = false, features = ["std", "wgsl", "webgpu"] }
-parley = { version = "0.12", default-features = false }
+parley = { version = "0.14", default-features = false }
 kurbo = "0.13"
 skrifa = "0.48.0"
 toml = "1.1.8"
