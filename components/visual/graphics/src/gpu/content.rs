@@ -379,6 +379,16 @@ impl<T: GpuContent> GpuView<T> {
         self
     }
 
+    /// Answers which pointer cursor style the content wants while hovered.
+    #[must_use]
+    pub fn on_cursor_style(
+        mut self,
+        query: impl Fn() -> Option<waterui_interaction::cursor::CursorStyle> + 'static,
+    ) -> Self {
+        self.hooks.cursor = Some(Rc::new(query));
+        self
+    }
+
     /// The accessible name the content offers. An app's own `.a11y_label(…)`
     /// overrides it.
     #[must_use]

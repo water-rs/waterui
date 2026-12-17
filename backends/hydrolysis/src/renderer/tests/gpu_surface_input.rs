@@ -2346,3 +2346,168 @@ fn closing_dialog_that_unmounts_previously_focused_surface_does_not_panic() {
     assert!(!presented.snapshot());
     assert!(!show_surface.snapshot());
 }
+
+#[test]
+fn gpu_surface_cursor_style_updates_from_pointer_and_modifiers() {
+    use core::cell::Cell;
+    use waterui::cursor::CursorStyle;
+    use waterui_graphics::input::Modifiers as W3cModifiers;
+
+    let pointer = Rc::new(RefCell::new(kurbo::Point::ZERO));
+    let ctrl_held = Rc::new(Cell::new(false));
+    let view = GpuView::new(InputProbe)
+        .on_input({
+            let pointer = Rc::clone(&pointer);
+            let ctrl_held = Rc::clone(&ctrl_held);
+            move |event| match event {
+                SurfaceInputEvent::PointerMove { position } => *pointer.borrow_mut() = *position,
+                SurfaceInputEvent::Modifiers(modifiers) => {
+                    ctrl_held.set(modifiers.contains(W3cModifiers::CONTROL));
+                }
+                _ => {}
+            }
+        })
+        .on_cursor_style({
+            let pointer = Rc::clone(&pointer);
+            let ctrl_held = Rc::clone(&ctrl_held);
+            move || {
+                let pos = *pointer.borrow();
+                if (20.0..=120.0).contains(&pos.x) && (20.0..=80.0).contains(&pos.y) {
+                    Some(if ctrl_held.get() {
+                        CursorStyle::PointingHand
+                    } else {
+                        CursorStyle::IBeam
+                    })
+                } else {
+                    None
+                }
+            }
+        })
+        .cursor(CursorStyle::Crosshair);
+
+    let mut runtime = runtime_with(view);
+    let start = Instant::now();
+    settled(&mut runtime, start);
+
+    // Move over the surface cell region: surface cursor overrides the outer `.cursor(...)`.
+    let (cell_wx, cell_wy) = window_point(50.0, 40.0);
+    runtime.push_input_event(InputEvent::PointerMove {
+        id: POINTER_ID,
+        kind: PointerKind::Mouse,
+        x: cell_wx,
+        y: cell_wy,
+    });
+    let _ = runtime.pump_at(false, start + Duration::from_millis(20));
+    assert_eq!(
+        runtime.renderer().cursor_style_at(cell_wx, cell_wy),
+        CursorStyle::IBeam
+    );
+
+    // Holding Ctrl switches the link region cursor to PointingHand after modifier delivery.
+    press_at(&mut runtime, 50.0, 40.0);
+    let _ = runtime.pump_at(false, start + Duration::from_millis(40));
+    runtime.push_input_event(InputEvent::ModifiersChanged(Modifiers {
+        shift: false,
+        control: true,
+        alt: false,
+        super_key: false,
+    }));
+    let _ = runtime.pump_at(false, start + Duration::from_millis(60));
+    assert_eq!(
+        runtime.renderer().cursor_style_at(cell_wx, cell_wy),
+        CursorStyle::PointingHand
+    );
+
+    // Releasing Ctrl restores IBeam.
+    runtime.push_input_event(InputEvent::ModifiersChanged(Modifiers::default()));
+    let _ = runtime.pump_at(false, start + Duration::from_millis(80));
+    assert_eq!(
+        runtime.renderer().cursor_style_at(cell_wx, cell_wy),
+        CursorStyle::IBeam
+    );
+
+    // Moving onto padding inside the surface where `on_cursor_style` returns `None` falls back to `.cursor(...)`.
+    let (pad_wx, pad_wy) = window_point(5.0, 5.0);
+    runtime.push_input_event(InputEvent::PointerMove {
+        id: POINTER_ID,
+        kind: PointerKind::Mouse,
+        x: pad_wx,
+        y: pad_wy,
+    });
+    let _ = runtime.pump_at(false, start + Duration::from_millis(100));
+    assert_eq!(
+        runtime.renderer().cursor_style_at(pad_wx, pad_wy),
+        CursorStyle::Crosshair
+    );
+}
+
+#[test]
+fn canvas_cursor_style_updates_from_pointer_and_falls_back_to_arrow() {
+    use core::cell::Cell;
+    use waterui::cursor::CursorStyle;
+    use waterui_graphics::canvas::Canvas;
+    use waterui_graphics::input::Modifiers;
+
+    let pointer = Rc::new(RefCell::new(kurbo::Point::ZERO));
+    let ctrl_held = Rc::new(Cell::new(false));
+    let canvas = Canvas::new(|_cx| {})
+        .on_input({
+            let pointer = Rc::clone(&pointer);
+            let ctrl_held = Rc::clone(&ctrl_held);
+            move |event| match event {
+                SurfaceInputEvent::PointerMove { position } => {
+                    *pointer.borrow_mut() = kurbo::Point::new(position.x, position.y);
+                }
+                SurfaceInputEvent::Modifiers(modifiers) => {
+                    ctrl_held.set(modifiers.contains(Modifiers::CONTROL));
+                }
+                _ => {}
+            }
+        })
+        .on_cursor_style({
+            let pointer = Rc::clone(&pointer);
+            let ctrl_held = Rc::clone(&ctrl_held);
+            move || {
+                let pos = *pointer.borrow();
+                if (20.0..=120.0).contains(&pos.x) && (20.0..=80.0).contains(&pos.y) {
+                    Some(if ctrl_held.get() {
+                        CursorStyle::PointingHand
+                    } else {
+                        CursorStyle::IBeam
+                    })
+                } else {
+                    None
+                }
+            }
+        });
+
+    let mut runtime = runtime_with(canvas);
+    let start = Instant::now();
+    settled(&mut runtime, start);
+
+    let (cell_wx, cell_wy) = window_point(50.0, 40.0);
+    runtime.push_input_event(InputEvent::PointerMove {
+        id: POINTER_ID,
+        kind: PointerKind::Mouse,
+        x: cell_wx,
+        y: cell_wy,
+    });
+    let _ = runtime.pump_at(false, start + Duration::from_millis(20));
+    assert_eq!(
+        runtime.renderer().cursor_style_at(cell_wx, cell_wy),
+        CursorStyle::IBeam
+    );
+
+    let (pad_wx, pad_wy) = window_point(5.0, 5.0);
+    runtime.push_input_event(InputEvent::PointerMove {
+        id: POINTER_ID,
+        kind: PointerKind::Mouse,
+        x: pad_wx,
+        y: pad_wy,
+    });
+    let _ = runtime.pump_at(false, start + Duration::from_millis(40));
+    assert_eq!(
+        runtime.renderer().cursor_style_at(pad_wx, pad_wy),
+        CursorStyle::Arrow
+    );
+}

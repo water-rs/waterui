@@ -548,6 +548,8 @@ pub struct CanvasScene {
     input: Option<super::CanvasInputHandler>,
     #[cfg(feature = "input")]
     caret: Option<super::CanvasCaretQuery>,
+    #[cfg(feature = "input")]
+    cursor: Option<super::CanvasCursorQuery>,
     /// Holds the canvas's [`CanvasSize`] until the canvas unmounts.
     _size_claim: Claim,
 }
@@ -565,6 +567,8 @@ impl CanvasScene {
             input,
             #[cfg(feature = "input")]
             caret,
+            #[cfg(feature = "input")]
+            cursor,
             size,
         } = canvas;
         let size_claim = size.claim();
@@ -583,6 +587,8 @@ impl CanvasScene {
             input,
             #[cfg(feature = "input")]
             caret,
+            #[cfg(feature = "input")]
+            cursor,
             _size_claim: size_claim,
         }
     }
@@ -756,5 +762,10 @@ impl CanvasScene {
             .as_ref()
             .and_then(|query| query())
             .map(super::geometry::lower_rect)
+    }
+
+    #[cfg(feature = "input")]
+    pub(crate) fn cursor_style(&self) -> Option<waterui_interaction::cursor::CursorStyle> {
+        self.cursor.as_ref().and_then(|query| query())
     }
 }

@@ -94,6 +94,8 @@ trait HostedView {
     fn input(&self, event: &SurfaceInputEvent) -> waterui_graphics::input::SurfaceInputHandling;
     /// The view's text caret, in logical view-local coordinates.
     fn ime_caret(&self) -> Option<kurbo::Rect>;
+    /// The view's requested pointer cursor style while hovered, if any.
+    fn cursor_style(&self) -> Option<waterui_interaction::cursor::CursorStyle>;
     /// Runs the view's per-frame UI hook before the engine pass.
     fn before_frame(&self);
     /// Reports whether the host can currently present this view.
@@ -324,6 +326,10 @@ impl HostedView for GpuContentLeaf {
         Self::ime_caret(self)
     }
 
+    fn cursor_style(&self) -> Option<waterui_interaction::cursor::CursorStyle> {
+        Self::cursor_style(self)
+    }
+
     fn before_frame(&self) {
         self.frame();
     }
@@ -387,6 +393,10 @@ impl HostedView for ExternalFrameView {
 
     fn ime_caret(&self) -> Option<kurbo::Rect> {
         Self::ime_caret(self)
+    }
+
+    fn cursor_style(&self) -> Option<waterui_interaction::cursor::CursorStyle> {
+        Self::cursor_style(self)
     }
 
     fn before_frame(&self) {
@@ -2446,6 +2456,8 @@ fn install_input(
     }
     let input = platform_input_view(mtm);
     let translator = crate::gpu_input::Translator::default();
+    #[cfg(target_os = "macos")]
+    let had_surface_cursor = core::cell::Cell::new(false);
     let deliver: Rc<dyn Fn(cocoa_ui::input::SurfaceEvent) -> bool> = {
         let state = Rc::clone(state);
         let host = view.clone();
@@ -2454,6 +2466,11 @@ fn install_input(
             for event in translator.translate(&event) {
                 handled |= state.view.borrow().input(&event).is_handled();
             }
+            #[cfg(target_os = "macos")]
+            crate::components::cursor::apply_surface_cursor(
+                &had_surface_cursor,
+                state.view.borrow().cursor_style(),
+            );
             // The event's frame request rides the same coalescing as a redraw
             // request.
             let external_redraw = state.presentation.borrow_mut().external_redraw();

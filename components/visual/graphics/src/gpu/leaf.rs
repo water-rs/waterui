@@ -76,6 +76,12 @@ impl GpuContentLeaf {
         self.hooks.ime_caret()
     }
 
+    /// The pointer cursor style the content currently requests, if any.
+    #[must_use]
+    pub fn cursor_style(&self) -> Option<waterui_interaction::cursor::CursorStyle> {
+        self.hooks.cursor_style()
+    }
+
     /// Reports whether the host can currently present this leaf.
     ///
     /// While hidden, [`frame`](Self::frame) does not invoke the leaf's

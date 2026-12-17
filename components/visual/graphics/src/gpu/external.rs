@@ -451,6 +451,16 @@ impl ExternalFrameView {
         self
     }
 
+    /// Answers which pointer cursor style the source wants while hovered.
+    #[must_use]
+    pub fn on_cursor_style(
+        mut self,
+        query: impl Fn() -> Option<waterui_interaction::cursor::CursorStyle> + 'static,
+    ) -> Self {
+        self.hooks.cursor = Some(Rc::new(query));
+        self
+    }
+
     /// Whether this view takes input events.
     #[must_use]
     pub const fn wants_input_events(&self) -> bool {
@@ -466,6 +476,12 @@ impl ExternalFrameView {
     #[must_use]
     pub fn ime_caret(&self) -> Option<kurbo::Rect> {
         self.hooks.ime_caret()
+    }
+
+    /// The pointer cursor style the source currently requests, if any.
+    #[must_use]
+    pub fn cursor_style(&self) -> Option<waterui_interaction::cursor::CursorStyle> {
+        self.hooks.cursor_style()
     }
 
     /// Reports whether the host can currently present this view.

@@ -386,14 +386,19 @@ pub type FrameHook = Rc<dyn Fn()>;
 /// view-local coordinates, so a host can place its input-method panel.
 pub type CaretQuery = Rc<dyn Fn() -> Option<kurbo::Rect>>;
 
+/// A UI-side query for the pointer cursor style while hovering over a
+/// [`GpuView`] or [`ExternalFrameView`].
+pub type CursorQuery = Rc<dyn Fn() -> Option<waterui_interaction::cursor::CursorStyle>>;
+
 /// The UI-thread hooks a GPU-backed view carries for its host: input
 /// routing, the per-frame pump, visibility state, reactive parameter watcher
-/// guards, and the caret query, shared by [`GpuView`](crate::GpuView) and
-/// [`ExternalFrameView`].
+/// guards, the caret query, and the cursor-style query, shared by
+/// [`GpuView`](crate::GpuView) and [`ExternalFrameView`].
 struct SurfaceHooks {
     input: Option<InputHandler>,
     frame: Option<FrameHook>,
     caret: Option<CaretQuery>,
+    cursor: Option<CursorQuery>,
     guards: Vec<BoxWatcherGuard>,
     visible: Cell<bool>,
 }
@@ -404,6 +409,7 @@ impl Default for SurfaceHooks {
             input: None,
             frame: None,
             caret: None,
+            cursor: None,
             guards: Vec::new(),
             visible: Cell::new(true),
         }
@@ -439,6 +445,10 @@ impl SurfaceHooks {
 
     fn ime_caret(&self) -> Option<kurbo::Rect> {
         self.caret.as_ref().and_then(|query| query())
+    }
+
+    fn cursor_style(&self) -> Option<waterui_interaction::cursor::CursorStyle> {
+        self.cursor.as_ref().and_then(|query| query())
     }
 }
 

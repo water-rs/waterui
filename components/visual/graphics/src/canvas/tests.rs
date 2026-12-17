@@ -1273,6 +1273,74 @@ fn canvas_without_input_handler_declines_input_events_and_caret() {
     let scene = mount(Canvas::new(|_cx| {}));
     assert!(!scene.view.wants_input_events());
     assert_eq!(scene.view.ime_caret(), None);
+    assert_eq!(scene.view.cursor_style(), None);
+}
+
+#[cfg(feature = "input")]
+#[test]
+fn canvas_cursor_style_updates_on_pointer_position_and_modifiers() {
+    use core::cell::{Cell, RefCell};
+    use waterui_interaction::cursor::CursorStyle;
+
+    use crate::input::{Modifiers, SurfaceInputEvent};
+
+    let pointer = Rc::new(RefCell::new(draw::kurbo::Point::ZERO));
+    let ctrl_held = Rc::new(Cell::new(false));
+
+    let scene = mount(
+        Canvas::new(|_cx| {})
+            .on_input({
+                let pointer = Rc::clone(&pointer);
+                let ctrl_held = Rc::clone(&ctrl_held);
+                move |event| match event {
+                    SurfaceInputEvent::PointerMove { position } => {
+                        *pointer.borrow_mut() = *position
+                    }
+                    SurfaceInputEvent::Modifiers(modifiers) => {
+                        ctrl_held.set(modifiers.contains(Modifiers::CONTROL));
+                    }
+                    _ => {}
+                }
+            })
+            .on_cursor_style({
+                let pointer = Rc::clone(&pointer);
+                let ctrl_held = Rc::clone(&ctrl_held);
+                move || {
+                    let pos = *pointer.borrow();
+                    if pos.x >= 20.0 && pos.x <= 80.0 && pos.y >= 10.0 && pos.y <= 30.0 {
+                        Some(if ctrl_held.get() {
+                            CursorStyle::PointingHand
+                        } else {
+                            CursorStyle::IBeam
+                        })
+                    } else {
+                        None
+                    }
+                }
+            }),
+    );
+
+    assert_eq!(scene.view.cursor_style(), None);
+
+    let _ = scene.view.input(&SurfaceInputEvent::PointerMove {
+        position: draw::kurbo::Point::new(40.0, 20.0),
+    });
+    assert_eq!(scene.view.cursor_style(), Some(CursorStyle::IBeam));
+
+    let _ = scene
+        .view
+        .input(&SurfaceInputEvent::Modifiers(Modifiers::CONTROL));
+    assert_eq!(scene.view.cursor_style(), Some(CursorStyle::PointingHand));
+
+    let _ = scene
+        .view
+        .input(&SurfaceInputEvent::Modifiers(Modifiers::empty()));
+    assert_eq!(scene.view.cursor_style(), Some(CursorStyle::IBeam));
+
+    let _ = scene.view.input(&SurfaceInputEvent::PointerMove {
+        position: draw::kurbo::Point::new(4.0, 4.0),
+    });
+    assert_eq!(scene.view.cursor_style(), None);
 }
 
 #[cfg(feature = "input")]
