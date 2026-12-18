@@ -35,7 +35,9 @@ on:
       linux-package-args:
         description: >
           `package-args` without the crates the Linux lint never compiles
-          (waterui-apple, cocoa-ui).
+          (waterui-apple, cocoa-ui, liquid-glass-example) — the `linux`
+          group lane. When the scope is `workspace` it is the full lane's
+          flags, not empty; consumers gate on the `workspace` value first.
         value: ${{ jobs.scope.outputs.linux-package-args }}
       workspace-wide:
         description: >
@@ -44,13 +46,15 @@ on:
         value: ${{ jobs.scope.outputs.workspace-wide }}
       comment-only:
         description: >
-          `true` when every changed .rs file's syntax tree is unchanged
-          after comments, doc comments and doc attributes are removed.
+          `true` when every changed file is prose or a .rs file whose
+          normalised syntax tree is unchanged (comments, doc text,
+          crate-local lint attributes and `#[cfg(test)]` items removed).
         value: ${{ jobs.scope.outputs.comment-only }}
       msrv:
         description: >
           `true` when the diff can move the toolchain floor — a
-          rust-version key, a dependency section, or Cargo.lock.
+          rust-version key, a dependency section, Cargo.lock, or a change
+          to the MSRV check itself.
         value: ${{ jobs.scope.outputs.msrv }}
       scene-assets:
         description: >
@@ -116,44 +120,47 @@ jobs:
       # the rule fails here, naming each package, as soon as it drifts.
       - name: Check the nextest fixture rules against the package graph
         run: .github/tools/nextest-fixtures/target/release/nextest-fixtures
-      - uses: astral-sh/setup-uv@v6
-      # A failed step leaves `report` empty, and affected.py then widens to
-      # the whole workspace instead of failing the gate.
+      # An empty `base` selects the whole workspace inside the tool, and a
+      # tool failure fails the step rather than silently widening.
       - name: Select the affected packages
         id: shared
-        if: inputs.base != ''
-        continue-on-error: true
-        uses: lexoliu/affected-crates@v0.0.1
+        uses: lexoliu/affected-crates@v0.0.2
         with:
           base: ${{ inputs.base }}
           rules: .github/affected-rules.toml
           locked: "true"
+      # Map the report onto this workflow's outputs: the `groups` JSON
+      # carries the rules file's [[group]] lanes (the Linux lane, the
+      # scene-font owners, and the msrv-check paths).
       - name: Compute the affected set
         id: compute
+        env:
+          PACKAGES: ${{ steps.shared.outputs.packages }}
+          PACKAGE_ARGS: ${{ steps.shared.outputs.package-args }}
+          COMMENT_ONLY: ${{ steps.shared.outputs.comment-only }}
+          MSRV: ${{ steps.shared.outputs.msrv }}
+          GROUPS_JSON: ${{ steps.shared.outputs.groups }}
         run: |
-          if [ -z "${{ inputs.base }}" ]; then
-            # No base to diff against: the whole workspace is in scope,
-            # and MSRV keeps its signal rather than guessing it away.
-            {
-              echo "packages=workspace"
-              echo "package-args="
-              echo "linux-package-args="
-              echo "workspace-wide=true"
-              echo "comment-only=false"
-              echo "msrv=true"
-              echo "scene-assets=true"
-              echo "apple-legs=$(python3 .github/scripts/apple_gated.py --legs workspace)"
-              echo "wasm=true"
-            } >> "$GITHUB_OUTPUT"
-          else
-            # Write the JSON report to disk instead of passing it via env so
-            # large diffs cannot overflow Linux MAX_ARG_STRLEN (#4591).
-            report_file="${RUNNER_TEMP}/affected-report.json"
-            cat <<'__WATERUI_AFFECTED_REPORT__' > "${report_file}"
-          ${{ steps.shared.outputs.report }}
-          __WATERUI_AFFECTED_REPORT__
-            uv run .github/scripts/affected.py --base "${{ inputs.base }}" --report-file "${report_file}"
+          set -euo pipefail
+          linux_args="$(jq -r '.linux.package_args' <<< "${GROUPS_JSON}")"
+          workspace_wide="$(jq -r '.linux.workspace_wide' <<< "${GROUPS_JSON}")"
+          scene_assets="$(jq -r '.["scene-assets"].hit' <<< "${GROUPS_JSON}")"
+          msrv="${MSRV}"
+          if [ "$(jq -r '.["msrv-check"].hit' <<< "${GROUPS_JSON}")" = true ]; then
+            msrv=true
           fi
+          {
+            echo "packages=${PACKAGES}"
+            echo "package-args=${PACKAGE_ARGS}"
+            echo "linux-package-args=${linux_args}"
+            echo "workspace-wide=${workspace_wide}"
+            echo "comment-only=${COMMENT_ONLY}"
+            echo "msrv=${msrv}"
+            echo "scene-assets=${scene_assets}"
+            echo "apple-legs=$(python3 .github/scripts/apple_gated.py --legs "${PACKAGES}")"
+            echo "wasm=$(python3 .github/scripts/wasm_gated.py --any "${PACKAGES}")"
+          } >> "${GITHUB_OUTPUT}"
+          cat "${GITHUB_OUTPUT}"
       - uses: ./.github/actions/upload-cargo-timings
         if: always()
         with:

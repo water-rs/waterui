@@ -12,7 +12,7 @@ Usage:
     wasm_gated.py --any <scope>   # prints `true` or `false`
     wasm_gated.py <scope>         # runs the legs in scope, as the job does
 
-`<scope>` is affected.py's `packages`: `workspace`, or space-separated
+`<scope>` is affected.yml's `packages`: `workspace`, or space-separated
 package names (the affected crates and their reverse dependencies).
 """
 

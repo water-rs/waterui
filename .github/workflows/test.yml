@@ -20,12 +20,12 @@ on:
       affected:
         type: string
         default: "workspace"
-      # affected.py's `linux-package-args`: the scoped packages as `-p`
+      # affected.yml's `linux-package-args`: the scoped packages as `-p`
       # flags, without the crates the Linux lint never compiles.
       linux-package-args:
         type: string
         default: ""
-      # affected.py's `workspace-wide`: the scope is `workspace` or reaches
+      # affected.yml's `workspace-wide`: the scope is `workspace` or reaches
       # at least 70% of the Linux-linted members (#3229, #3246), so the lint job
       # gets the integration budget.
       workspace-wide:
@@ -124,9 +124,10 @@ jobs:
           components: clippy, rustfmt
           shared-key: linux-lint
           save-if: ${{ !inputs.full && (github.ref == 'refs/heads/main' || github.event_name == 'merge_group') }}
-      # The affected set as this Linux leg compiles it. affected.py drops the
-      # Apple-only crates from `linux-package-args` (the macOS legs lint
-      # them), since `-p` and `--exclude` are mutually exclusive. An
+      # The affected set as this Linux leg compiles it. The rules file's
+      # `linux` group drops the Apple-only crates from `linux-package-args`
+      # (the macOS legs lint them), since `-p` and `--exclude` are mutually
+      # exclusive. An
       # Apple-only scope therefore compiles nothing on Linux. `compiles` is exactly the
       # condition under which some cargo step below runs: each one is gated
       # on the full or workspace sweep or a package this filtered set names.
@@ -136,7 +137,7 @@ jobs:
           LINUX_PACKAGE_ARGS: ${{ inputs.linux-package-args }}
           SWEEPS: ${{ inputs.full || inputs.affected == 'workspace' }}
         run: |
-          # `linux-package-args` is affected.py's `-p <name>` pairs.
+          # `linux-package-args` is affected.yml's `-p <name>` pairs.
           read -ra args <<< "${LINUX_PACKAGE_ARGS}"
           compiles=false
           if [ "${SWEEPS}" = true ] || [ "${#args[@]}" -gt 0 ]; then

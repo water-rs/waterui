@@ -8,8 +8,9 @@
 """Normalised Rust syntax comparison shared by the repository's gates.
 
 `layout_gate.py` uses it to decide whether a frozen layout file's
-semantics changed; `affected.py` uses it to decide whether a pull
-request's `.rs` changes are comment- and doc-only.
+semantics changed; the shared affected-crates tool makes the same kind of
+comparison to decide whether a pull request's `.rs` changes are comment-
+and doc-only.
 
 Normalisation removes what cannot change semantics: comments and doc
 comments; attributes whose path is one of `must_use`, `expect`, `allow`,
