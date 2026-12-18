@@ -3,7 +3,7 @@
 The Linux lint compiles `cfg(target_os = "macos")` and
 `cfg(target_os = "ios")` code away, so test.yml's `macos` matrix lints
 these crates on Apple targets through the `macos-lint` composite.
-affected.py emits `legs` as the matrix, so a macOS runner starts only for
+affected.yml emits `legs` as the matrix, so a macOS runner starts only for
 a target with work in the affected scope; the composite reads the cargo
 `-p` arguments for its target from the same lists.
 
@@ -12,7 +12,7 @@ Usage:
     apple_gated.py --legs <scope>               # the matrix entries, as JSON
     apple_gated.py <target> <scope> [group]     # the cargo `-p` arguments
 
-`<scope>` is affected.py's `packages`: `workspace`, or space-separated
+`<scope>` is affected.yml's `packages`: `workspace`, or space-separated
 package names. `<target>` is empty for the macOS host. `<group>` selects
 one of the iOS simulator's `SIM_GROUPS`; it is meaningless for the host,
 whose single leg lints the whole list.
