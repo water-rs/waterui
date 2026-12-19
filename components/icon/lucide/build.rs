@@ -89,6 +89,11 @@ fn extract_path(elements: &[(String, HashMap<String, serde_json::Value>)]) -> Op
     for (element_type, attrs) in elements {
         if element_type == "path" {
             if let Some(serde_json::Value::String(d)) = attrs.get("d") {
+                // A relative moveto starts at the origin of its own SVG element. Its
+                // subsequent implicit line segments must remain relative.
+                if !paths.is_empty() && d.trim_start().starts_with('m') {
+                    paths.push(String::from("M0 0"));
+                }
                 paths.push(d.clone());
             }
         } else if element_type == "circle" {

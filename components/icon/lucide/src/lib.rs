@@ -51,3 +51,18 @@ pub use waterui_icon::IconGlyph;
 // - `ICON_NAME_PATH` constants with SVG path data
 // - `icon_name()` functions returning `Icon`
 include!(concat!(env!("OUT_DIR"), "/icons.rs"));
+
+#[cfg(all(test, feature = "svg"))]
+mod tests {
+    use super::*;
+
+    /// A `<path>` element whose `d` opens with a relative `m` is anchored at
+    /// its own element's origin: joining it after another element inserts an
+    /// absolute `M0 0` first, while its implicit line segments stay relative.
+    #[test]
+    fn relative_moveto_elements_are_reanchored_at_the_origin() {
+        assert_eq!(X_PATH, "M18 6 6 18 M0 0 m6 6 12 12");
+        assert!(ARROW_RIGHT_PATH.ends_with(" M0 0 m12 5 7 7-7 7"));
+        assert!(DOWNLOAD_PATH.ends_with(" M0 0 m7 10 5 5 5-5"));
+    }
+}
