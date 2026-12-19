@@ -189,10 +189,7 @@ fn thread_row(thread: Thread) -> impl View {
                 star(),
             )),
             text(thread.subject).body(),
-            text(thread.snippet)
-                .caption()
-                .line_limit(2)
-                .muted(),
+            text(thread.snippet).caption().line_limit(2).muted(),
             thread.photo_asset.map(|name| {
                 Photo::new(asset(name))
                     .resizable()
