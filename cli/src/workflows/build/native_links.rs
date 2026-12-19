@@ -27,7 +27,8 @@ impl RustBuild {
                     .user_rustflags(&self.project_cargo_config_files()?)
                     .await?,
             )
-            .await?;
+            .await?
+            .output;
         if !output.status.success() {
             bail!(
                 "Failed to obtain static library link requirements: {}",

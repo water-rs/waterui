@@ -9,6 +9,7 @@
 //! host-profile compile.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read as _;
 use std::path::Path;
 
 use color_eyre::eyre::{Context as _, Result, bail};
@@ -37,9 +38,26 @@ pub const TS_RUNTIME_CATALOG_META_NAME: &str = "waterui_meta_ts_runtime_catalog"
 
 /// Symbols of one compiled Rust artifact: an rlib/staticlib archive (every
 /// member parsed) or a single object/dylib.
+///
+/// The index is extracted once — the archive bytes are not retained — so a
+/// copy costs a shared-pointer clone.
+#[derive(Clone)]
 pub struct ArtifactSymbols {
-    data: Vec<u8>,
+    index: Option<std::sync::Arc<SymbolIndex>>,
     has_symbols: bool,
+}
+
+/// The cheap-to-share view of one artifact's symbol surface: every parsed
+/// object's raw symbol names and metadata-directory section bytes, in
+/// object/section order, without the archive they were read from.
+struct SymbolIndex {
+    /// Raw symbol names from every parsed object, NUL-separated, in object
+    /// order. Demangling stays a query-time concern so the common prefix
+    /// lookups never pay for names nobody asks about.
+    symbol_names: Vec<u8>,
+    /// `.wmeta` (`__wmeta` on Mach-O) section payloads, in object/section
+    /// order.
+    dir_sections: Vec<Vec<u8>>,
 }
 
 impl ArtifactSymbols {
@@ -51,7 +69,7 @@ impl ArtifactSymbols {
     #[must_use]
     pub const fn empty() -> Self {
         Self {
-            data: Vec::new(),
+            index: None,
             has_symbols: false,
         }
     }
@@ -65,18 +83,44 @@ impl ArtifactSymbols {
     /// Returns an error when the file cannot be read or no part of it parses
     /// as a recognized object or archive.
     pub fn read(path: &Path) -> Result<Self> {
-        let data = std::fs::read(path)
+        let file = std::fs::File::open(path)
             .wrap_err_with(|| format!("failed to read artifact {}", path.display()))?;
-        let mut has_symbols = false;
+        Self::from_file(path, file)
+    }
+
+    /// Read every symbol of the artifact through the already-open `file`.
+    /// The build opens the file when Cargo reports it. The handle stays
+    /// readable if a collector subsequently unlinks the path.
+    ///
+    /// # Errors
+    /// Returns an error when the file cannot be read or no part of it parses
+    /// as a recognized object or archive.
+    pub(crate) fn from_file(path: &Path, mut file: std::fs::File) -> Result<Self> {
+        let mut data = Vec::new();
+        file.read_to_end(&mut data)
+            .wrap_err_with(|| format!("failed to read artifact {}", path.display()))?;
+        let mut index = SymbolIndex {
+            symbol_names: Vec::new(),
+            dir_sections: Vec::new(),
+        };
         let mut objects = 0usize;
+        let mut has_symbols = false;
         for_each_object(&data, |file| {
             objects += 1;
             has_symbols |= file.symbols().next().is_some();
+            for name in file.symbols().filter_map(|symbol| symbol.name().ok()) {
+                index.symbol_names.extend_from_slice(name.as_bytes());
+                index.symbol_names.push(0);
+            }
+            for_each_dir_section(&file, |section| index.dir_sections.push(section.to_vec()));
         });
         if objects == 0 {
             bail!("{} is not a recognized object or archive", path.display());
         }
-        Ok(Self { data, has_symbols })
+        Ok(Self {
+            index: Some(std::sync::Arc::new(index)),
+            has_symbols,
+        })
     }
 
     /// Whether the artifact carried no symbols at all.
@@ -100,27 +144,31 @@ impl ArtifactSymbols {
     /// name too.
     #[must_use]
     pub fn leaves_with_prefix(&self, prefix: &str) -> Vec<String> {
+        let Some(index) = &self.index else {
+            return Vec::new();
+        };
         let mut leaves = BTreeSet::new();
-        for_each_object(&self.data, |file| {
+        for raw in index.symbol_names.split(|byte| *byte == 0) {
+            let Ok(raw) = str::from_utf8(raw) else {
+                continue;
+            };
+            if !raw.contains(prefix) {
+                continue;
+            }
+            if let Some(leaf) = leaf_of(&demangled_name(raw))
+                && leaf.starts_with(prefix)
+            {
+                leaves.insert(leaf.to_owned());
+            }
+        }
+        for section in &index.dir_sections {
             leaves.extend(
-                file.symbols()
-                    .filter_map(|symbol| symbol.name().ok())
-                    .filter(|raw| raw.contains(prefix))
-                    .filter_map(|raw| {
-                        leaf_of(&demangled_name(raw))
-                            .filter(|leaf| leaf.starts_with(prefix))
-                            .map(str::to_owned)
-                    }),
+                dir_records(section)
+                    .filter_map(|record| std::str::from_utf8(record.name).ok())
+                    .filter(|name| name.starts_with(prefix))
+                    .map(str::to_owned),
             );
-            for_each_dir_section(&file, |data| {
-                leaves.extend(
-                    dir_records(data)
-                        .filter_map(|record| std::str::from_utf8(record.name).ok())
-                        .filter(|name| name.starts_with(prefix))
-                        .map(str::to_owned),
-                );
-            });
-        });
+        }
         leaves.into_iter().collect()
     }
 
@@ -168,15 +216,13 @@ impl ArtifactSymbols {
     /// payloads.
     pub fn optional_meta_record(&self, leaf: &str) -> Result<Option<Vec<u8>>> {
         let mut payloads = BTreeSet::new();
-        for_each_object(&self.data, |file| {
-            for_each_dir_section(&file, |data| {
-                payloads.extend(
-                    dir_records(data)
-                        .filter(|record| record.name == leaf.as_bytes())
-                        .map(|record| record.payload.to_vec()),
-                );
-            });
-        });
+        for section in self.dir_sections() {
+            payloads.extend(
+                dir_records(section)
+                    .filter(|record| record.name == leaf.as_bytes())
+                    .map(|record| record.payload.to_vec()),
+            );
+        }
         let mut payloads = payloads.into_iter();
         let Some(payload) = payloads.next() else {
             return Ok(None);
@@ -200,47 +246,20 @@ impl ArtifactSymbols {
     /// metadata.
     pub fn preview_records(&self) -> Result<Vec<PreviewMeta>> {
         let mut by_symbol = BTreeMap::<String, PreviewMeta>::new();
-        let mut decode_error: Option<eyre::Report> = None;
-        for_each_object(&self.data, |file| {
-            if decode_error.is_some() {
-                return;
+        self.visit_dir_records_with_prefix(PREVIEW_META_PREFIX, |record_name, payload| {
+            let meta = PreviewMeta::from_payload(payload).wrap_err_with(|| {
+                format!("failed to decode preview metadata record `{record_name}`")
+            })?;
+            let symbol = meta.symbol().to_string();
+            if let Some(existing) = by_symbol.get(&symbol) {
+                if existing != &meta {
+                    bail!("artifact defines conflicting preview metadata records for `{symbol}`");
+                }
+            } else {
+                by_symbol.insert(symbol, meta);
             }
-            for_each_dir_section(&file, |data| {
-                if decode_error.is_some() {
-                    return;
-                }
-                for record in dir_records(data) {
-                    if !record.name.starts_with(PREVIEW_META_PREFIX.as_bytes()) {
-                        continue;
-                    }
-                    let record_name = String::from_utf8_lossy(record.name);
-                    match PreviewMeta::from_payload(record.payload) {
-                        Ok(meta) => {
-                            let symbol = meta.symbol().to_string();
-                            if let Some(existing) = by_symbol.get(&symbol) {
-                                if existing != &meta {
-                                    decode_error = Some(eyre::eyre!(
-                                        "artifact defines conflicting preview metadata records for `{symbol}`"
-                                    ));
-                                    return;
-                                }
-                            } else {
-                                by_symbol.insert(symbol, meta);
-                            }
-                        }
-                        Err(error) => {
-                            decode_error = Some(eyre::eyre!(
-                                "failed to decode preview metadata record `{record_name}`: {error}"
-                            ));
-                            return;
-                        }
-                    }
-                }
-            });
-        });
-        if let Some(error) = decode_error {
-            return Err(error);
-        }
+            Ok(())
+        })?;
         let mut records: Vec<PreviewMeta> = by_symbol.into_values().collect();
         records.sort_by(|left, right| {
             left.module_path()
@@ -367,31 +386,24 @@ impl ArtifactSymbols {
         prefix: &str,
         mut visitor: impl FnMut(&str, &[u8]) -> Result<()>,
     ) -> Result<()> {
-        let mut visit_error: Option<eyre::Report> = None;
-        for_each_object(&self.data, |file| {
-            if visit_error.is_some() {
-                return;
+        for section in self.dir_sections() {
+            for record in dir_records(section) {
+                if !record.name.starts_with(prefix.as_bytes()) {
+                    continue;
+                }
+                let record_name = String::from_utf8_lossy(record.name);
+                visitor(&record_name, record.payload)?;
             }
-            for_each_dir_section(&file, |data| {
-                if visit_error.is_some() {
-                    return;
-                }
-                for record in dir_records(data) {
-                    if !record.name.starts_with(prefix.as_bytes()) {
-                        continue;
-                    }
-                    let record_name = String::from_utf8_lossy(record.name);
-                    if let Err(error) = visitor(&record_name, record.payload) {
-                        visit_error = Some(error);
-                        return;
-                    }
-                }
-            });
-        });
-        if let Some(error) = visit_error {
-            return Err(error);
         }
         Ok(())
+    }
+
+    /// Every `.wmeta` (`__wmeta` on Mach-O) section the index kept, in
+    /// object/section order.
+    fn dir_sections(&self) -> impl Iterator<Item = &[u8]> {
+        self.index
+            .iter()
+            .flat_map(|index| index.dir_sections.iter().map(Vec::as_slice))
     }
 }
 
@@ -457,7 +469,7 @@ fn leaf_of(name: &str) -> Option<&str> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::path::{Path, PathBuf};
 
     use super::*;
@@ -488,9 +500,9 @@ mod tests {
     }
 
     /// The library artifact `cargo build --lib` reported for `fixture`'s own
-    /// manifest, selected the way [`crate::build::app_library_artifact`]
+    /// manifest, selected the way `crate::build::app_library_artifact`
     /// selects it for a real target build.
-    fn built_lib_fixture(fixture: &Path, extra_args: &[&str]) -> std::io::Result<PathBuf> {
+    pub fn built_lib_fixture(fixture: &Path, extra_args: &[&str]) -> std::io::Result<PathBuf> {
         let mut args = Vec::with_capacity(extra_args.len() + 1);
         args.push("--lib");
         args.extend_from_slice(extra_args);
