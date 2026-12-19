@@ -252,7 +252,6 @@ formatter styles the inline value only — the semantic label is untouched.
 ### Text fields
 
 ```rust,no_run
-use core::num::NonZeroUsize;
 use input::KeyboardType;
 use waterui::prelude::*;
 
@@ -263,14 +262,14 @@ fn email(value: &Binding<Str>) -> impl View {
 }
 
 fn notes(value: &Binding<Str>) -> impl View {
-    // Fields are single-line by default; `line_limit` takes any signal of
-    // `Option<NonZeroUsize>`, so `None` removes the limit and `NonZeroUsize`
-    // values cannot express zero lines.
-    field("Notes", value).line_limit(NonZeroUsize::new(4))
+    // Fields are single-line by default; `line_limit` takes a plain count or
+    // any signal of `Option<NonZeroUsize>`, and `unlimited_lines` removes the
+    // limit.
+    field("Notes", value).line_limit(4)
 }
 
 fn body(value: &Binding<styled::StyledStr>) -> impl View {
-    TextField::new("Body", value).line_limit(None::<NonZeroUsize>)
+    TextField::new("Body", value).unlimited_lines()
 }
 ```
 
