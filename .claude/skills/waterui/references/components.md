@@ -397,7 +397,7 @@ field("Email", &address)                    // &Binding<Str>; supports .size(Con
 field("Search", &query).on_submit(handler)  // Return in a line-limited field runs it
 field("Search", &query).plain()             // borderless, chromeless field (or .style(TextFieldStyle::Plain))
 TextField::new("Username", &name).prompt("Enter your username")   // placeholder ≠ label
-TextField::new("Notes", &notes).line_limit(None::<NonZeroUsize>) // multi-line: Return inserts a line break
+TextField::new("Notes", &notes).unlimited_lines() // multi-line: Return inserts a line break
 use waterui::component::text_field::{
     Capitalization, ContentType, KeyboardType, SubmitLabel,
 };   // NOT in the prelude
@@ -435,8 +435,8 @@ pointing-hand cursor on pointer platforms. `.size(ControlSize)` is available on
 `DatePicker`; omitting it inherits the nearest ambient `.control_size(ControlSize)`
 from the surrounding subtree (`ControlSize` is a `Plugin` with concrete variants
 `ExtraSmall`..=`ExtraLarge`) before falling back to each control's default (`ExtraSmall`
-for `Slider`, `Small` for the other seven). `TextField::line_limit(impl IntoSignal<Option<NonZeroUsize>>)` caps the
-lines (pass `None` for unlimited multi-line input, or a signal to toggle it); `TextField::new(label, &value)` accepts both `&Binding<Str>` and `&Binding<StyledStr>` via `TextFieldValue`. `TextField::style(TextFieldStyle)` (shorthand `.plain()` for `TextFieldStyle::Plain`, or subtree `.text_field_style(TextFieldStyle)`) drops platform bezel, border, and fill while keeping input, focus, and accessibility intact. `Switch` and `checkbox` map to different accessibility roles (`SWITCH` vs `CHECKBOX`), which matters to
+for `Slider`, `Small` for the other seven). `TextField::line_limit(impl IntoNonZeroUsizeSignal)` caps the
+lines — a plain count like `.line_limit(4)`, `.unlimited_lines()` for unlimited multi-line input, or a signal producing `Option<NonZeroUsize>` to toggle it; `TextField::new(label, &value)` accepts both `&Binding<Str>` and `&Binding<StyledStr>` via `TextFieldValue`. `TextField::style(TextFieldStyle)` (shorthand `.plain()` for `TextFieldStyle::Plain`, or subtree `.text_field_style(TextFieldStyle)`) drops platform bezel, border, and fill while keeping input, focus, and accessibility intact. `Switch` and `checkbox` map to different accessibility roles (`SWITCH` vs `CHECKBOX`), which matters to
 tests. `ToggleStyle::Automatic` reads the ambient `ToggleStyle` installed in the environment
 (`.with(ToggleStyle::...)`) first, then the backend's platform default (`Switch` on
 Hydrolysis and iOS, `Checkbox` on macOS AppKit). On Hydrolysis, `Role::toggle(ToggleStyle::Automatic)`
@@ -678,7 +678,7 @@ Both carry the full font API:
 ```
 
 `.bold(..)`, `.monospaced(..)`, `.italic(..)`, `.underline(..)`, and `.strikethrough(..)` all take `impl IntoSignal<bool>` — a `bool` literal or a reactive signal of one.
-`.line_limit(impl IntoSignal<Option<NonZeroUsize>>)` truncates past that many lines (pass `None` or a signal to expand/collapse). `.text_align(HorizontalAlignment::Center)`
+`.line_limit(impl IntoNonZeroUsizeSignal)` truncates past that many lines — `.line_limit(1)` for a fixed cap, `.unlimited_lines()` or a signal producing `Option<NonZeroUsize>` to expand/collapse. `.text_align(HorizontalAlignment::Center)`
 sets the paragraph alignment of multiline text (a signal works too) and
 `.background_color(color)` paints behind the text run.
 

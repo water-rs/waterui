@@ -554,9 +554,8 @@ pub fn components_block_14() {
         TextField::new("Username", &name).prompt("Enter your username")
     };
     let _ = {
-        use core::num::NonZeroUsize;
         // multi-line: Return inserts a line break
-        TextField::new("Notes", &notes).line_limit(None::<NonZeroUsize>)
+        TextField::new("Notes", &notes).unlimited_lines()
     };
     use waterui::component::text_field::{Capitalization, ContentType, KeyboardType, SubmitLabel}; // NOT in the prelude
     let _ = {
@@ -608,7 +607,6 @@ pub fn components_block_14() {
 // Not counted as a rust block.
 // ---------------------------------------------------------------------------
 pub fn components_button_style_shorthands() {
-    use core::num::NonZeroUsize;
     use waterui::text::styled::StyledStr;
 
     let _ = button("a").plain().action(|| ());
@@ -630,8 +628,8 @@ pub fn components_button_style_shorthands() {
 
     let text_value = Binding::container(Str::from(""));
     let styled_value = Binding::container(StyledStr::default());
-    let _ = TextField::new("a", &text_value).line_limit(NonZeroUsize::new(3));
-    let _ = TextField::new("a", &text_value).line_limit(None::<NonZeroUsize>);
+    let _ = TextField::new("a", &text_value).line_limit(3);
+    let _ = TextField::new("a", &text_value).unlimited_lines();
     let _ = TextField::new("a", &text_value).plain();
     let _ = TextField::new("a", &text_value).style(TextFieldStyle::Plain);
     let _ = TextField::new("a", &text_value).text_field_style(TextFieldStyle::Plain);
@@ -925,11 +923,13 @@ pub fn components_block_22() {
     let _ = text("t").font(font::Footnote);
     let _ = vstack((text("a"), text("b"))).font(font::Caption);
 
-    // `.line_limit(impl IntoSignal<Option<NonZeroUsize>>)` named in the prose.
+    // `.line_limit(impl IntoNonZeroUsizeSignal)` named in the prose.
     use core::num::NonZeroUsize;
     let expanded = Binding::bool(false);
+    let _ = text("t").line_limit(1);
     let _ = text("t").line_limit(NonZeroUsize::new(2));
     let _ = text("t").line_limit(expanded.select(None, NonZeroUsize::new(2)));
+    let _ = text("t").unlimited_lines();
 
     // Prose (not counted): `.text_align(HorizontalAlignment::Center)` and
     // `.background_color(color)`.

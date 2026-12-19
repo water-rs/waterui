@@ -5,7 +5,6 @@
 //! - Various form field types (text, bool, numeric, slider)
 //! - Reactive data binding with live preview
 //! - Manual form control composition
-use core::num::NonZeroUsize;
 use waterui::app::{App, Windows};
 use waterui::prelude::*;
 use waterui::prelude::{slider::slider, stepper::stepper};
@@ -113,7 +112,7 @@ fn scene(
                 // Multi-line text field
                 TextField::new("Bio", custom_bio)
                     .prompt("Tell us about yourself")
-                    .line_limit(NonZeroUsize::new(3)),
+                    .line_limit(3),
                 // Toggle with label
                 Toggle::new("Enable Feature", custom_enabled),
                 // Stepper with custom range
