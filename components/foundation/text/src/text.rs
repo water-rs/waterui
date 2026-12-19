@@ -375,6 +375,72 @@ impl Default for Text {
     }
 }
 
+/// Validated target of a [`Text::line_limit`] conversion.
+///
+/// `LineLimit` is what [`IntoNonZeroUsizeSignal`] asks every accepted source
+/// to convert into: `TryFrom` accepts `usize` and `i32` counts, `From`
+/// accepts `Option<NonZeroUsize>` and `NonZeroUsize` unchanged. A zero or
+/// negative count fails the conversion and panics when the limit is read;
+/// [`Text::unlimited_lines`] removes the limit instead of passing `None`.
+#[derive(Clone, Copy, Debug)]
+struct LineLimit(Option<NonZeroUsize>);
+
+impl TryFrom<usize> for LineLimit {
+    type Error = core::num::TryFromIntError;
+    fn try_from(n: usize) -> Result<Self, Self::Error> {
+        Ok(Self(Some(n.try_into()?)))
+    }
+}
+
+impl TryFrom<i32> for LineLimit {
+    type Error = core::num::TryFromIntError;
+    fn try_from(n: i32) -> Result<Self, Self::Error> {
+        Self::try_from(usize::try_from(n)?)
+    }
+}
+
+impl From<Option<NonZeroUsize>> for LineLimit {
+    fn from(n: Option<NonZeroUsize>) -> Self {
+        Self(n)
+    }
+}
+
+impl From<NonZeroUsize> for LineLimit {
+    fn from(n: NonZeroUsize) -> Self {
+        Self(Some(n))
+    }
+}
+
+/// Conversion trait for `Text::line_limit` and `TextField::line_limit`
+/// arguments.
+///
+/// Implemented for every [`Signal`] whose output converts into the validated
+/// `LineLimit` target:
+/// constant `usize` and integer counts like `.line_limit(1)`,
+/// `Option<NonZeroUsize>` values, `NonZeroUsize`, and reactive sources such as
+/// `binding.map(...)` producing any of those. A zero or negative count panics
+/// when the limit is read.
+pub trait IntoNonZeroUsizeSignal {
+    /// Converts the value into the line-limit signal text stores.
+    fn into_non_zero_usize_signal(self) -> Computed<Option<NonZeroUsize>>;
+}
+
+impl<S: Signal> IntoNonZeroUsizeSignal for S
+where
+    S::Output: TryInto<LineLimit>,
+{
+    fn into_non_zero_usize_signal(self) -> Computed<Option<NonZeroUsize>> {
+        self.map(|value| {
+            value
+                .try_into()
+                .ok()
+                .expect("line_limit requires a positive count; use unlimited_lines() to remove the limit")
+                .0
+        })
+        .computed()
+    }
+}
+
 impl Text {
     const fn from_raw(config: TextConfig) -> Self {
         Self {
@@ -709,19 +775,28 @@ impl Text {
 
     /// Caps the text at `limit` laid-out lines — `SwiftUI`'s `lineLimit`.
     ///
-    /// Pass `None` to remove the limit, `NonZeroUsize::new(n)` or a
+    /// Pass a plain count like `.line_limit(1)`, `NonZeroUsize::new(n)` or a
     /// `NonZeroUsize` for a fixed cap, or a reactive signal producing
-    /// `Option<NonZeroUsize>` to toggle truncation in place without rebuilding
-    /// the view. Text past the limit is truncated at the last visible line,
-    /// with a trailing ellipsis where the backend's native text machinery
-    /// provides one.
-    pub fn line_limit(self, limit: impl IntoSignal<Option<NonZeroUsize>>) -> Self {
-        let limit = limit.into_computed();
+    /// `Option<NonZeroUsize>` to toggle truncation in place without
+    /// rebuilding the view; [`Self::unlimited_lines`] removes the limit. A
+    /// zero or negative count panics when the limit is read. Text past the
+    /// limit is truncated at the last visible line, with a trailing ellipsis
+    /// where the backend's native text machinery provides one.
+    pub fn line_limit(self, limit: impl IntoNonZeroUsizeSignal) -> Self {
+        let limit = limit.into_non_zero_usize_signal();
         self.map_config(move |mut config| {
             config.line_limit = limit.clone();
             config.has_explicit_line_limit = true;
             config
         })
+    }
+
+    /// Removes the line cap so the text wraps without truncation.
+    ///
+    /// The removal is explicit, like any [`Self::line_limit`]: a later
+    /// [`Self::default_line_limit`] cannot restore a cap.
+    pub fn unlimited_lines(self) -> Self {
+        self.line_limit(None::<NonZeroUsize>)
     }
 
     /// Caps the text at `limit` lines only when the author set no explicit
@@ -1102,10 +1177,11 @@ mod tests {
     }
 
     #[test]
-    fn explicit_line_limit_none_is_not_overridden_by_default() {
+    fn unlimited_lines_is_not_overridden_by_default() {
         let env = test_env();
         let explicit = Text::verbatim("body")
-            .line_limit(None::<NonZeroUsize>)
+            .line_limit(1)
+            .unlimited_lines()
             .default_line_limit(NonZeroUsize::MIN);
         assert_eq!(explicit.resolve(&env).line_limit().snapshot(), None);
 
@@ -1114,6 +1190,77 @@ mod tests {
             defaulted.resolve(&env).line_limit().snapshot(),
             Some(NonZeroUsize::MIN)
         );
+    }
+
+    /// Plain counts, a typed `usize` and `NonZeroUsize` all resolve to the
+    /// same config a signal produces.
+    #[test]
+    fn line_limit_accepts_plain_counts_and_nonzero() {
+        let env = test_env();
+        let resolved = |text: Text| text.resolve(&env).line_limit().snapshot();
+
+        assert_eq!(
+            resolved(Text::verbatim("a").line_limit(1)),
+            NonZeroUsize::new(1)
+        );
+        assert_eq!(
+            resolved(Text::verbatim("a").line_limit(3)),
+            NonZeroUsize::new(3)
+        );
+
+        let typed: usize = 2;
+        assert_eq!(
+            resolved(Text::verbatim("a").line_limit(typed)),
+            NonZeroUsize::new(2)
+        );
+
+        let nonzero = NonZeroUsize::new(4).expect("4 is non-zero");
+        assert_eq!(
+            resolved(Text::verbatim("a").line_limit(nonzero)),
+            Some(nonzero)
+        );
+    }
+
+    /// Combinator chains — `map`, `distinct`, `cached` — convert by value.
+    #[test]
+    fn line_limit_accepts_chained_integer_signal() {
+        let env = test_env();
+        let source = Binding::container(1usize);
+        let text = Text::verbatim("a").line_limit(source.map(|v| v + 1).distinct().cached());
+        let config = text.resolve(&env);
+
+        assert_eq!(config.line_limit().snapshot(), NonZeroUsize::new(2));
+        source.set(3);
+        assert_eq!(config.line_limit().snapshot(), NonZeroUsize::new(4));
+    }
+
+    /// A generic `Signal<Output = Option<NonZeroUsize>>` source works through
+    /// the trait bound directly.
+    #[test]
+    fn line_limit_accepts_generic_option_signal() {
+        fn title(source: impl Signal<Output = Option<NonZeroUsize>>) -> Text {
+            Text::verbatim("a").line_limit(source)
+        }
+
+        let env = test_env();
+        let limit = Binding::container(NonZeroUsize::new(2));
+        let config = title(limit.clone()).resolve(&env);
+        assert_eq!(config.line_limit().snapshot(), NonZeroUsize::new(2));
+        limit.set(None);
+        assert_eq!(config.line_limit().snapshot(), None);
+    }
+
+    /// `line_limit(0)` is invalid: the conversion panics when the limit is
+    /// read.
+    #[test]
+    #[should_panic(expected = "line_limit requires a positive count")]
+    fn line_limit_zero_panics() {
+        let env = test_env();
+        let _ = Text::verbatim("a")
+            .line_limit(0)
+            .resolve(&env)
+            .line_limit()
+            .snapshot();
     }
 
     #[test]
