@@ -1,6 +1,9 @@
 //! Build system
 
+mod metadata;
 mod native_links;
+pub use metadata::LibrarySymbols;
+pub(crate) use metadata::{CargoBuildOutput, select_library_symbols};
 pub(crate) use native_links::NativeLink;
 
 use std::{
@@ -209,25 +212,27 @@ pub struct BuiltTarget {
     /// The `waterui-dylib` dynamic library Cargo reported, when this build
     /// produced one.
     pub shared_runtime: Option<PathBuf>,
-    /// The library artifact this build's dependency graph produced for the
-    /// project crate — the `deps/` rlib, staticlib, or dylib whose symbol
-    /// table carries the `waterui_meta_*` statics and `waterui_preview_*`
-    /// exports `crate::artifact_symbols::ArtifactSymbols` reads. `None` when
-    /// no project is attached or Cargo reported no library unit for it.
-    pub app_library: Option<PathBuf>,
-    /// The library artifact Cargo produced for `waterui-catalog` when this
-    /// build linked it as a dependency (so theme packages and standalone
-    /// backends can render `waterui-catalog` directly without re-declaring
-    /// every preview symbol).
-    pub catalog_library: Option<PathBuf>,
-    /// The library artifact Cargo produced for `waterui-internal` when this
-    /// build linked it as a dependency (`waterui_meta_ts_catalog` and
-    /// `waterui_meta_ts_runtime_catalog`).
-    pub waterui_internal_library: Option<PathBuf>,
-    /// The library artifact Cargo produced for `waterui-ts` when this build
-    /// linked it as a dependency (`waterui_meta_ts_runtime_library` and
-    /// `waterui_meta_tsprops_NoProps`).
-    pub waterui_ts_library: Option<PathBuf>,
+    /// Symbols of the library artifact this build's dependency graph
+    /// produced for the project crate — the `deps/` rlib, staticlib, or
+    /// dylib whose symbol table carried the `waterui_meta_*` statics and
+    /// `waterui_preview_*` exports, read through the handle the stdout
+    /// reader opened while Cargo's report still streamed so the metadata
+    /// survives the path being reclaimed. `None` when no project is
+    /// attached or Cargo reported no library unit for it.
+    pub app_library: Option<LibrarySymbols>,
+    /// Symbols of the library artifact Cargo produced for `waterui-catalog`
+    /// when this build linked it as a dependency (so theme packages and
+    /// standalone backends can render `waterui-catalog` directly without
+    /// re-declaring every preview symbol).
+    pub catalog_library: Option<LibrarySymbols>,
+    /// Symbols of the library artifact Cargo produced for `waterui-internal`
+    /// when this build linked it as a dependency (`waterui_meta_ts_catalog`
+    /// and `waterui_meta_ts_runtime_catalog`).
+    pub waterui_internal_library: Option<LibrarySymbols>,
+    /// Symbols of the library artifact Cargo produced for `waterui-ts` when
+    /// this build linked it as a dependency (`waterui_meta_ts_runtime_library`
+    /// and `waterui_meta_tsprops_NoProps`).
+    pub waterui_ts_library: Option<LibrarySymbols>,
     /// The `.rlib` artifacts Cargo reported writing for this build's own
     /// library target — the paths `compiler-artifact` named for this crate's
     /// manifest (empty for `--bin` or non-rlib builds).
@@ -301,16 +306,19 @@ impl BuiltTarget {
     /// and `waterui_preview_*` exports enumerate here. A build with no project
     /// attached — a fixture or a support crate — reads empty.
     ///
-    /// The read and the parse run on a blocking thread: the library is the
-    /// whole compiled crate.
+    /// The symbols were captured while the build ran — the accessor only
+    /// clones the shared index.
     ///
     /// # Errors
-    /// Returns an error when the reported artifact cannot be read or parsed.
+    /// Returns an error when the reported artifact could not be read or
+    /// parsed.
+    #[expect(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "callers await the accessor; the captured index makes its body synchronous"
+    )]
     pub async fn app_symbols(&self) -> eyre::Result<crate::artifact_symbols::ArtifactSymbols> {
-        let Some(library) = self.app_library.clone() else {
-            return Ok(crate::artifact_symbols::ArtifactSymbols::empty());
-        };
-        smol::unblock(move || crate::artifact_symbols::ArtifactSymbols::read(&library)).await
+        Self::symbols(self.app_library.as_ref())
     }
 
     /// Symbols of this build's `waterui-catalog` dependency library artifact,
@@ -318,8 +326,13 @@ impl BuiltTarget {
     ///
     /// # Errors
     /// Returns an error when the reported artifact cannot be read or parsed.
+    #[expect(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "callers await the accessor; the captured index makes its body synchronous"
+    )]
     pub async fn catalog_symbols(&self) -> eyre::Result<crate::artifact_symbols::ArtifactSymbols> {
-        self.dependency_symbols(self.catalog_library.as_ref()).await
+        Self::symbols(self.catalog_library.as_ref())
     }
 
     /// Symbols of this build's `waterui-internal` dependency library artifact,
@@ -327,11 +340,15 @@ impl BuiltTarget {
     ///
     /// # Errors
     /// Returns an error when the reported artifact cannot be read or parsed.
+    #[expect(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "callers await the accessor; the captured index makes its body synchronous"
+    )]
     pub async fn waterui_internal_symbols(
         &self,
     ) -> eyre::Result<crate::artifact_symbols::ArtifactSymbols> {
-        self.dependency_symbols(self.waterui_internal_library.as_ref())
-            .await
+        Self::symbols(self.waterui_internal_library.as_ref())
     }
 
     /// Symbols of this build's `waterui-ts` dependency library artifact, when
@@ -339,24 +356,26 @@ impl BuiltTarget {
     ///
     /// # Errors
     /// Returns an error when the reported artifact cannot be read or parsed.
+    #[expect(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "callers await the accessor; the captured index makes its body synchronous"
+    )]
     pub async fn waterui_ts_symbols(
         &self,
     ) -> eyre::Result<crate::artifact_symbols::ArtifactSymbols> {
-        self.dependency_symbols(self.waterui_ts_library.as_ref())
-            .await
+        Self::symbols(self.waterui_ts_library.as_ref())
     }
 
-    async fn dependency_symbols(
-        &self,
-        library: Option<&PathBuf>,
+    /// The captured symbols of one selected library — empty when the build
+    /// selected none — or the deferred read error its message names.
+    fn symbols(
+        library: Option<&LibrarySymbols>,
     ) -> eyre::Result<crate::artifact_symbols::ArtifactSymbols> {
-        let Some(library) = library.cloned() else {
-            return Ok(crate::artifact_symbols::ArtifactSymbols::empty());
-        };
-        if self.app_library.as_ref() == Some(&library) {
-            return Ok(crate::artifact_symbols::ArtifactSymbols::empty());
-        }
-        smol::unblock(move || crate::artifact_symbols::ArtifactSymbols::read(&library)).await
+        library.map_or_else(
+            || Ok(crate::artifact_symbols::ArtifactSymbols::empty()),
+            LibrarySymbols::symbols,
+        )
     }
 }
 
@@ -1805,19 +1824,26 @@ fn classify_compile_line(line: &str) -> CompileEvent {
 /// Spawn a configured command with piped stdio, drain both streams to their
 /// ends, and report cargo's stderr status lines to `progress`.
 ///
-/// The returned [`std::process::Output`] is exactly what `output()` produces:
-/// pipes are always drained and collected in full, so failure reporting and
-/// retry detection see the same captured text whether or not a sink is
-/// attached. When no sink is attached and the CLI's output passthrough is
-/// enabled, raw stderr chunks echo to the terminal as they arrive — the
-/// historical `Stdio::inherit` behavior. Stdout is collected silently: a
-/// `--message-format=json` caller parses it as a protocol stream, so it is
-/// never mirrored.
+/// The returned [`CargoBuildOutput::output`] is exactly what `output()`
+/// produces: pipes are always drained and collected in full, so failure
+/// reporting and retry detection see the same captured text whether or not a
+/// sink is attached. When no sink is attached and the CLI's output
+/// passthrough is enabled, raw stderr chunks echo to the terminal as they
+/// arrive — the historical `Stdio::inherit` behavior. Stdout is collected
+/// silently: a `--message-format=json` caller parses it as a protocol
+/// stream, so it is never mirrored.
+///
+/// While stdout streams, its reader also opens the library files each
+/// `compiler-artifact` report names for `app_manifest_path`'s crate and the
+/// named dependency libraries — the handles [`CargoBuildOutput::captured`]
+/// carries, so their metadata survives Cargo reclaiming the reported paths
+/// once the invocation ends.
 pub(crate) async fn command_output_with_progress(
     command: &mut Command,
     progress: Option<BuildProgress>,
     std_output: bool,
-) -> io::Result<std::process::Output> {
+    app_manifest_path: Option<PathBuf>,
+) -> io::Result<CargoBuildOutput> {
     let mut child = command
         .kill_on_drop(true)
         .stdin(Stdio::null())
@@ -1832,30 +1858,25 @@ pub(crate) async fn command_output_with_progress(
     let echo = progress.is_none() && std_output;
     // The drains run as their own tasks: inlined into this future their read
     // buffers alone would push it past clippy's `large_futures` threshold.
-    let stdout_task = smol::spawn(drain_pipe(stdout_pipe));
+    // stdout's collector runs on a blocking worker — it opens each reported
+    // library file while its `compiler-artifact` line completes, which is
+    // ordinary file IO that never belongs on the executor.
+    let stdout_task = smol::unblock(move || {
+        let mut captured = metadata::CapturedLibraries::new(app_manifest_path);
+        metadata::drain_stdout(stdout_pipe, &mut captured).map(|stdout| (stdout, captured))
+    });
     let stderr_task = smol::spawn(drain_cargo_stderr(stderr_pipe, progress, echo));
     let status = child.status().await?;
-    let stdout = stdout_task.await?;
+    let (stdout, captured) = stdout_task.await?;
     let stderr = stderr_task.await?;
-    Ok(std::process::Output {
-        status,
-        stdout,
-        stderr,
+    Ok(CargoBuildOutput {
+        output: std::process::Output {
+            status,
+            stdout,
+            stderr,
+        },
+        captured,
     })
-}
-
-/// Drain a piped child stream to EOF, collecting every byte.
-async fn drain_pipe(mut reader: impl smol::io::AsyncRead + Unpin) -> io::Result<Vec<u8>> {
-    let mut collected = Vec::new();
-    let mut chunk = [0u8; 8192];
-    loop {
-        let read = reader.read(&mut chunk).await?;
-        if read == 0 {
-            break;
-        }
-        collected.extend_from_slice(&chunk[..read]);
-    }
-    Ok(collected)
 }
 
 /// Drain cargo's piped stderr: collect every byte, echo raw chunks when
@@ -2230,11 +2251,11 @@ impl RustBuild {
         }
         let has_apple_runtime = apple_runtime_package.is_some();
         let invocation = CargoInvocation::Packages(&packages);
-        let output = self
+        let mut build = self
             .execute_cargo_build_with_retries(release, invocation, &user_rustflags)
             .await?;
 
-        let mut reported = compiler_artifacts(&output.stdout)?;
+        let mut reported = compiler_artifacts(&build.output.stdout)?;
         let (mut runner_artifact, mut payload_artifact, mut apple_runtime_artifact) =
             self.extract_apple_preview_artifacts(&reported, runner_package, has_apple_runtime)?;
 
@@ -2259,8 +2280,8 @@ impl RustBuild {
             let rebuilt = self
                 .cargo_build_output(release, invocation, &user_rustflags)
                 .await?;
-            if !rebuilt.status.success() {
-                let combined = combined_build_output(&rebuilt);
+            if !rebuilt.output.status.success() {
+                let combined = combined_build_output(&rebuilt.output);
                 return Err(RustBuildError::FailToBuildRustLibrary(
                     std::io::Error::other(format!(
                         "Cargo build failed:\n{}",
@@ -2268,7 +2289,8 @@ impl RustBuild {
                     )),
                 ));
             }
-            reported = compiler_artifacts(&rebuilt.stdout)?;
+            build = rebuilt;
+            reported = compiler_artifacts(&build.output.stdout)?;
             (runner_artifact, payload_artifact, apple_runtime_artifact) =
                 self.extract_apple_preview_artifacts(&reported, runner_package, has_apple_runtime)?;
             let rebuilt_needed = collect_needed_libraries(
@@ -2285,17 +2307,9 @@ impl RustBuild {
 
         let artifact_lock = self.artifact_lock_scope.retain(Some(artifact_lock));
         let shared_runtime = reported_shared_runtime(&reported)?;
-        let app_library = match self.project.as_ref() {
-            Some(project) => app_library_artifact(&reported, &project.root().join("Cargo.toml"))?,
-            None => None,
-        };
-        let catalog_library =
-            named_library_artifact(&reported, &["waterui-catalog", "waterui_catalog"]);
-        let waterui_internal_library =
-            named_library_artifact(&reported, &["waterui-internal", "waterui_internal"]);
-        let waterui_ts_library = named_library_artifact(&reported, &["waterui-ts", "waterui_ts"]);
+        let libraries = select_library_symbols(reported, build.captured).await?;
         let runner = BuiltTarget {
-            build_scripts: cargo_messages(&output.stdout, "build-script-executed")?,
+            build_scripts: cargo_messages(&build.output.stdout, "build-script-executed")?,
             features: self.features.clone(),
             profile_dir,
             artifact: runner_artifact.clone(),
@@ -2305,10 +2319,10 @@ impl RustBuild {
             }),
             entry_binary: None,
             shared_runtime,
-            app_library,
-            catalog_library,
-            waterui_internal_library,
-            waterui_ts_library,
+            app_library: libraries.app,
+            catalog_library: libraries.catalog,
+            waterui_internal_library: libraries.internal,
+            waterui_ts_library: libraries.ts,
             library_rlibs: Vec::new(),
             cef_helper: None,
             services: Vec::new(),
@@ -2357,29 +2371,29 @@ impl RustBuild {
         release: bool,
         invocation: CargoInvocation<'_>,
         user_rustflags: &[String],
-    ) -> Result<std::process::Output, RustBuildError> {
-        let mut output = self
+    ) -> Result<CargoBuildOutput, RustBuildError> {
+        let mut build = self
             .cargo_build_output(release, invocation, user_rustflags)
             .await?;
 
-        if !output.status.success() {
-            let mut combined = combined_build_output(&output);
+        if !build.output.status.success() {
+            let mut combined = combined_build_output(&build.output);
 
             // Handle stale CMake generator caches (e.g. Unix Makefiles vs Ninja)
             // by cleaning crate-local CMake build dirs and retrying once.
             if should_retry_after_cmake_generator_mismatch(&combined)
                 && self.clean_stale_cmake_build_dirs().await?
             {
-                output = self
+                build = self
                     .cargo_build_output(release, invocation, user_rustflags)
                     .await?;
-                combined = combined_build_output(&output);
+                combined = combined_build_output(&build.output);
             }
 
-            if !output.status.success() && should_auto_install_meson(&combined) {
+            if !build.output.status.success() && should_auto_install_meson(&combined) {
                 match ensure_meson_installed_for_build(&self.host).await {
                     Ok(()) => {
-                        output = self
+                        build = self
                             .cargo_build_output(release, invocation, user_rustflags)
                             .await?;
                     }
@@ -2396,8 +2410,8 @@ Automatic meson installation failed: {install_err}\n\n{}",
             }
         }
 
-        if !output.status.success() {
-            let combined = combined_build_output(&output);
+        if !build.output.status.success() {
+            let combined = combined_build_output(&build.output);
             return Err(RustBuildError::FailToBuildRustLibrary(
                 std::io::Error::other(format!(
                     "Cargo build failed:\n{}",
@@ -2406,7 +2420,7 @@ Automatic meson installation failed: {install_err}\n\n{}",
             ));
         }
 
-        Ok(output)
+        Ok(build)
     }
 
     /// Compute the expected dylib output path without building.
@@ -2453,7 +2467,7 @@ Automatic meson installation failed: {install_err}\n\n{}",
         let user_rustflags = self
             .user_rustflags(&self.project_cargo_config_files()?)
             .await?;
-        let output = self
+        let build = self
             .execute_cargo_build_with_retries(
                 release,
                 CargoInvocation::Target(cargo_target),
@@ -2461,7 +2475,7 @@ Automatic meson installation failed: {install_err}\n\n{}",
             )
             .await?;
 
-        let mut reported = compiler_artifacts(&output.stdout)?;
+        let mut reported = compiler_artifacts(&build.output.stdout)?;
         let mut artifact =
             reported_artifact(&reported, &self.path, cargo_target, artifact_extension)?;
 
@@ -2471,16 +2485,20 @@ Automatic meson installation failed: {install_err}\n\n{}",
         // A `fresh` unit emits nothing yet still reports that path, which can
         // leave a different source's bytes where `water run` expects its own
         // runtime; rebuild_stale_shared_dylibs repairs that from the
-        // dep-info written alongside.
-        self.rebuild_stale_shared_dylibs(
-            &mut reported,
-            &mut artifact,
-            release,
-            cargo_target,
-            artifact_extension,
-            &user_rustflags,
-        )
-        .await?;
+        // dep-info written alongside. A rebuild emits a new artifact stream,
+        // so its whole output — diagnostics and captured handles alike —
+        // replaces the first invocation's.
+        let build = self
+            .rebuild_stale_shared_dylibs(
+                &mut reported,
+                &mut artifact,
+                release,
+                cargo_target,
+                artifact_extension,
+                &user_rustflags,
+            )
+            .await?
+            .unwrap_or(build);
         // Relink under the still-held artifact lock: the `executable`
         // report names the shared uplift, so the variant-stable path has
         // to be taken while no same-named build can overwrite it. The
@@ -2504,17 +2522,9 @@ Automatic meson installation failed: {install_err}\n\n{}",
 
         let shared_runtime = reported_shared_runtime(&reported)?;
         let library_rlibs = target_rlib_artifacts(&reported, &self.path, cargo_target)?;
-        let app_library = match self.project.as_ref() {
-            Some(project) => app_library_artifact(&reported, &project.root().join("Cargo.toml"))?,
-            None => None,
-        };
-        let catalog_library =
-            named_library_artifact(&reported, &["waterui-catalog", "waterui_catalog"]);
-        let waterui_internal_library =
-            named_library_artifact(&reported, &["waterui-internal", "waterui_internal"]);
-        let waterui_ts_library = named_library_artifact(&reported, &["waterui-ts", "waterui_ts"]);
+        let libraries = select_library_symbols(reported, build.captured).await?;
         Ok(BuiltTarget {
-            build_scripts: cargo_messages(&output.stdout, "build-script-executed")?,
+            build_scripts: cargo_messages(&build.output.stdout, "build-script-executed")?,
             features: self.features.clone(),
             profile_dir,
             artifact,
@@ -2524,10 +2534,10 @@ Automatic meson installation failed: {install_err}\n\n{}",
             }),
             entry_binary: None,
             shared_runtime,
-            app_library,
-            catalog_library,
-            waterui_internal_library,
-            waterui_ts_library,
+            app_library: libraries.app,
+            catalog_library: libraries.catalog,
+            waterui_internal_library: libraries.internal,
+            waterui_ts_library: libraries.ts,
             library_rlibs,
             cef_helper: None,
             services: Vec::new(),
@@ -2543,8 +2553,11 @@ Automatic meson installation failed: {install_err}\n\n{}",
     /// this source's artifact. The rebuild compiles the cleaned package
     /// anew, so a unit it still reports `fresh` in the same state is a
     /// cache this CLI cannot repair by rebuilding, reported instead of
-    /// retried. `artifact` is reselected from the rebuild's output, and
-    /// `reported` replaced by the rebuild's `compiler-artifact` messages.
+    /// retried. `artifact` is reselected from the rebuild's output,
+    /// `reported` replaced by the rebuild's `compiler-artifact` messages,
+    /// and the rebuild's whole output — diagnostics and captured handles
+    /// alike — returned for the caller to substitute: the first
+    /// invocation's may name files the rebuild overwrote.
     async fn rebuild_stale_shared_dylibs(
         &self,
         reported: &mut Vec<cargo_metadata::Artifact>,
@@ -2553,11 +2566,11 @@ Automatic meson installation failed: {install_err}\n\n{}",
         cargo_target: CargoTarget<'_>,
         artifact_extension: Option<&'static str>,
         user_rustflags: &[String],
-    ) -> Result<(), RustBuildError> {
+    ) -> Result<Option<CargoBuildOutput>, RustBuildError> {
         let needed = needed_libraries_of(artifact).await?;
         let stale = stale_shared_dylib_packages(reported, &needed).await?;
         if stale.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         let target_dir = self.target_directory().await?;
         for unit in &stale {
@@ -2569,15 +2582,15 @@ Automatic meson installation failed: {install_err}\n\n{}",
             );
             clean_cargo_package(&self.host, &self.path, &unit.package, &target_dir).await?;
         }
-        let output = self
+        let rebuilt = self
             .cargo_build_output(
                 release,
                 CargoInvocation::Target(cargo_target),
                 user_rustflags,
             )
             .await?;
-        if !output.status.success() {
-            let combined = combined_build_output(&output);
+        if !rebuilt.output.status.success() {
+            let combined = combined_build_output(&rebuilt.output);
             return Err(RustBuildError::FailToBuildRustLibrary(
                 std::io::Error::other(format!(
                     "Cargo build failed:\n{}",
@@ -2585,14 +2598,14 @@ Automatic meson installation failed: {install_err}\n\n{}",
                 )),
             ));
         }
-        *reported = compiler_artifacts(&output.stdout)?;
+        *reported = compiler_artifacts(&rebuilt.output.stdout)?;
         *artifact = reported_artifact(reported, &self.path, cargo_target, artifact_extension)?;
         let needed = needed_libraries_of(artifact).await?;
         let unrecovered = stale_shared_dylib_packages(reported, &needed).await?;
         if !unrecovered.is_empty() {
             return Err(unrecoverable_shared_dylib_error(&unrecovered, &target_dir));
         }
-        Ok(())
+        Ok(Some(rebuilt))
     }
 
     /// The artifact extension this build's `--crate-type` override produces,
@@ -2871,7 +2884,7 @@ Automatic meson installation failed: {install_err}\n\n{}",
         release: bool,
         invocation: CargoInvocation<'_>,
         user_rustflags: &[String],
-    ) -> Result<std::process::Output, RustBuildError> {
+    ) -> Result<CargoBuildOutput, RustBuildError> {
         let framework = self.prepare_framework_build().await?;
         let crate_type_override = if invocation.accepts_crate_type_override() {
             self.crate_type_override.as_deref()
@@ -2990,9 +3003,18 @@ Automatic meson installation failed: {install_err}\n\n{}",
             cmd.env("CARGO_TERM_COLOR", "always");
         }
 
-        command_output_with_progress(cmd, self.progress.clone(), self.host.std_output())
-            .await
-            .map_err(RustBuildError::FailToExecuteCargoBuild)
+        let app_manifest_path = self
+            .project
+            .as_ref()
+            .map(|project| project.root().join("Cargo.toml"));
+        command_output_with_progress(
+            cmd,
+            self.progress.clone(),
+            self.host.std_output(),
+            app_manifest_path,
+        )
+        .await
+        .map_err(RustBuildError::FailToExecuteCargoBuild)
     }
 
     /// The `--config` arguments re-enabling `debug_assertions` for packages
@@ -3503,16 +3525,22 @@ pub(crate) fn compiler_artifacts(
     cargo_messages(stdout, "compiler-artifact")
 }
 
-fn cargo_messages<T: serde::de::DeserializeOwned>(
-    stdout: &[u8],
-    expected_reason: &str,
-) -> Result<Vec<T>, RustBuildError> {
+/// The `reason` classifier of one cargo message line — the same `Reason`
+/// shape [`cargo_messages`] deserializes, shared with the streaming capture
+/// in [`metadata`].
+fn cargo_message_reason(line: &str) -> serde_json::Result<String> {
     /// The one field that classifies a cargo message line.
     #[derive(serde::Deserialize)]
     struct Reason {
         reason: String,
     }
+    serde_json::from_str::<Reason>(line).map(|value| value.reason)
+}
 
+fn cargo_messages<T: serde::de::DeserializeOwned>(
+    stdout: &[u8],
+    expected_reason: &str,
+) -> Result<Vec<T>, RustBuildError> {
     let mut artifacts = Vec::new();
     for (index, line) in stdout.split(|byte| *byte == b'\n').enumerate() {
         let Ok(line) = str::from_utf8(line) else {
@@ -3531,8 +3559,8 @@ fn cargo_messages<T: serde::de::DeserializeOwned>(
                 ),
             ))
         };
-        match serde_json::from_str::<Reason>(line) {
-            Ok(Reason { reason }) if reason == expected_reason => {
+        match cargo_message_reason(line) {
+            Ok(reason) if reason == expected_reason => {
                 let artifact = serde_json::from_str::<T>(line).map_err(malformed)?;
                 artifacts.push(artifact);
             }
@@ -3599,23 +3627,26 @@ fn reported_shared_runtime(
 /// # Errors
 /// Returns an error when cargo's message stream cannot be parsed or reports
 /// two indistinguishable library artifacts for the crate.
+#[cfg(test)]
 pub(crate) fn app_library_artifact(
     artifacts: &[cargo_metadata::Artifact],
     manifest_path: &Path,
 ) -> Result<Option<PathBuf>, RustBuildError> {
     let manifest = BuiltManifest::open(manifest_path)?;
+    app_library_artifact_for(artifacts, &manifest)
+}
+
+/// `app_library_artifact` over an already-opened manifest — the streaming
+/// capture holds one open while the build ran, so selection never stats the
+/// manifest again.
+fn app_library_artifact_for(
+    artifacts: &[cargo_metadata::Artifact],
+    manifest: &BuiltManifest,
+) -> Result<Option<PathBuf>, RustBuildError> {
     let mut candidates: BTreeMap<u8, BTreeSet<PathBuf>> = BTreeMap::new();
     for artifact in artifacts {
-        if !artifact.target.kind.iter().any(|kind| {
-            matches!(
-                kind,
-                cargo_metadata::TargetKind::Lib
-                    | cargo_metadata::TargetKind::RLib
-                    | cargo_metadata::TargetKind::DyLib
-                    | cargo_metadata::TargetKind::CDyLib
-                    | cargo_metadata::TargetKind::StaticLib
-            )
-        }) || !manifest.is(artifact.manifest_path.as_std_path())
+        if !artifact.target.kind.iter().any(kind_is_library)
+            || !manifest.is(artifact.manifest_path.as_std_path())
         {
             continue;
         }
@@ -3638,7 +3669,7 @@ pub(crate) fn app_library_artifact(
     Err(RustBuildError::FailToBuildRustLibrary(io::Error::other(
         format!(
             "Cargo reported multiple library artifacts for {}: {}",
-            manifest_path.display(),
+            manifest.path.display(),
             best.iter()
                 .map(|path| path.display().to_string())
                 .collect::<Vec<_>>()
@@ -3654,18 +3685,7 @@ fn named_library_artifact(
     let mut candidates: BTreeMap<u8, BTreeSet<PathBuf>> = BTreeMap::new();
     for artifact in artifacts {
         let is_match = names.contains(&artifact.target.name.as_str());
-        if !is_match
-            || !artifact.target.kind.iter().any(|kind| {
-                matches!(
-                    kind,
-                    cargo_metadata::TargetKind::Lib
-                        | cargo_metadata::TargetKind::RLib
-                        | cargo_metadata::TargetKind::DyLib
-                        | cargo_metadata::TargetKind::CDyLib
-                        | cargo_metadata::TargetKind::StaticLib
-                )
-            })
-        {
+        if !is_match || !artifact.target.kind.iter().any(kind_is_library) {
             continue;
         }
         for filename in &artifact.filenames {
@@ -3738,6 +3758,21 @@ fn target_rlib_artifacts(
     Ok(rlibs.into_iter().collect())
 }
 
+/// Whether a `compiler-artifact` target kind is a library unit whose emitted
+/// files can carry `waterui_meta_*` records — the set
+/// `app_library_artifact`, [`named_library_artifact`] and the streaming
+/// capture in [`metadata`] all accept.
+const fn kind_is_library(kind: &cargo_metadata::TargetKind) -> bool {
+    matches!(
+        kind,
+        cargo_metadata::TargetKind::Lib
+            | cargo_metadata::TargetKind::RLib
+            | cargo_metadata::TargetKind::DyLib
+            | cargo_metadata::TargetKind::CDyLib
+            | cargo_metadata::TargetKind::StaticLib
+    )
+}
+
 /// The readability rank of a library filename, or `None` for a file that is
 /// not a library artifact (`.rmeta`, executables, `.d` dep-info). `.rlib` and
 /// `.a` archives read as full object collections; `.so`/`.dylib`/`.dll` are
@@ -3755,8 +3790,8 @@ fn app_library_extension_rank(path: &Path) -> Option<u8> {
 }
 
 /// The manifest of the crate a build ran, by path and by file identity.
-struct BuiltManifest<'a> {
-    path: &'a Path,
+struct BuiltManifest {
+    path: PathBuf,
     file: FileIdentity,
 }
 
@@ -3793,8 +3828,8 @@ impl FileIdentity {
     }
 }
 
-impl<'a> BuiltManifest<'a> {
-    fn open(path: &'a Path) -> Result<Self, RustBuildError> {
+impl BuiltManifest {
+    fn open(path: &Path) -> Result<Self, RustBuildError> {
         let file = FileIdentity::of(path).map_err(|error| {
             RustBuildError::FailToBuildRustLibrary(io::Error::new(
                 error.kind(),
@@ -3804,7 +3839,10 @@ impl<'a> BuiltManifest<'a> {
                 ),
             ))
         })?;
-        Ok(Self { path, file })
+        Ok(Self {
+            path: path.to_owned(),
+            file,
+        })
     }
 
     /// Whether a `manifest_path` cargo reported is this manifest. Cargo
@@ -6338,6 +6376,7 @@ mod tests {
             )
             .await
             .expect("the probe crate builds")
+            .output
     }
 
     /// The `RFPROBE=` marker's encoded value from the build output.
