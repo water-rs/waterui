@@ -131,7 +131,6 @@
   function send(name, payload) {
     var id = (nextId += 1);
     return new Promise(function (resolve, reject) {
-      pending.set(id, { resolve: resolve, reject: reject });
       var envelope = { id: id, name: String(name) };
       if (payload instanceof Uint8Array || payload instanceof ArrayBuffer) {
         envelope.b64 = toBase64(payload);
@@ -140,7 +139,15 @@
         // own JSON.stringify produces and what the native side parses directly.
         envelope.json = payload === undefined ? null : payload;
       }
-      globalThis.__wateruiSend(JSON.stringify(envelope, replaceBigInts));
+      var encoded = JSON.stringify(envelope, replaceBigInts);
+      // A transport can reply inline, but a failed send has no reply to retire it.
+      pending.set(id, { resolve: resolve, reject: reject });
+      try {
+        globalThis.__wateruiSend(encoded);
+      } catch (error) {
+        pending.delete(id);
+        reject(error);
+      }
     });
   }
 
