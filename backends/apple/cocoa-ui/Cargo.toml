@@ -348,7 +348,7 @@ required-features = ["native-test"]
 
 [target.'cfg(target_os = "macos")'.dependencies]
 bitflags = "2"
-mach2 = "0.7"
+mach2 = { version = "0.8.1", default-features = false }
 # `MKMapView` and `MKOverlayLevel` are `AppKit`-side types in
 # `objc2-map-kit`; `UIKit` gets a hand-declared binding in `map.rs`.
 objc2-map-kit = { version = "0.3", features = ["objc2-app-kit"], optional = true }
