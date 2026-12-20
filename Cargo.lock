@@ -961,7 +961,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "url",
- "walkdir",
+ "walkdir 2.5.1",
 ]
 
 [[package]]
@@ -5251,7 +5251,7 @@ dependencies = [
  "memchr",
  "regex-automata",
  "same-file",
- "walkdir",
+ "walkdir 2.5.1",
  "winapi-util",
 ]
 
@@ -5617,7 +5617,7 @@ dependencies = [
  "jni-sys 0.3.1",
  "log",
  "thiserror 1.0.69",
- "walkdir",
+ "walkdir 2.5.1",
  "windows-sys 0.45.0",
 ]
 
@@ -5636,7 +5636,7 @@ dependencies = [
  "log",
  "simd_cesu8",
  "thiserror 2.0.21",
- "walkdir",
+ "walkdir 2.5.1",
  "windows-link",
 ]
 
@@ -5816,7 +5816,7 @@ dependencies = [
  "string_cache",
  "term",
  "unicode-xid 0.2.6",
- "walkdir",
+ "walkdir 2.5.1",
 ]
 
 [[package]]
@@ -6426,7 +6426,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4869b6a491569605d66d3952bcdf03df789e5b536e5f0cf7758a7f08a55ae24d"
 dependencies = [
  "cc",
- "walkdir",
+ "walkdir 2.5.1",
 ]
 
 [[package]]
@@ -10584,7 +10584,7 @@ dependencies = [
  "serde",
  "serde_derive",
  "thiserror 2.0.21",
- "walkdir",
+ "walkdir 2.5.1",
 ]
 
 [[package]]
@@ -11707,12 +11707,24 @@ checksum = "051eb1abcf10076295e815102942cc58f9d5e3b4560e46e53c21e8ff6f3af7b1"
 
 [[package]]
 name = "walkdir"
-version = "2.5.0"
+version = "2.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "29790946404f91d9c5d06f9874efddea1dc06c5efe94541a7d6863108e3a5e4b"
+checksum = "b42e295b7452c4604982280d8586001fcad9b8b201cac67bca9771e7a7475403"
 dependencies = [
  "same-file",
  "winapi-util",
+]
+
+[[package]]
+name = "walkdir"
+version = "3.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d99cfc326f8bdfc7d9b8db9c2f02873a493eb56853f75a568893b4a9eaa843c2"
+dependencies = [
+ "cc",
+ "libc",
+ "same-file",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -12541,7 +12553,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "toml 1.1.8+spec-1.1.0",
- "walkdir",
+ "walkdir 3.1.1",
  "waterui-assets-core",
  "waterui-meta",
 ]
@@ -12825,7 +12837,7 @@ dependencies = [
  "unicode-ident",
  "url",
  "uuid",
- "walkdir",
+ "walkdir 3.1.1",
  "waterkit-codec",
  "waterkit-video-container",
  "waterkit-video-core",

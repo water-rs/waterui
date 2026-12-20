@@ -1504,10 +1504,10 @@ async fn directory_disk_usage(root: PathBuf) -> eyre::Result<u64> {
 
 #[cfg(unix)]
 fn file_disk_usage(
-    metadata: &std::fs::Metadata,
+    metadata: &walkdir::Metadata,
     seen_inodes: &mut std::collections::HashSet<(u64, u64)>,
 ) -> u64 {
-    use std::os::unix::fs::MetadataExt as _;
+    use walkdir::os::unix::MetadataExt as _;
 
     if !seen_inodes.insert((metadata.dev(), metadata.ino())) {
         return 0;
@@ -1519,7 +1519,7 @@ fn file_disk_usage(
 
 #[cfg(not(unix))]
 fn file_disk_usage(
-    metadata: &std::fs::Metadata,
+    metadata: &walkdir::Metadata,
     _seen_inodes: &mut std::collections::HashSet<(u64, u64)>,
 ) -> u64 {
     metadata.len()
@@ -1815,6 +1815,24 @@ mod tests {
                 Some("emulator-5554")
             );
         });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disk_usage_counts_allocated_blocks_once_for_hard_links() {
+        use super::directory_disk_usage;
+        use std::os::unix::fs::MetadataExt as _;
+        let root = tempdir().expect("cache");
+        let data = root.path().join("artifact");
+        std::fs::write(&data, [1_u8; 8192]).expect("write artifact");
+        std::fs::hard_link(&data, root.path().join("alias")).expect("link artifact");
+        let blocks = std::fs::metadata(&data)
+            .expect("artifact metadata")
+            .blocks();
+        assert!(blocks > 0);
+        let bytes =
+            smol::block_on(directory_disk_usage(root.path().to_owned())).expect("measure cache");
+        assert_eq!(bytes, blocks * 512);
     }
 
     #[test]
