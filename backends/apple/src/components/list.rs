@@ -687,7 +687,6 @@ struct Shared {
     #[cfg(target_os = "macos")]
     flat_layout: Vec<FlatEntry>,
     /// The resolved presentation style of the list.
-    #[cfg(target_os = "macos")]
     style: ListStyle,
     /// Selection bookkeeping.
     selection: SelectionMode,
@@ -3312,7 +3311,6 @@ fn render(config: &ListConfig<Held>, ctx: &RenderContext<'_>) -> NativeLeaf {
         section_headers: RefCell::new(HashMap::new()),
         #[cfg(target_os = "macos")]
         flat_layout: Vec::new(),
-        #[cfg(target_os = "macos")]
         style,
         selection: match &config.selection() {
             ListSelection::None => SelectionMode::None,
