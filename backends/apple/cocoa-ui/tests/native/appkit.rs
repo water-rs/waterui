@@ -3046,6 +3046,9 @@ fn a_plain_field_drops_chrome_while_keeping_editing_and_focus() {
     host.add_subview(&field);
 
     assert!(field.isBezeled(), "new fields start with the rounded bezel");
+    // A rounded bezel can supply its own fill with drawsBackground off.
+    let draws_background = field.drawsBackground();
+    let background = field.backgroundColor();
 
     field.set_plain(true);
     assert!(!field.isBezeled(), "a plain field drops its bezel");
@@ -3077,10 +3080,12 @@ fn a_plain_field_drops_chrome_while_keeping_editing_and_focus() {
 
     field.set_plain(false);
     assert!(field.isBezeled(), "set_plain(false) restores the bezel");
-    assert!(
+    assert_eq!(
         field.drawsBackground(),
-        "set_plain(false) restores background drawing"
+        draws_background,
+        "set_plain(false) restores the original background drawing mode"
     );
+    assert_eq!(field.backgroundColor(), background);
     assert_eq!(
         field.focusRingType(),
         NSFocusRingType::Default,

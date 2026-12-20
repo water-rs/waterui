@@ -72,15 +72,15 @@ waterui = { path = "${waterui_dir}" }
 EOF
 
 cat > "${project_dir}/src/lib.rs" <<'EOF'
-use waterui::app::App;
+use waterui::app::{App, Windows};
 use waterui::prelude::*;
 
 fn hello() -> impl View {
     text("Hello, World!")
 }
 
-pub fn app(env: Environment) -> App {
-    App::new(hello, env)
+pub fn app(env: Environment) -> App<impl Windows> {
+    App::new(env).window(Window::new("", hello))
 }
 EOF
 
