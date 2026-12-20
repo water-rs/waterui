@@ -151,7 +151,7 @@ fn apple_companion_targets() -> Vec<Triple> {
     crate::platform::apple_target_triples()
 }
 
-fn spawn_cargo_layout_resolution(
+fn cargo_layout_resolution(
     facts: &Facts,
     current_dir: &Path,
     framework: Option<ResolvedFramework>,
@@ -166,7 +166,9 @@ fn spawn_cargo_layout_resolution(
     } else {
         CargoResolution::Update
     };
-    smol::spawn(async move {
+    // A draft can be discarded without ever needing its layout. Starting Cargo
+    // here would race rollback for the project directory on Windows.
+    async move {
         facts
             .answer(&CargoLayoutFact {
                 current_dir,
@@ -176,7 +178,7 @@ fn spawn_cargo_layout_resolution(
             .await
             .map(|layout| layout.as_ref().clone())
             .map_err(|error: eyre::Report| error.to_string())
-    })
+    }
     .boxed()
     .shared()
 }
@@ -2628,7 +2630,7 @@ impl Project {
                 .boxed()
                 .shared()
         } else {
-            spawn_cargo_layout_resolution(&facts, &path, None, true)
+            cargo_layout_resolution(&facts, &path, None, true)
         };
         Ok(Self {
             host: host.clone(),
@@ -3062,7 +3064,7 @@ impl Project {
             true
         };
 
-        let cargo_layout = spawn_cargo_layout_resolution(
+        let cargo_layout = cargo_layout_resolution(
             &facts,
             &path,
             manifest.framework.clone(),
@@ -8165,7 +8167,8 @@ mod local_patch_tests {
         let machine = TestMachine::new();
         machine.install("cargo");
         machine.install("git");
-        let host = machine.host::<&str, &str>([]);
+        let log = machine.file("draft-tools.log", "");
+        let host = machine.host([("WATERUI_FAKE_LOG", log.as_os_str())]);
         let checkout = local_checkout(&machine)?;
         let root = machine.root().join("water-example");
 
@@ -8188,6 +8191,11 @@ mod local_patch_tests {
             !cache.exists(),
             "discarded project cache remains: {}",
             cache.display()
+        );
+        let calls = std::fs::read_to_string(&log)?;
+        assert!(
+            !calls.lines().any(|line| line.starts_with("cargo metadata")),
+            "unexpected metadata before a layout request: {calls}"
         );
         Ok(())
     }
