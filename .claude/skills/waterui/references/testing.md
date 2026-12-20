@@ -263,15 +263,20 @@ Wait on the condition, never on the clock. Wait and expectation terminals live d
 wall-clock (`*_within` / `wait_for_*`, for work arriving from outside the runtime):
 
 ```rust
-app.query().role(Role::IMAGE).label("Video content").assert_exists_within_frames(4);
-app.query().label("Done").assert_value_eq_within("Done", Duration::from_secs(2));
+use core::time::Duration;
+use waterui_testing::{Role, WaitOptions, WaitResult};
 
-assert!(app.query().label("Done").wait_for_existence(Duration::from_secs(2)), "missing Done");
-app.query().label("Done").wait_for_nonexistence(timeout);
-app.query().label("Done").wait_for_value_eq("Done", timeout);
+let timeout = Duration::from_secs(2);
+
+app.query().role(Role::IMAGE).label("Video content").assert_exists_within_frames(4);
+app.query().label("Done").assert_value_eq_within("Done", timeout);
+
+assert!(app.query().label("Done").wait_for_existence(timeout), "missing Done");
+assert!(app.query().label("Loading").wait_for_nonexistence(timeout));
+assert!(app.query().label("Done").wait_for_value_eq("Done", timeout));
 
 let ready = app.query().label("Done").expect_value_eq("Done");
-app.wait_for(&[ready], WaitOptions::new(timeout));
+assert_eq!(app.wait_for(&[ready], WaitOptions::new(timeout)), WaitResult::Completed);
 ```
 
 The `wait_for_*` terminals return `bool`; `assert_*_within` and `assert_*_within_frames`

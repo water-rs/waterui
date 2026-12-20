@@ -578,6 +578,7 @@ pub fn styling_block_14() {
 #[cfg(all(test, feature = "compile-gate-tests"))]
 mod material3 {
     use waterui::prelude::*;
+    use waterui_testing::OffscreenApp;
 
     /// Glue: the `app(env) -> App<impl Windows>` every example library exposes.
     fn app(env: Environment) -> App<impl Windows> {
@@ -608,7 +609,7 @@ mod material3 {
     }
 
     #[waterui::test(view, theme = hydrolysis_m3::Material3::defaults(), offscreen)]
-    fn styling_block_17(_app: &mut waterui_testing::OffscreenApp) {}
+    fn styling_block_17(_app: &mut OffscreenApp) {}
 
     // -----------------------------------------------------------------------
     // styling.md § "## Material 3" — rust block 18/19

@@ -41,6 +41,7 @@ pub mod gated {
     use super::{DemoState, content};
     use core::time::Duration;
     use waterui::prelude::*;
+    use waterui_testing::{ElementRef, ElementSet, HeadlessRuntime, Modifiers as KeyModifiers, ui};
 
     /// Glue: the view testing.md's mounting-form example names.
     fn login_view() -> impl View {
@@ -101,7 +102,7 @@ pub mod gated {
     //
     // One chain. Compiled, never called.
     // -----------------------------------------------------------------------
-    pub fn testing_block_04(app: &mut SemanticApp, handle: waterui_testing::ElementRef) {
+    pub fn testing_block_04(app: &mut SemanticApp, handle: ElementRef) {
         use waterui_testing::ContentType;
 
         app.query()
@@ -142,14 +143,14 @@ pub mod gated {
         app.query().assert_ui_focus();
 
         let _: bool = app.query().exists();
-        let _: waterui_testing::ElementRef = app.query().single();
-        let _: waterui_testing::ElementSet = app.query().all();
-        let _: Option<waterui_testing::ElementRef> = app.query().optional();
+        let _: ElementRef = app.query().single();
+        let _: ElementSet = app.query().all();
+        let _: Option<ElementRef> = app.query().optional();
 
         let timeout = Duration::from_secs(2);
-        let _: bool = app.query().wait_for_existence(timeout);
-        let _: bool = app.query().wait_for_nonexistence(timeout);
-        let _: bool = app.query().wait_for_value_eq("Done", timeout);
+        assert!(app.query().wait_for_existence(timeout));
+        assert!(app.query().wait_for_nonexistence(timeout));
+        assert!(app.query().wait_for_value_eq("Done", timeout));
 
         // The prose's own instruction: wrap them in `assert!`.
         assert!(app.query().label("Done").wait_for_existence(timeout));
@@ -182,7 +183,7 @@ pub mod gated {
     // The pointer gestures: rendered sessions only, so the receiver is the
     // headless runtime. Compiled, never called.
     // -----------------------------------------------------------------------
-    pub fn testing_block_07(app: &mut SemanticApp<waterui_testing::HeadlessRuntime>) {
+    pub fn testing_block_07(app: &mut SemanticApp<HeadlessRuntime>) {
         use core::time::Duration;
         use waterui_testing::{Axis, DragOptions};
 
@@ -217,7 +218,7 @@ pub mod gated {
     // testing.md § "## Interacting" — rust block 8/15 (session input, semantic)
     // -----------------------------------------------------------------------
     pub fn testing_block_08(app: &mut SemanticApp) {
-        let modifiers = waterui_testing::Modifiers::default();
+        let modifiers = KeyModifiers::default();
 
         app.text_input("hello");
         app.press_named_key("Tab");
@@ -231,7 +232,7 @@ pub mod gated {
     pub fn testing_block_09(app: &mut SemanticApp) {
         use waterui_testing::KeyCode;
 
-        let modifiers = waterui_testing::Modifiers::default();
+        let modifiers = KeyModifiers::default();
 
         let key = KeyCode::Named("Shift".to_string());
         app.key_down(key.clone(), modifiers);
@@ -241,7 +242,7 @@ pub mod gated {
     // -----------------------------------------------------------------------
     // testing.md § "## Interacting" — rust block 10/15 (session input, rendered)
     // -----------------------------------------------------------------------
-    pub fn testing_block_10(app: &mut SemanticApp<waterui_testing::HeadlessRuntime>) {
+    pub fn testing_block_10(app: &mut SemanticApp<HeadlessRuntime>) {
         let (x, y) = (10.0_f32, 20.0_f32);
         let (dx, dy) = (0.0_f32, -24.0_f32);
         let is_line_delta = false;
@@ -263,7 +264,7 @@ pub mod gated {
     // testing.md § "## Interacting" (prose): the `queue_*` twins of the
     // rendered session-input calls. Not counted as a rust block.
     // -----------------------------------------------------------------------
-    pub fn testing_queue_twins_prose(app: &mut SemanticApp<waterui_testing::HeadlessRuntime>) {
+    pub fn testing_queue_twins_prose(app: &mut SemanticApp<HeadlessRuntime>) {
         let (x, y) = (10.0_f32, 20.0_f32);
         let path = "drop.txt";
 
@@ -282,7 +283,8 @@ pub mod gated {
     // testing.md § "## Waiting" — rust block 11/15
     // -----------------------------------------------------------------------
     pub fn testing_block_11(app: &mut SemanticApp) {
-        use waterui_testing::{Role, WaitOptions};
+        use core::time::Duration;
+        use waterui_testing::{Role, WaitOptions, WaitResult};
 
         let timeout = Duration::from_secs(2);
 
@@ -292,19 +294,20 @@ pub mod gated {
             .assert_exists_within_frames(4);
         app.query()
             .label("Done")
-            .assert_value_eq_within("Done", Duration::from_secs(2));
+            .assert_value_eq_within("Done", timeout);
 
         assert!(
-            app.query()
-                .label("Done")
-                .wait_for_existence(Duration::from_secs(2)),
+            app.query().label("Done").wait_for_existence(timeout),
             "missing Done"
         );
-        let _ = app.query().label("Done").wait_for_nonexistence(timeout);
-        let _ = app.query().label("Done").wait_for_value_eq("Done", timeout);
+        assert!(app.query().label("Loading").wait_for_nonexistence(timeout));
+        assert!(app.query().label("Done").wait_for_value_eq("Done", timeout));
 
         let ready = app.query().label("Done").expect_value_eq("Done");
-        app.wait_for(&[ready], WaitOptions::new(timeout));
+        assert_eq!(
+            app.wait_for(&[ready], WaitOptions::new(timeout)),
+            WaitResult::Completed
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -312,7 +315,7 @@ pub mod gated {
     // `OffscreenApp` only. Proven on the type that has them.
     // Not counted as a rust block.
     // -----------------------------------------------------------------------
-    pub fn testing_pumps_on_offscreen(app: &mut waterui_testing::OffscreenApp) {
+    pub fn testing_pumps_on_offscreen(app: &mut OffscreenApp) {
         app.pump_for(Duration::from_millis(120));
         let _ = app.pump_until(Duration::from_secs(2), || true);
     }
@@ -413,15 +416,18 @@ pub mod gated {
         let timeout = Duration::from_secs(2);
         let selector = Selector::new().label("Done");
 
-        let _: bool = app.wait_for_existence(&selector, timeout);
-        let _: bool = app.wait_for_nonexistence(&selector, timeout);
-        let _: bool = app.wait_for_value_eq(&selector, "Done", timeout);
-        let _: WaitResult = app.wait_for(
-            &[Expectation::value_eq(selector.clone(), "Done")],
-            WaitOptions::new(timeout),
+        assert!(app.wait_for_existence(&selector, timeout));
+        assert!(app.wait_for_nonexistence(&selector, timeout));
+        assert!(app.wait_for_value_eq(&selector, "Done", timeout));
+        assert_eq!(
+            app.wait_for(
+                &[Expectation::value_eq(selector.clone(), "Done")],
+                WaitOptions::new(timeout),
+            ),
+            WaitResult::Completed
         );
-        let _: bool = app.query().label("Done").wait_for_ui_focus(timeout);
-        let _: bool = app.wait_for_ui_focus(&selector, timeout);
+        assert!(app.query().label("Done").wait_for_ui_focus(timeout));
+        assert!(app.wait_for_ui_focus(&selector, timeout));
         app.query().label("Done").assert_ui_focus();
         app.assert_value_eq(&selector, "Done");
     }
@@ -431,14 +437,14 @@ pub mod gated {
     // accessors, `scale_factor`, and the builder form of `mount_app`. Not
     // counted as a rust block.
     // -----------------------------------------------------------------------
-    pub fn testing_snapshot_prose<W: waterui::app::Windows>(
+    pub fn testing_snapshot_prose<W: Windows>(
         app: &mut OffscreenApp,
-        window_app: impl FnOnce(waterui::Environment) -> waterui::app::App<W>,
+        window_app: impl FnOnce(Environment) -> App<W>,
     ) {
         let shot = app.snapshot();
         let _: (u32, u32, &[u8]) = (shot.width(), shot.height(), shot.rgba8());
 
-        let _ = waterui_testing::ui()
+        let _ = ui()
             .theme(hydrolysis_m3::Material3::defaults())
             .viewport(390, 844)
             .scale_factor(2.0)
