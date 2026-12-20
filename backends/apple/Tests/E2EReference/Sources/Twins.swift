@@ -48,6 +48,7 @@ struct TwinRoot: View {
 
   var body: some View {
     switch example {
+    case "anchored_overlay": AnchoredOverlayTwin()
     case "animation": AnimationTwin()
     case "drag_drop": DragDropTwin()
     case "edge_complex_list": EdgeComplexListTwin()
@@ -61,11 +62,13 @@ struct TwinRoot: View {
     case "gradient": GradientTwin()
     case "hover": HoverTwin()
     case "image": ImageTwin()
+    case "keyboard_panel": KeyboardPanelTwin()
     case "liquid_glass": LiquidGlassTwin()
     case "list": ListTwin()
     case "locale": LocaleTwin()
     case "markdown": MarkdownTwin()
     case "menu": MenuTwin()
+    case "multi_scene": MultiSceneTwin()
     case "multi_window": MultiWindowTwin()
     case "navigation": NavigationTwin()
     case "picker": PickerTwin()
