@@ -1,0 +1,15 @@
+name: Install release tools
+description: Install the pinned API checker and release-plz binaries.
+runs:
+  using: composite
+  steps:
+    - uses: ./.github/actions/cargo-semver-checks
+    # Built from the fork at a pinned commit and cached by that commit, so
+    # the compile is paid once per rev. Bump `rev` after rebasing the fork's
+    # `waterui/v0.3.161-fixes` branch onto a newer upstream commit or tag.
+    - uses: taiki-e/cache-cargo-install-action@v3
+      with:
+        tool: release-plz
+        git: https://github.com/water-rs/release-plz
+        rev: cc74eecc97cb2c07c780711b1d605fc907bcfaed
+        locked: true
