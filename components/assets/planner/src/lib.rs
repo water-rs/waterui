@@ -630,6 +630,14 @@ pub enum PlannerError {
         /// Missing mount root path.
         path: PathBuf,
     },
+    /// A directory walk or file lookup failed inside an asset mount.
+    #[error("Failed to read asset path '{path}': {source}")]
+    ReadMount {
+        /// The directory being walked or link being resolved.
+        path: PathBuf,
+        /// The failed lookup, including the offending path.
+        source: std::io::Error,
+    },
     /// Two assets resolve to the same logical path.
     #[error("Asset path collision at '{logical_path}' between '{first}' and '{second}'")]
     AssetCollision {
@@ -736,8 +744,9 @@ pub fn read_assets_path(crate_root: &Path) -> Result<String, PlannerError> {
 ///
 /// # Errors
 ///
-/// Returns [`PlannerError`] when `root` is not a directory or assets collide
-/// by logical path, generated module path, or root artwork role.
+/// Returns [`PlannerError`] when `root` is not a directory, an entry inside
+/// the mount cannot be read, or assets collide by logical path, generated
+/// module path, or root artwork role.
 pub fn plan_mount(root: &Path, mount: &str) -> Result<Vec<PlannedAsset>, PlannerError> {
     let main = mount.is_empty() || mount == "assets";
     let mount_name = if main { "" } else { mount };
@@ -771,13 +780,25 @@ fn collect_mount_assets(
     by_module: &mut BTreeMap<String, PathBuf>,
     root_artwork: &mut RootArtwork,
 ) -> Result<(), PlannerError> {
-    if !root.exists() {
-        return Ok(());
-    }
-    for entry in WalkDir::new(root).into_iter().filter_map(Result::ok) {
+    for entry in WalkDir::new(root) {
+        let entry = entry.map_err(|error| PlannerError::ReadMount {
+            path: error.path().unwrap_or(root).to_path_buf(),
+            source: error.into(),
+        })?;
         let path = entry.path();
-        if !path.is_file() {
-            continue;
+        // Follow file links for packaging without descending into linked directories.
+        let file_type = entry.file_type();
+        if !file_type.is_file() {
+            if !file_type.is_symlink() {
+                continue;
+            }
+            let target = fs::metadata(path).map_err(|source| PlannerError::ReadMount {
+                path: path.to_path_buf(),
+                source,
+            })?;
+            if !target.is_file() {
+                continue;
+            }
         }
         let Some(file_name) = path.file_name().and_then(OsStr::to_str) else {
             continue;
@@ -925,6 +946,47 @@ mod tests {
 
     use tempfile::tempdir;
     use waterui_meta::dir_records;
+
+    #[test]
+    fn a_failed_walk_does_not_produce_an_empty_mount() {
+        let temp = tempdir().unwrap();
+        // The root can disappear between validation and enumeration.
+        let root = temp.path().join("gone");
+        let error = collect_mount_assets(
+            "web",
+            &root,
+            &mut Vec::new(),
+            &mut BTreeMap::new(),
+            &mut BTreeMap::new(),
+            &mut RootArtwork::default(),
+        )
+        .expect_err("a missing tree is not an empty bundle");
+        assert!(
+            matches!(error, PlannerError::ReadMount { path, source } if path == root && source.kind() == std::io::ErrorKind::NotFound)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_links_are_planned_but_an_unresolvable_link_fails_the_mount() {
+        use std::os::unix::fs::symlink;
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("assets");
+        fs::create_dir(&root).unwrap();
+        let target = temp.path().join("data.txt");
+        fs::write(&target, b"data").unwrap();
+        symlink(&target, root.join("linked.txt")).unwrap();
+        symlink(temp.path(), root.join("directory")).unwrap();
+        let planned = plan_mount(&root, "web").unwrap();
+        assert_eq!(planned.len(), 1);
+        assert_eq!(planned[0].logical_path(), Path::new("web/linked.txt"));
+        let broken = root.join("broken.txt");
+        symlink(temp.path().join("missing"), &broken).unwrap();
+        let error = plan_mount(&root, "web").expect_err("an unreadable asset fails the plan");
+        assert!(
+            matches!(error, PlannerError::ReadMount { path, source } if path == broken && source.kind() == std::io::ErrorKind::NotFound)
+        );
+    }
 
     #[test]
     fn rust_identifier_normalizes_segments() {
