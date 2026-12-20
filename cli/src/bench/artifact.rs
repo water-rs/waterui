@@ -892,6 +892,7 @@ fn select_artifact_benches(
                 fonts_manifest_path.display()
             );
         }
+        #[cfg(unix)]
         ensure_executable(&executable_path)?;
 
         for bench_name in &binary.benches {
@@ -928,18 +929,14 @@ fn resolve_artifact_relative_path(artifact_root: &Path, relative: &str) -> Resul
     Ok(artifact_root.join(path))
 }
 
+#[cfg(unix)]
 fn ensure_executable(path: &Path) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let metadata = std::fs::metadata(path)?;
-        let mode = metadata.permissions().mode();
-        if mode & 0o111 == 0 {
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode | 0o755))?;
-        }
+    use std::os::unix::fs::PermissionsExt as _;
+    let metadata = std::fs::metadata(path)?;
+    let mode = metadata.permissions().mode();
+    if mode & 0o111 == 0 {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode | 0o755))?;
     }
-    #[cfg(not(unix))]
-    let _ = path;
     Ok(())
 }
 
