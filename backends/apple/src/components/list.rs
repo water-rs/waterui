@@ -687,7 +687,6 @@ struct Shared {
     #[cfg(target_os = "macos")]
     flat_layout: Vec<FlatEntry>,
     /// The resolved presentation style of the list.
-    #[cfg(target_os = "macos")]
     style: ListStyle,
     /// Selection bookkeeping.
     selection: SelectionMode,
@@ -1859,7 +1858,7 @@ impl SubView for ListSubView {
 #[allow(clippy::wildcard_imports)]
 mod platform_impl {
     use super::*;
-    use cocoa_ui::objc2_ui_kit::{NSLayoutConstraint, UILayoutPriorityRequired};
+    use cocoa_ui::objc2_ui_kit::{NSLayoutConstraint, UIColor, UILayoutPriorityRequired};
     use cocoa_ui::uikit::TableHeaderFooterView;
 
     /// Insets resolved by this cell's current native layout.
@@ -2001,8 +2000,20 @@ mod platform_impl {
     }
 
     impl TableSource for Source {
-        fn sections(&self, _table: &TableView) -> usize {
-            self.state.borrow().display_section_counts().len()
+        fn sections(&self, table: &TableView) -> usize {
+            let state = self.state.borrow();
+            let count = state.display_section_counts().len();
+            if state.style == ListStyle::Automatic {
+                // The grouped surface starts with the first section and lasts
+                // through the final removal animation.
+                let color = if count == 0 {
+                    UIColor::systemBackgroundColor()
+                } else {
+                    UIColor::systemGroupedBackgroundColor()
+                };
+                table.setBackgroundColor(Some(&color));
+            }
+            count
         }
 
         fn rows_in_section(&self, _table: &TableView, section: usize) -> usize {
@@ -3300,7 +3311,6 @@ fn render(config: &ListConfig<Held>, ctx: &RenderContext<'_>) -> NativeLeaf {
         section_headers: RefCell::new(HashMap::new()),
         #[cfg(target_os = "macos")]
         flat_layout: Vec::new(),
-        #[cfg(target_os = "macos")]
         style,
         selection: match &config.selection() {
             ListSelection::None => SelectionMode::None,
