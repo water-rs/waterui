@@ -1093,7 +1093,8 @@ jobs:
       # `cherenkov-gpu`'s build script compiles its fixed shaders to DXIL
       # through `dxc` for Windows targets (#2726).
       - uses: ./.github/actions/install-dxc
-      - run: cargo clippy --timings --locked --profile ci-check -p hydrolysis --features accessibility --target x86_64-pc-windows-msvc -- -D warnings
+      # The Wayland runner also builds on Windows, where its Unix-only setup is absent.
+      - run: cargo clippy --timings --locked --profile ci-check -p hydrolysis -p hydrolysis-smoke --features accessibility --target x86_64-pc-windows-msvc -- -D warnings
       - uses: ./.github/actions/upload-cargo-timings
         if: always()
         with:
