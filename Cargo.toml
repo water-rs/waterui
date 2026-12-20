@@ -406,7 +406,7 @@ waterui-ts-engine-quickjs = { version = "0.1.0", path = "components/platform/ts/
 # QuickJS-NG through `rquickjs` — the embedded engine for every non-Apple
 # target. (`rquickjs-sys` vendors the QuickJS-NG fork, not the original
 # Bellard tree.)
-rquickjs = "0.14"
+rquickjs = { version = "0.15.0", default-features = false, features = ["std"] }
 # The system JavaScriptCore, reached through the objc2 family. Used only by
 # `waterui-ts-engine-jsc`, which gates them on `target_vendor = "apple"`.
 objc2 = "0.6"

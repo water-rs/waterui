@@ -14,6 +14,7 @@ categories = ["gui"]
 [dependencies]
 waterui-ts-engine.workspace = true
 rquickjs.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 waterui-ts-engine = { workspace = true, features = ["conformance"] }
