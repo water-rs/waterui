@@ -117,10 +117,11 @@ event-listener = { version = "5", optional = true }
 # artifacts require (`shaderloom::required_features`).
 shaderloom = { workspace = true, optional = true, features = ["runtime"] }
 
-# `ahardware_buffer::request_device` opens the shared Android device with the
-# hardware-buffer import extensions and the `samplerYcbcrConversion` feature a
-# camera or decoder frame's zero-copy import needs (water-rs/waterui#1902);
-# wgpu never requests them on its own.
+# `gpu::device::request_device` opens the shared Android device through
+# `cherenkov_gpu::interop::try_open_android_vulkan_device`, which applies
+# `wgpu_external_frame`'s hardware-buffer import requirements at creation —
+# a camera or decoder frame's zero-copy import needs them
+# (water-rs/waterui#1902, #3042); wgpu never requests them on its own.
 [target.'cfg(target_os = "android")'.dependencies]
 wgpu-external-frame = { workspace = true, optional = true }
 # `GpuContent` is `Send` because natively a frame's content renders on the

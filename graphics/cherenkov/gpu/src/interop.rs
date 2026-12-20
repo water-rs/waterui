@@ -277,6 +277,14 @@ pub fn open_vulkan_device(
     crate::render::create_vulkan_device(adapter, descriptor)
 }
 
+/// The engine's Vulkan device open, with `wgpu_external_frame`'s typed
+/// errors — `Ok(None)` only when `adapter` is not a Vulkan adapter.
+/// `waterui_graphics::gpu::device::request_device` routes through it so the
+/// shared device carries the `AHardwareBuffer` import requirements and the
+/// engine's own creation requirements together (water-rs/waterui#3042).
+#[cfg(target_os = "android")]
+pub use crate::render::try_open_android_vulkan_device;
+
 /// Allocator policy for the backend a device is opened on (#170).
 ///
 /// `Manual { 4 MiB..16 MiB }` was measured only on Vulkan (Mali-G715,

@@ -670,11 +670,10 @@ fn probe(
         external_memory_android_hardware_buffer: has(
             ash::android::external_memory_android_hardware_buffer::NAME,
         ),
-        // `VK_QUEUE_FAMILY_FOREIGN_EXT` is defined by the platform's
-        // AHardwareBuffer contract itself — usable on Android without the
-        // extension being requested.
-        queue_family_foreign: has(ash::ext::queue_family_foreign::NAME)
-            || cfg!(target_os = "android"),
+        // The probe reads what the device was actually opened with: on
+        // Android `DeviceRequirements` requests the extension, when the
+        // driver lists it, at creation.
+        queue_family_foreign: has(ash::ext::queue_family_foreign::NAME),
     }
 }
 

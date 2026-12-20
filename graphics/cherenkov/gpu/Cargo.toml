@@ -87,6 +87,7 @@ libc = "0.2"
 [target.'cfg(target_os = "android")'.dependencies]
 ndk = { version = "0.9", default-features = false, features = ["api-level-30", "sync"] }
 ndk-sys = "0.6"
+wgpu-external-frame = { workspace = true, default-features = false }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # GL serves only web browsers without WebGPU; native targets never pull wgpu/webgl.
