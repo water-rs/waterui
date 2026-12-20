@@ -99,7 +99,7 @@ pub fn app(mut env: Environment) -> App<impl Windows> {
             .colors(ColorSettings::new().accent(Srgb::from_hex("#0066CC")))   // per-token setters
             .fonts(FontSettings::new().body(ResolvedFont::with_family(16.0, FontWeight::Normal, "Inter"))),
     );
-    App::new(env).window(Window::new("Themed", move || root(dark.clone())))
+    App::new(env).window(Window::new("Themed", move || root(&dark)))
 }
 ```
 
@@ -127,16 +127,16 @@ scheme.
 
 ```rust
 Color::srgb_hex("#3B82F6")
-Color::srgb(59, 130, 246)          // 0-255 integers
+Color::srgb(red, green, blue)    // 0-255 integers
 Color::srgb_u32(0x3B82F6)          // 0xRRGGBB
-Color::srgb_f32(0.23, 0.51, 0.96)
+Color::srgb_f32(r, g, b)
 Color::p3(r, g, b)
 Color::oklch(l, c, h)
 Color::transparent()
 
 use waterui::color::Srgb;
 const BRAND: Srgb = Srgb::from_hex("#3B82F6");   // const-evaluable — works in const fn too
-Srgb::new(0.8, 0.9, 1.0)                          // 0.0-1.0 floats (unlike Color::srgb)
+Srgb::new(r, g, b)                            // 0.0-1.0 floats (unlike Color::srgb)
 Srgb::WHITE / Srgb::BLACK
 ```
 
@@ -272,7 +272,7 @@ of an arbitrary view (such as gradient-filled text), use `.mask(mask_view)`:
 use waterui::shape::{CornerRadii, CornerRadius, Ellipse, Path};
 use waterui::theme::color::Accent;
 
-Circle.fill(Color::srgb_hex("#3B82F6")).size(80.0, 80.0)   // solid color fill
+Circle.fill(Srgb::from_hex("#3B82F6")).size(80.0, 80.0)   // solid color fill
 Capsule.stroke(Accent, 2.0).size(120.0, 40.0)               // stroked shape outline
 Circle
     .fill(Gradient::linear(
@@ -326,7 +326,7 @@ interpolate and every backend draws the same path:
 
 ```rust
 Circle
-    .morph_to(RoundedRectangle::new(20.0), Color::srgb_hex("#3B82F6"))
+    .morph_to(RoundedRectangle::new(20.0), Srgb::from_hex("#3B82F6"))
     .animation(
         Animation::ease_in_out(Duration::from_millis(600))
             .repeat(Repeat::Forever { autoreverse: true }),
@@ -344,14 +344,14 @@ shape.morph_to(target, fill).progress(t.clone())   // or drive it from a 0..=1 s
 use waterui::border::Border;
 use waterui::theme::color::Accent;
 
-card.border(Color::srgb_hex("#E5E7EB"), 1.0)                       // all edges, square corners
+card.border(Srgb::from_hex("#E5E7EB"), 1.0)                       // all edges, square corners
 card.border_shape(Capsule, Accent, 1.0)                            // stroke along any Shape outline
 card.border_with(Border::new(Accent, 1.0).shape(Circle))           // shape-aware Border builder
 card.border_with(Border::new(Accent, 1.0).corner_radius(12.0).edges(EdgeSet::BOTTOM))
 avatar.clip(Circle).shadow(Shadow::new(4.0))                       // inherits the caster's `.clip` silhouette
 card.shadow(
     Shadow::new(8.0)                                               // blur radius
-        .color(Color::srgb(0, 0, 0).with_opacity(0.2))             // color, with alpha
+        .color(Srgb::from_hex("#000000").with_opacity(0.2))        // color, with alpha
         .offset(0.0, 2.0)                                          // horizontal and vertical offset
         .silhouette(RoundedRectangle::new(8.0)),                   // explicit silhouette override
 )
@@ -389,7 +389,7 @@ use waterui_icons_lucide as lucide;
 mdi::check_circle()
 mdi::delete().icon_size(20.0)
 mdi::flag().foreground(Accent)                      // theme color
-lucide::star().foreground(Color::srgb_hex("#F59E0B"))
+lucide::star().foreground(Srgb::from_hex("#F59E0B"))
 lucide::arrow_left().auto_mirror(false)             // directional icons mirror in RTL by default
 ```
 

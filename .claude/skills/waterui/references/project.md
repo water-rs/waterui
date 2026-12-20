@@ -376,6 +376,7 @@ text style shortcuts (`.headline()`, `.title()`, `.caption()`, …), `vstack` / 
 `.a11y_label(...)`). A WaterUI `View` in widget position does not compile.
 
 ```rust
+use waterui::log::info;
 use waterui::prelude::*;
 use waterui::widgets::*;
 
@@ -388,7 +389,7 @@ impl WidgetIntent for MarkDone {
     fn perform(self, store: &WidgetStore) {
         let completed: u32 = store.get("completed").unwrap_or(0);
         let _ = store.set("completed", &(completed + 1));
-        waterui::log::info!("done {}", self.id);
+        info!("done {}", self.id);
     }
 }
 

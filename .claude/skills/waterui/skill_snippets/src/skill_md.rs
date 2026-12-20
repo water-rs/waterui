@@ -2,6 +2,7 @@
 //!
 //! Transcription conventions are documented once, in the crate README.
 
+use waterui::Url;
 use waterui::prelude::*;
 
 // ---------------------------------------------------------------------------
@@ -101,12 +102,12 @@ pub fn skill_block_03() -> impl View {
 // ---------------------------------------------------------------------------
 pub fn skill_block_04() -> impl View {
     let query = Binding::container(Str::from(""));
-    let history = Binding::container(Vec::<Str>::new());
+    let history = Binding::<Vec<Str>>::default();
 
     button("Search")
         .action(
             |State(q): State<Binding<Str>>, State(hist): State<Binding<Vec<Str>>>| {
-                hist.with_mut(|h| h.push(q.snapshot()));
+                hist.append(q.snapshot());
             },
         )
         .state(&query) // -> first parameter
@@ -264,7 +265,7 @@ pub fn skill_block_11() {
 
     let count = Binding::i32(0); // bool f32 f64 i32 i64 isize u32 u64 usize
     let flag = Binding::bool(false);
-    let name = Binding::container(String::new()); // any Clone type
+    let name = Binding::<String>::default(); // empty string
     let sel: Binding<Option<Media>> = Binding::default(); // empty optional
 
     let pane: Binding<Pane> = binding(Pane::Inbox); // general form, needs an inferable type
@@ -391,7 +392,7 @@ pub fn skill_block_14() {
     fn new_marker() -> impl View {
         text("new")
     }
-    fn summary(_items: Binding<Vec<Str>>) -> impl View {
+    fn summary(_items: &Binding<Vec<Str>>) -> impl View + use<> {
         text("summary")
     }
     fn empty() -> impl View {
@@ -403,7 +404,7 @@ pub fn skill_block_14() {
     let state = Binding::i32(0);
     let is_new = Binding::bool(true);
     let loaded = Binding::bool(true);
-    let items = Binding::container(Vec::<Str>::new());
+    let items = Binding::<Vec<Str>>::default();
 
     use waterui::widget::condition::when; // not in the prelude
 
@@ -423,7 +424,7 @@ pub fn skill_block_14() {
     };
 
     // Real payloads capture state: the closure is an `Fn` builder, so clone inside it
-    let _ = { when(loaded.clone(), move || summary(items.clone())).otherwise(|| empty()) };
+    let _ = { when(loaded.clone(), move || summary(&items)).otherwise(|| empty()) };
 
     // Static branches of different view types: #[view_builder] (or a view! { .. } block)
     #[waterui::view_builder]
@@ -511,13 +512,13 @@ pub fn skill_block_15() {
     let view = Divider;
     let _ = { view.padding_on(EdgeSet::TOP, 8.0) };
 
-    let color = Color::srgb_hex("#3B82F6");
+    let color = Srgb::from_hex("#3B82F6");
     let view = Divider;
     let _ = { view.background(color) };
-    let color = Color::srgb_hex("#3B82F6");
+    let color = Srgb::from_hex("#3B82F6");
     let view = Divider;
     let _ = { view.foreground(color) };
-    let color = Color::srgb_hex("#3B82F6");
+    let color = Srgb::from_hex("#3B82F6");
     let view = Divider;
     let _ = { view.tint(color) };
     let overlaid = text("overlay");
@@ -558,7 +559,7 @@ pub fn skill_block_15() {
         view.offset(x, y) // two arguments, not one
     };
 
-    let color = Color::srgb_hex("#3B82F6");
+    let color = Srgb::from_hex("#3B82F6");
     let view = Divider;
     let _ = { view.border(color, width) };
     let shadow = Shadow::default();
@@ -748,11 +749,11 @@ pub fn skill_block_08_imports_are_live() {
     let _ = LongPressGesture::new();
     let _ = TapGesture::new();
     let _ = CursorStyle::Arrow;
-    let _ = Files::new([waterui::Url::from("file:///tmp/payload")]);
+    let _ = Files::new([Url::from("file:///tmp/payload")]);
     let _ = text("tab").draggable(GlueTab);
     let _ = Animation::default();
     let _ = ForEach::new(BindingList::<GlueRow>::new(), glue_row_view);
-    let _ = binding::<i32>(0);
+    let _ = Binding::i32(0);
     let _ = when(Binding::bool(true), || text("a")).otherwise(|| text("b"));
     let _ = with(text("x"), 1_i32);
     spawn_local(async { sleep(core::time::Duration::from_millis(1)).await }).detach();

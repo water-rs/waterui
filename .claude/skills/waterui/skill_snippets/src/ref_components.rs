@@ -3,11 +3,12 @@
 
 extern crate alloc;
 
+use waterui::Url;
 use waterui::app::{App, AppMenuBar, Windows};
 use waterui::prelude::*;
+use waterui_icons_material_icon::{Icon, delete};
 
 use waterui_icons_lucide as lucide;
-use waterui_icons_material_icon as mdi;
 
 /// Glue: the record type components.md's collection snippets refer to.
 #[derive(Clone, Identifiable)]
@@ -54,14 +55,9 @@ pub fn components_block_02() {
     let stack = vstack((text("a"), text("b")));
     let _ = { stack.padding_with(EdgeInsets::vertical(10.0).with_horizontal(16.0)) };
     let stack = vstack((text("a"), text("b")));
-    let _ = { stack.padding_on(waterui::layout::EdgeSet::TOP, 8.0) };
+    let _ = { stack.padding_on(EdgeSet::TOP, 8.0) };
     let stack = vstack((text("a"), text("b")));
-    let _ = {
-        stack.padding_on(
-            waterui::layout::EdgeSet::LEADING | waterui::layout::EdgeSet::TOP,
-            12.0,
-        )
-    };
+    let _ = { stack.padding_on(EdgeSet::LEADING | EdgeSet::TOP, 12.0) };
 }
 
 // ---------------------------------------------------------------------------
@@ -323,13 +319,11 @@ pub fn components_block_10() -> impl View {
         AnchorEdge, AnchoredOverlay, Clamp, Dismissal, EdgeAlignment,
     };
 
-    let open = binding(false);
+    let open = Binding::bool(false);
     let placed = binding(AnchorEdge::Top);
     button("Options")
-        .action({
-            let open = open.clone();
-            move || open.toggle()
-        })
+        .action(|State(open): State<Binding<bool>>| open.toggle())
+        .state(&open)
         .anchored_overlay(
             AnchoredOverlay::new(&open, move || popover_body()) // a fresh view per presentation
                 .edge(AnchorEdge::Top) // Top / Bottom / Leading / Trailing
@@ -425,7 +419,7 @@ pub fn components_pager_block() {
         ),
     );
 
-    let selected_card = binding(1_u64);
+    let selected_card = Binding::u64(1);
     let _carousel =
         Pager::for_each(&selected_card, records, |r| text(r.title)).hide_page_indicator();
 }
@@ -636,7 +630,7 @@ pub fn components_button_style_shorthands() {
     let _ = Toggle::new("a", &enabled).checkbox();
 
     let text_value = Binding::container(Str::from(""));
-    let styled_value = Binding::container(StyledStr::default());
+    let styled_value = Binding::<StyledStr>::default();
     let _ = TextField::new("a", &text_value).line_limit(3);
     let _ = TextField::new("a", &text_value).unlimited_lines();
     let _ = TextField::new("a", &text_value).plain();
@@ -773,13 +767,13 @@ pub fn components_block_15() {
 // ---------------------------------------------------------------------------
 pub fn components_block_16() -> impl View {
     fn nested_handler() {}
-    let selected = Binding::container(String::new());
+    let selected = Binding::<String>::default();
 
     Menu::new(
         "Choose an Option",
         (
             "Option A"
-                .action(|State(sel): State<Binding<String>>| sel.set("A".into()))
+                .action(|State(sel): State<Binding<String>>| sel.set_from("A"))
                 .state(&selected),
             Divider, // becomes a separator inside a menu
             Menu::new("More", ("Nested".action(nested_handler),)),
@@ -902,7 +896,7 @@ pub fn components_block_21() {
 // Method-name listing; each is applied to its own `Text` receiver.
 // ---------------------------------------------------------------------------
 pub fn components_block_22() {
-    let color = Color::srgb_hex("#3B82F6");
+    let color = Srgb::from_hex("#3B82F6");
 
     let _ = { text("t").title() };
     let _ = { text("t").headline() };
@@ -917,7 +911,7 @@ pub fn components_block_22() {
     let _ = { text("t").font(font::Caption) };
     let _ = { text("t").foreground(color) };
 
-    let color = Color::srgb_hex("#3B82F6");
+    let color = Srgb::from_hex("#3B82F6");
     let _ = { text("t").weight(font::FontWeight::SemiBold) };
     let _ = { text("t").monospaced(true) };
     let _ = { text("t").underline(true) };
@@ -943,7 +937,7 @@ pub fn components_block_22() {
     // Prose (not counted): `.text_align(HorizontalAlignment::Center)` and
     // `.background_color(color)`.
     let _ = text("t").text_align(HorizontalAlignment::Center);
-    let _ = text("t").background_color(Color::srgb_hex("#3B82F6"));
+    let _ = text("t").background_color(Srgb::from_hex("#3B82F6"));
 
     // Prose (not counted): `Text::selectable`, `ViewExt::text_selectable`, and `TextSelectable`.
     let selectable = Binding::bool(true);
@@ -964,7 +958,7 @@ pub fn components_block_22() {
 // components.md § "## Text" — rust block 23/39
 // ---------------------------------------------------------------------------
 pub fn components_block_23() -> impl View {
-    let family: Binding<Option<Str>> = Binding::container(None); // e.g. a user setting
+    let family = Binding::<Option<Str>>::default(); // e.g. a user setting
     text("~/src").font(font::Font::from(font::Body).family(family.clone()))
 }
 
@@ -1211,7 +1205,7 @@ pub fn components_reactive_section_prose(today: BindingList<Record>) -> impl Vie
     use waterui::views::ForEach;
 
     let _ = row("a", "b")
-        .value_color(Color::srgb_hex("#3B82F6"))
+        .value_color(Srgb::from_hex("#3B82F6"))
         .detail()
         .inline()
         .deletable(true);
@@ -1226,6 +1220,7 @@ pub fn components_reactive_section_prose(today: BindingList<Record>) -> impl Vie
 // and `list_min_row_height`. Not counted as a rust block.
 // ---------------------------------------------------------------------------
 pub fn components_list_item_prose(records: BindingList<Record>) {
+    use alloc::collections::BTreeSet;
     use waterui::component::list::row;
     use waterui::layout::padding::EdgeInsets;
     use waterui::views::ForEach;
@@ -1237,16 +1232,16 @@ pub fn components_list_item_prose(records: BindingList<Record>) {
     }
 
     let signal = Binding::bool(true);
-    let selection = Binding::container(None::<Mailbox>);
-    let multi = Binding::container(alloc::collections::BTreeSet::<Mailbox>::new());
-    let record_selection = Binding::container(None::<u64>);
+    let selection = Binding::<Option<Mailbox>>::default();
+    let multi = Binding::<BTreeSet<Mailbox>>::default();
+    let record_selection = Binding::<Option<u64>>::default();
 
     let _ = text("a").list_row_deletable(signal.clone());
     let _ = text("a").list_row_insets(EdgeInsets::all(4.0));
     let _ = text("a")
         .swipe_actions(
             SwipeEdge::Leading,
-            swipe_action("Pin", || {}).tint(Color::srgb(245, 158, 11)),
+            swipe_action("Pin", || {}).tint(Srgb::from_hex("#F59E0B")),
         )
         .swipe_actions(
             SwipeEdge::Trailing,
@@ -1338,7 +1333,7 @@ pub fn components_form_validation_prose() {
     use waterui::form::secure::{ContentType, Secure, SubmitLabel};
     use waterui::form::valid::{Required, Validator};
 
-    let password = Binding::container(Secure::default());
+    let password = Binding::<Secure>::default();
     let _ = secure("Password", &password)
         .prompt("At least 12 characters")
         .content_type(ContentType::NewPassword)
@@ -1426,10 +1421,10 @@ pub fn components_block_33() {
     let (min, max) = (Date::constant(2026, 1, 1), Date::constant(2026, 12, 31));
     let (start, end) = (min, max);
     let visible_month = binding(Date::constant(2026, 3, 1));
-    let marked_days: Binding<BTreeSet<Date>> = binding(BTreeSet::<Date>::new());
-    let date_set: Binding<BTreeSet<Date>> = binding(BTreeSet::<Date>::new());
+    let marked_days = Binding::<BTreeSet<Date>>::default();
+    let date_set = Binding::<BTreeSet<Date>>::default();
     let color: Binding<Color> = binding(Color::from(Srgb::from_hex("#4A84F6")));
-    let urls: Binding<Vec<Url>> = binding(Vec::<Url>::new());
+    let urls = Binding::<Vec<Url>>::default();
 
     let _ = {
         DatePicker::new("Date", &date) // generic over T: DatePickable (Date, Time, DateTime)
@@ -1476,7 +1471,7 @@ pub fn components_picker_seeding_prose() {
     use waterui::reactive::binding;
 
     let _: Binding<Color> = binding(Color::from(Srgb::from_hex("#4A84F6")));
-    let _: Binding<BTreeSet<Date>> = binding(BTreeSet::<Date>::new());
+    let _ = Binding::<BTreeSet<Date>>::default();
 }
 
 // ---------------------------------------------------------------------------
@@ -1487,8 +1482,6 @@ pub fn components_picker_seeding_prose() {
     unused_must_use,
     reason = "the snippet is transcribed verbatim from the skill; rewriting it to satisfy the lint would defeat this crate's purpose"
 )]
-// Verbatim: components.md writes `mdi::` qualified so the icon set stays visible.
-#[allow(unknown_lints, qualified_waterui_path)]
 pub fn components_block_34() {
     fn restore() {}
 
@@ -1518,21 +1511,20 @@ pub fn components_snackbar_prose() {
     let _ = SnackbarPosition::TopCenter;
     let _ = SnackbarPosition::BottomLeading;
     let _ = SnackbarPosition::BottomTrailing;
-    let _ = Snackbar::new("x")
-        .icon(mdi::delete)
-        .state(&value)
-        .on_dismiss(|reason: SnackbarDismissReason| {
+    let _ = Snackbar::new("x").icon(delete).state(&value).on_dismiss(
+        |reason: SnackbarDismissReason| {
             let _ = reason;
-        });
-    let _ = Snackbar::new("padded").icon(|| mdi::delete().padding());
+        },
+    );
+    let _ = Snackbar::new("padded").icon(|| delete().padding());
     let _ = text("host").snackbar_host();
-    let _ = text("host").snackbar_host_with_icons::<mdi::Icon>();
+    let _ = text("host").snackbar_host_with_icons::<Icon>();
     let _ = SnackbarManager::host(|m| {
-        m.show(Snackbar::new("x").icon(mdi::delete));
+        m.show(Snackbar::new("x").icon(delete));
         text("host")
     });
-    let _ = button("x").action(|m: SnackbarManager<mdi::Icon>| {
-        m.show(Snackbar::new("x").icon(mdi::delete));
+    let _ = button("x").action(|m: SnackbarManager<Icon>| {
+        m.show(Snackbar::new("x").icon(delete));
     });
     let _ = button("x").action(|manager: SnackbarManager| manager.dismiss());
 }
@@ -1630,13 +1622,13 @@ pub fn components_secure_and_error_prose() -> impl View {
 // components.md § "## Badges, avatars, tables, focus" — rust block 37/39
 // Listing: three independent widgets. `photo_url` and `Field` are glue.
 // ---------------------------------------------------------------------------
-pub fn components_block_37(photo_url: waterui::Url) {
+pub fn components_block_37(photo_url: Url) {
     #[derive(Clone, PartialEq, Eq)]
     enum Field {
         Email,
     }
     let email = Binding::container(Str::from(""));
-    let focus = Binding::container(None::<Field>);
+    let focus = Binding::<Option<Field>>::default();
 
     let _ = {
         text("Inbox").badge(3_u32) // 0 hides; BadgeValue::{Hidden, Dot, Count(u32), Text(Text)}; badge::Badge::new(v, view).color(..)
@@ -1672,16 +1664,11 @@ pub fn components_avatar_prose() {
 // rust block.
 // ---------------------------------------------------------------------------
 pub fn components_table_prose() {
-    #[derive(Clone)]
+    #[derive(Clone, Identifiable)]
     struct Person {
+        #[id]
         id: u64,
         name: String,
-    }
-    impl Identifiable for Person {
-        type Id = u64;
-        fn id(&self) -> Self::Id {
-            self.id
-        }
     }
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Sort {
@@ -1788,12 +1775,10 @@ pub fn components_block_39() {
 
     use waterui::dialog::{Dialog, DialogAction};
 
-    let presented = binding(false);
+    let presented = Binding::bool(false);
     let _ = button("Delete")
-        .action({
-            let presented = presented.clone();
-            move || presented.set(true)
-        })
+        .action(|State(presented): State<Binding<bool>>| presented.set(true))
+        .state(&presented)
         .dialog(
             Dialog::new(&presented, "Delete photo?") // title takes impl IntoText
                 .message("This cannot be undone.") // optional, also IntoText
@@ -1810,12 +1795,10 @@ pub fn components_block_39() {
 pub fn components_block_40() {
     use waterui::sheet::{Sheet, SheetDetent};
 
-    let open = binding(false);
+    let open = Binding::bool(false);
     let _ = button("Filters")
-        .action({
-            let open = open.clone();
-            move || open.set(true)
-        })
+        .action(|State(open): State<Binding<bool>>| open.set(true))
+        .state(&open)
         .sheet(
             Sheet::new(&open, || {
                 vstack((
@@ -1833,7 +1816,7 @@ pub fn components_block_40() {
 // Block — `ResizableSplit` draggable split container
 // ---------------------------------------------------------------------------
 pub fn components_resizable_split_block() {
-    let split = binding(0.35_f32);
+    let split = Binding::f32(0.35);
     let _ = ResizableSplit::horizontal(
         &split,
         (

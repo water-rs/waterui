@@ -209,13 +209,7 @@ pub fn interaction_block_07() {
 
     // Reactive: derive the style from state.
     let view = Divider;
-    let _ = {
-        view.cursor(
-            dragging
-                .select(CursorStyle::ClosedHand, CursorStyle::OpenHand)
-                .computed(),
-        )
-    };
+    let _ = { view.cursor(dragging.select(CursorStyle::ClosedHand, CursorStyle::OpenHand)) };
 }
 
 // ---------------------------------------------------------------------------
@@ -267,7 +261,7 @@ pub mod interaction_block_08 {
         .padding()
         .drop_destination(
             |fruit: Fruit, State(collected): State<Binding<Vec<String>>>| {
-                collected.with_mut(|v| v.push(fruit.0.to_string()));
+                collected.append(fruit.0.to_string());
             },
         )
         .drop_hover(hovering)
@@ -277,7 +271,7 @@ pub mod interaction_block_08 {
     /// `+ use<>` keeps the borrowed parameters out of the returned view's
     /// lifetime, so the view escapes the caller exactly as a real screen needs.
     pub fn use_it() -> impl View {
-        let collected = Binding::container(Vec::<String>::new());
+        let collected = Binding::<Vec<String>>::default();
         let hovering = Binding::bool(false);
         vstack((fruit_card("Apple"), basket(&collected, &hovering)))
     }
@@ -293,7 +287,7 @@ pub fn interaction_drop_extras_prose() {
     use waterui::drag_drop::DropInfo;
     use waterui::layout::Point;
 
-    let indicator = Binding::container(None::<Point>);
+    let indicator = Binding::<Option<Point>>::default();
     let _ = text("copy me").draggable(Str::from("payload"));
     let _ = Divider.drop_destination(|_text: Str| ());
     let _ = Divider
@@ -403,19 +397,17 @@ pub fn interaction_block_11() -> impl View {
         }
     });
 
-    AnyView::new(
-        vstack((text!("Chip"), button("Action").action(|| {})))
-            .offset(0.0, lift)
-            .interaction_state(&state),
-    )
+    vstack((text!("Chip"), button("Action").action(|| {})))
+        .offset(0.0, lift)
+        .interaction_state(&state)
 }
 
 // ---------------------------------------------------------------------------
 // interaction.md § "## Selected controls" — rust block 12/12
 // ---------------------------------------------------------------------------
 pub fn interaction_block_12() -> impl View {
-    use waterui::reactive::{Binding, binding};
+    use waterui::reactive::Binding;
 
-    let selection: Binding<i32> = binding(0);
-    text!("Inbox").selected(selection.map(|s| s == 0))
+    let selection = Binding::i32(0);
+    text!("Inbox").selected(selection.is_zero())
 }

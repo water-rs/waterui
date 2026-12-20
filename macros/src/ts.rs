@@ -35,7 +35,7 @@ use heck::{
 use proc_macro::TokenStream;
 use proc_macro_crate::{FoundCrate, crate_name};
 use proc_macro2::{Span, TokenStream as TokenStream2};
-use quote::{format_ident, quote, quote_spanned};
+use quote::{format_ident, quote};
 use syn::ext::IdentExt as _;
 use syn::spanned::Spanned as _;
 use syn::{
@@ -177,11 +177,13 @@ pub fn ts_schema_path() -> syn::Result<TokenStream2> {
 
 /// The schema of one field or positional element.
 ///
-/// Spanned at the type so a missing `TsType` impl underlines the field's own
-/// declaration; the trait's `#[diagnostic::on_unimplemented]` supplies the
-/// wording.
+/// `#ty` keeps the field's own span on interpolation, so a missing `TsType`
+/// impl underlines the field's declaration and the trait's
+/// `#[diagnostic::on_unimplemented]` supplies the wording. The generated trait
+/// path is quoted outside that span — otherwise tree-based lints suggest
+/// editing the field to shorten a path it never wrote.
 fn type_schema(path: &TokenStream2, ty: &syn::Type) -> TokenStream2 {
-    quote_spanned!(ty.span()=> <#ty as #path::TsType>::SCHEMA)
+    quote!(<#ty as #path::TsType>::SCHEMA)
 }
 
 /// Case-conversion convention selected by `#[ts(rename_all = "…")]`.

@@ -47,28 +47,30 @@ let count = Binding::i32(0);                    // typed constructors, primitive
 let ratio = Binding::f64(1.5);                  // bool f32 f64 i32 i64 isize u32 u64 usize
 let flag  = Binding::bool(false);
 let name  = Binding::container(Str::from("Ada"));  // any Clone type
-let items = Binding::container(Vec::<Row>::new());
+let items = Binding::<Vec<Row>>::default();
 let status = Binding::container("Waiting…");    // Binding<&'static str> — fine for status text
 
 let sel: Binding<Option<Media>> = Binding::default();      // empty optional selection
 let pane: Binding<Pane> = binding(Pane::Inbox);            // general form
-let ws = binding::<WindowState>(WindowState::default());   // …or pin T with a turbofish
+let ws = Binding::<WindowState>::default();   // …or pin T with a turbofish
 ```
 
 `Binding::new` does not exist. `binding(v)` is declared as `binding<T>(value: impl
 Into<T>)`, so `T` cannot be inferred from the argument alone — it works when something
 downstream pins the type: a `let` annotation, a turbofish, a struct field, a control such
-as `toggle(.., &b)`, or a helper parameter typed `&Binding<i32>`. When a helper with a
-typed parameter consumes the binding, plain `binding(0)` / `binding(false)` is the
-idiomatic spelling — no typed constructor needed. A `#[form]` struct has the cleanest
+as `toggle(.., &b)`, or a helper parameter typed `&Binding<i32>`. The typed
+constructors `Binding::i32(0)` / `Binding::bool(false)` are the idiomatic spelling. A `#[form]` struct has the cleanest
 form of all: `Settings::binding()` (from `FormBuilder`), which needs no annotation.
 
 Writing:
 
 ```rust
 count.set(5);
-*count.get_mut() += 1;          // guard: writes back on drop
-count.with_mut(|v| v.push(x));  // in-place mutation of a container
+{
+    let mut value = count.get_mut();    // guard: writes back on drop
+    *value = (*value).clamp(0, 10);
+}
+items.with_mut(|values| values.sort_unstable());   // in-place mutation of a container
 items.append(x);                // extend a container (`T: Extend<_>`: Vec, String, …)
 count.add_assign(1);            // also sub_assign, mul_assign, div_assign, …
 flag.toggle();                  // bool convenience
@@ -121,9 +123,11 @@ receives the *source binding* to write back through, not a `&mut` slot.
 ## Combining signals
 
 ```rust
-let total = price.zip(&quantity).map(|(p, q)| p * q);
+use waterui::reactive::s;
+
+let total = price.clone() * quantity.clone();
 let ready = loaded.and(&authorized);
-let label = count.zip(&unit).map(|(n, u)| format!("{n} {u}"));
+let label = s!("{count} {unit}");
 ```
 
 `.zip` takes the other signal by reference; chain it for three or more. Chaining
@@ -242,7 +246,7 @@ build, a log line in release) — take `Option<E>` when absence is legitimate.
 
 ```rust
 fn delete_row(ListDelete(id): ListDelete<u64>, mut state: Editor) {
-    if let Some(index) = state.rows.snapshot().iter().position(|r| r.id == id) {
+    if let Some(index) = state.rows.position(&id) {
         let _ = state.rows.remove(index);
     }
 }
@@ -254,12 +258,13 @@ closure runs once, when the view is built, so a value it extracts (a `SnackbarMa
 client) can shape the view or be moved into a callback that is not a WaterUI handler and
 so cannot take parameters — a self-drawn view's input callback, a closure handed to
 another component. A missing value is reported as for a handler, and the view renders
-nothing.
+nothing. `ApiClient` below is a `#[state]`-marked type, so `use_env` hands it to the
+closure bare — no `State(..)` wrapper.
 
 ```rust
 use waterui::env::use_env;
 
-use_env(|State(client): State<ApiClient>| text(client.name()))
+use_env(|client: ApiClient| text(client.name()))
 ```
 
 To accept a caller-supplied action in your *own* reusable view function, take the handler
@@ -312,7 +317,7 @@ ones — and independently-animated signals compose:
 ```rust
 let hover_scale = hovered.select(1.05_f32, 1.0).with(Animation::snappy());
 let drop_bounce = bounce.with(Animation::bouncy());
-let combined = hover_scale.zip(&drop_bounce).map(|(a, b)| a * b);   // still animated
+let combined = hover_scale.clone() * drop_bounce.clone();           // still animated
 ```
 
 ## Reactive collections
@@ -398,13 +403,14 @@ The payloads of `when`, `.or` and `.otherwise` are `Fn` builders, not `FnOnce`: 
 again every time its branch becomes active. A `move` closure that moves a captured value
 out of itself (or a field of a captured struct) stops being `Fn`, and the E0525/E0507
 points at the `when` call, far from the capture. Bind the clone in the enclosing scope so
-the closure captures a whole local, and clone inside the body:
+the closure captures a whole local, and borrow or clone inside the body:
 
 ```rust
 let items = store.items.clone();
 
-// `move || list_of(items)` would move `items` out of the closure — not `Fn`.
-when(has_items.clone(), move || list_of(items.clone())).otherwise(|| empty_state())
+// `list_of` borrows the captured `items` on each invocation — still `Fn`;
+// passing the binding itself would move it out of the closure — not `Fn`.
+when(has_items.clone(), move || list_of(&items)).otherwise(|| empty_state())
 ```
 
 A branch is built once when its condition becomes true, so a value read there with

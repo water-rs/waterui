@@ -165,9 +165,7 @@ link_row().cursor(CursorStyle::PointingHand)
 
 // Reactive: derive the style from state.
 view.cursor(
-    dragging
-        .select(CursorStyle::ClosedHand, CursorStyle::OpenHand)
-        .computed(),
+    dragging.select(CursorStyle::ClosedHand, CursorStyle::OpenHand),
 )
 ```
 
@@ -200,7 +198,7 @@ fn basket(collected: &Binding<Vec<String>>, hovering: &Binding<bool>) -> impl Vi
         .padding()
         .drop_destination(
             |fruit: Fruit, State(collected): State<Binding<Vec<String>>>| {
-                collected.with_mut(|v| v.push(fruit.0.to_string()));
+                collected.append(fruit.0.to_string());
             },
         )
         .drop_hover(hovering)
@@ -333,8 +331,8 @@ It applies to the control it modifies — unlike `.disabled(..)` it is *not*
 inherited by nested controls.
 
 ```rust
-let selection: Binding<i32> = binding(0);
-text!("Inbox").selected(selection.map(|s| s == 0))
+let selection = Binding::i32(0);
+text!("Inbox").selected(selection.is_zero())
 ```
 
 Navigation destinations, tabs, and list items are the usual carriers; combine

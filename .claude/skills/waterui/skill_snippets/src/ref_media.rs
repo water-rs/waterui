@@ -6,8 +6,19 @@
 //! script file at expansion), `.navigation_policy(..)` (it compiles only for an Apple
 //! deployment target of OS 27, which this crate does not set).
 
+use waterui::Error;
+use waterui::canvas::ImageSource;
+use waterui::graphics::GpuContent;
+use waterui::graphics::filter_view::ShaderEffectError;
 use waterui::media::Media;
+use waterui::media::PhotoStatus::Loading;
 use waterui::prelude::*;
+use waterui::video::video;
+use waterui::webview::JsError;
+use waterui::webview::WebView;
+use waterui::webview::WebViewProxy;
+use waterui_map_gpu::MapGpu;
+use waterui_url::Url;
 
 // ---------------------------------------------------------------------------
 // media.md § "## Media" — rust block 1/15
@@ -16,7 +27,7 @@ use waterui::prelude::*;
 pub fn media_block_01() {
     let radius = Binding::f64(2.0);
     let sat = Binding::f64(1.0);
-    let photo_status = Binding::container(waterui::media::PhotoStatus::Loading);
+    let photo_status = Binding::container(Loading);
     let rgba_pixels = vec![0u8; 200 * 150 * 4];
 
     use waterui::media::{Image, Photo, PhotoCache, PhotoEvent, PhotoStatus, Url, photo};
@@ -115,8 +126,8 @@ pub fn media_live_prose(media: &Media) -> impl View {
     use waterui::media::{LivePhoto, LivePhotoEvent, Url};
 
     let _: &Media = media;
-    let _chromeless = waterui::video::video("https://waterui.dev/a.mp4");
-    let _controls = waterui::video::video_player("https://waterui.dev/a.mp4");
+    let _chromeless = video("https://waterui.dev/a.mp4");
+    let _controls = video_player("https://waterui.dev/a.mp4");
     let _decorative_live = LivePhoto::new(LivePhotoSource::new(
         Url::new("https://waterui.dev/still.heic"),
         Url::new("https://waterui.dev/motion.mov"),
@@ -321,7 +332,7 @@ pub fn media_web_handle_prose() -> impl View {
         vstack((
             button("Back")
                 .action(|proxy: WebViewProxy| proxy.go_back())
-                .disabled(web.can_go_back().map(|can| !can)),
+                .disabled(web.can_go_back().not()),
             page,
         ))
     })
@@ -332,10 +343,7 @@ pub fn media_web_handle_prose() -> impl View {
 // `go_forward`, `refresh`, `stop`, `set_cookie` / `get_cookies`, `set_user_agent`,
 // and `eval!` / `exec!` on a `WebView` handle. Not counted as a rust block.
 // ---------------------------------------------------------------------------
-pub async fn media_web_script_prose(
-    webview: &waterui::webview::WebView,
-    proxy: waterui::webview::WebViewProxy,
-) -> Result<(), waterui::webview::JsError> {
+pub async fn media_web_script_prose(webview: &WebView, proxy: WebViewProxy) -> Result<(), JsError> {
     let _value: Result<Str, Str> = proxy.run_javascript("1 + 1").await;
     let _cookies = proxy.get_cookies().await;
     proxy.go_forward();
@@ -343,9 +351,9 @@ pub async fn media_web_script_prose(
     proxy.stop();
     proxy.set_user_agent("WaterUI");
 
-    let _title: String = waterui::eval!(webview, "document.title").await?;
+    let _title: String = eval!(webview, "document.title").await?;
     let offset = 3_u32;
-    waterui::exec!(webview, "window.scrollTo(0, @{offset})").await?;
+    exec!(webview, "window.scrollTo(0, @{offset})").await?;
     Ok(())
 }
 
@@ -363,7 +371,7 @@ pub fn media_block_06() -> impl View {
             hstack((
                 button("Back")
                     .action(|proxy: WebViewProxy| proxy.go_back())
-                    .disabled(web.can_go_back().map(|can| !can)),
+                    .disabled(web.can_go_back().not()),
                 button("Go")
                     .action(|proxy: WebViewProxy, State(addr): State<Binding<Str>>| {
                         // parse_user_input tolerates human input (missing scheme); returns Option.
@@ -418,7 +426,7 @@ pub mod media_block_07 {
             self.address.clone()
         } // Binding: JS writes flow back
         fn greetings(&self) -> Computed<u32> {
-            self.greetings.clone().computed()
+            self.greetings.computed()
         } // read-only mirror
     }
 
@@ -427,7 +435,7 @@ pub mod media_block_07 {
 
         let url = "https://waterui.dev";
         let address = Binding::container(Str::from(""));
-        let greetings = Binding::container(0_u32);
+        let greetings = Binding::u32(0);
 
         WebView::open(url).serve(PageApi { address, greetings })
     }
@@ -441,6 +449,7 @@ pub mod media_block_07 {
 pub mod media_js_api_prose {
     use waterui::js_api;
     use waterui::prelude::*;
+    use waterui::webview::typescript_declarations;
     use waterui::webview::{Json, TsType, WebView};
 
     #[derive(serde::Serialize, TsType)]
@@ -477,9 +486,11 @@ pub mod media_js_api_prose {
         }
     }
 
-    pub fn body(theme: Binding<Str>) -> impl View {
-        let _declarations: String = waterui::webview::typescript_declarations::<App>();
-        WebView::open("https://waterui.dev").serve(App { theme })
+    pub fn body(theme: &Binding<Str>) -> impl View + use<> {
+        let _declarations: String = typescript_declarations::<App>();
+        WebView::open("https://waterui.dev").serve(App {
+            theme: theme.clone(),
+        })
     }
 }
 
@@ -491,14 +502,14 @@ pub fn media_block_08() {
     use waterui::layout::{Point, Rect};
     let source = Str::from("<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>");
     let radius = Binding::f32(20.0);
-    let accent = Color::srgb(0, 122, 255);
+    let accent = Color::srgb_hex("#007AFF");
 
     use waterui::canvas::{Canvas, Circle, StrokeStyle}; // facade feature `canvas`
 
     let _ = {
         Canvas::new(move |cx| {
             // runs once per mount; signals stay bound
-            cx.fill(cx.size().map(Rect::from_size), Color::srgb(240, 240, 240));
+            cx.fill(cx.size().map(Rect::from_size), Color::srgb_hex("#F0F0F0"));
             cx.stroke(
                 radius.map(|r| Circle::new(Point::new(40.0, 40.0), r)),
                 StrokeStyle::new(2.0),
@@ -522,7 +533,7 @@ pub fn media_block_08() {
 // `ImageSource::status`, `.intrinsic_size(..)` and `.offered_label(..)`. Not counted
 // as a rust block.
 // ---------------------------------------------------------------------------
-pub fn media_canvas_prose(image: waterui::canvas::ImageSource) -> impl View {
+pub fn media_canvas_prose(image: ImageSource) -> impl View {
     use waterui::accessibility::{AccessibilityRole, AccessibilityState};
     use waterui::canvas::{
         AccessibilityElement, Canvas, Circle, Drawing, ImageDecodeError, ImageSource, ImageStatus,
@@ -536,12 +547,12 @@ pub fn media_canvas_prose(image: waterui::canvas::ImageSource) -> impl View {
         id: u32,
         at: Point,
     }
-    let dots: Binding<Vec<Dot>> = Binding::container(Vec::new());
+    let dots = Binding::<Vec<Dot>>::default();
     let detail = Binding::u32(1);
     let drawing = Drawing::record(Size::new(24.0, 24.0), |cx| {
         cx.fill(
             Circle::new(Point::new(12.0, 12.0), 12.0),
-            waterui::graphics::WorkingColor::WHITE,
+            WorkingColor::WHITE,
         );
     });
     let _decoded: Result<ImageSource, ImageDecodeError> = ImageSource::decode([]);
@@ -558,7 +569,7 @@ pub fn media_canvas_prose(image: waterui::canvas::ImageSource) -> impl View {
                 let id = u64::from(dot.snapshot().id);
                 cx.fill(
                     dot.map(|dot| Circle::new(dot.at, 3.0)),
-                    Color::srgb(0, 0, 0),
+                    Color::srgb_hex("#000000"),
                 );
                 cx.accessibility(
                     AccessibilityElement::new(
@@ -575,12 +586,15 @@ pub fn media_canvas_prose(image: waterui::canvas::ImageSource) -> impl View {
         );
         cx.scope(detail, |cx, detail: &u32| {
             for _ in 0..*detail {
-                cx.fill(Rect::from_size(Size::new(4.0, 4.0)), Color::srgb(0, 0, 0));
+                cx.fill(
+                    Rect::from_size(Size::new(4.0, 4.0)),
+                    Color::srgb_hex("#000000"),
+                );
             }
         });
         cx.shadow(
             Circle::new(Point::new(40.0, 40.0), 30.0),
-            Shadow::new(4.0, waterui::graphics::WorkingColor::BLACK).offset(0.0, 2.0),
+            Shadow::new(4.0, WorkingColor::BLACK).offset(0.0, 2.0),
         );
         cx.text(
             StyledStr::plain("Dots"),
@@ -622,10 +636,10 @@ pub fn media_barcode_svg_prose() -> impl View {
 
     vstack((
         Barcode::new(BarcodeSymbology::Qr, "https://waterui.dev")
-            .dark_color(Color::srgb(0, 0, 0))
-            .light_color(Color::srgb(255, 255, 255)),
+            .dark_color(Srgb::from_hex("#000000"))
+            .light_color(Srgb::from_hex("#FFFFFF")),
         Svg::new("<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>")
-            .foreground(Color::srgb(0, 122, 255)),
+            .foreground(Srgb::from_hex("#007AFF")),
     ))
 }
 
@@ -714,7 +728,7 @@ pub fn media_block_10() -> impl View {
             SurfaceInputEvent::PointerMove { position } => pointer_x.set(position.x),
             _ => (),
         })
-        .on_ime_caret(|| Option::<waterui::layout::Rect>::None)
+        .on_ime_caret(|| Option::<Rect>::None)
 }
 
 // ---------------------------------------------------------------------------
@@ -722,9 +736,7 @@ pub fn media_block_10() -> impl View {
 // `.on_ime_caret(..)`, and `Canvas` / `GpuView` handling input. Not counted as a rust
 // block.
 // ---------------------------------------------------------------------------
-pub fn media_gpu_input_prose<C: waterui::graphics::GpuContent<Params = ()>>(
-    content: C,
-) -> impl View {
+pub fn media_gpu_input_prose<C: GpuContent<Params = ()>>(content: C) -> impl View {
     use waterui::graphics::gpu::Rect;
     use waterui::graphics::{Context, Frame, GpuContent, GpuView};
 
@@ -757,7 +769,7 @@ pub fn media_gpu_input_prose<C: waterui::graphics::GpuContent<Params = ()>>(
 // one method per family row, plus `.filter(F)`, the auxiliary-input paths and
 // `FilterImage`'s constructors. Not counted as a rust block.
 // ---------------------------------------------------------------------------
-pub fn media_filter_table_prose(png: &[u8]) -> Result<impl View, waterui::Error> {
+pub fn media_filter_table_prose(png: &[u8]) -> Result<impl View, Error> {
     use waterui::graphics::filter_view::filters::Invert;
     use waterui::graphics::filter_view::{BlendMode, FilterImage, LutImage, TransitionDirection};
     use waterui::media::Photo;
@@ -798,7 +810,7 @@ pub fn media_filter_table_prose(png: &[u8]) -> Result<impl View, waterui::Error>
 // `ShaderEffect::new` validates the module. `?` puts the function's return
 // type on the hook: `ShaderEffectError` is the error `new` returns.
 // ---------------------------------------------------------------------------
-pub fn media_block_11() -> Result<impl View, waterui::graphics::filter_view::ShaderEffectError> {
+pub fn media_block_11() -> Result<impl View, ShaderEffectError> {
     let terminal = || text("terminal");
     let strength = Binding::f32(0.35);
     let focused = Binding::bool(true);
@@ -826,8 +838,8 @@ pub fn media_block_12() -> impl View {
         .life(0.6, 0.8)
         .speed(2.5, 4.5) // (min, max) randomization ranges
         .color(
-            Color::from(Srgb::new(0.8, 0.9, 1.0)).with_opacity(0.4),
-            Color::from(Srgb::new(0.85, 0.95, 1.0)).with_opacity(0.0),
+            Srgb::from_hex("#CCE6FF").with_opacity(0.4),
+            Srgb::from_hex("#D9F2FF").with_opacity(0.0),
         ) // start -> end over lifetime
 }
 
@@ -895,8 +907,8 @@ pub fn media_chart_interaction_prose() -> impl View {
     use waterui::theme::color::{Accent, Tertiary};
 
     let points = Binding::container(vec![DataPoint::new(0.0, 1.0), DataPoint::new(1.0, 2.0)]);
-    let focused: Binding<Option<HitResult<DataPoint>>> = Binding::container(None);
-    let selected: Binding<Option<HitResult<DataPoint>>> = Binding::container(None);
+    let focused = Binding::<Option<HitResult<DataPoint>>>::default();
+    let selected = Binding::<Option<HitResult<DataPoint>>>::default();
     let _ = (
         BubblePoint::new(0.0, 1.0, 2.0).color(Accent),
         GaugeRegion::new(50.0, Accent),
@@ -924,13 +936,13 @@ pub fn media_block_14() -> impl View {
 
     use waterui_map::{Annotation, Coordinate, Location, Map, MapStyle, Region};
 
-    let pins = Binding::container(Vec::<Annotation<&'static str>>::new());
-    let loc = Binding::container(None::<Location>);
+    let pins = Binding::<Vec<Annotation<&'static str>>>::default();
+    let loc = Binding::<Option<Location>>::default();
 
     let center = Coordinate::from_degrees(37.33, -122.03).expect("valid coordinate");
     let region: Binding<Region> = binding(Region::new(center, 0.05, 0.05)); // deltas are degree
     // spans; the annotation is needed — `binding`'s `impl Into<T>` cannot infer `T` here
-    let selected: Binding<Option<&'static str>> = binding(None);
+    let selected = Binding::<Option<&'static str>>::default();
 
     let _ = (MapStyle::Satellite, MapStyle::Hybrid);
 
@@ -967,11 +979,10 @@ pub fn media_map_prose() -> impl View {
 // ---------------------------------------------------------------------------
 // media.md § "## Data: charts and maps" — rust block 15/15
 // ---------------------------------------------------------------------------
-// media.md writes `waterui_url::Url` qualified to show which crate owns it.
-#[allow(unknown_lints, qualified_waterui_path)]
 pub fn media_block_15(mut env: Environment) {
     use waterui_map_gpu::MapGpu;
-    env.install(MapGpu::new(waterui_url::Url::new(
+    use waterui_url::Url;
+    env.install(MapGpu::new(Url::new(
         "https://tiles.openfreemap.org/styles/positron",
     )));
 }
@@ -980,14 +991,10 @@ pub fn media_block_15(mut env: Environment) {
 // media.md § "## Data: charts and maps" (prose): `MapGpu::
 // satellite_style_url` / `hybrid_style_url`. Not counted as a rust block.
 // ---------------------------------------------------------------------------
-pub fn media_map_gpu_styles_prose() -> waterui_map_gpu::MapGpu {
+pub fn media_map_gpu_styles_prose() -> MapGpu {
     use waterui_map_gpu::MapGpu;
 
-    MapGpu::new(waterui_url::Url::new(
-        "https://tiles.openfreemap.org/styles/positron",
-    ))
-    .satellite_style_url(waterui_url::Url::new(
-        "https://tiles.example/satellite.json",
-    ))
-    .hybrid_style_url(waterui_url::Url::new("https://tiles.example/hybrid.json"))
+    MapGpu::new(Url::new("https://tiles.openfreemap.org/styles/positron"))
+        .satellite_style_url(Url::new("https://tiles.example/satellite.json"))
+        .hybrid_style_url(Url::new("https://tiles.example/hybrid.json"))
 }
