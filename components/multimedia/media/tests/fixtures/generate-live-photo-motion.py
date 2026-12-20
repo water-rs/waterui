@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["av==19.0.1", "imageio-ffmpeg==0.6.0"]
+# dependencies = ["av==19.1.0", "imageio-ffmpeg==0.6.0"]
 # ///
 """Generate a live photo's motion clip — 96x64, 9 frames at 12fps, AV1 in
 MP4 — at the output path given on the command line. waterui-media's
