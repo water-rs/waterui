@@ -1092,6 +1092,7 @@ pub mod components_block_27 {
     }
 
     use waterui::component::list::{ListDelete, ListMove}; // NOT in the prelude
+    use waterui::id::SelfId;
     use waterui::layout::scroll::scroll_horizontal;
     use waterui::views::ForEach;
 
@@ -1140,6 +1141,12 @@ pub mod components_block_27 {
                 })
                 .scroll_controller(&controller)
         };
+
+        // Each mailbox name is its own ID.
+        let mailboxes = vec![SelfId::new("Inbox"), SelfId::new("Archive")];
+        let selected: Binding<Option<&'static str>> = Binding::container(Some("Inbox"));
+        let _ = List::for_each(mailboxes, |name: SelfId<&'static str>| text(*name))
+            .selection(&selected);
 
         let _ = List::for_each(todos.bindings(), |todo: Binding<Todo>| {
             let t = todo.project();
