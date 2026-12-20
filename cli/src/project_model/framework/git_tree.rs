@@ -298,6 +298,8 @@ impl FrameworkTree {
         git::run(
             &repo_host,
             [
+                "-c",
+                "core.autocrlf=false",
                 "--work-tree",
                 work_tree.as_str(),
                 "checkout",
@@ -407,7 +409,10 @@ mod tests {
 
     #[test]
     fn extract_dir_checks_out_subtree_at_pinned_revision() {
-        let host = Host::current();
+        let host = Host::current()
+            .with_env("GIT_CONFIG_COUNT", "1")
+            .with_env("GIT_CONFIG_KEY_0", "core.autocrlf")
+            .with_env("GIT_CONFIG_VALUE_0", "true");
         let (origin, _historical, tip, _unrelated) = init_origin_repo(&host);
         let repo = host
             .clone()
