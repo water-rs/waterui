@@ -28,21 +28,28 @@ def main() -> int:
         print("No PNG test artifacts were downloaded.")
         return 0
 
-    grouped: dict[str, dict[str, list[tuple[str, str]]]] = defaultdict(
+    grouped: dict[str, dict[str, list[tuple[str, str, Path]]]] = defaultdict(
         lambda: defaultdict(list)
     )
 
     for path in pngs:
         relative = path.relative_to(root)
-        if len(relative.parts) < 4:
+        if len(relative.parts) == 3 and relative.parts[1] == "golden-diffs":
+            # Standalone golden comparisons have no case directory.
+            suite = "golden-diffs"
+            case, _, stage = path.stem.rpartition(".")
+            if not case or stage not in {"actual", "diff"}:
+                raise RuntimeError(f"unexpected golden diff name: {relative}")
+        elif len(relative.parts) >= 4:
+            suite = "/".join(relative.parts[1:-2])
+            case = relative.parts[-2]
+            stage = path.stem
+        else:
             raise RuntimeError(
-                f"expected artifact path <artifact>/<suite>/<case>/<stage>.png, got {relative}"
+                f"unexpected snapshot artifact path: {relative}"
             )
         artifact = relative.parts[0]
-        suite = "/".join(relative.parts[1:-2])
-        case = relative.parts[-2]
-        stage = path.stem
-        grouped[artifact][suite].append((case, stage))
+        grouped[artifact][suite].append((case, stage, path))
 
     for artifact_name in sorted(grouped):
         print(f"### {heading_for_artifact(artifact_name)}")
@@ -53,12 +60,9 @@ def main() -> int:
             print("| Case | Stage | Snapshot |")
             print("| --- | --- | --- |")
             entries = sorted(grouped[artifact_name][suite])
-            for case, stage in entries:
-                relative_path = (
-                    Path(artifact_name) / Path(suite) / case / f"{stage}.png"
-                ).as_posix()
+            for case, stage, path in entries:
                 print(
-                    f"| `{case}` | `{stage}` | ![{case}-{stage}]({Path(sys.argv[1]).as_posix()}/{relative_path}) |"
+                    f"| `{case}` | `{stage}` | ![{case}-{stage}]({path.as_posix()}) |"
                 )
             print()
 

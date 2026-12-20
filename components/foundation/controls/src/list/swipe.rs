@@ -362,10 +362,8 @@ mod tests {
     use core::cell::Cell;
 
     use nami::{Binding, Signal as _};
-    use waterui_core::backend::{Backend, ChildSlot};
-    use waterui_core::metadata::MetadataKey;
-    use waterui_core::view::hook::{HookList, HookableView};
-    use waterui_core::{AnyView, Environment, Metadata, NativeView, View};
+    use waterui_core::backend::peel_metadata;
+    use waterui_core::{Environment, View};
 
     use super::{
         ListRowSwipeActions, SwipeAction, SwipeActions, SwipeActionsModifier, SwipeEdge,
@@ -373,56 +371,14 @@ mod tests {
     };
     use crate::button::ButtonRole;
 
-    type DeferredDispatch = alloc::boxed::Box<dyn FnOnce(&mut EnvCaptureBackend, &Environment)>;
-
-    struct DeferredView(DeferredDispatch);
-
-    impl ChildSlot for DeferredView {
-        fn from_view<V: View>(view: V) -> Self {
-            Self(alloc::boxed::Box::new(move |backend, env| {
-                view.dispatch(backend, env, ());
-            }))
-        }
-    }
-
-    #[derive(Default)]
-    struct EnvCaptureBackend {
-        captured: Option<Environment>,
-    }
-
-    impl Backend for EnvCaptureBackend {
-        type Output = ();
-        type Ctx = ();
-        type Slot = DeferredView;
-
-        fn native<T: NativeView + 'static>(&mut self, _native: T, env: &Environment, (): ()) {
-            self.captured = Some(env.clone());
-        }
-
-        fn metadata<K: MetadataKey>(
-            &mut self,
-            metadata: Metadata<K, Self::Slot>,
-            env: &Environment,
-            (): (),
-        ) {
-            let next_env = (&metadata.value as &dyn core::any::Any)
-                .downcast_ref::<Environment>()
-                .cloned()
-                .unwrap_or_else(|| env.clone());
-            (metadata.content.0)(self, &next_env);
-        }
-
-        fn erased(&mut self, _view: AnyView, env: &Environment, (): ()) {
-            self.captured = Some(env.clone());
-        }
-
-        fn scoped<H: HookList, V: View>(&mut self, _hooks: H, view: V, env: &Environment, (): ()) {
-            view.dispatch(self, env, ());
-        }
-
-        fn hookable<T: HookableView>(&mut self, _view: T, env: &Environment, (): ()) {
-            self.captured = Some(env.clone());
-        }
+    /// The environment the innermost content sees once every chained
+    /// swipe-actions wrapper applied its merge.
+    fn chained_environment(view: impl View) -> Environment {
+        let outer = peel_metadata::<Environment>(view, &Environment::new())
+            .expect("outer swipe environment");
+        peel_metadata::<Environment>(outer.content, &outer.value)
+            .expect("inner swipe environment")
+            .value
     }
 
     #[test]
@@ -436,10 +392,7 @@ mod tests {
             ],
         );
 
-        let mut env = Environment::new();
-        let mut backend = EnvCaptureBackend::default();
-        view.dispatch(&mut backend, &env, ());
-        let resolved = backend.captured.expect("captured env");
+        let resolved = chained_environment(view);
         let swipe = resolved
             .get::<ListRowSwipeActions>()
             .expect("ListRowSwipeActions installed");
@@ -453,7 +406,6 @@ mod tests {
             trailing.actions().snapshot()[1].button_role(),
             Some(ButtonRole::Destructive)
         );
-        env.insert(swipe.clone());
     }
 
     #[test]
@@ -464,9 +416,7 @@ mod tests {
             SwipeActions::new(vec![swipe_action("New", || {})]).allows_full_swipe(false),
         );
 
-        let mut backend = EnvCaptureBackend::default();
-        view.dispatch(&mut backend, &Environment::new(), ());
-        let resolved = backend.captured.expect("captured env");
+        let resolved = chained_environment(view);
         let swipe = resolved
             .get::<ListRowSwipeActions>()
             .expect("ListRowSwipeActions installed");

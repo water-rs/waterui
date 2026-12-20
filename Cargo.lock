@@ -3012,6 +3012,7 @@ dependencies = [
 name = "edge-complex-list-example"
 version = "0.1.0"
 dependencies = [
+ "hydrolysis-m3",
  "waterui",
  "waterui-image",
  "waterui-testing",
@@ -3021,6 +3022,7 @@ dependencies = [
 name = "edge-empty-example"
 version = "0.1.0"
 dependencies = [
+ "hydrolysis-m3",
  "waterui",
  "waterui-testing",
 ]

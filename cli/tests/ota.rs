@@ -150,6 +150,9 @@ fn setup_ota_fixture() -> OtaFixture {
     let workspace = workspace_root();
     let temp = tempfile::tempdir().expect("tempdir");
     let staged_rlib = temp.path().join("rlib-crate");
+    std::fs::create_dir_all(&staged_rlib).expect("create staged fixture");
+    std::fs::copy(workspace.join("Cargo.lock"), staged_rlib.join("Cargo.lock"))
+        .expect("seed offline fixture resolution");
     let target_dir = staged_rlib.join("target");
 
     let app_base = build_ts_mounts_rlib(&workspace, &staged_rlib, &target_dir, "role_app");

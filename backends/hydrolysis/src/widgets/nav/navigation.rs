@@ -1521,16 +1521,18 @@ impl<E: crate::text::TextEngine> NavigationSplitRenderState<E> {
     }
 
     fn sidebar_env(env: &Environment) -> Environment {
-        let mut sidebar_env = env.clone();
         #[cfg(feature = "list")]
         {
+            let mut sidebar_env = env.clone();
             sidebar_env.remove::<waterui_controls::list::ListStyle>();
             waterui_controls::list::ListStyle::install_default(
                 waterui_controls::list::ListStyle::Sidebar,
                 &mut sidebar_env,
             );
+            sidebar_env
         }
-        sidebar_env
+        #[cfg(not(feature = "list"))]
+        env.clone()
     }
 
     pub(crate) fn prebuild(
