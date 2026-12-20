@@ -83,6 +83,7 @@ pub fn project_block_03() -> impl View {
 // must enable it for this module to compile.
 // ---------------------------------------------------------------------------
 pub mod project_block_04 {
+    use waterui::log::info;
     use waterui::prelude::*;
     use waterui::widgets::*;
 
@@ -95,7 +96,7 @@ pub mod project_block_04 {
         fn perform(self, store: &WidgetStore) {
             let completed: u32 = store.get("completed").unwrap_or(0);
             let _ = store.set("completed", &(completed + 1));
-            waterui::log::info!("done {}", self.id);
+            info!("done {}", self.id);
         }
     }
 

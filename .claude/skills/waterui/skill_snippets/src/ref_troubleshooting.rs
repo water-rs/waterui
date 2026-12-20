@@ -82,13 +82,8 @@ pub fn troubleshooting_when_fn_builder() -> impl View {
 pub fn troubleshooting_imports() {
     use waterui::reactive::s;
 
-    struct Tagged(i32);
-    impl Identifiable for Tagged {
-        type Id = i32;
-        fn id(&self) -> Self::Id {
-            self.0
-        }
-    }
+    #[derive(Identifiable)]
+    struct Tagged(#[id] i32);
 
     let count = Binding::i32(3);
     let _ = s!("{count}");

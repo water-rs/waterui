@@ -34,12 +34,12 @@ pub fn reactivity_block_01() {
     let ratio = Binding::f64(1.5); // bool f32 f64 i32 i64 isize u32 u64 usize
     let flag = Binding::bool(false);
     let name = Binding::container(Str::from("Ada")); // any Clone type
-    let items = Binding::container(Vec::<Row>::new());
+    let items = Binding::<Vec<Row>>::default();
     let status = Binding::container("Waiting…"); // Binding<&'static str> — fine for status text
 
     let sel: Binding<Option<Media>> = Binding::default(); // empty optional selection
     let pane: Binding<Pane> = binding(Pane::Inbox); // general form
-    let ws = binding::<WindowState>(WindowState::default()); // …or pin T with a turbofish
+    let ws = Binding::<WindowState>::default(); // …or pin T with a turbofish
 
     let _ = (count, ratio, flag, name, items, status, sel, pane, ws);
 }
@@ -48,29 +48,19 @@ pub fn reactivity_block_01() {
 // reactivity.md § "## Creating state" (Writing) — rust block 2/23
 // ---------------------------------------------------------------------------
 pub fn reactivity_block_02() {
-    let count = Binding::container(Vec::<i32>::new());
-    let items = Binding::container(Vec::<i32>::new());
+    let count = Binding::i32(0);
+    let items = Binding::<Vec<i32>>::default();
     let flag = Binding::bool(false);
     let x = 7_i32;
 
-    // The listing mixes receivers: `count.set(5)` / `*count.get_mut() += 1` /
-    // `count.add_assign(1)` need a scalar, `count.with_mut(|v| v.push(x))` and
-    // `items.append(x)` need a container. Each line therefore gets the
-    // receiver its own call requires.
+    count.set(5);
     {
-        let count = Binding::i32(0);
-        count.set(5);
+        let mut value = count.get_mut(); // guard: writes back on drop
+        *value = (*value).clamp(0, 10);
     }
-    {
-        let count = Binding::i32(0);
-        *count.get_mut() += 1; // guard: writes back on drop
-    }
-    count.with_mut(|v| v.push(x)); // in-place mutation of a container
+    items.with_mut(|values| values.sort_unstable()); // in-place mutation of a container
     items.append(x); // extend a container (`T: Extend<_>`: Vec, String, …)
-    {
-        let count = Binding::i32(0);
-        count.add_assign(1); // also sub_assign, mul_assign, div_assign, …
-    }
+    count.add_assign(1); // also sub_assign, mul_assign, div_assign, …
     flag.toggle(); // bool convenience
 }
 
@@ -213,6 +203,8 @@ pub fn reactivity_select_token_conversion() {
 // reactivity.md § "## Combining signals" — rust block 4/23
 // ---------------------------------------------------------------------------
 pub fn reactivity_block_04() {
+    use waterui::reactive::s;
+
     let price = Binding::f64(2.0);
     let quantity = Binding::f64(3.0);
     let loaded = Binding::bool(true);
@@ -220,9 +212,9 @@ pub fn reactivity_block_04() {
     let count = Binding::i32(3);
     let unit = Binding::container(Str::from("items"));
 
-    let total = price.zip(&quantity).map(|(p, q)| p * q);
+    let total = price.clone() * quantity.clone();
     let ready = loaded.and(&authorized);
-    let label = count.zip(&unit).map(|(n, u)| format!("{n} {u}"));
+    let label = s!("{count} {unit}");
 
     let _ = (total, ready, label);
 }
@@ -383,7 +375,7 @@ pub mod reactivity_block_11 {
     }
 
     fn delete_row(ListDelete(id): ListDelete<u64>, mut state: Editor) {
-        if let Some(index) = state.rows.snapshot().iter().position(|r| r.id == id) {
+        if let Some(index) = state.rows.position(&id) {
             let _ = state.rows.remove(index);
         }
     }
@@ -399,6 +391,7 @@ pub mod reactivity_block_11 {
 pub mod reactivity_block_12 {
     use waterui::prelude::*;
 
+    #[state]
     /// Glue: a `Clone` value the app installs in the environment.
     #[derive(Clone)]
     pub struct ApiClient;
@@ -412,7 +405,7 @@ pub mod reactivity_block_12 {
     pub fn body() {
         use waterui::env::use_env;
 
-        let _ = { use_env(|State(client): State<ApiClient>| text(client.name())) };
+        let _ = { use_env(|client: ApiClient| text(client.name())) };
     }
 }
 
@@ -521,7 +514,7 @@ pub fn reactivity_block_15() {
 
     let hover_scale = hovered.select(1.05_f32, 1.0).with(Animation::snappy());
     let drop_bounce = bounce.with(Animation::bouncy());
-    let combined = hover_scale.zip(&drop_bounce).map(|(a, b)| a * b); // still animated
+    let combined = hover_scale.clone() * drop_bounce.clone(); // still animated
 
     let _ = combined;
 }
@@ -593,7 +586,7 @@ pub fn reactivity_block_17() {
     fn message_row(m: Message) -> impl View {
         text(m.subject)
     }
-    let messages = Binding::container(Vec::<Message>::new());
+    let messages = Binding::<Vec<Message>>::default();
     let query = Binding::container(Str::from(""));
 
     let visible = SignalCollection::new(messages.zip(&query).map(|(all, q)| {
@@ -681,7 +674,7 @@ pub fn reactivity_block_19() {
     struct Store {
         items: Binding<Vec<Row>>,
     }
-    fn list_of(_items: Binding<Vec<Row>>) -> impl View {
+    fn list_of(_items: &Binding<Vec<Row>>) -> impl View + use<> {
         text("rows")
     }
     fn empty_state() -> impl View {
@@ -689,7 +682,7 @@ pub fn reactivity_block_19() {
     }
 
     let store = Store {
-        items: Binding::container(Vec::new()),
+        items: Binding::default(),
     };
     let has_items = Binding::bool(false);
 
@@ -697,8 +690,9 @@ pub fn reactivity_block_19() {
 
     let items = store.items.clone();
 
-    // `move || list_of(items)` would move `items` out of the closure — not `Fn`.
-    let _ = { when(has_items.clone(), move || list_of(items.clone())).otherwise(|| empty_state()) };
+    // `list_of` borrows the captured `items` on each invocation — still `Fn`;
+    // passing the binding itself would move it out of the closure — not `Fn`.
+    let _ = { when(has_items.clone(), move || list_of(&items)).otherwise(|| empty_state()) };
 }
 
 // ---------------------------------------------------------------------------
@@ -781,7 +775,7 @@ pub fn reactivity_block_22() {
     }
 
     let result = Binding::container(Str::from(""));
-    let results: Binding<Vec<Str>> = Binding::container(Vec::new());
+    let results = Binding::<Vec<Str>>::default();
     let fetching = Binding::bool(false);
     let query = Binding::container(Str::from(""));
 
@@ -831,7 +825,7 @@ pub fn reactivity_block_22() {
         let view = Divider;
         view.on_change(&query, |new_value: Str| debug!(?new_value));
     }
-    let history: Binding<Vec<Str>> = Binding::container(Vec::new()); // [glue: bound by the prose]
+    let history = Binding::<Vec<Str>>::default(); // [glue: bound by the prose]
     {
         let view = Divider;
         view.on_change(

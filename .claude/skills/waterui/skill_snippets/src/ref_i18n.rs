@@ -6,6 +6,8 @@
 //! so the macro parses them at compile time rather than falling through to the
 //! literal.
 
+use waterui::configure_environment;
+use waterui::locale::locales::AR;
 use waterui::prelude::*;
 
 // ---------------------------------------------------------------------------
@@ -32,18 +34,16 @@ pub fn i18n_block_01() {
 // `Text::localized_with` take a fallback / a locale-aware resolver.
 // Not counted as a rust block.
 // ---------------------------------------------------------------------------
-// The prose names `waterui::configure_environment!` with its full path.
-#[allow(unknown_lints, qualified_waterui_path)]
-pub fn i18n_translation_prose() {
+pub fn i18n_translation_prose(owned: String, shared: Str) {
     use waterui::text::{StyledStr, Text};
 
-    let radius = Binding::container(1.5_f64);
+    let radius = Binding::f64(1.5);
 
     let _ = text("Welcome Desk");
-    let _ = text(String::from("Welcome Desk"));
-    let _ = text(Str::from("Welcome Desk"));
+    let _ = text(owned);
+    let _ = text(shared);
     let _ = Text::verbatim("Welcome Desk");
-    let _ = waterui::configure_environment!(Environment::new());
+    let _ = configure_environment!(Environment::new());
     let _ = text!("Blur: {blur:.1}", blur = radius);
     let _ = text!("Open" @ menu);
     let _ = text!("Open" @ "file");
@@ -130,13 +130,13 @@ pub mod i18n_block_05 {
     use waterui::locale::{Locale, locale_binding};
     use waterui::prelude::*;
 
-    fn scene(_locale: Binding<Locale>) -> impl View {
+    fn scene(_locale: &Binding<Locale>) -> impl View + use<> {
         text("scene")
     }
 
     pub fn app(env: Environment) -> App<impl Windows> {
         let locale = locale_binding(&env);
-        App::new(env).window(Window::new("", move || scene(locale.clone())))
+        App::new(env).window(Window::new("", move || scene(&locale)))
     }
 }
 
@@ -284,10 +284,12 @@ pub fn i18n_formatting_siblings_prose() {
 // Not counted as a rust block.
 // ---------------------------------------------------------------------------
 pub fn i18n_layout_direction_prose() {
+    use waterui::locale::layout_direction as locale_layout_direction;
+
     let _ = LayoutDirection::LeftToRight;
     let _ = LayoutDirection::RightToLeft;
 
-    let _: LayoutDirection = waterui::locale::layout_direction(&waterui::locale::locales::AR);
+    let _: LayoutDirection = locale_layout_direction(&AR);
 
     let mut env = Environment::new();
     env.insert(LayoutDirection::RightToLeft);

@@ -11,6 +11,7 @@
 // SKILL.md § "## TypeScript views" — rust block 17/18
 // ---------------------------------------------------------------------------
 use waterui::Binding;
+use waterui::View;
 use waterui::ts::schema::TsProps;
 use waterui::tsx;
 
@@ -24,8 +25,8 @@ struct PromoProps {
 // ---------------------------------------------------------------------------
 // SKILL.md § "## TypeScript views" — rust block 18/18
 // ---------------------------------------------------------------------------
-pub fn mount_promo() -> impl waterui::View {
-    let unread = Binding::container(3_u32);
+pub fn mount_promo() -> impl View {
+    let unread = Binding::u32(3);
     let view = tsx!(
         "./promo.tsx",
         PromoProps {

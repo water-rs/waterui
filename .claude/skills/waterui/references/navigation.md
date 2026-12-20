@@ -91,49 +91,49 @@ trailing action slots:
 use waterui::navigation::{TabMove, TabStrip, TabStripItem};
 use waterui::reactive::collection::BindingList;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Identifiable)]
 struct DocTab {
+    #[id]
     id: u64,
     title: Str,
     pinned: bool,
-}
-impl Identifiable for DocTab {
-    type Id = u64;
-    fn id(&self) -> u64 { self.id }
 }
 
 let docs = BindingList::from(vec![
     DocTab { id: 1, title: Str::from("main.rs"), pinned: true },
     DocTab { id: 2, title: Str::from("lib.rs"), pinned: false },
 ]);
-let active = binding(1_u64);
+let active = Binding::u64(1);
 
 let close_docs = docs.clone();
 let move_docs = docs.clone();
-let add_docs = docs.clone();
+let next_id = Binding::u64(3); // The two initial tabs use 1 and 2.
 
 TabStrip::new(
     &active,
-    ForEach::new(docs, |doc: DocTab| {
+    ForEach::new(docs.clone(), |doc: DocTab| {
         TabStripItem::new(doc.title).closable(!doc.pinned)
     }),
 )
 .on_close(move |id: u64| {
-    if let Some(pos) = close_docs.snapshot().iter().position(|d| d.id == id) {
+    if let Some(pos) = close_docs.position(&id) {
         let _ = close_docs.clone().remove(pos);
     }
 })
 .on_move(move |mv: TabMove<u64>| {
-    if mv.from() < move_docs.snapshot().len() {
-        let mut list = move_docs.clone();
-        let item = list.remove(mv.from());
-        list.insert(mv.to().min(list.snapshot().len()), item);
-    }
+    move_docs.clone().move_item(mv.from(), mv.to());
 })
-.trailing(button("+").borderless().action(move || {
-    let next = add_docs.snapshot().len() as u64 + 1;
-    add_docs.clone().push(DocTab { id: next, title: Str::from("untitled.rs"), pinned: false });
-}))
+.trailing(
+    button("+").borderless().action(
+        |State(mut docs): State<BindingList<DocTab>>, State(next_id): State<Binding<u64>>| {
+            let id = next_id.snapshot();
+            next_id.add_assign(1);
+            docs.push(DocTab { id, title: Str::from("untitled.rs"), pinned: false });
+        },
+    )
+    .state(&docs)
+    .state(&next_id),
+)
 ```
 
 Per-tab `.on_close(..)` overrides the strip-level `.on_close(id)` callback for one item,
@@ -181,8 +181,7 @@ NavigationLink::value("Appearance", SettingsRoute::Appearance)   // a tappable r
 ```
 
 `Navigator<R>` is itself an extractor — the stack publishes it through the `.state()`
-channel — so a handler takes it bare: `navigator: Navigator<MailRoute>`. The wrapped
-spelling `State(navigator): State<Navigator<MailRoute>>` resolves to the same value.
+channel — so a handler takes it bare: `navigator: Navigator<MailRoute>`.
 
 Beyond `push` and `pop`, a `Navigator<R>` has `pop_n(n)` (panics when `n` exceeds the
 path's length), `clear()` / `pop_to_root()` and `replace(routes)` (the whole path in one
@@ -200,7 +199,7 @@ let back_path = path.clone();
 vstack((
     button("Back to root")
         .action(move || back_path.clear())
-        .visible(path.is_empty_signal().map(|empty| !empty)),
+        .visible(path.is_empty_signal().not()),
 ))
 .on_change(&path, |routes: Vec<MailRoute>| {
     let _depth = routes.len();
@@ -365,10 +364,8 @@ on the right and Android puts it in the app bar, and that difference is the poin
 ```rust
 use waterui::window::WindowState;
 
-fn workspace(window_state: Binding<WindowState>) -> impl View {
-    let show_bar = window_state
-        .map(|state| state != WindowState::Fullscreen)
-        .computed();
+fn workspace(window_state: &Binding<WindowState>) -> impl View + use<> {
+    let show_bar = window_state.equal_to(WindowState::Fullscreen).not();
 
     workspace_body()
         .navigation_title("Workspace")
@@ -440,7 +437,7 @@ use waterui::navigation::{NavigationSplitStyle, NavigationSplitView};
 let selection: Binding<Option<Album>> = binding(Some(Album::default()));
 let sidebar_selection = selection.clone();
 
-NavigationSplitView::new(&selection, move || album_sidebar(sidebar_selection.clone()), album_detail)
+NavigationSplitView::new(&selection, move || album_sidebar(&sidebar_selection), album_detail)
     .sidebar_width(ColumnWidth::new(220.0, 280.0, 360.0))   // min, ideal, max
     .style(NavigationSplitStyle::ProminentDetail)
     .placeholder(|| text("No album selected"))
@@ -608,9 +605,8 @@ button("Open Window")
     .state(&window_state)
 ```
 
-Note the inference: `binding::<WindowState>(WindowState::default())` needs the turbofish
-(nothing downstream pins `T`), and `binding(WindowState::Normal)` means the window is
-open from the first frame — start from `default()` for a window that opens on demand.
+Use `Binding::<WindowState>::default()` for a window that starts closed. Use
+`binding(WindowState::Normal)` to open it from the first frame.
 
 A window that must confirm or veto a close — a terminal with a running shell, an
 editor with unsaved buffers — gates it with `.on_close_request(..)`, which mirrors
@@ -626,27 +622,37 @@ Hydrolysis desktop and AppKit; Android, UIKit and web have no window close reque
 so it never runs there and `request_close()` panics.
 
 ```rust
-use waterui::window::CloseReply;
+use waterui::app::App;
+use waterui::window::{CloseReply, Window, WindowState};
 
-let unsaved = binding(true);
-// While set, the editor shows a "Discard changes?" prompt whose Discard button
-// writes `WindowState::Closed` — a close that does not ask again.
-let confirm_discard = binding(false);
+#[state]
+#[derive(Clone)]
+struct Editor {
+    unsaved: Binding<bool>,
+    // While set, the editor shows a "Discard changes?" prompt whose Discard button
+    // writes `WindowState::Closed` — a close that does not ask again.
+    confirm_discard: Binding<bool>,
+}
+
+let editor = Editor {
+    unsaved: Binding::bool(true),
+    confirm_discard: Binding::bool(false),
+};
 let window_state = binding(WindowState::Normal);
 
-Window::new("Editor", editor_content)
-    .state(&window_state)
-    .on_close_request(move || {
-    let ask = unsaved.snapshot();
-    confirm_discard.set(ask);
-    async move {
-        if ask {
-            CloseReply::Cancel
-        } else {
-            CloseReply::Close
-        }
-    }
-})
+App::new(env).state(&editor).window(
+    Window::new("Editor", editor_content)
+        .state(&window_state)
+        .on_close_request(|editor: Editor| async move {
+            let ask = editor.unsaved.snapshot();
+            editor.confirm_discard.set(ask);
+            if ask {
+                CloseReply::Cancel
+            } else {
+                CloseReply::Close
+            }
+        }),
+)
 ```
 
 ## Windows that open and close
@@ -659,7 +665,7 @@ use waterui::app::{App, Windows};
 use waterui::window::{Window, WindowState, WindowStyle};
 
 fn app(env: Environment) -> App<impl Windows> {
-    let inspector_state = binding::<WindowState>(WindowState::default()); // starts Closed
+    let inspector_state = Binding::<WindowState>::default(); // starts Closed
     let main_state = inspector_state.clone();
     App::new(env)
         .window(Window::new("Main", move || {
@@ -746,20 +752,28 @@ use waterui::app::{App, Quit, QuitReply, Windows};
 use waterui::dialog::{Dialog, DialogAction};
 
 fn app(env: Environment) -> App<impl Windows> {
-    let unsaved = binding(true);
-    let confirm_quit = binding(false);
-    let dialog_presented = confirm_quit.clone();
+    #[state]
+    #[derive(Clone)]
+    struct Editor {
+        unsaved: Binding<bool>,
+        confirm_quit: Binding<bool>,
+    }
+
+    let editor = Editor {
+        unsaved: Binding::bool(true),
+        confirm_quit: Binding::bool(false),
+    };
+    let dialog_presented = editor.confirm_quit.clone();
 
     App::new(env)
-        .on_quit_request(move || {
-            let ask = unsaved.snapshot();
-            confirm_quit.set(ask);
-            async move {
-                if ask {
-                    QuitReply::Cancel
-                } else {
-                    QuitReply::Quit
-                }
+        .state(&editor)
+        .on_quit_request(|editor: Editor| async move {
+            let ask = editor.unsaved.snapshot();
+            editor.confirm_quit.set(ask);
+            if ask {
+                QuitReply::Cancel
+            } else {
+                QuitReply::Quit
             }
         })
         .window(Window::new("Editor", move || {
@@ -808,7 +822,7 @@ fn app(env: Environment) -> App<impl Windows> {
         })
         .window(Window::new("Editor", || {
             use_env(|State(phase): State<Computed<AppPhase>>| {
-                text(phase.map(|p| format!("{p:?}")))
+                text!("{phase:?}")
             })
         }))
 }

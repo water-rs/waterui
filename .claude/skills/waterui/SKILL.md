@@ -97,7 +97,7 @@ parameter of that type.
 ```rust
 button("Search")
     .action(|State(q): State<Binding<Str>>, State(hist): State<Binding<Vec<Str>>>| {
-        hist.with_mut(|h| h.push(q.snapshot()));
+        hist.append(q.snapshot());
     })
     .state(&query)      // -> first parameter
     .state(&history)    // -> second parameter
@@ -344,7 +344,7 @@ view types that is genuinely open at run time.
 ```rust
 let count = Binding::i32(0);                    // bool f32 f64 i32 i64 isize u32 u64 usize
 let flag  = Binding::bool(false);
-let name  = Binding::container(String::new());  // any Clone type
+let name  = Binding::<String>::default();       // empty string
 let sel: Binding<Option<Media>> = Binding::default();   // empty optional
 
 let pane: Binding<Pane> = binding(Pane::Inbox); // general form, needs an inferable type
@@ -425,8 +425,8 @@ when(state.equal_to(0), || loading())
 
 new_marker().visible(is_new.clone())        // keep the view, drive its visibility
 
-// Real payloads capture state: the closure is an `Fn` builder, so clone inside it
-when(loaded.clone(), move || summary(items.clone()))
+// Real payloads capture state: the closure is an `Fn` builder, so borrow per call
+when(loaded.clone(), move || summary(&items))
     .otherwise(|| empty())
 
 // Static branches of different view types: #[view_builder] (or a view! { .. } block)
@@ -446,8 +446,9 @@ fn page(tab: i32) -> impl View {
 ```
 
 The payloads of `when`, `.or` and `.otherwise` are `Fn() -> impl View` builders that run
-again each time their branch becomes active. Capture a whole local and clone inside the
-body; a closure that moves a captured value, or a field of a captured struct, out of
+again each time their branch becomes active. Borrow a captured binding each invocation
+(`summary(&items)`); clone inside the body only when the callee needs an owned value. A
+closure that moves a captured value, or a field of a captured struct, out of
 itself stops being `Fn`, and the E0525/E0507 points at the `when` call, far from the
 capture. A branch is built when it becomes active, so a `.snapshot()` read inside it
 stays frozen while the condition holds: pass signals (rule 1).

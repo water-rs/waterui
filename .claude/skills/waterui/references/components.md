@@ -255,10 +255,11 @@ use waterui::metadata::anchored_overlay::{
     AnchoredOverlay, AnchorEdge, EdgeAlignment, Clamp, Dismissal,
 };
 
-let open = binding(false);
+let open = Binding::bool(false);
 let placed = binding(AnchorEdge::Top);
 button("Options")
-    .action({ let open = open.clone(); move || open.toggle() })
+    .action(|State(open): State<Binding<bool>>| open.toggle())
+    .state(&open)
     .anchored_overlay(
         AnchoredOverlay::new(&open, move || popover_body()) // a fresh view per presentation
             .edge(AnchorEdge::Top)                     // Top / Bottom / Leading / Trailing
@@ -350,7 +351,7 @@ let onboarding = Pager::new(
     ),
 );
 
-let selected_card = binding(1_u64);
+let selected_card = Binding::u64(1);
 let carousel = Pager::for_each(&selected_card, records, |r| text(r.title))
     .hide_page_indicator();
 ```
@@ -580,7 +581,7 @@ button takes `.style(ButtonStyle)` and `.size(ControlSize)`:
 ```rust
 Menu::new("Choose an Option", (
     "Option A"
-        .action(|State(sel): State<Binding<String>>| sel.set("A".into()))
+        .action(|State(sel): State<Binding<String>>| sel.set_from("A"))
         .state(&selected),
     Divider,                                   // becomes a separator inside a menu
     Menu::new("More", ( "Nested".action(nested_handler), )),
@@ -723,7 +724,7 @@ A `font::Font` built from a slot carries the same overrides, and every one of th
 setting is a signal, never a `watch(..)`:
 
 ```rust
-let family: Binding<Option<Str>> = Binding::container(None); // e.g. a user setting
+let family = Binding::<Option<Str>>::default(); // e.g. a user setting
 text("~/src").font(font::Font::from(font::Body).family(family.clone()))
 ```
 
@@ -1030,7 +1031,7 @@ FilePicker::new("Select Files", &urls).max_count(5)            // Binding<Vec<Ur
 ```
 
 Seeding a `Binding<Color>` from a constant: `binding(Color::from(Srgb::from_hex("#4A84F6")))`.
-A `Binding<BTreeSet<Date>>` needs the turbofish: `binding(BTreeSet::<Date>::new())`.
+For an empty date selection, use `Binding::<BTreeSet<Date>>::default()`.
 
 ## Overlays: snackbars, cards, suspense
 
@@ -1057,7 +1058,7 @@ button("Save").action(|m: SnackbarManager| {
 
 Placements are independent stacks: a top snackbar never evicts a bottom one, and multiple
 at one placement stack and reflow. `.icon(|| view)` attaches a typed leading icon builder
-(`Snackbar<V>`, so modified non-`Clone` views like `|| mdi::delete().padding()` work directly),
+(`Snackbar<V>`, so with `use waterui_icons_material_icon::delete;` a modified non-`Clone` view like `|| delete().padding()` works directly),
 `.state(&v)` injects state for the `.action(..)` and
 `.on_dismiss(..)` handlers; `.on_dismiss(|reason: SnackbarDismissReason| ..)` runs once per
 presentation with why it went (`Action`, `Timeout`, `Closed`, `Replaced`, `Programmatic`),
@@ -1177,9 +1178,10 @@ second one presented meanwhile waits until the first closes.
 ```rust
 use waterui::dialog::{Dialog, DialogAction};
 
-let presented = binding(false);
+let presented = Binding::bool(false);
 button("Delete")
-    .action({ let presented = presented.clone(); move || presented.set(true) })
+    .action(|State(presented): State<Binding<bool>>| presented.set(true))
+    .state(&presented)
     .dialog(
         Dialog::new(&presented, "Delete photo?")        // title takes impl IntoText
             .message("This cannot be undone.")          // optional, also IntoText
@@ -1205,9 +1207,10 @@ programmatically (the same `Dismiss` extractor published by `AnchoredOverlay` an
 ```rust
 use waterui::sheet::{Sheet, SheetDetent};
 
-let open = binding(false);
+let open = Binding::bool(false);
 button("Filters")
-    .action({ let open = open.clone(); move || open.set(true) })
+    .action(|State(open): State<Binding<bool>>| open.set(true))
+    .state(&open)
     .sheet(
         Sheet::new(&open, || {
             vstack((
@@ -1226,7 +1229,7 @@ button("Filters")
 `ResizableSplit` divides space across two or more panes separated by draggable dividers whose normalized positions (`0.0..=1.0`) live in a two-way `Binding`. Use `ResizableSplit::horizontal(&fraction, (a, b))` or `ResizableSplit::vertical(&fraction, (a, b))` for two panes, or `ResizableSplit::panes(orientation, &positions, (a, b, c))` for three or more. Wrap panes in `SplitPane::new(view).min_size(pts)` for per-pane minimum extents, and choose divider appearance with `.divider_style(SplitDividerStyle::Thin | Thick)` (an attribute, never a separate component). Realized natively with `NSSplitView` on macOS, draggable `UIView` split handles on iOS, and cursor-afforded draggable splitters with AccessKit `Splitter` nodes on Hydrolysis.
 
 ```rust
-let split = binding(0.35_f32);
+let split = Binding::f32(0.35);
 ResizableSplit::horizontal(
     &split,
     (

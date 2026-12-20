@@ -62,7 +62,7 @@ pub mod styling_block_02 {
     use waterui::prelude::*;
     use waterui::text::font::{FontWeight, ResolvedFont};
 
-    fn root(_dark: Binding<bool>) -> impl View {
+    fn root(_dark: &Binding<bool>) -> impl View + use<> {
         text("root")
     }
 
@@ -78,7 +78,7 @@ pub mod styling_block_02 {
                     "Inter",
                 ))),
         );
-        App::new(env).window(Window::new("Themed", move || root(dark.clone())))
+        App::new(env).window(Window::new("Themed", move || root(&dark)))
     }
 }
 
@@ -87,10 +87,10 @@ pub mod styling_block_02 {
 // the active color scheme. Not counted as a rust block.
 // ---------------------------------------------------------------------------
 pub fn styling_color_scheme_read_prose(env: &Environment) {
-    let _: Computed<ColorScheme> = waterui::theme::current_color_scheme(env);
-    let _: Option<Computed<ColorScheme>> = waterui::theme::installed_color_scheme(env);
-    let _: Computed<ColorScheme> = waterui::theme::system_color_scheme(env);
-    let _: Option<Computed<ColorScheme>> = waterui::theme::installed_system_color_scheme(env);
+    let _: Computed<ColorScheme> = current_color_scheme(env);
+    let _: Option<Computed<ColorScheme>> = installed_color_scheme(env);
+    let _: Computed<ColorScheme> = system_color_scheme(env);
+    let _: Option<Computed<ColorScheme>> = installed_system_color_scheme(env);
     let _: SystemColorScheme = SystemColorScheme::new(ColorScheme::Light);
 }
 
@@ -101,15 +101,16 @@ pub fn styling_color_scheme_read_prose(env: &Environment) {
 pub fn styling_block_03() {
     let (r, g, b) = (0.23_f32, 0.51_f32, 0.96_f32);
     let (l, c, h) = (0.6_f32, 0.15_f32, 260.0_f32);
+    let (red, green, blue) = (59_u8, 130_u8, 246_u8);
 
     let _ = { Color::srgb_hex("#3B82F6") };
     let _ = {
-        Color::srgb(59, 130, 246) // 0-255 integers
+        Color::srgb(red, green, blue) // 0-255 integers
     };
     let _ = {
         Color::srgb_u32(0x3B82F6) // 0xRRGGBB
     };
-    let _ = { Color::srgb_f32(0.23, 0.51, 0.96) };
+    let _ = { Color::srgb_f32(r, g, b) };
     let _ = { Color::p3(r, g, b) };
     let _ = { Color::oklch(l, c, h) };
     let _ = { Color::transparent() };
@@ -117,7 +118,7 @@ pub fn styling_block_03() {
     use waterui::color::Srgb;
     const BRAND: Srgb = Srgb::from_hex("#3B82F6"); // const-evaluable — works in const fn too
     let _ = {
-        Srgb::new(0.8, 0.9, 1.0) // 0.0-1.0 floats (unlike Color::srgb)
+        Srgb::new(r, g, b) // 0.0-1.0 floats (unlike Color::srgb)
     };
     let _ = { Srgb::WHITE };
     let _ = { Srgb::BLACK };
@@ -365,7 +366,7 @@ pub fn styling_block_10() {
     use waterui::theme::color::Accent;
 
     let _ = {
-        Circle.fill(Color::srgb_hex("#3B82F6")).size(80.0, 80.0) // solid color fill
+        Circle.fill(Srgb::from_hex("#3B82F6")).size(80.0, 80.0) // solid color fill
     };
     let _ = {
         Capsule.stroke(Accent, 2.0).size(120.0, 40.0) // stroked shape outline
@@ -458,12 +459,12 @@ pub fn styling_block_12() {
 
     let shape = Circle;
     let target = Rectangle;
-    let fill = Color::srgb_hex("#22C55E");
+    let fill = Srgb::from_hex("#22C55E");
     let t = Binding::f32(0.5);
 
     let _ = {
         Circle
-            .morph_to(RoundedRectangle::new(20.0), Color::srgb_hex("#3B82F6"))
+            .morph_to(RoundedRectangle::new(20.0), Srgb::from_hex("#3B82F6"))
             .animation(
                 Animation::ease_in_out(Duration::from_millis(600))
                     .repeat(Repeat::Forever { autoreverse: true }),
@@ -496,7 +497,7 @@ pub fn styling_block_13() {
 
     let card = Divider;
     let _ = {
-        card.border(Color::srgb_hex("#E5E7EB"), 1.0) // all edges, square corners
+        card.border(Srgb::from_hex("#E5E7EB"), 1.0) // all edges, square corners
     };
     let card = Divider;
     let _ = {
@@ -520,7 +521,7 @@ pub fn styling_block_13() {
     let _ = {
         card.shadow(
             Shadow::new(8.0)
-                .color(Color::srgb(0, 0, 0).with_opacity(0.2))
+                .color(Srgb::from_hex("#000000").with_opacity(0.2))
                 .offset(0.0, 2.0)
                 .silhouette(RoundedRectangle::new(8.0)),
         )
@@ -551,7 +552,7 @@ pub fn styling_block_14() {
     let _ = {
         mdi::flag().foreground(Accent) // theme color
     };
-    let _ = { lucide::star().foreground(Color::srgb_hex("#F59E0B")) };
+    let _ = { lucide::star().foreground(Srgb::from_hex("#F59E0B")) };
     let _ = {
         lucide::arrow_left().auto_mirror(false) // directional icons mirror in RTL by default
     };

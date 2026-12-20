@@ -3,8 +3,16 @@
 
 use waterui::app::{App, AppMenuBar, Windows};
 use waterui::navigation::NavigationToolbarItems;
+use waterui::navigation::TabMove;
 use waterui::prelude::*;
 use waterui::reactive::binding;
+use waterui::window::PresentMode::DisplaySynchronized;
+use waterui::window::PresentMode::Unsynchronized;
+use waterui::window::WindowColorRange::HighDynamicRange;
+use waterui::window::WindowColorRange::Standard;
+use waterui::window::WindowColorRange::WideGamut;
+use waterui::window::WindowColorSpace::Preferred;
+use waterui::window::WindowColorSpace::Required;
 use waterui_icons_material_icon as mdi;
 
 /// Glue: the app's model navigation.md's snippets thread through their views.
@@ -73,7 +81,7 @@ pub fn navigation_block_01() -> impl View {
     fn inbox_stack() -> impl View {
         text("inbox stack")
     }
-    let unread_count: Binding<u32> = binding(3_u32);
+    let unread_count = Binding::u32(3);
 
     #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
     enum Pane {
@@ -111,7 +119,7 @@ pub fn navigation_block_01() -> impl View {
 pub fn navigation_tabs_prose() -> impl View {
     use waterui::navigation::TabStyle;
 
-    let selected = binding(0_usize);
+    let selected = Binding::usize(0);
     let _ = TabBarMinimizeBehavior::Automatic;
     let _ = TabBarMinimizeBehavior::Never;
     let _ = TabBarMinimizeBehavior::OnScrollUp;
@@ -141,17 +149,12 @@ pub fn navigation_block_tab_strip() -> impl View {
     use waterui::navigation::{TabMove, TabStrip, TabStripItem};
     use waterui::reactive::collection::BindingList;
 
-    #[derive(Clone, Debug, PartialEq, Eq)]
+    #[derive(Clone, Debug, PartialEq, Eq, Identifiable)]
     struct DocTab {
+        #[id]
         id: u64,
         title: Str,
         pinned: bool,
-    }
-    impl Identifiable for DocTab {
-        type Id = u64;
-        fn id(&self) -> u64 {
-            self.id
-        }
     }
 
     let docs = BindingList::from(vec![
@@ -166,40 +169,65 @@ pub fn navigation_block_tab_strip() -> impl View {
             pinned: false,
         },
     ]);
-    let active = binding(1_u64);
+    let active = Binding::u64(1);
 
     let close_docs = docs.clone();
     let move_docs = docs.clone();
-    let add_docs = docs.clone();
+    let next_id = Binding::u64(3); // The two initial tabs use 1 and 2.
 
     TabStrip::new(
         &active,
-        ForEach::new(docs, |doc: DocTab| {
+        ForEach::new(docs.clone(), |doc: DocTab| {
             TabStripItem::new(doc.title).closable(!doc.pinned)
         }),
     )
     .on_close(move |id: u64| {
-        if let Some(pos) = close_docs.snapshot().iter().position(|d| d.id == id) {
+        if let Some(pos) = close_docs.position(&id) {
             let _ = close_docs.clone().remove(pos);
         }
     })
     .on_move(move |mv: TabMove<u64>| {
-        let _ = (mv.id(), mv.target());
-        if mv.from() < move_docs.snapshot().len() {
-            let mut list = move_docs.clone();
-            let item = list.remove(mv.from());
-            list.insert(mv.to().min(list.snapshot().len()), item);
-        }
+        move_docs.clone().move_item(mv.from(), mv.to());
     })
+    .trailing(
+        button("+")
+            .borderless()
+            .action(
+                |State(mut docs): State<BindingList<DocTab>>,
+                 State(next_id): State<Binding<u64>>| {
+                    let id = next_id.snapshot();
+                    next_id.add_assign(1);
+                    docs.push(DocTab {
+                        id,
+                        title: Str::from("untitled.rs"),
+                        pinned: false,
+                    });
+                },
+            )
+            .state(&docs)
+            .state(&next_id),
+    )
+}
+
+/// Glue: `TabMove`'s `id()` / `target()` accessors and the `.leading(..)` slot
+/// appear only in navigation.md's prose, not in the fence the block above
+/// transcribes — proven here instead.
+pub fn navigation_tabstrip_prose(mv: TabMove<u64>) -> impl View + use<> {
+    use waterui::navigation::{TabStrip, TabStripItem};
+    use waterui::reactive::collection::BindingList;
+
+    let _ = (mv.id(), mv.target());
+
+    #[derive(Clone, Identifiable)]
+    struct Row(#[id] u64);
+
+    let docs = BindingList::from(Vec::<Row>::new());
+    let active = Binding::u64(0);
+    TabStrip::new(
+        &active,
+        ForEach::new(docs, |_row: Row| TabStripItem::new("t").closable(true)),
+    )
     .leading(button("Tabs").borderless().action(|| {}))
-    .trailing(button("+").borderless().action(move || {
-        let next = add_docs.snapshot().len() as u64 + 1;
-        add_docs.clone().push(DocTab {
-            id: next,
-            title: Str::from("untitled.rs"),
-            pinned: false,
-        });
-    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -257,7 +285,7 @@ pub fn navigation_extractor_spellings_prose() {
     let sender = Binding::container(Str::from("Ada"));
     let subject = Binding::container(Str::from("Hi"));
 
-    let _ = |State(navigator): State<Navigator<MailRoute>>| navigator.push(MailRoute::Compose);
+    let _ = |navigator: Navigator<MailRoute>| navigator.push(MailRoute::Compose);
     let _ = NavigationLink::value(
         Label::new(text!("{sender}, {subject}"), move || {
             row_content(message.clone())
@@ -300,7 +328,7 @@ pub fn navigation_block_path_signal() -> impl View {
 
     vstack((button("Back to root")
         .action(move || back_path.clear())
-        .visible(path.is_empty_signal().map(|empty| !empty)),))
+        .visible(path.is_empty_signal().not()),))
     .on_change(&path, |routes: Vec<MailRoute>| {
         let _depth = routes.len();
     })
@@ -406,7 +434,7 @@ pub fn navigation_bar_chrome_prose() -> NavigationView<impl View> {
         .navigation_title("Inbox")
         .navigation_title_display_mode(NavigationTitleDisplayMode::Medium)
         .navigation_bar_visibility(visible)
-        .navigation_bar_color(Color::srgb(0, 0, 0))
+        .navigation_bar_color(Srgb::from_hex("#000000"))
         .on_navigation_pop(|| ())
 }
 
@@ -497,8 +525,8 @@ pub fn navigation_toolbar_prose() {
 // ---------------------------------------------------------------------------
 #[allow(unknown_lints, qualified_waterui_path)]
 pub fn navigation_block_toolbar_fullscreen(
-    window_state: Binding<waterui::window::WindowState>,
-) -> impl View {
+    window_state: &Binding<waterui::window::WindowState>,
+) -> impl View + use<> {
     fn workspace_body() -> impl View {
         text("workspace")
     }
@@ -506,10 +534,8 @@ pub fn navigation_block_toolbar_fullscreen(
 
     use waterui::window::WindowState;
 
-    fn workspace(window_state: Binding<WindowState>) -> impl View {
-        let show_bar = window_state
-            .map(|state| state != WindowState::Fullscreen)
-            .computed();
+    fn workspace(window_state: &Binding<WindowState>) -> impl View + use<> {
+        let show_bar = window_state.equal_to(WindowState::Fullscreen).not();
 
         workspace_body()
             .navigation_title("Workspace")
@@ -574,7 +600,7 @@ pub fn navigation_block_11() -> impl View {
         #[default]
         Recents,
     }
-    fn album_sidebar(_sel: Binding<Option<Album>>) -> impl View {
+    fn album_sidebar(_sel: &Binding<Option<Album>>) -> impl View + use<> {
         text("sidebar")
     }
     fn album_detail(_album: Album) -> NavigationView<impl View> {
@@ -588,7 +614,7 @@ pub fn navigation_block_11() -> impl View {
 
     NavigationSplitView::new(
         &selection,
-        move || album_sidebar(sidebar_selection.clone()),
+        move || album_sidebar(&sidebar_selection),
         album_detail,
     )
     .sidebar_width(ColumnWidth::new(220.0, 280.0, 360.0)) // min, ideal, max
@@ -694,7 +720,7 @@ pub fn navigation_window_builder_prose() {
         WindowHandle, WindowIcon, WindowLevel, WindowState, WindowStyle,
     };
 
-    let state = binding::<WindowState>(WindowState::default());
+    let state = Binding::<WindowState>::default();
 
     let window = Window::new("W", || text("c"))
         .state(&state)
@@ -723,18 +749,18 @@ pub fn navigation_window_builder_prose() {
     window.handle().set_style(WindowStyle::Borderless);
     window
         .handle()
-        .set_background(Color::srgb(0, 0, 0).with_opacity(0.8));
+        .set_background(Color::srgb_hex("#000000").with_opacity(0.8));
     window.handle().set_background(Material::UltraThin);
     background.set(WindowBackground::Material(Material::Thin));
     background.set(WindowBackground::Color(Color::transparent()));
     let icon = WindowIcon::new(1, 1, vec![255_u8, 0, 0, 255]).expect("a one-pixel RGBA icon");
-    let themed_icon = binding(None::<WindowIcon>);
+    let themed_icon = Binding::<Option<WindowIcon>>::default();
     let _ = Window::new("W", || text("c")).icon(icon.clone());
     let window = Window::new("W", || text("c")).icon(themed_icon.clone());
     window.handle().set_icon(icon);
     window.handle().set_icon(None);
 
-    let attention = binding(None::<UserAttention>);
+    let attention = Binding::<Option<UserAttention>>::default();
     let window = Window::new("W", || {
         button("Max").action(|window: WindowHandle| window.maximize())
     })
@@ -752,15 +778,9 @@ pub fn navigation_window_builder_prose() {
     .activation(Activation::OnClick)
     .app_id("cool.lexo.terminal")
     .instance_name("dropdown")
-    .present_mode(waterui::window::PresentMode::DisplaySynchronized)
-    .color_space(waterui::window::WindowColorSpace::Preferred(
-        waterui::window::WindowColorRange::WideGamut,
-    ));
-    let _ = (
-        waterui::window::PresentMode::Unsynchronized,
-        waterui::window::WindowColorSpace::Required(waterui::window::WindowColorRange::Standard),
-        waterui::window::WindowColorRange::HighDynamicRange,
-    );
+    .present_mode(DisplaySynchronized)
+    .color_space(Preferred(WideGamut));
+    let _ = (Unsynchronized, Required(Standard), HighDynamicRange);
     attention.set(Some(UserAttention::Critical));
     window.handle().focus();
     let _ = (
@@ -784,7 +804,7 @@ pub fn navigation_window_builder_prose() {
 pub fn navigation_block_13() -> impl View {
     use waterui::window::WindowState;
 
-    let window_state = binding::<WindowState>(WindowState::default());
+    let window_state = Binding::<WindowState>::default();
 
     button("Open Window")
         .action(|State(s): State<Binding<WindowState>>| s.set(WindowState::Normal))
@@ -794,33 +814,43 @@ pub fn navigation_block_13() -> impl View {
 // ---------------------------------------------------------------------------
 // navigation.md § "## Windows" — rust block 14/16
 // ---------------------------------------------------------------------------
-pub fn navigation_block_14() -> waterui::window::Window<impl waterui::handler::ViewBuilder> {
+pub fn navigation_block_14(env: Environment) -> App<impl Windows> {
     fn editor_content() -> impl View {
         text("editor")
     }
 
+    use waterui::app::App;
     use waterui::window::CloseReply;
     use waterui::window::{Window, WindowState};
 
-    let unsaved = binding(true);
-    // While set, the editor shows a "Discard changes?" prompt whose Discard button
-    // writes `WindowState::Closed` — a close that does not ask again.
-    let confirm_discard = binding(false);
+    #[state]
+    #[derive(Clone)]
+    struct Editor {
+        unsaved: Binding<bool>,
+        // While set, the editor shows a "Discard changes?" prompt whose Discard button
+        // writes `WindowState::Closed` — a close that does not ask again.
+        confirm_discard: Binding<bool>,
+    }
+
+    let editor = Editor {
+        unsaved: Binding::bool(true),
+        confirm_discard: Binding::bool(false),
+    };
     let window_state = binding(WindowState::Normal);
 
-    Window::new("Editor", editor_content)
-        .state(&window_state)
-        .on_close_request(move || {
-            let ask = unsaved.snapshot();
-            confirm_discard.set(ask);
-            async move {
+    App::new(env).state(&editor).window(
+        Window::new("Editor", editor_content)
+            .state(&window_state)
+            .on_close_request(|editor: Editor| async move {
+                let ask = editor.unsaved.snapshot();
+                editor.confirm_discard.set(ask);
                 if ask {
                     CloseReply::Cancel
                 } else {
                     CloseReply::Close
                 }
-            }
-        })
+            }),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -835,7 +865,7 @@ pub fn navigation_block_15(env: Environment) -> App<impl Windows> {
     use waterui::window::{Window, WindowState, WindowStyle};
 
     fn app(env: Environment) -> App<impl Windows> {
-        let inspector_state = binding::<WindowState>(WindowState::default()); // starts Closed
+        let inspector_state = Binding::<WindowState>::default(); // starts Closed
         let main_state = inspector_state.clone();
         App::new(env)
             .window(Window::new("Main", move || {
@@ -895,20 +925,28 @@ pub fn navigation_block_quit_confirm(env: Environment) -> App<impl Windows> {
     use waterui::dialog::{Dialog, DialogAction};
 
     fn app(env: Environment) -> App<impl Windows> {
-        let unsaved = binding(true);
-        let confirm_quit = binding(false);
-        let dialog_presented = confirm_quit.clone();
+        #[state]
+        #[derive(Clone)]
+        struct Editor {
+            unsaved: Binding<bool>,
+            confirm_quit: Binding<bool>,
+        }
+
+        let editor = Editor {
+            unsaved: Binding::bool(true),
+            confirm_quit: Binding::bool(false),
+        };
+        let dialog_presented = editor.confirm_quit.clone();
 
         App::new(env)
-            .on_quit_request(move || {
-                let ask = unsaved.snapshot();
-                confirm_quit.set(ask);
-                async move {
-                    if ask {
-                        QuitReply::Cancel
-                    } else {
-                        QuitReply::Quit
-                    }
+            .state(&editor)
+            .on_quit_request(|editor: Editor| async move {
+                let ask = editor.unsaved.snapshot();
+                editor.confirm_quit.set(ask);
+                if ask {
+                    QuitReply::Cancel
+                } else {
+                    QuitReply::Quit
                 }
             })
             .window(Window::new("Editor", move || {
@@ -951,9 +989,7 @@ pub fn navigation_block_17(env: Environment) -> App<impl Windows> {
                 }
             })
             .window(Window::new("Editor", || {
-                use_env(|State(phase): State<Computed<AppPhase>>| {
-                    text(phase.map(|p| format!("{p:?}")))
-                })
+                use_env(|State(phase): State<Computed<AppPhase>>| text!("{phase:?}"))
             }))
     }
 

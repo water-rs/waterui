@@ -199,7 +199,7 @@ open.proxy_scope(move |page, web| vstack((
     hstack((
         button("Back")
             .action(|proxy: WebViewProxy| proxy.go_back())
-            .disabled(web.can_go_back().map(|can| !can)),
+            .disabled(web.can_go_back().not()),
         button("Go").action(|proxy: WebViewProxy, State(addr): State<Binding<Str>>| {
             // parse_user_input tolerates human input (missing scheme); returns Option.
             if let Some(url) = Url::parse_user_input(addr.snapshot().as_str()) {
@@ -239,7 +239,7 @@ impl PageApi {
     async fn greet(&self, name: String) -> Json<Greeting> { Json(Greeting::for_name(name)) }
     // fn returning a signal  ->  mirrored state: after `await waterui.ready`, `waterui.state.address`, `waterui.watch("address", cb)`
     fn address(&self) -> Binding<Str> { self.address.clone() }        // Binding: JS writes flow back
-    fn greetings(&self) -> Computed<u32> { self.greetings.clone().computed() }   // read-only mirror
+    fn greetings(&self) -> Computed<u32> { self.greetings.computed() }   // read-only mirror
 }
 
 WebView::open(url).serve(PageApi { address, greetings })
@@ -291,7 +291,7 @@ typed CDP commands; `controller.headless(config).await` gives an off-screen page
 use waterui::canvas::{Canvas, Circle, StrokeStyle};   // facade feature `canvas`
 
 Canvas::new(move |cx| {                  // runs once per mount; signals stay bound
-    cx.fill(cx.size().map(Rect::from_size), Color::srgb(240, 240, 240));
+    cx.fill(cx.size().map(Rect::from_size), Color::srgb_hex("#F0F0F0"));
     cx.stroke(radius.map(|r| Circle::new(Point::new(40.0, 40.0), r)), StrokeStyle::new(2.0), accent);
 })
 
@@ -462,8 +462,8 @@ Particles (facade feature `particle`, imported as `use waterui::particle::Partic
 ParticleSystem::new(10_000)             // max particles
     .emit_from_rect(1.5, 0.1).at(0.5, -0.05)     // positions/sizes are normalized 0..1 view space
     .rate(2_500.0).life(0.6, 0.8).speed(2.5, 4.5)  // (min, max) randomization ranges
-    .color(Color::from(Srgb::new(0.8, 0.9, 1.0)).with_opacity(0.4),
-           Color::from(Srgb::new(0.85, 0.95, 1.0)).with_opacity(0.0))   // start -> end over lifetime
+    .color(Srgb::from_hex("#CCE6FF").with_opacity(0.4),
+           Srgb::from_hex("#D9F2FF").with_opacity(0.0))   // start -> end over lifetime
 ```
 
 Every numeric builder parameter is a signal slot (`impl IntoSignalF32`; colors take
@@ -536,7 +536,7 @@ use waterui_map::{Annotation, Coordinate, Map, MapStyle, Region};
 let center = Coordinate::from_degrees(37.33, -122.03).expect("valid coordinate");
 let region: Binding<Region> = binding(Region::new(center, 0.05, 0.05));   // deltas are degree
 // spans; the annotation is needed — `binding`'s `impl Into<T>` cannot infer `T` here
-let selected: Binding<Option<&'static str>> = binding(None);
+let selected = Binding::<Option<&'static str>>::default();
 
 Map::new(&region)                            // &Binding<Region>: two-way camera
     .style(MapStyle::Standard)               // Standard | Satellite | Hybrid
@@ -568,7 +568,8 @@ builders:
 
 ```rust
 use waterui_map_gpu::MapGpu;
-env.install(MapGpu::new(waterui_url::Url::new("https://tiles.openfreemap.org/styles/positron")));
+use waterui_url::Url;
+env.install(MapGpu::new(Url::new("https://tiles.openfreemap.org/styles/positron")));
 ```
 
 Maps need the `internet` permission; showing the user's location needs the `location`
