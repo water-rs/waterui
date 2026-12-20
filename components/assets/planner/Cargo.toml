@@ -24,7 +24,7 @@ serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 thiserror.workspace = true
 toml = "1.1.8"
-walkdir = "2.5"
+walkdir.workspace = true
 waterui-assets-core.workspace = true
 # The artifact-channel record format bundle metadata rides in — a
 # `waterui_meta_*` static's bytes are a `name`, NUL, `payload`, NUL record in

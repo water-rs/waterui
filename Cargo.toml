@@ -302,6 +302,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 thiserror = "2.0.21"
 url = "2.5"
 uuid = { version = "1.28.0", default-features = false, features = ["v4", "std"] }
+walkdir = { version = "3.1.1", default-features = false }
 waterui-core = { version = "0.6.0", path = "core" }
 waterui-capture = { version = "0.6.0", path = "components/foundation/capture", default-features = false }
 waterui-resources = { version = "0.6.0", path = "utils/resources" }

@@ -158,7 +158,7 @@ aither-mcp = { version = "0.10", default-features = false, features = ["server"]
 # the MCP child (screenshots).
 base64 = "0.23"
 tempfile = "3.27"
-walkdir = "2.5"
+walkdir.workspace = true
 # File identity (device + inode) checks for the shared-target lease, so a
 # lock granted on an inode a remover already deleted cannot pass for live.
 same-file = "1"
