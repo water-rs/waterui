@@ -173,13 +173,18 @@ fi
 
 # The shard simulator's CoreSimulator state (Booted, Shutdown, ...).
 simulator_state() {
-  xcrun simctl list devices --json | python3 -c '
+  local deadline_at="$1"
+  local devices
+  devices="$("${command_deadline}" run --label "diag:simctl-list-devices" \
+    --deadline-at "${deadline_at}" --receipt "${receipts_file}" \
+    -- xcrun simctl list devices --json)" || return 1
+  python3 -c '
 import json, sys
 for group in json.load(sys.stdin)["devices"].values():
     for device in group:
         if device.get("udid") == sys.argv[1]:
             print(device["state"])
-' "${SIMULATOR_UDID}"
+' "${SIMULATOR_UDID}" <<< "${devices}"
 }
 
 # When a supervised iOS command is killed at its deadline the receipts say
@@ -195,17 +200,35 @@ for group in json.load(sys.stdin)["devices"].values():
 # status-bar override calls it before any example is selected.
 collect_simulator_stall_diagnostics() {
   local reason="$1"
+  local target_pid="${2:-}"
   local label="${example:-setup}"
   local diag="${logs_dir}/${platform}-${label}-stall-diagnostics.log"
   local diag_deadline_at
   diag_deadline_at="$("${command_deadline}" deadline --seconds "${DIAG_DEADLINE_S}")"
   {
     echo "=== simulator stall diagnostics: ${reason} ($(date -u '+%Y-%m-%dT%H:%M:%SZ')) ==="
+    echo "--- shard app process (pid ${target_pid:-unset}) ---"
+    # Every lookup and sample below tolerates its process being absent: a
+    # pgrep without a match exits 1, which under errexit and pipefail would
+    # end the shard mid-collection — and a missing process (a device that is
+    # no longer booted) is itself the finding.
+    if [[ -n "${target_pid:-}" ]] && kill -0 "${target_pid}" 2>/dev/null; then
+      "${command_deadline}" run --label "diag:sample-app-${target_pid}" \
+        --deadline-at "${diag_deadline_at}" --receipt "${receipts_file}" \
+        -- sample "${target_pid}" 3 1 2>&1 | sed -n '1,60p' || true
+    else
+      echo "app pid ${target_pid:-unset} is not running"
+    fi
     echo "--- simulator runtime registry and device state ---"
     # The iOS runtime image is mounted under cryptexd; a runtime that went
     # unavailable under a booted device (#4101) shows here as a missing or
     # malformed mount and an absent runtime entry.
-    echo "device ${SIMULATOR_UDID} state: $(simulator_state 2>&1 || true)"
+    local device_state
+    if device_state="$(simulator_state "${diag_deadline_at}")"; then
+      echo "device ${SIMULATOR_UDID} state: ${device_state}"
+    else
+      echo "device ${SIMULATOR_UDID} state query failed"
+    fi
     "${command_deadline}" run --label "diag:simctl-runtime-list" \
       --deadline-at "${diag_deadline_at}" --receipt "${receipts_file}" \
       -- xcrun simctl runtime list 2>&1 | tail -40 || true
@@ -214,16 +237,6 @@ collect_simulator_stall_diagnostics() {
       -- xcrun simctl list runtimes 2>&1 | tail -40 || true
     # shellcheck disable=SC2012 # a human-read listing with modes and owners, not parsed
     ls -la /private/var/run/com.apple.security.cryptexd/mnt/ 2>&1 | head -40 || true
-    echo "--- shard app process (pid ${app_pid:-unset}) ---"
-    # Every lookup and sample below tolerates its process being absent: a
-    # pgrep without a match exits 1, which under errexit and pipefail would
-    # end the shard mid-collection — and a missing process (a device that is
-    # no longer booted) is itself the finding.
-    if [[ -n "${app_pid:-}" ]] && kill -0 "${app_pid}" 2>/dev/null; then
-      sample "${app_pid}" 3 1 2>&1 | head -60 || true
-    else
-      echo "app pid ${app_pid:-unset} is not running"
-    fi
     # A stuck screenshot's render path is also sampled in flight by the stall
     # sampler; the other callers (a failed install, a failed status-bar
     # override, a command killed at the cleanup deadline) have only this
@@ -720,7 +733,7 @@ capture_settled() {
 # and any deadline kill, is a real failure the shard reports instead of
 # hiding.
 simctl_cleanup() {
-  local what="$1" bundle="$2"
+  local what="$1" bundle="$2" target_pid="$3"
   local deadline_s="${CLEANUP_DEADLINE_S}"
   local child_err rc=0
   if (( ios_first_cleanup_pending )); then
@@ -750,7 +763,7 @@ simctl_cleanup() {
   fi
   if (( rc == 124 )); then
     echo "::error::${example}: 'simctl ${what} ${bundle}' was killed at the ${deadline_s}s cleanup deadline; last receipt in ${receipts_file}."
-    collect_simulator_stall_diagnostics "'simctl ${what} ${bundle}' killed at the cleanup deadline"
+    collect_simulator_stall_diagnostics "'simctl ${what} ${bundle}' killed at the cleanup deadline" "${target_pid}"
     rm -f "${child_err}"
     return 1
   fi
@@ -1021,7 +1034,7 @@ capture_reference() {
       rc=1
     fi
     kill "${ref_stream_pid}" 2>/dev/null || true
-    simctl_cleanup terminate dev.waterui.E2EReference || rc=1
+    simctl_cleanup terminate dev.waterui.E2EReference "${ref_pid}" || rc=1
     return ${rc}
   else
     log stream --predicate 'subsystem == "dev.waterui"' --style compact \
@@ -1312,7 +1325,7 @@ for example in ${shard_examples[@]+"${shard_examples[@]}"}; do
     if ! xcrun simctl install "${SIMULATOR_UDID}" "${app_path}"; then
       # A device that left the booted state is evidence of what stopped it;
       # the host CoreSimulator log is read while that window is recent.
-      echo "::error::${example} packaged app failed to install in the simulator (device state: $(simulator_state))."
+      echo "::error::${example} packaged app failed to install in the simulator."
       collect_simulator_stall_diagnostics "simctl install failed for ${example}"
       collect_crash_reports "${example}" "${bundle_id}" "${product}"
       failures+=("${example}: install")
@@ -1384,9 +1397,9 @@ for example in ${shard_examples[@]+"${shard_examples[@]}"}; do
       # A capture that never landed on iOS is the channel-stall class #1539
       # tracks: collect app/service stacks and the device log while the
       # wedge still stands, then run the usual bounded cleanup.
-      collect_simulator_stall_diagnostics "capture_settled failed for ${example}"
-      simctl_cleanup terminate "${bundle_id}" || failures+=("${example}: cleanup terminate")
-      simctl_cleanup uninstall "${bundle_id}" || failures+=("${example}: cleanup uninstall")
+      collect_simulator_stall_diagnostics "capture_settled failed for ${example}" "${app_pid}"
+      simctl_cleanup terminate "${bundle_id}" "${app_pid}" || failures+=("${example}: cleanup terminate")
+      simctl_cleanup uninstall "${bundle_id}" "${app_pid}" || failures+=("${example}: cleanup uninstall")
     else
       terminate_pid "${app_pid}" || failures+=("${example}: cleanup terminate")
     fi
@@ -1405,8 +1418,8 @@ for example in ${shard_examples[@]+"${shard_examples[@]}"}; do
     failures+=("${example}: no first paint")
     if [[ "${platform}" == "ios" ]]; then
       collect_no_first_paint_diagnostics
-      simctl_cleanup terminate "${bundle_id}" || failures+=("${example}: cleanup terminate")
-      simctl_cleanup uninstall "${bundle_id}" || failures+=("${example}: cleanup uninstall")
+      simctl_cleanup terminate "${bundle_id}" "${app_pid}" || failures+=("${example}: cleanup terminate")
+      simctl_cleanup uninstall "${bundle_id}" "${app_pid}" || failures+=("${example}: cleanup uninstall")
     else
       terminate_pid "${app_pid}" || failures+=("${example}: cleanup terminate")
     fi
@@ -1442,11 +1455,11 @@ for example in ${shard_examples[@]+"${shard_examples[@]}"}; do
   kill "${stream_pid}" 2>/dev/null || true
   app_terminated=1
   if [[ "${platform}" == "ios" ]]; then
-    simctl_cleanup terminate "${bundle_id}" || {
+    simctl_cleanup terminate "${bundle_id}" "${app_pid}" || {
       app_terminated=0
       failures+=("${example}: cleanup terminate")
     }
-    simctl_cleanup uninstall "${bundle_id}" || failures+=("${example}: cleanup uninstall")
+    simctl_cleanup uninstall "${bundle_id}" "${app_pid}" || failures+=("${example}: cleanup uninstall")
   else
     terminate_pid "${app_pid}" || {
       app_terminated=0
