@@ -102,8 +102,8 @@ jobs:
       # via `uv run` (`.config/nextest.toml`).
       - uses: astral-sh/setup-uv@v6
       - uses: ./.github/actions/test-fonts-cache
-      - name: Force WARP software adapter (Windows)
-        if: runner.os == 'Windows'
+      - name: Use the software GPU adapter on Lavapipe and WARP
+        if: runner.os == 'Linux' || runner.os == 'Windows'
         shell: bash
         run: echo "WATER_HYDROLYSIS_FORCE_SOFTWARE_GPU_ADAPTER=1" >> "$GITHUB_ENV"
       # Prebuild the example test binaries so NuGet WARP 1.0.21 is staged beside
@@ -136,6 +136,11 @@ jobs:
           BENCH_SHAPE: ${{ matrix.bench-shape }}
         run: |
           set -euo pipefail
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            # WARP's first submission spanned five 30 s waits in run 50022152235.
+            # Allow one nextest benchmark watchdog period for GPU progress.
+            export WATER_HYDROLYSIS_TEST_GPU_WAIT_SECS=300
+          fi
           shape_args=()
           if [ -n "${BENCH_SHAPE}" ]; then
             read -ra shape_args <<< "${BENCH_SHAPE}"
@@ -143,6 +148,18 @@ jobs:
           water bench --path examples/stress ${shape_args[@]+"${shape_args[@]}"} \
             --report-dir bench-reports/stress \
             --gha bench-gha-stress.json
+          # A requested redraw that the renderer skipped is not an idle frame.
+          jq -es '
+            [.[] | select(.bench_name == "stress_steady_redraw")
+             | (.config.samples * .config.repetitions) as $expected
+             | .measurements[] | select(.name == "steady-redraw")
+             | {expected: $expected, samples, rendered_frames}] as $runs
+            | if ($runs | length) == 1 and
+                 ($runs[0] | .expected > 0 and .samples == .expected and .rendered_frames == .expected)
+              then true
+              else error("incomplete steady-redraw: \($runs)")
+              end
+          ' bench-reports/stress/*.json
       - name: Bench examples/list
         shell: bash
         env:
