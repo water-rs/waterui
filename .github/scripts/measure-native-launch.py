@@ -63,18 +63,17 @@ PS_TIMEOUT_S = 5.0
 # The RSS window is the sampling loop's own bound, not a second 30 s: the
 # samples run parallel to the marker wait starting at launch.
 RSS_BOUND_S = RSS_SAMPLES * RSS_INTERVAL_S + PS_TIMEOUT_S
-# Cleanup is bounded too: every kill/reap and terminate gets this grace.
+# Cleanup is bounded too: every local kill/reap gets this grace.
 TERMINATE_GRACE_S = 5.0
+# This helper owns a single launch. Its first CoreSimulator cleanup can
+# overlap post-boot services, like FIRST_CLEANUP_DEADLINE_S in run-e2e-shard.sh.
+SIMCTL_TERMINATE_S = 150.0
 # Inside that one grace, TERM comes first with this much of it: TERM is
 # the signal a wrapper can forward — `simctl spawn` reparents its log
 # child under simlaunchd, so a wrapper that is only ever SIGKILLed leaks
 # the child while a TERM'd wrapper forwards and exits. The remainder of
 # the grace is the hard bound for a child that resists TERM.
 TERM_GRACE_S = 3.0
-# The outer bound the whole process answers to: the 30 s protocol budget,
-# then the tail of the RSS window, then concurrently-bounded cleanup
-# (reap + drain + terminate each use one grace). ~54 s worst case.
-TOTAL_BOUND_S = DEADLINE_S + RSS_BOUND_S + 3 * TERMINATE_GRACE_S
 
 
 class Failure(Exception):
@@ -215,6 +214,14 @@ class MacOSLaunch:
     """An app launched on the host by executing its bundle binary."""
 
     executable: Path
+
+
+def _run_bound(target):
+    # Launch cancellation may need to reap simctl launch. App cleanup
+    # then awaits one termination request and can still reap its child.
+    termination = (SIMCTL_TERMINATE_S if isinstance(target, SimulatorLaunch)
+                   else TERMINATE_GRACE_S)
+    return DEADLINE_S + RSS_BOUND_S + termination + 2 * TERMINATE_GRACE_S
 
 
 def _describe(target):
@@ -507,21 +514,19 @@ async def _terminate(target, app_proc):
     """
     if isinstance(target, SimulatorLaunch):
         slot = _OwnedChild()
+        deadline = _Deadline(SIMCTL_TERMINATE_S)
         try:
-            terminate = await asyncio.wait_for(
-                slot.spawn(
-                    ["xcrun", "simctl", "terminate",
-                     target.udid, target.bundle_id],
-                    stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.DEVNULL),
-                TERMINATE_GRACE_S)
-            try:
-                await asyncio.wait_for(terminate.wait(), TERMINATE_GRACE_S)
-            except asyncio.TimeoutError as exc:
-                raise Failure(
-                    "terminate",
-                    f"simctl terminate {target.bundle_id} did not exit "
-                    f"within {TERMINATE_GRACE_S:.0f}s") from exc
+            terminate = await deadline.wait(slot.spawn(
+                ["xcrun", "simctl", "terminate",
+                 target.udid, target.bundle_id],
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL))
+            await deadline.wait(terminate.wait())
+        except asyncio.TimeoutError as exc:
+            raise Failure(
+                "terminate",
+                f"simctl terminate {target.bundle_id} did not finish "
+                f"within {SIMCTL_TERMINATE_S:.0f}s") from exc
         finally:
             await slot.reap("reap simctl terminate")
         if terminate.returncode != 0:
@@ -687,11 +692,12 @@ def main():
         target = SimulatorLaunch(args.udid, args.bundle_id)
     else:
         target = MacOSLaunch(args.executable)
+    run_bound = _run_bound(target)
     try:
         # One explicit bound for the whole run: the protocol deadline
         # inside plus the bounded cleanup in _run's finally.
         asyncio.run(asyncio.wait_for(
-            _run(target, args.metrics_json), TOTAL_BOUND_S))
+            _run(target, args.metrics_json), run_bound))
     except Failure as exc:
         causes = exc.failures if isinstance(exc, FailureReport) else (exc,)
         for cause in causes:
@@ -699,7 +705,7 @@ def main():
         sys.exit(1)
     except asyncio.TimeoutError:
         print(f"error: launch of {_describe(target)} did not complete "
-              f"within the {TOTAL_BOUND_S:.0f}s run bound",
+              f"within the {run_bound:.0f}s run bound",
               file=sys.stderr)
         sys.exit(1)
 
