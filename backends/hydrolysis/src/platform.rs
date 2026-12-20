@@ -2297,6 +2297,22 @@ impl OffscreenGpuContext {
         backends: wgpu::Backends,
         engine_config: cherenkov_gpu::GpuConfig,
     ) -> Result<Self, GpuUnavailable> {
+        // A software rasterizer can spend the entire progress window on
+        // its first draw, before any submission can retire.
+        #[cfg(all(feature = "testing", not(target_arch = "wasm32")))]
+        let engine_config = {
+            let mut config = engine_config;
+            if let Some(seconds) = std::env::var_os("WATER_HYDROLYSIS_TEST_GPU_WAIT_SECS")
+                && adapter.get_info().device_type == wgpu::DeviceType::Cpu
+            {
+                let seconds = seconds
+                    .to_str()
+                    .and_then(|s| s.parse::<std::num::NonZeroU64>().ok())
+                    .expect("WATER_HYDROLYSIS_TEST_GPU_WAIT_SECS must be a positive integer");
+                config.wait_timeout = std::time::Duration::from_secs(seconds.get());
+            }
+            config
+        };
         // A native context keeps the configuration for the generations a
         // lost device's recreation opens; wasm cannot rebuild one.
         #[cfg(target_arch = "wasm32")]
