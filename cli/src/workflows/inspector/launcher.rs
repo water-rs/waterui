@@ -58,7 +58,7 @@ const INSPECTOR_METADATA_FILE: &str = ".waterui-inspector-signature";
 /// the template fingerprint does not cover.
 const INSPECTOR_SCAFFOLD_GENERATION: u32 = 3;
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct InspectorRequirements {
     waterui_path: Option<PathBuf>,
     runtime_fingerprint: String,
@@ -379,16 +379,12 @@ async fn ensure_inspector_support_app(
     requirements: &InspectorRequirements,
 ) -> Result<()> {
     let desired_signature = inspector_signature(requirements);
-    let scaffold_path = path.to_path_buf();
-    let scaffold_requirements = requirements.clone();
     support_app::ensure_support_app(
         path,
         INSPECTOR_METADATA_FILE,
         &desired_signature,
         "inspector support",
-        move || async move {
-            scaffold_inspector_app(host, &scaffold_path, &scaffold_requirements).await
-        },
+        || scaffold_inspector_app(host, path, requirements),
     )
     .await
 }
