@@ -14,6 +14,7 @@ use target_lexicon::Triple;
 use tracing::info;
 
 use super::facts::{Fact, Facts, Scope};
+use super::skill::SkillTarget;
 use crate::apple_targets::{AppleConfig, AppleDeploymentTargets};
 use crate::build::{BuildProgress, RustLinkage};
 use crate::framework::{
@@ -287,20 +288,27 @@ impl Project {
     pub(in crate::project_model) async fn resolve_skill_target(
         host: &Host,
         path: &Path,
-    ) -> eyre::Result<(PathBuf, ResolvedFramework)> {
+    ) -> eyre::Result<(SkillTarget, ResolvedFramework)> {
         let direct_water = path.join("Water.toml");
-        let (install_root, manifest_dir, manifest) =
-            if smol::fs::metadata(&direct_water).await.is_ok() {
-                let project_root = canonicalize_dir(path).await?;
-                let manifest = Manifest::open(project_root.join("Water.toml")).await?;
-                (project_root.clone(), project_root, manifest)
-            } else {
-                let layout = resolve_channel_workspace(host, path).await?;
-                let (member_dir, manifest) = inspect_workspace_channel_manifest(&layout).await?;
-                (layout.workspace_root, member_dir, manifest)
-            };
+        let (target, manifest_dir, manifest) = if smol::fs::metadata(&direct_water).await.is_ok() {
+            let project_root = canonicalize_dir(path).await?;
+            let manifest = Manifest::open(project_root.join("Water.toml")).await?;
+            (
+                SkillTarget::Project(project_root.clone()),
+                project_root,
+                manifest,
+            )
+        } else {
+            let layout = resolve_channel_workspace(host, path).await?;
+            let (member_dir, manifest) = inspect_workspace_channel_manifest(&layout).await?;
+            (
+                SkillTarget::Workspace(layout.workspace_root),
+                member_dir,
+                manifest,
+            )
+        };
         let framework = resolve_manifest_framework(host, &manifest, &manifest_dir).await?;
-        Ok((install_root, framework))
+        Ok((target, framework))
     }
 
     pub(crate) async fn apply_resolved_channel(

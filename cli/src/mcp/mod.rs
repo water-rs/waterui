@@ -19,6 +19,7 @@ use aither_mcp::McpServer;
 use aither_mcp::transport::StdioTransport;
 use eyre::{Context as _, Result};
 use serde::Serialize;
+use tempfile::NamedTempFile;
 use tracing::info;
 use waterui_mcp_protocol::{INSTRUCTIONS, register_session_tools};
 use waterui_preview_protocol::hydrolysis::McpRunConfig;
@@ -170,14 +171,22 @@ const MCP_JSON: McpJson = McpJson {
 /// it wrote. The file is user-owned — an existing one is never overwritten.
 pub(crate) async fn ensure_mcp_json(project_root: &Path) -> io::Result<bool> {
     let path = project_root.join(".mcp.json");
-    match smol::fs::metadata(&path).await {
+    match smol::fs::symlink_metadata(&path).await {
         Ok(_) => return Ok(false),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    let json = serde_json::to_vec_pretty(&MCP_JSON).map_err(io::Error::other)?;
-    smol::fs::write(&path, json).await?;
-    Ok(true)
+    let root = project_root.to_path_buf();
+    smol::unblock(move || {
+        let mut file = NamedTempFile::new_in(root)?;
+        serde_json::to_writer_pretty(&mut file, &MCP_JSON).map_err(io::Error::other)?;
+        match file.persist_noclobber(path) {
+            Ok(_) => Ok(true),
+            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            Err(error) => Err(error.error),
+        }
+    })
+    .await
 }
 
 /// Writes the [`McpRunConfig`] JSON next to the backend sources and returns
@@ -192,4 +201,22 @@ pub(crate) async fn write_run_config(project: &Project, config: &McpRunConfig) -
         .await
         .wrap_err_with(|| format!("failed to write {}", path.display()))?;
     Ok(path)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::symlink;
+
+    use super::ensure_mcp_json;
+
+    #[test]
+    fn mcp_setup_preserves_a_dangling_config_symlink() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let target = dir.path().join("real-mcp.json");
+        let config = dir.path().join(".mcp.json");
+        symlink(&target, &config).expect("dangling config symlink");
+        assert!(!smol::block_on(ensure_mcp_json(dir.path())).expect("preserve symlink"));
+        assert!(!target.exists());
+        assert!(config.is_symlink());
+    }
 }

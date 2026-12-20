@@ -87,6 +87,11 @@ writes the initial copy without overwriting an existing directory. A project bui
 local checkout (`waterui_path`) has no channel; `water channel` then reports the local path
 and `water skill` copies from that checkout.
 
+For an existing app, run `water skill --path path/to/app` to refresh the skill and restore
+a missing `.mcp.json`. An existing MCP configuration is yours to edit. At a Cargo workspace
+root without `Water.toml`, the command installs only the shared skill. Point it at the app
+member to register `water mcp`.
+
 ## Project shape
 
 ```

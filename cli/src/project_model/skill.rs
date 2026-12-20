@@ -21,6 +21,7 @@ use super::{
     project::Project,
     water_dir,
 };
+use crate::mcp::ensure_mcp_json;
 use crate::toolchain::Host;
 
 /// Relative path where agent skills live inside a `WaterUI` project or checkout.
@@ -31,6 +32,11 @@ const SKILL_SNIPPETS_DIR: &str = "skill_snippets";
 const CACHE_PARENT_DIR: &str = "framework_skills";
 const CACHE_SKILL_SUBDIR: &str = "skill";
 const REVISION_STAMP_FILE: &str = ".revision";
+
+pub(super) enum SkillTarget {
+    Project(PathBuf),
+    Workspace(PathBuf),
+}
 
 /// Framework source used to populate `.claude/skills/waterui/`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -219,18 +225,28 @@ pub async fn refresh_project_skill(
 }
 
 /// Installs or refreshes `.claude/skills/waterui/` for the `WaterUI` project or
-/// Cargo workspace at `path`.
+/// Cargo workspace at `path`. For an application, also creates a missing
+/// `.mcp.json` after a successful refresh.
 ///
 /// # Errors
 /// Returns an error if `path` names no `WaterUI` project or workspace, members
-/// disagree on framework selection, no framework is recorded, or installing the
-/// skill fails.
+/// disagree on framework selection, no framework is recorded, installing the
+/// skill fails, or writing the MCP configuration fails.
 pub async fn install_or_refresh_skill_at(
     host: &Host,
     path: impl AsRef<Path>,
 ) -> Result<SkillInstallOutcome> {
-    let (install_root, framework) = Project::resolve_skill_target(host, path.as_ref()).await?;
-    refresh_project_skill(host, &install_root, &framework).await
+    let (target, framework) = Project::resolve_skill_target(host, path.as_ref()).await?;
+    let root = match &target {
+        SkillTarget::Project(root) | SkillTarget::Workspace(root) => root,
+    };
+    let outcome = refresh_project_skill(host, root, &framework).await?;
+    if let SkillTarget::Project(project) = target {
+        ensure_mcp_json(&project)
+            .await
+            .wrap_err_with(|| format!("failed to register water mcp in {}", project.display()))?;
+    }
+    Ok(outcome)
 }
 
 async fn install_skill_tree(
@@ -686,6 +702,8 @@ mod tests {
         // Switch project manifest to git revision 2, then refresh.
         manifest.set_framework(Some(stable_checkout_framework_at(&origin_url, &rev2)));
         smol::block_on(manifest.save(project.root())).expect("save rev2 manifest");
+        let custom = br#"{"mcpServers":{"app":{"command":"custom"}}}"#;
+        std::fs::write(project.root().join(".mcp.json"), custom).expect("write custom MCP config");
         let outcome_v2 = smol::block_on(install_or_refresh_skill_at(&host, project.root()))
             .expect("refresh skill to rev2");
         assert!(matches!(outcome_v2, SkillInstallOutcome::Refreshed { .. }));
@@ -694,10 +712,16 @@ mod tests {
             "# skill v2\n"
         );
         assert!(!skill_dir.join("skill_snippets").exists());
+        assert_eq!(
+            std::fs::read(project.root().join(".mcp.json")).expect("custom MCP config"),
+            custom
+        );
 
         // Switching back to rev1 works offline because rev1 is already cached.
         manifest.set_framework(Some(stable_checkout_framework_at(&origin_url, &rev1)));
         smol::block_on(manifest.save(project.root())).expect("save rev1 manifest");
+        let config = project.root().join(".mcp.json");
+        std::fs::remove_file(&config).expect("simulate an app without MCP configuration");
         let offline_host = host.with_offline(true);
         let outcome_offline =
             smol::block_on(install_or_refresh_skill_at(&offline_host, project.root()))
@@ -709,6 +733,13 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(skill_dir.join("SKILL.md")).expect("v1 offline skill"),
             "# skill v1\n"
+        );
+        let registration: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&config).expect("restored MCP config"))
+                .expect("MCP JSON");
+        assert_eq!(
+            registration,
+            serde_json::json!({"mcpServers":{"app":{"command":"water","args":["mcp"]}}})
         );
 
         // An uncached revision fails clearly offline without clobbering existing skill.
@@ -749,6 +780,7 @@ mod tests {
 
         std::fs::remove_dir_all(checkout.join(".claude/skills/waterui"))
             .expect("remove checkout skill");
+        std::fs::remove_file(project.root().join(".mcp.json")).expect("remove fixture MCP config");
         let error = smol::block_on(install_or_refresh_skill_at(&host, project.root()))
             .expect_err("missing skill in checkout must fail");
         assert!(
@@ -760,6 +792,7 @@ mod tests {
                 .expect("previous skill preserved"),
             "# Building apps with WaterUI\n"
         );
+        assert!(!project.root().join(".mcp.json").exists());
     }
 
     #[test]
@@ -819,5 +852,6 @@ mod tests {
                 .expect("refreshed workspace skill"),
             "# Updated workspace skill\n"
         );
+        assert!(!ws_root.join(".mcp.json").exists());
     }
 }
