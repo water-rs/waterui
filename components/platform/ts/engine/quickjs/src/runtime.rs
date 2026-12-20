@@ -142,8 +142,15 @@ impl QuickJsRuntime {
             // The outermost entry owns the job queue: the Promise reactions
             // the script queued run before control returns to the host, so
             // an `await` continuation completes as on every other engine.
-            // A failing job's exception is cleared by `execute_pending_job`.
-            while ctx.execute_pending_job() {}
+            // A throwing microtask ends this drain, not the queue. Report it
+            // separately: it must not replace the script's own result.
+            while let Err(job) = ctx.drain_jobs() {
+                let error = match job.into_value(&ctx) {
+                    Ok(thrown) => exception_error(&thrown),
+                    Err(error) => map_error(&ctx, &error),
+                };
+                tracing::error!(%error, "uncaught QuickJS job exception");
+            }
             result
         })
     }
@@ -438,7 +445,22 @@ fn map_error(ctx: &Ctx<'_>, error: &rquickjs::Error) -> JsError {
     if !matches!(error, rquickjs::Error::Exception) {
         return JsError::new("InternalError", error.to_string());
     }
-    let thrown = ctx.catch();
+    exception_error(&ctx.catch())
+}
+
+/// The thrown `Value` as a `JsError`, with the `Error` class name and stack
+/// when the throw carries one.
+fn exception_error(thrown: &Value<'_>) -> JsError {
+    let error = describe_exception(thrown);
+    // Reading an Error property or coercing a thrown value can itself throw.
+    // Do not leave that secondary exception pending for the next script.
+    if thrown.ctx().has_exception() {
+        thrown.ctx().catch();
+    }
+    error
+}
+
+fn describe_exception(thrown: &Value<'_>) -> JsError {
     if let Some(exception) = thrown.as_exception() {
         let name = exception
             .as_object()
@@ -591,6 +613,36 @@ impl fmt::Debug for QuickJsRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_throwing_job_does_not_strand_later_jobs_or_replace_the_script_error() {
+        let runtime = QuickJsRuntime::new().expect("runtime");
+        let error = runtime.eval(
+            "queueMicrotask(() => { throw new Error('job'); }); queueMicrotask(() => { globalThis.done = true; }); throw new RangeError('script');",
+            "jobs.js",
+        ).expect_err("the script throws");
+        assert_eq!(error.name(), "RangeError");
+        assert_eq!(error.message(), "script");
+        runtime.context.with(|ctx| {
+            assert!(!ctx.has_exception());
+            assert!(
+                ctx.globals()
+                    .get::<_, bool>("done")
+                    .expect("the next job ran")
+            );
+        });
+    }
+
+    #[test]
+    fn reporting_a_job_whose_value_cannot_be_formatted_clears_the_secondary_throw() {
+        let runtime = QuickJsRuntime::new().expect("runtime");
+        let result = runtime.eval(
+            "queueMicrotask(() => { throw { toString() { throw new Error('format'); } }; }); 42",
+            "format.js",
+        ).expect("the script returned normally");
+        assert_eq!(result, JsValue::Number(42.0));
+        runtime.context.with(|ctx| assert!(!ctx.has_exception()));
+    }
 
     /// The conversion probes drain the exceptions they arm:
     /// `JS_GetOpaque2` leaves a pending `TypeError` on every non-box
