@@ -917,6 +917,7 @@ pub fn cpu_model() -> Option<String> {
         sysinfo::System::new_with_specifics(
             sysinfo::RefreshKind::nothing().with_cpu(sysinfo::CpuRefreshKind::everything()),
         )
+        .ok()?
         .cpus()
         .first()
         .map(|cpu| cpu.brand().to_owned())

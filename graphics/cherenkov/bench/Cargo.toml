@@ -83,7 +83,7 @@ waterui-git-head.workspace = true
 # Minimal surface: CPU list + brand string for `cpu_model` (Android reads
 # `/proc/cpuinfo` and iOS calls `sysctlbyname`).
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
-sysinfo = { version = "0.39", default-features = false, features = ["system"] }
+sysinfo.workspace = true
 
 # `sched_setaffinity` / `sched_getcpu` for `measure --cpu`; `kill` to
 # stop `powermetrics` for `measure --energy`.
