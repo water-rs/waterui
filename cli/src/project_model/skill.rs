@@ -564,6 +564,15 @@ mod tests {
     use crate::toolchain::git;
     use crate::toolchain::testing::TestMachine;
 
+    fn assert_default_mcp_config(root: &Path) {
+        let bytes = std::fs::read(root.join(".mcp.json")).expect("project MCP config");
+        let registration: serde_json::Value = serde_json::from_slice(&bytes).expect("MCP JSON");
+        assert_eq!(
+            registration,
+            serde_json::json!({"mcpServers":{"app":{"command":"water","args":["mcp"]}}})
+        );
+    }
+
     fn test_host_with_real_git(machine: &TestMachine) -> Host {
         crate::toolchain::testing::real_toolchain_host(machine.home())
     }
@@ -603,7 +612,7 @@ mod tests {
         .expect("project create should succeed");
 
         let installed = project_skill_dir(project.root());
-        assert!(project.root().join(".mcp.json").is_file());
+        assert_default_mcp_config(project.root());
         assert_eq!(
             std::fs::read_to_string(installed.join("SKILL.md")).expect("SKILL.md"),
             "# Building apps with WaterUI\n"
@@ -734,13 +743,7 @@ mod tests {
             std::fs::read_to_string(skill_dir.join("SKILL.md")).expect("v1 offline skill"),
             "# skill v1\n"
         );
-        let registration: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&config).expect("restored MCP config"))
-                .expect("MCP JSON");
-        assert_eq!(
-            registration,
-            serde_json::json!({"mcpServers":{"app":{"command":"water","args":["mcp"]}}})
-        );
+        assert_default_mcp_config(project.root());
 
         // An uncached revision fails clearly offline without clobbering existing skill.
         let uncached_rev = "b".repeat(40);
