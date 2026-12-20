@@ -46,6 +46,7 @@ use super::menu_items::{collect_item_watchers, item_title};
 #[cfg(target_os = "macos")]
 mod platform {
     pub(super) use cocoa_ui::appkit::{HitTest, HostView, Menu, MenuButton, MenuItem};
+    pub(super) use cocoa_ui::objc2_app_kit::{NSPopUpArrowPosition, NSPopUpButtonCell};
 }
 
 #[cfg(target_os = "ios")]
@@ -331,11 +332,17 @@ pub fn realize_resolved_menu(config: &ResolvedMenu<Held>, ctx: &RenderContext<'_
     let style = config.style;
     #[cfg(target_os = "macos")]
     let padding = {
-        button_chrome::apply_bezel(
-            &button.button(),
-            style,
-            button_chrome::control_size(config.size),
-        );
+        let trigger = button.button();
+        button_chrome::apply_bezel(&trigger, style, button_chrome::control_size(config.size));
+        // AppKit draws the arrow independently of the bezel. A transparent
+        // trigger gives the whole face to its label.
+        if !button_chrome::draws_chrome(style) {
+            let cell = trigger
+                .cell()
+                .and_then(|cell| cell.downcast::<platform::NSPopUpButtonCell>().ok())
+                .expect("a menu trigger has an NSPopUpButtonCell");
+            cell.setArrowPosition(platform::NSPopUpArrowPosition::NoArrow);
+        }
         label_padding(style)
     };
     #[cfg(target_os = "ios")]
