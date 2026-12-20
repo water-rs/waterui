@@ -30,6 +30,13 @@ fn install_locale_value(env: &mut Environment, locale: Locale) {
     }
 }
 
+/// Installs an explicit preview `locale` override without starting a host
+/// locale observer that could overwrite it.
+#[cfg(preview_entry)]
+pub fn install_override(env: &mut Environment, locale: Locale) {
+    install_locale_value(env, locale);
+}
+
 /// The locale the platform's preferred-language list names, or English when
 /// the list is empty, carrying the user's first-weekday preference as its
 /// `fw` keyword when it differs from that locale's own.

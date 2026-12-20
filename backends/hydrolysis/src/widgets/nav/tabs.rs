@@ -106,6 +106,9 @@ pub struct TabsRenderState<E: crate::text::TextEngine> {
     /// via [`IconSize`], kept in sync with the active [`TabsMetrics::icon_size`]
     /// so layout switches resize icons without rebuilding sub-views.
     icon_size: Binding<f32>,
+    /// Standalone [`TabStrip`](waterui_backend_core::navigation::TabStrip) state
+    /// when `TabsLayout::is_strip_only()` is set.
+    strip: Option<Rc<RefCell<super::tab_strip::TabStripRenderState<E>>>>,
     _watch: BoxWatcherGuard,
 }
 
@@ -114,6 +117,28 @@ impl<E: crate::text::TextEngine> TabsRenderState<E> {
         tabs: TabsLayout<HeldChild<E>>,
         renderer: &crate::renderer::SemanticCore<E>,
     ) -> Self {
+        if tabs.is_strip_only() {
+            let selection = tabs.selection().clone();
+            let snapshot = Rc::new(RefCell::new(tabs.tabs().snapshot()));
+            let strip = Rc::new(RefCell::new(
+                super::tab_strip::TabStripRenderState::from_layout(tabs, renderer),
+            ));
+            let preview_selection = Binding::container(selection.snapshot());
+            return Self {
+                selection,
+                preview_selection,
+                style: TabStyle::TabBar,
+                tabs: Vec::new(),
+                snapshot,
+                pending_selection: Cell::new(None),
+                tabs_dirty: Rc::new(Cell::new(false)),
+                look: None,
+                parts: None,
+                icon_size: Binding::container(DEFAULT_ICON_SIZE),
+                strip: Some(strip),
+                _watch: Box::new(()),
+            };
+        }
         let (selection, tabs, style, ..) = tabs.into_parts();
         let snapshot = Rc::new(RefCell::new(tabs.snapshot()));
         // Membership changes mark the owning widget's cell — the node whose
@@ -147,6 +172,7 @@ impl<E: crate::text::TextEngine> TabsRenderState<E> {
             look: None,
             parts: None,
             icon_size: Binding::container(DEFAULT_ICON_SIZE),
+            strip: None,
             _watch: watch,
         };
         state.reconcile();
@@ -268,6 +294,10 @@ impl<E: crate::text::TextEngine> TabsRenderState<E> {
     /// nested widgets that materialize during `prepare` are ready before
     /// measurement.
     pub(crate) fn prepare_tabs(&mut self, renderer: &mut HydrolysisRenderer<E>, env: &Environment) {
+        if let Some(strip) = &self.strip {
+            strip.borrow_mut().prepare_strip(renderer, env);
+            return;
+        }
         self.reconcile();
         let theme = renderer.theme();
         let look = self.look(&theme, env);
@@ -286,6 +316,10 @@ impl<E: crate::text::TextEngine> TabsRenderState<E> {
     /// [`Self::prepare_tabs`] (or [`Self::prebuild_labels`] in semantic-only
     /// mode).
     pub(crate) fn prebuild_contents(&mut self, renderer: &mut SemanticCore<E>, env: &Environment) {
+        if let Some(strip) = &self.strip {
+            strip.borrow_mut().prebuild_actions(renderer, env);
+            return;
+        }
         self.reconcile();
         for tab in &mut self.tabs {
             tab.content.ensure_built(renderer, env);
@@ -486,6 +520,15 @@ pub fn measure_tabs_node<E: crate::text::TextEngine>(
     env: &Environment,
     theme: &Rc<dyn crate::theme::WidgetTheme>,
 ) -> ViewDimensions {
+    if let Some(strip) = &state.strip {
+        return super::tab_strip::measure_tab_strip_node(
+            &strip.borrow(),
+            proposal,
+            hydro,
+            env,
+            theme,
+        );
+    }
     // Decide the layout once from the bar's own extent so the measured bar
     // and the drawn bar answer the same layout (see `decide_tabs_placement`).
     let look = state.peek(theme, env);
@@ -555,6 +598,11 @@ pub fn render_tabs_node<E: crate::text::TextEngine>(
     state: &Rc<RefCell<TabsRenderState<E>>>,
     env: &Environment,
 ) {
+    let strip = state.borrow().strip.clone();
+    if let Some(strip) = strip {
+        super::tab_strip::render_tab_strip_node(ctx, &strip, env);
+        return;
+    }
     let style = state.borrow().style;
     // The bar's layout and metrics are decided once with the chrome
     // split: `render_tabs_parts` draws the bar the split carved, so the
@@ -1712,6 +1760,11 @@ pub fn emit_tabs_accessibility<E: crate::text::TextEngine>(
     state: &Rc<RefCell<TabsRenderState<E>>>,
     env: &Environment,
 ) {
+    let strip = state.borrow().strip.clone();
+    if let Some(strip) = strip {
+        super::tab_strip::emit_tab_strip_accessibility(renderer, &strip, env);
+        return;
+    }
     let owner = state;
     let relocation = {
         let mut st = state.borrow_mut();

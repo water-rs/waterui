@@ -1,0 +1,23 @@
+[package]
+name = "edge-complex-list-example"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "WaterUI edge_complex_list edge-case example"
+publish = false
+
+[lib]
+crate-type = ["lib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+waterui = { workspace = true, features = ["gpu", "image", "assets", "snackbar", "highlight", "locale-datetime", "locale-list", "list"] }
+waterui-image.workspace = true
+
+[dev-dependencies]
+waterui-testing.workspace = true

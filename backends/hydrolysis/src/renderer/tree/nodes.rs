@@ -1042,6 +1042,8 @@ pub struct WidgetNode<E: crate::text::TextEngine> {
     /// own variant instead.
     pub(super) fill_leaf: bool,
     pub(super) env: Environment,
+    #[cfg(hydrolysis_inspector)]
+    pub(super) type_name: &'static str,
 }
 
 /// The background-slot fill (§7.1): wraps the node `build_fixed_container`

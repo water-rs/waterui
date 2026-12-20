@@ -513,7 +513,13 @@ impl PlatformWindow for UiKitHostWindow {
     }
 
     fn set_cursor_style(&mut self, style: CursorStyle) {
-        self.shared.view.set_pointer_cursor(pointer_cursor(style));
+        self.set_cursor_target(style, None);
+    }
+
+    fn set_cursor_target(&mut self, style: CursorStyle, bounds: Option<kurbo::Rect>) {
+        self.shared
+            .view
+            .set_pointer_cursor(pointer_cursor(style, bounds));
     }
 }
 
@@ -583,12 +589,61 @@ fn size_restrictions(min: Option<Size>, max: Option<Size>) -> (cocoa_ui::Size, c
 }
 
 /// The pointer `iPadOS` can draw for `style`. It has the arrow, the text
-/// I-beam and no pointer; a style with no counterpart there is the arrow, as
-/// [`CursorStyle`] documents for a platform without it.
-const fn pointer_cursor(style: CursorStyle) -> PointerCursor {
+/// I-beam, no pointer, and a region-targeted hover effect built from the
+/// hovered target's bounds for non-text styles such as `PointingHand`.
+fn pointer_cursor(style: CursorStyle, bounds: Option<kurbo::Rect>) -> PointerCursor {
     match style {
         CursorStyle::IBeam => PointerCursor::Beam,
         CursorStyle::Hidden => PointerCursor::Hidden,
-        _ => PointerCursor::Arrow,
+        CursorStyle::Arrow => PointerCursor::Arrow,
+        _ => bounds
+            .filter(|rect| rect.width() > 0.0 && rect.height() > 0.0)
+            .map_or(PointerCursor::Arrow, |rect| {
+                PointerCursor::Hover(cocoa_ui::Rect::new(
+                    rect.x0,
+                    rect.y0,
+                    rect.width(),
+                    rect.height(),
+                ))
+            }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pointer_cursor;
+    use cocoa_ui::uikit::PointerCursor;
+    use waterui_interaction::cursor::CursorStyle;
+
+    #[test]
+    fn pointer_cursor_maps_pointing_hand_with_bounds_to_hover_effect() {
+        let bounds = kurbo::Rect::new(10.0, 20.0, 110.0, 60.0);
+        assert_eq!(
+            pointer_cursor(CursorStyle::PointingHand, Some(bounds)),
+            PointerCursor::Hover(cocoa_ui::Rect::new(10.0, 20.0, 100.0, 40.0))
+        );
+        assert_eq!(
+            pointer_cursor(CursorStyle::PointingHand, None),
+            PointerCursor::Arrow
+        );
+        assert_eq!(
+            pointer_cursor(
+                CursorStyle::PointingHand,
+                Some(kurbo::Rect::new(10.0, 20.0, 10.0, 60.0))
+            ),
+            PointerCursor::Arrow
+        );
+        assert_eq!(
+            pointer_cursor(CursorStyle::IBeam, Some(bounds)),
+            PointerCursor::Beam
+        );
+        assert_eq!(
+            pointer_cursor(CursorStyle::Hidden, Some(bounds)),
+            PointerCursor::Hidden
+        );
+        assert_eq!(
+            pointer_cursor(CursorStyle::Arrow, Some(bounds)),
+            PointerCursor::Arrow
+        );
     }
 }

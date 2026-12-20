@@ -232,8 +232,13 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
 
     #[must_use]
     pub fn cursor_style_at(&self, x: f32, y: f32) -> CursorStyle {
+        self.cursor_target_at(x, y).0
+    }
+
+    #[must_use]
+    pub fn cursor_target_at(&self, x: f32, y: f32) -> (CursorStyle, Option<kurbo::Rect>) {
         let point = kurbo::Point::new(f64::from(x), f64::from(y));
-        self.cursor_style_at_point(point)
+        self.cursor_target_at_point(point)
     }
 
     pub fn handle_magnification(

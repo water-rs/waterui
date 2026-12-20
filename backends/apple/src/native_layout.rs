@@ -607,6 +607,7 @@ pub struct LayoutContext<'a> {
 impl<'a> LayoutContext<'a> {
     /// Computes the region context for `host`'s upcoming layout pass.
     pub fn of(host: &'a PlatformView) -> Self {
+        crate::measure_memo::record_layout_session();
         let inside_scroll = view::inside_scroll_surface(host);
         let window = WindowContext::of(host);
         let covered = covered_bands(host, &window);
@@ -755,7 +756,8 @@ pub struct LayoutContext<'a> {
 #[cfg(target_os = "macos")]
 impl<'a> LayoutContext<'a> {
     /// Computes the region context for `host`'s upcoming layout pass.
-    pub const fn of(host: &'a PlatformView) -> Self {
+    pub fn of(host: &'a PlatformView) -> Self {
+        crate::measure_memo::record_layout_session();
         Self { host }
     }
 

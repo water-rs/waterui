@@ -82,14 +82,16 @@ fn preview_connection(model: &Model) {
 /// A steady frame rate with one deliberate hitch, so the timeline shows both a
 /// normal session and the thing you would actually be hunting.
 fn preview_frames(model: &Model) {
+    use waterui_inspector_protocol::event::ViewLayoutCost;
     use waterui_inspector_protocol::{FrameKind, FrameSample};
 
     for index in 0..120_u32 {
         let steady = 2_400 + (index % 12) * 90;
         let total = if index == 96 { 19_800 } else { steady };
+        let layout_us = total / 3;
         model.apply_frame(FrameSample {
             kind: FrameKind::Refresh,
-            layout_us: total / 3,
+            layout_us,
             encode_us: total / 3,
             present_us: total / 3,
             total_us: total,
@@ -97,6 +99,29 @@ fn preview_frames(model: &Model) {
             refresh_hz: 120.0,
             layers: 14,
             clip_depth: 3,
+            view_costs: vec![
+                ViewLayoutCost {
+                    view: String::from("Text"),
+                    measure_calls: 12,
+                    layout_calls: 6,
+                    self_us: layout_us / 2,
+                    total_us: layout_us / 2,
+                },
+                ViewLayoutCost {
+                    view: String::from("VStackLayout"),
+                    measure_calls: 4,
+                    layout_calls: 3,
+                    self_us: layout_us / 4,
+                    total_us: layout_us,
+                },
+                ViewLayoutCost {
+                    view: String::from("Button"),
+                    measure_calls: 4,
+                    layout_calls: 2,
+                    self_us: layout_us / 6,
+                    total_us: layout_us / 3,
+                },
+            ],
         });
     }
 }

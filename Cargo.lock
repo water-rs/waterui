@@ -3009,6 +3009,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "edge-complex-list-example"
+version = "0.1.0"
+dependencies = [
+ "waterui",
+ "waterui-image",
+ "waterui-testing",
+]
+
+[[package]]
+name = "edge-empty-example"
+version = "0.1.0"
+dependencies = [
+ "waterui",
+ "waterui-testing",
+]
+
+[[package]]
 name = "edge-layout-example"
 version = "0.1.0"
 dependencies = [
@@ -9279,9 +9296,9 @@ dependencies = [
 
 [[package]]
 name = "rustix"
-version = "1.1.5"
+version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "891efababe418670775f199f0d233d84843c227a0949a883ce15b37c78d6629d"
+checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
 dependencies = [
  "bitflags 2.13.2",
  "errno",
@@ -12749,6 +12766,7 @@ dependencies = [
  "der",
  "dialoguer",
  "dunce",
+ "ed25519-dalek",
  "eyre",
  "filetime",
  "flate2",
@@ -12756,6 +12774,7 @@ dependencies = [
  "fs_extra",
  "futures-lite",
  "futures-util",
+ "getrandom 0.4.3",
  "glob",
  "half",
  "heck",
@@ -15199,9 +15218,9 @@ dependencies = [
 
 [[package]]
 name = "zeroize"
-version = "1.9.1"
+version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e13084392c5e4bc371903e2935a5eaeed24905a7511356b883835e18a78f6879"
+checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
 
 [[package]]
 name = "zerotrie"

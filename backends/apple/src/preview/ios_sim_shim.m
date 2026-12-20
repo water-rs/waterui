@@ -151,6 +151,11 @@ static CGFloat gLogicalWidth = 375.0;
 static CGFloat gLogicalHeight = 667.0;
 static CGFloat gScale = 2.0;
 static int32_t gColorSchemeOverride = 0; // 0 = system/light, 1 = light, 2 = dark
+static bool gHasSafeAreaOverride = false;
+static CGFloat gSafeAreaTop = 0.0;
+static CGFloat gSafeAreaLeft = 0.0;
+static CGFloat gSafeAreaBottom = 0.0;
+static CGFloat gSafeAreaRight = 0.0;
 static waterui_scene_ready_cb_t gSceneReadyCb;
 static void *gSceneReadyUserData;
 
@@ -463,10 +468,13 @@ static void apply_scene_settings(id<WaterUIMutableSceneSettings> settings) {
             (gColorSchemeOverride == 2) ? UIUserInterfaceStyleDark : UIUserInterfaceStyleLight;
         [settings setUserInterfaceStyle:style];
         [settings setCanShowAlerts:YES];
-        // Preview viewports fill the exact requested frame without device notch/home insets.
+        // Preview viewports default to zero notch/home insets unless an override is provided.
         [settings setStatusBarHeight:0.0];
         [settings setDefaultStatusBarHeight:0.0 forOrientation:UIInterfaceOrientationPortrait];
-        [settings setSafeAreaInsetsPortrait:UIEdgeInsetsZero];
+        UIEdgeInsets portraitSafeArea = gHasSafeAreaOverride
+            ? UIEdgeInsetsMake(gSafeAreaTop, gSafeAreaLeft, gSafeAreaBottom, gSafeAreaRight)
+            : UIEdgeInsetsZero;
+        [settings setSafeAreaInsetsPortrait:portraitSafeArea];
         [settings setSafeAreaInsetsPortraitUpsideDown:UIEdgeInsetsZero];
         [settings setSafeAreaInsetsLandscapeLeft:UIEdgeInsetsZero];
         [settings setSafeAreaInsetsLandscapeRight:UIEdgeInsetsZero];
@@ -1047,13 +1055,23 @@ int32_t waterui_ios_sim_preview_bootstrap(
     double logical_width,
     double logical_height,
     double scale,
-    int32_t color_scheme_override
+    int32_t color_scheme_override,
+    bool has_safe_area_override,
+    double safe_area_top,
+    double safe_area_left,
+    double safe_area_bottom,
+    double safe_area_right
 ) {
     @autoreleasepool {
         gLogicalWidth = logical_width > 0.0 ? logical_width : 375.0;
         gLogicalHeight = logical_height > 0.0 ? logical_height : 667.0;
         gScale = scale > 0.0 ? scale : 2.0;
         gColorSchemeOverride = color_scheme_override;
+        gHasSafeAreaOverride = has_safe_area_override;
+        gSafeAreaTop = safe_area_top;
+        gSafeAreaLeft = safe_area_left;
+        gSafeAreaBottom = safe_area_bottom;
+        gSafeAreaRight = safe_area_right;
         gSceneID = [NSString
             stringWithFormat:@"sceneID:%@-preview",
                              NSBundle.mainBundle.bundleIdentifier ?: @"dev.waterui.preview"];

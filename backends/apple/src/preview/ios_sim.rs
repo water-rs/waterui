@@ -7,6 +7,7 @@ use std::ffi::{CStr, c_char, c_void};
 use std::process;
 use std::ptr;
 use std::rc::Rc;
+use std::str::FromStr as _;
 use std::time::{Duration, Instant};
 
 use cocoa_ui::bitmap::{ExtendedColorSpace, HdrRaster};
@@ -24,6 +25,8 @@ use waterui_backend_core::offscreen::{CaptureColor, HdrFrame};
 use waterui_capture::ContentLedger;
 use waterui_capture::view_renderer::RenderResult;
 use waterui_core::layout::Size;
+use waterui_layout::AutomaticLayoutDirection;
+use waterui_locale::{Locale, layout_direction, layout_direction_computed};
 use waterui_preview_protocol::run::{PreviewColorScheme, PreviewRunConfig};
 use waterui_resources::ResourceContext;
 use waterui_text::install_system_font_collection;
@@ -58,6 +61,11 @@ unsafe extern "C" {
         logical_height: f64,
         scale: f64,
         color_scheme_override: i32,
+        has_safe_area_override: bool,
+        safe_area_top: f64,
+        safe_area_left: f64,
+        safe_area_bottom: f64,
+        safe_area_right: f64,
     ) -> i32;
     fn waterui_ios_sim_preview_enter_app(
         on_scene_ready: SceneReadyCallback,
@@ -85,6 +93,7 @@ struct LaunchPayload {
     view: ViewFn,
     resources: ResourceContext,
     color_scheme: Option<ColorScheme>,
+    locale_override: Option<Locale>,
     color: CaptureColor,
     config: PreviewRunConfig,
     drive: DriveFn,
@@ -104,6 +113,15 @@ pub(super) fn drive(
     let load_started = Instant::now();
     let _mtm = MainThreadMarker::new().ok_or(PreviewError::NotMainThread)?;
 
+    let locale_override = config
+        .locale()
+        .map(|tag| {
+            Locale::from_str(tag).map_err(|error| PreviewError::InvalidLocale {
+                tag: tag.to_owned(),
+                reason: error.to_string(),
+            })
+        })
+        .transpose()?;
     let logical_width = f64::from(config.width());
     let logical_height = f64::from(config.height());
     let scale = f64::from(config.scale().round().max(1.0));
@@ -116,6 +134,25 @@ pub(super) fn drive(
         Some(ColorScheme::Light) => 1,
         Some(ColorScheme::Dark) => 2,
     };
+    let rtl = locale_override
+        .as_ref()
+        .is_some_and(|locale| layout_direction(locale).is_right_to_left());
+    let (has_safe_area_override, safe_top, safe_left, safe_bottom, safe_right) = config
+        .safe_area()
+        .map_or((false, 0.0, 0.0, 0.0, 0.0), |insets| {
+            let (left, right) = if rtl {
+                (insets.trailing(), insets.leading())
+            } else {
+                (insets.leading(), insets.trailing())
+            };
+            (
+                true,
+                f64::from(insets.top()),
+                f64::from(left),
+                f64::from(insets.bottom()),
+                f64::from(right),
+            )
+        });
 
     let color = waterui_preview_host::mount_request(&config).color();
 
@@ -123,7 +160,17 @@ pub(super) fn drive(
     // so `UIScreen.mainScreen` binds to our SimFramebuffer CADisplay on first access.
     // SAFETY: called once on the main thread before UIKit initializes UIScreen.
     let boot_status = unsafe {
-        waterui_ios_sim_preview_bootstrap(logical_width, logical_height, scale, scheme_code)
+        waterui_ios_sim_preview_bootstrap(
+            logical_width,
+            logical_height,
+            scale,
+            scheme_code,
+            has_safe_area_override,
+            safe_top,
+            safe_left,
+            safe_bottom,
+            safe_right,
+        )
     };
     if boot_status != 0 {
         return Err(PreviewError::SimulatorBootstrap(format!(
@@ -141,6 +188,7 @@ pub(super) fn drive(
         view,
         resources,
         color_scheme,
+        locale_override,
         color,
         config,
         drive,
@@ -182,8 +230,13 @@ extern "C" fn on_scene_ready(window_ptr: *mut c_void, user_data: *mut c_void) {
 
     let initial_scheme = payload.color_scheme.unwrap_or_else(current_scheme);
     let installed_theme = Rc::new(theme::install(&mut env, initial_scheme));
-    let locale = install_locale(&mut env, mtm);
-    keepers.keep(locale);
+    if let Some(locale) = payload.locale_override {
+        crate::locale::install_override(&mut env, locale);
+        env.insert(AutomaticLayoutDirection(layout_direction_computed(&env)));
+    } else {
+        let locale = install_locale(&mut env, mtm);
+        keepers.keep(locale);
+    }
     keepers.keep(install_reduce_motion(&mut env, mtm));
     crate::accessibility_announcer::install(&mut env);
     keepers.keep(fonts);

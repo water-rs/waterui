@@ -182,6 +182,9 @@ fn read_control_messages(hub: &EventHub, client: ClientId, mut socket: TcpStream
             Ok(InspectorClientMessage::Subscribe { channels }) => {
                 hub.send_control(Dispatch::Subscribed { client, channels });
             }
+            Ok(InspectorClientMessage::Highlight { node }) => {
+                hub.set_highlighted_node(node);
+            }
             Ok(InspectorClientMessage::Ping) => {
                 hub.send_control(Dispatch::Ping { client });
             }
@@ -289,6 +292,7 @@ pub fn dispatch_loop(
 
         if clients.is_empty() {
             update_subscription(hub, &clients, available);
+            hub.set_highlighted_node(None);
         }
     }
 }

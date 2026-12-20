@@ -34,7 +34,9 @@ pub use collection::{
 };
 pub use font::DefaultFont;
 pub use styled::{StyledStr, TapSpan};
-pub use text::{Formatter, IntoText, Text, TextConfig, TextSelectable, text};
+pub use text::{
+    Formatter, IntoNonZeroUsizeSignal, IntoText, Text, TextConfig, TextSelectable, text,
+};
 
 /// Installs the system's fonts as the application's font collection, for a host
 /// that owns no font stack of its own.

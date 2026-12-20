@@ -2296,7 +2296,7 @@ impl Project {
         .await
         .map_err(crate::backend::FailToInitBackend::Io)?;
 
-        crate::ts::sync_leaf_ts_requirement(&crate_path, &ts_meta)
+        crate::ts::sync_leaf_ts_requirement_with_ota(&crate_path, &ts_meta, self.manifest().ota())
             .await
             .map_err(crate::backend::FailToInitBackend::Config)?;
 
@@ -2708,6 +2708,7 @@ impl Project {
             signing: SigningConfig::default(),
             assets: None,
             app_values: crate::assets::AppValuesConfig::default(),
+            ota: None,
         }
     }
 
@@ -3177,6 +3178,7 @@ fn synthetic_preview_manifest(crate_name: &CrateName, waterui_path: String) -> M
         assets: None,
         app_values: crate::assets::AppValuesConfig::default(),
         links: crate::links::LinksConfig::default(),
+        ota: None,
     }
 }
 
@@ -4785,6 +4787,9 @@ pub struct Manifest {
         skip_serializing_if = "crate::assets::AppValuesConfig::is_empty"
     )]
     app_values: crate::assets::AppValuesConfig,
+    /// Over-the-air TypeScript bundle signing and update configuration (`[ota]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ota: Option<crate::ota::OtaConfig>,
 }
 impl Manifest {
     /// Package information.
@@ -4899,6 +4904,17 @@ impl Manifest {
     #[must_use]
     pub const fn web(&self) -> Option<&web::WebConfig> {
         self.web.as_ref()
+    }
+
+    /// Over-the-air TypeScript bundle configuration (`[ota]`).
+    #[must_use]
+    pub const fn ota(&self) -> Option<&crate::ota::OtaConfig> {
+        self.ota.as_ref()
+    }
+
+    /// Replace the over-the-air TypeScript bundle configuration (`[ota]`).
+    pub fn set_ota(&mut self, ota: Option<crate::ota::OtaConfig>) {
+        self.ota = ota.filter(|cfg| !cfg.is_empty());
     }
 
     /// Apple platform declarations (`[apple]`).
@@ -5261,6 +5277,7 @@ impl Manifest {
             assets: None,
             signing: SigningConfig::default(),
             app_values: crate::assets::AppValuesConfig::default(),
+            ota: None,
         }
     }
 }

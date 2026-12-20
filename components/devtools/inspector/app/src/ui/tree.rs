@@ -18,13 +18,25 @@ use super::parts;
 pub fn view(model: Model) -> impl View {
     let filter = Binding::container(Str::from(""));
     let empty = model.tree.map(|rows| rows.is_empty()).computed();
+    let has_highlight = model.highlighted.map(|node| node.is_some()).computed();
+    let clear_model = model.clone();
 
     vstack((
         vstack((
-            parts::section_header(
-                "View tree",
-                "The accessibility tree, as assistive technology sees it.",
-            ),
+            hstack((
+                parts::section_header(
+                    "View tree",
+                    "The accessibility tree, as assistive technology sees it. Select a row to highlight it in the target.",
+                ),
+                spacer(),
+                when(has_highlight, move || {
+                    let clear_model = clear_model.clone();
+                    button("Clear highlight").action(move || {
+                        clear_model.highlighted.set(None);
+                    })
+                }),
+            ))
+            .spacing(12.0),
             TextField::new("Filter by label or role", &filter)
                 .hide_label()
                 .prompt("Filter by label or role"),
@@ -39,16 +51,23 @@ pub fn view(model: Model) -> impl View {
         .otherwise({
             let rows = rows(&model, &filter);
             let revealed = model.revealed;
+            let highlighted = model.highlighted;
             move || {
                 let revealed = revealed.clone();
+                let highlighted_for_row = highlighted.clone();
                 List::for_each(rows.clone(), move |row: TreeRow| {
                     let id = row.id();
                     let is_revealed = revealed
                         .clone()
                         .map(move |node| node == Some(id))
                         .computed();
-                    row_view(row, is_revealed)
+                    let is_highlighted = highlighted_for_row
+                        .clone()
+                        .map(move |node| node == Some(id))
+                        .computed();
+                    row_view(row, is_revealed, is_highlighted)
                 })
+                .selection(&highlighted)
             }
         }),
     ))
@@ -90,7 +109,7 @@ fn rows(model: &Model, filter: &Binding<Str>) -> SignalCollection<Computed<Vec<T
 /// A node the application asked to inspect is marked, so that opening the
 /// inspector on an element lands the eye on that element rather than on the
 /// top of a long tree.
-fn row_view(row: TreeRow, revealed: Computed<bool>) -> impl View {
+fn row_view(row: TreeRow, revealed: Computed<bool>, highlighted: Computed<bool>) -> impl View {
     let (_, depth, role, label, value, bounds, hidden, enabled) = row.into_parts();
     #[expect(
         clippy::cast_precision_loss,
@@ -106,6 +125,7 @@ fn row_view(row: TreeRow, revealed: Computed<bool>) -> impl View {
                 label_view(label),
                 hidden_badge(hidden),
                 revealed_badge(revealed),
+                highlighted_badge(highlighted),
             ))
             .spacing(8.0),
             detail_view(value, bounds),
@@ -115,6 +135,12 @@ fn row_view(row: TreeRow, revealed: Computed<bool>) -> impl View {
     ))
     .padding_with(EdgeInsets::new(6.0, 12.0, 6.0, 12.0))
     .opacity(if enabled { 1.0 } else { 0.55 })
+}
+
+fn highlighted_badge(highlighted: Computed<bool>) -> impl View {
+    when(highlighted, || {
+        text("highlighted").caption().foreground(Accent)
+    })
 }
 
 /// A node without a label is called out rather than rendered as blank space —

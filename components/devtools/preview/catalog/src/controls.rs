@@ -127,6 +127,6 @@ pub fn text_field_multiline() -> impl View {
         "Notes",
         &binding::<Str>(Str::from("First line\n第二行\n三行目\n넷째 줄")),
     )
-    .line_limit(None::<core::num::NonZeroUsize>)
+    .unlimited_lines()
     .padding()
 }

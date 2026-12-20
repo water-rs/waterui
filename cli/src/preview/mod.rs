@@ -49,7 +49,7 @@ pub use hydrolysis::{
 
 pub use request::{
     CliHydrolysisPreviewTheme, CliPreviewBackend, CliPreviewColorScheme, CliPreviewPlatform,
-    PreviewColorScheme, PreviewRequest, PreviewTarget,
+    PreviewColorScheme, PreviewEdgeInsets, PreviewRequest, PreviewTarget,
 };
 pub use video::{DEFAULT_VIDEO_FPS, HardwareVideoEncoder, encode_raw_frame_stream_to_mp4};
 pub use waterui_preview_protocol::run::{

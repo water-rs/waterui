@@ -29,6 +29,9 @@ use waterui_backend_core::SfSymbolProbe;
 
 /// The `TabsLayout` realization.
 pub fn realize_tabs_layout(value: TabsLayout<Held>, ctx: &RenderContext<'_>) -> NativeLeaf {
+    if value.is_strip_only() {
+        return super::tab_strip::realize_tab_strip(value, ctx);
+    }
     platform::tabs_leaf(value, ctx)
 }
 

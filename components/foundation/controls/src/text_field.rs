@@ -6,14 +6,13 @@ pub use crate::input::{Capitalization, ContentType, KeyboardType, SubmitLabel, T
 use core::num::NonZeroUsize;
 
 use alloc::vec::Vec;
-use nami::signal::IntoSignal;
 use nami::{Binding, Computed, SignalExt as _};
 use waterui_core::Str;
 use waterui_core::backend::{Backend, ChildSlot, MapSlots};
 use waterui_core::handler::{Handler, SharedAction};
 use waterui_core::layout::StretchAxis;
 use waterui_core::{AnyView, Environment, Native, NativeView, View, contract_violation};
-use waterui_text::{IntoText, TextConfig, styled::StyledStr};
+use waterui_text::{IntoNonZeroUsizeSignal, IntoText, TextConfig, styled::StyledStr};
 
 use crate::input::{FieldInput, ResolvedFieldInput};
 
@@ -305,12 +304,20 @@ impl<L> TextField<L> {
 
     /// Sets the maximum number of lines to show.
     ///
-    /// By default, the line limit is `Some(1)`. Pass `None` to remove the
-    /// limit, `NonZeroUsize::new(n)` or a `NonZeroUsize` for a fixed cap, or a
-    /// reactive signal producing `Option<NonZeroUsize>` to change the limit in
-    /// place.
-    pub fn line_limit(mut self, line_limit: impl IntoSignal<Option<NonZeroUsize>>) -> Self {
-        self.line_limit = line_limit.into_computed();
+    /// By default, the line limit is `Some(1)`. Pass a plain count like
+    /// `.line_limit(4)` for a fixed cap, [`Self::unlimited_lines`] to remove
+    /// the limit, or a reactive signal producing `Option<NonZeroUsize>` to
+    /// change the limit in place. A zero or negative count panics when the
+    /// limit is read.
+    pub fn line_limit(mut self, line_limit: impl IntoNonZeroUsizeSignal) -> Self {
+        self.line_limit = line_limit.into_non_zero_usize_signal();
+        self
+    }
+
+    /// Removes the line cap so Return inserts a line break and the field
+    /// grows with its content.
+    pub fn unlimited_lines(mut self) -> Self {
+        self.line_limit = Computed::constant(None);
         self
     }
 
@@ -499,12 +506,6 @@ mod tests {
     }
 
     #[test]
-    fn line_limit_none_removes_limit() {
-        let value = Binding::container(Str::from(""));
-        let _ = TextField::new("Note", &value).line_limit(None::<NonZeroUsize>);
-    }
-
-    #[test]
     fn line_limit_accepts_reactive_signal() {
         let value = Binding::container(Str::from(""));
         let limit = Binding::container(NonZeroUsize::new(2));
@@ -512,6 +513,29 @@ mod tests {
         assert_eq!(field.line_limit.snapshot(), NonZeroUsize::new(2));
         limit.set(None);
         assert_eq!(field.line_limit.snapshot(), None);
+    }
+
+    /// A plain count and `unlimited_lines` set the same signal the reactive
+    /// form does.
+    #[test]
+    fn line_limit_accepts_plain_counts_and_unlimited() {
+        let value = Binding::container(Str::from(""));
+
+        assert_eq!(
+            TextField::new("Note", &value)
+                .line_limit(3)
+                .line_limit
+                .snapshot(),
+            NonZeroUsize::new(3)
+        );
+
+        assert_eq!(
+            TextField::new("Note", &value)
+                .unlimited_lines()
+                .line_limit
+                .snapshot(),
+            None
+        );
     }
 
     #[test]

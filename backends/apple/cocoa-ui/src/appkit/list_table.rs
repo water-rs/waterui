@@ -38,17 +38,19 @@ use std::fmt;
 use std::ptr::NonNull;
 use std::rc::Rc;
 
+use block2::RcBlock;
+
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send};
 use objc2_app_kit::{
     NSAccessibilityIndexAttribute, NSAccessibilityRoleAttribute, NSAccessibilityRowRole,
     NSBezelStyle, NSBezierPath, NSButton, NSColor, NSControlTextEditingDelegate, NSDragOperation,
-    NSDraggingInfo, NSFont, NSLayoutConstraint, NSPasteboardItem, NSPasteboardType,
-    NSPasteboardWriting, NSRectFill, NSScrollView, NSTableColumn, NSTableRowView, NSTableView,
-    NSTableViewAnimationOptions, NSTableViewDataSource, NSTableViewDelegate,
-    NSTableViewDropOperation, NSTableViewSelectionHighlightStyle, NSTableViewStyle, NSTextField,
-    NSView,
+    NSDraggingInfo, NSFont, NSImage, NSLayoutConstraint, NSPasteboardItem, NSPasteboardType,
+    NSPasteboardWriting, NSRectFill, NSScrollView, NSTableColumn, NSTableRowActionEdge,
+    NSTableRowView, NSTableView, NSTableViewAnimationOptions, NSTableViewDataSource,
+    NSTableViewDelegate, NSTableViewDropOperation, NSTableViewRowAction, NSTableViewRowActionStyle,
+    NSTableViewSelectionHighlightStyle, NSTableViewStyle, NSTextField, NSView,
 };
 use objc2_foundation::{
     NSArray, NSIndexSet, NSInteger, NSMutableIndexSet, NSNotFound, NSNotification,
@@ -72,6 +74,40 @@ const COLUMN_IDENTIFIER: &str = "content";
 /// away with the rows. A list opening on a section header puts the gap
 /// below that header instead (see [`TableView::TOP_GAP`]).
 const TOP_GAP: f64 = 10.0;
+
+/// Logical horizontal edge of a row that reveals trackpad swipe actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwipeEdge {
+    /// Leading edge (`NSTableRowActionEdge::Leading`).
+    Leading,
+    /// Trailing edge (`NSTableRowActionEdge::Trailing`).
+    Trailing,
+}
+
+/// One row swipe action presented through `NSTableViewRowAction`.
+pub struct SwipeActionItem {
+    /// Title shown on the action button.
+    pub title: String,
+    /// Optional icon image shown alongside the title.
+    pub image: Option<Retained<NSImage>>,
+    /// Optional background tint colour; `None` keeps `AppKit`'s default for the style.
+    pub background_color: Option<Retained<NSColor>>,
+    /// Whether the action uses `NSTableViewRowActionStyle::Destructive`.
+    pub destructive: bool,
+    /// Invoked when the user triggers this row action.
+    pub handler: Rc<dyn Fn()>,
+}
+
+impl fmt::Debug for SwipeActionItem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SwipeActionItem")
+            .field("title", &self.title)
+            .field("has_image", &self.image.is_some())
+            .field("has_background_color", &self.background_color.is_some())
+            .field("destructive", &self.destructive)
+            .finish_non_exhaustive()
+    }
+}
 
 /// The data the wrapped `NSTableView` reads rows from — the list's model.
 ///
@@ -140,6 +176,18 @@ pub trait TableSource {
     fn accept_drop(&self, table: &TableView, row: usize, payload: &str) -> bool {
         let _ = (table, row, payload);
         false
+    }
+
+    /// Native trackpad swipe actions for `row` on `edge`
+    /// (`tableView:rowActionsForRow:edge:`). Defaults to none.
+    fn swipe_actions(
+        &self,
+        table: &TableView,
+        row: usize,
+        edge: SwipeEdge,
+    ) -> Vec<SwipeActionItem> {
+        let _ = (table, row, edge);
+        Vec::new()
     }
 }
 
@@ -527,6 +575,55 @@ define_class!(
                     source.selection_did_change(self);
                 }
             });
+        }
+
+        #[unsafe(method_id(tableView:rowActionsForRow:edge:))]
+        fn row_actions_for_row(
+            &self,
+            table_view: &NSTableView,
+            row: NSInteger,
+            edge: NSTableRowActionEdge,
+        ) -> Retained<NSArray<NSTableViewRowAction>> {
+            let swipe_edge = match edge {
+                NSTableRowActionEdge::Leading => SwipeEdge::Leading,
+                _ => SwipeEdge::Trailing,
+            };
+            let items = guarded("TableView rowActionsForRow", || {
+                self.ivars().source().map_or_else(Vec::new, |source| {
+                    source.swipe_actions(self, row.cast_unsigned(), swipe_edge)
+                })
+            });
+            let mut actions = Vec::with_capacity(items.len());
+            for item in items {
+                let handler = Rc::clone(&item.handler);
+                let table = table_view.retain();
+                let block = RcBlock::new(
+                    move |_action: NonNull<NSTableViewRowAction>, _row: NSInteger| {
+                        guarded("TableView rowAction handler", || {
+                            handler();
+                            table.setRowActionsVisible(false);
+                        });
+                    },
+                );
+                let style = if item.destructive {
+                    NSTableViewRowActionStyle::Destructive
+                } else {
+                    NSTableViewRowActionStyle::Regular
+                };
+                let action = NSTableViewRowAction::rowActionWithStyle_title_handler(
+                    style,
+                    &NSString::from_str(&item.title),
+                    &block,
+                );
+                if let Some(image) = item.image {
+                    action.setImage(Some(&image));
+                }
+                if let Some(color) = item.background_color {
+                    action.setBackgroundColor(Some(&color));
+                }
+                actions.push(action);
+            }
+            NSArray::from_retained_slice(&actions)
         }
     }
 

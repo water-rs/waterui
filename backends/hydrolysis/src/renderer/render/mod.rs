@@ -41,6 +41,8 @@ pub use render_context::HydrolysisWindowOrigin;
 pub use render_context::RenderContext;
 pub use render_context::{WidgetRenderContext, bounded_proposal};
 pub use state::HydroState;
+#[cfg(hydrolysis_inspector)]
+pub use state::{CostPassKind, LayoutCostCollector};
 pub use view_helpers::*;
 pub use view_helpers::{
     anchor_point, path_commands_to_path, resolved_shape_to_path, transformed_rect,

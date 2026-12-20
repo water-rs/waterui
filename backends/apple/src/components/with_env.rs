@@ -169,6 +169,10 @@ pub fn realize_environment_metadata(
             state: Rc::clone(&state),
         },
     );
+    // An env-only wrapper holds one child: its identifier lands on the
+    // child's control, not this host.
+    #[cfg(target_os = "macos")]
+    leaf.set_accessibility_target(state.child.accessibility_target());
     if let Some(claim) = transition {
         leaf.set_transition(claim);
     }

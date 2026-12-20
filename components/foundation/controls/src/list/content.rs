@@ -35,7 +35,6 @@ use nami::collection::Collection;
 use nami::signal::IntoSignal;
 use waterui_color::Color;
 use waterui_core::backend::{Backend, ChildSlot, MapSlots};
-use waterui_core::env::with;
 use waterui_core::handler::{AnyViewBuilder, Handler};
 use waterui_core::id::TaggedView;
 use waterui_core::layout::StretchAxis;
@@ -479,6 +478,7 @@ pub struct Row<L> {
     value_color: Option<Color>,
     deletable: Option<bool>,
     on_delete: Option<StaticOnDelete>,
+    swipe_actions: Option<super::ListRowSwipeActions>,
 }
 
 impl<L> core::fmt::Debug for Row<L> {
@@ -538,6 +538,19 @@ impl<L> Row<L> {
         self
     }
 
+    /// Attaches custom swipe actions to `edge` of this static row.
+    #[must_use]
+    pub fn swipe_actions(
+        mut self,
+        edge: super::SwipeEdge,
+        actions: impl super::IntoSwipeActions,
+    ) -> Self {
+        self.swipe_actions
+            .get_or_insert_with(super::ListRowSwipeActions::default)
+            .set_edge(edge, actions.into_swipe_actions());
+        self
+    }
+
     /// Makes the row selectable by `tag`: a list whose selection holds `tag`
     /// shows this row selected, and selecting the row writes `tag`.
     #[must_use]
@@ -555,6 +568,7 @@ impl<L: LabelKind> Row<L> {
             layout: self.layout,
             value_color: self.value_color.clone(),
             deletable: self.deletable,
+            swipe_actions: self.swipe_actions.clone(),
         }
     }
 }
@@ -629,6 +643,7 @@ pub struct RowContent<L> {
     layout: RowLayout,
     value_color: Option<Color>,
     deletable: Option<bool>,
+    swipe_actions: Option<super::ListRowSwipeActions>,
 }
 
 impl<L: LabelKind> RowContent<L> {
@@ -645,26 +660,37 @@ impl<L: LabelKind> RowContent<L> {
 impl<L: LabelKind> View for RowContent<L> {
     fn body(self, env: &Environment) -> impl View {
         let deletable = self.deletable;
+        let swipe_actions = self.swipe_actions.clone();
         let native = Native::new(self.into_config::<AnyView>(env));
-        match deletable {
-            Some(deletable) => OneOf2::A(with(
-                native,
-                super::ListRowDeletable(deletable.into_computed()),
-            )),
-            None => OneOf2::B(native),
+        if deletable.is_some() || swipe_actions.is_some() {
+            let mut next_env = env.clone();
+            if let Some(deletable) = deletable {
+                next_env.insert(super::ListRowDeletable(deletable.into_computed()));
+            }
+            if let Some(swipe_actions) = swipe_actions {
+                next_env.insert(swipe_actions);
+            }
+            OneOf2::A(waterui_core::Metadata::new(native, next_env))
+        } else {
+            OneOf2::B(native)
         }
     }
 
     fn dispatch<B: Backend>(self, backend: &mut B, env: &Environment, cx: B::Ctx) -> B::Output {
         let deletable = self.deletable;
+        let swipe_actions = self.swipe_actions.clone();
         let config = self.into_config::<B::Slot>(env);
-        match deletable {
-            Some(deletable) => with(
-                Native::new(config),
-                super::ListRowDeletable(deletable.into_computed()),
-            )
-            .dispatch(backend, env, cx),
-            None => backend.native(config, env, cx),
+        if deletable.is_some() || swipe_actions.is_some() {
+            let mut next_env = env.clone();
+            if let Some(deletable) = deletable {
+                next_env.insert(super::ListRowDeletable(deletable.into_computed()));
+            }
+            if let Some(swipe_actions) = swipe_actions {
+                next_env.insert(swipe_actions);
+            }
+            waterui_core::Metadata::new(Native::new(config), next_env).dispatch(backend, env, cx)
+        } else {
+            backend.native(config, env, cx)
         }
     }
 }
@@ -732,6 +758,7 @@ pub fn row<M, L: IntoLabel<M>>(label: L, value: impl IntoText) -> Row<L::Kind> {
         value_color: None,
         deletable: None,
         on_delete: None,
+        swipe_actions: None,
     }
 }
 

@@ -7,8 +7,6 @@
 //! or padding: the style package installed on the backend decides how the
 //! components look.
 
-use core::num::NonZeroUsize;
-
 use waterui::Url;
 use waterui::app::{App, Windows};
 use waterui::component::list::List;
@@ -191,10 +189,7 @@ fn thread_row(thread: Thread) -> impl View {
                 star(),
             )),
             text(thread.subject).body(),
-            text(thread.snippet)
-                .caption()
-                .line_limit(NonZeroUsize::new(2))
-                .muted(),
+            text(thread.snippet).caption().line_limit(2).muted(),
             thread.photo_asset.map(|name| {
                 Photo::new(asset(name))
                     .resizable()

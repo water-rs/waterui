@@ -75,3 +75,43 @@ globs = [
     ".github/ISSUE_TEMPLATE/**",
 ]
 mark-changed = []
+
+# The shared tool's own sections: `[scope]` tunes how much of a lane an
+# affected set must reach to count as workspace-wide, and `[[group]]`
+# lanes are what affected.yml's `groups` output carries — each consumer
+# reads its lane's `hit` and rendered scope.
+
+# A pull request whose affected packages reach this share of a lane's
+# members re-checks most of the workspace anyway, so it gets the
+# 30-minute integration lint budget instead of the 10-minute scoped gate
+# (#3229). A cherenkov-gpu change reaches about 74% of the Linux lane and
+# overran the scoped gate (#3246).
+[scope]
+workspace-wide-share = 0.7
+
+# The Linux lint lane: every member except the crates the Linux lint
+# never compiles — they build only on Apple hosts, so the macOS legs lint
+# them and the `-p` list drops them (`-p` and `--exclude` cannot be
+# combined).
+[[group]]
+name = "linux"
+packages = ["*"]
+exclude = ["waterui-apple", "cocoa-ui", "liquid-glass-example"]
+
+# The packages whose `--all-targets` compile `include_bytes!`s a file the
+# Cherenkov scene generator writes (their test targets embed
+# `scenes/fonts/*` subsets), so the gate generates the fonts before
+# checking them. Test-only code never compiles for a dependent, so the
+# lane names the owners directly rather than closing over
+# dev-dependencies; cherenkov-cpu's integration tests and cherenkov-bench
+# read the corpus at run time and stay out — jobs that run tests generate
+# it themselves.
+[[group]]
+name = "scene-assets"
+packages = ["cherenkov-oracle", "cherenkov-gpu", "cherenkov-cpu"]
+
+# A change to the MSRV check itself must run the check; the lane has no
+# packages, only the action's paths.
+[[group]]
+name = "msrv-check"
+paths = [".github/actions/msrv/**"]

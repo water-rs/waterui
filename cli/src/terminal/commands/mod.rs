@@ -227,6 +227,7 @@ pub mod gc;
 pub mod init;
 pub mod inspector;
 pub mod mcp;
+pub mod ota;
 pub mod package;
 pub mod preview;
 pub mod run;

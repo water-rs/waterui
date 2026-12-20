@@ -40,8 +40,9 @@ mod suite {
     use waterui::{AnyView, Bundle, ImageAsset, ResourceContext};
     use waterui_apple::preview::{PreviewError, capture_hdr};
     use waterui_preview_protocol::run::{
-        DEFAULT_CONTENT_DEADLINE, DEFAULT_PREVIEW_SCALE, PREVIEW_RUN_CONFIG_ENV, PreviewRunConfig,
-        PreviewRunMode, RawFrameStreamReader, RawPixelFormat, RunConfigError, VideoCaptureConfig,
+        DEFAULT_CONTENT_DEADLINE, DEFAULT_PREVIEW_SCALE, PREVIEW_RUN_CONFIG_ENV, PreviewEdgeInsets,
+        PreviewRunConfig, PreviewRunMode, RawFrameStreamReader, RawPixelFormat, RunConfigError,
+        VideoCaptureConfig,
     };
 
     /// The argument that turns a spawned copy of this binary into a
@@ -214,12 +215,33 @@ mod suite {
                 "cannot parse preview run configuration",
             ),
         ]);
+        all.extend(env_override_trials());
         all.extend(hdr_and_color_trials());
         #[cfg(feature = "video")]
         all.extend(video_trials());
         #[cfg(feature = "webview")]
         all.extend(webview_trials());
         all
+    }
+
+    fn env_override_trials() -> Vec<Trial> {
+        vec![
+            png_trial(
+                "preview::applies_locale_override_into_environment",
+                "locale_override_ar",
+                None,
+            ),
+            failure_trial(
+                "preview::rejects_invalid_locale_override",
+                "invalid_locale",
+                "invalid preview locale",
+            ),
+            failure_trial(
+                "preview::rejects_macos_safe_area_override",
+                "macos_safe_area",
+                "do not support non-zero window safe-area",
+            ),
+        ]
     }
 
     #[cfg(all(
@@ -747,6 +769,9 @@ mod suite {
                 .map_err(Into::into),
             "missing_config" => missing_config_run().map_err(Into::into),
             "malformed_config" => malformed_config_run().map_err(Into::into),
+            "locale_override_ar" => locale_override_run().map_err(Into::into),
+            "invalid_locale" => invalid_locale_run().map_err(Into::into),
+            "macos_safe_area" => macos_safe_area_run().map_err(Into::into),
             #[cfg(feature = "video")]
             other if video_child_slug(other) => video_child(other),
             #[cfg(all(
@@ -999,15 +1024,24 @@ mod suite {
         hdr: bool,
         view: impl Fn() -> V + 'static,
     ) -> Result<(), PreviewError> {
+        run_with_loaded_config(
+            slug,
+            &PreviewRunConfig::new(width, height, mode, content_deadline).with_hdr(hdr),
+            view,
+        )
+    }
+
+    fn run_with_loaded_config<V: View>(
+        slug: &str,
+        written_config: &PreviewRunConfig,
+        view: impl Fn() -> V + 'static,
+    ) -> Result<(), PreviewError> {
         let dir = output_dir();
         fs::create_dir_all(&dir).expect("the preview capture directory is creatable");
         let config_path = dir.join(format!("{slug}.run-config.json"));
         fs::write(
             &config_path,
-            serde_json::to_string_pretty(
-                &PreviewRunConfig::new(width, height, mode, content_deadline).with_hdr(hdr),
-            )
-            .expect("a run configuration serializes"),
+            serde_json::to_string_pretty(written_config).expect("a run configuration serializes"),
         )
         .expect("the run configuration writes");
         // SAFETY: the child owns its process on `main` — `run` has not
@@ -1026,6 +1060,75 @@ mod suite {
             move || AnyView::new(view()),
             ResourceContext::new(assets_dir, fonts_dir),
             config,
+        )
+    }
+
+    struct LocaleAssertionView;
+
+    impl View for LocaleAssertionView {
+        fn body(self, env: &Environment) -> impl View {
+            assert_eq!(
+                waterui::locale::locale_binding(env)
+                    .snapshot()
+                    .canonical_tag(),
+                "ar",
+                "preview locale override must update locale_binding"
+            );
+            assert_eq!(
+                waterui::layout::layout_direction(env).snapshot(),
+                waterui::layout::LayoutDirection::RightToLeft,
+                "Arabic preview locale override must install RightToLeft layout direction"
+            );
+            text("ok")
+        }
+    }
+
+    fn locale_override_run() -> Result<(), PreviewError> {
+        let output = output_dir().join("locale_override_ar.png");
+        let result = run_with_loaded_config(
+            "locale_override_ar",
+            &PreviewRunConfig::new(
+                160.0,
+                80.0,
+                PreviewRunMode::Image { output },
+                DEFAULT_CONTENT_DEADLINE,
+            )
+            .with_locale("ar"),
+            || LocaleAssertionView,
+        );
+        if result.is_ok() {
+            assert_background_application();
+        }
+        result
+    }
+
+    fn invalid_locale_run() -> Result<(), PreviewError> {
+        let output = output_dir().join("invalid_locale.png");
+        run_with_loaded_config(
+            "invalid_locale",
+            &PreviewRunConfig::new(
+                160.0,
+                80.0,
+                PreviewRunMode::Image { output },
+                DEFAULT_CONTENT_DEADLINE,
+            )
+            .with_locale("not a valid locale!"),
+            || text("unreachable"),
+        )
+    }
+
+    fn macos_safe_area_run() -> Result<(), PreviewError> {
+        let output = output_dir().join("macos_safe_area.png");
+        run_with_loaded_config(
+            "macos_safe_area",
+            &PreviewRunConfig::new(
+                160.0,
+                80.0,
+                PreviewRunMode::Image { output },
+                DEFAULT_CONTENT_DEADLINE,
+            )
+            .with_safe_area(PreviewEdgeInsets::all(20.0)),
+            || text("unreachable"),
         )
     }
 
@@ -2416,6 +2519,104 @@ mod suite {
             rgba,
             Alpha::Premultiplied,
         )?;
+
+        assert_visibility_preserved_after_toggle(mtm, &env, Instant::now())?;
+        Ok(())
+    }
+
+    /// The second mount of `offscreen_session_toggle_run`: a `selected`
+    /// container keeps its accessibility subtree and `a11y_id` reaches the
+    /// tree's `author_id`; `a11y_hidden` removes and restores it.
+    #[cfg(all(
+        feature = "gpu_surface",
+        feature = "offscreen-session",
+        target_os = "macos"
+    ))]
+    fn assert_visibility_preserved_after_toggle(
+        mtm: MainThreadMarker,
+        env: &Environment,
+        start: Instant,
+    ) -> Result<(), Box<dyn StdError>> {
+        use accesskit::{Role, TreeUpdate};
+        use waterui_apple::native_test_support::view_renderer::AppleOffscreenRenderer;
+        use waterui_backend_core::offscreen::{MountRequest, OffscreenMount, OffscreenSession};
+
+        let hidden = binding(false);
+        let selected = binding(true);
+        let mut session = AppleOffscreenRenderer::new(mtm).mount(
+            {
+                let hidden = hidden.clone();
+                let selected = selected.clone();
+                move || {
+                    hstack((
+                        button("Close")
+                            .action(|| {})
+                            .width(80.0)
+                            .height(26.0)
+                            .a11y_id("tab.close"),
+                        button("Other").action(|| {}),
+                    ))
+                    .a11y_id("tab.group")
+                    .selected(selected.clone())
+                    .a11y_hidden(hidden.clone())
+                }
+            },
+            env,
+            MountRequest::new(waterui::layout::Size::new(240.0, 80.0), 2.0),
+        )?;
+        let close_button = |update: &TreeUpdate| {
+            update.nodes.iter().any(|(_, node)| {
+                node.role() == Role::Button
+                    && node.label() == Some("Close")
+                    && node.author_id() == Some("tab.close")
+            })
+        };
+        let has_button = |update: &TreeUpdate| {
+            update
+                .nodes
+                .iter()
+                .any(|(_, node)| node.role() == Role::Button)
+        };
+        let update = session
+            .pump_at(start, false)
+            .tree_update
+            .ok_or("the second mount's first pump reports a tree")?;
+        assert!(
+            close_button(&update),
+            "a sized control keeps its own identifier under selection"
+        );
+        assert!(
+            update.nodes.iter().any(|(_, node)| {
+                node.role() == Role::Button
+                    && node.label() == Some("Other")
+                    && node.author_id() != Some("tab.group")
+            }),
+            "a stack's identifier never lands on a child"
+        );
+        hidden.set(true);
+        let update = session
+            .pump_at(start + Duration::from_millis(16), false)
+            .tree_update
+            .ok_or("the hidden pump reports a tree")?;
+        assert!(!has_button(&update), "a11y_hidden removes the subtree");
+        selected.set(false);
+        let update = session
+            .pump_at(start + Duration::from_millis(32), false)
+            .tree_update
+            .ok_or("the selection-only pump reports a tree")?;
+        assert!(
+            !has_button(&update),
+            "a selected delivery stays hidden under an explicit a11y_hidden"
+        );
+        hidden.set(false);
+        let update = session
+            .pump_at(start + Duration::from_millis(48), false)
+            .tree_update
+            .ok_or("the restored pump reports a tree")?;
+        assert!(
+            close_button(&update),
+            "unhiding restores the subtree with selection left a property"
+        );
         Ok(())
     }
 

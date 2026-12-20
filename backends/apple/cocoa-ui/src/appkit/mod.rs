@@ -118,8 +118,8 @@ mod scroll;
 pub use scroll::ScrollView;
 mod stepper;
 pub use list_table::{
-    DeleteButton, RowCardPosition, RowContainer, SectionHeader, SectionKind, TableRowView,
-    TableSource, TableStyle, TableView as ListTableView,
+    DeleteButton, RowCardPosition, RowContainer, SectionHeader, SectionKind, SwipeActionItem,
+    SwipeEdge, TableRowView, TableSource, TableStyle, TableView as ListTableView,
 };
 pub use stepper::Stepper;
 pub use table::{TableSortIndicator, TableView};

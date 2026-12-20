@@ -14,6 +14,8 @@ pub mod search;
 pub mod split;
 /// Tab navigation containers.
 pub mod tab;
+/// Standalone reactive tab strip.
+pub mod tab_strip;
 mod transition;
 
 use alloc::{
@@ -56,7 +58,10 @@ pub use split::{
     ColumnWidth, NavigationSplitColumnVisibility, NavigationSplitLayout, NavigationSplitStyle,
     NavigationSplitView,
 };
-pub use tab::{BadgeValue, Tab, TabBarMinimizeBehavior, TabRole, TabStyle, Tabs, TabsLayout};
+pub use tab::{
+    BadgeValue, Tab, TabBarMinimizeBehavior, TabMove, TabRole, TabStyle, Tabs, TabsLayout,
+};
+pub use tab_strip::{TabStrip, TabStripItem, TabStripSet};
 use transition::TransitionKeyRegistry;
 pub use transition::{
     AnyNavigationTransition, CoreTransitionMarker, IntoNavigationTransition, IntoTransitionSpec,

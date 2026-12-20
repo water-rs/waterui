@@ -12,7 +12,6 @@
 use alloc::boxed::Box;
 use alloc::collections::BTreeSet;
 use alloc::rc::{Rc, Weak};
-#[cfg(target_os = "macos")]
 use alloc::string::ToString;
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
@@ -33,8 +32,9 @@ use waterui_animation::animation::ChangeAnimation;
 use waterui_backend_core::Environment;
 use waterui_backend_core::scroll::animated_row_scroll_approach;
 use waterui_controls::list::{
-    ListConfig, ListEdits, ListRowDeletable, ListRowInsets, ListRowTags, ListScrollController,
-    ListSection, ListSections, ListSelection, ListStyle, ListTagId,
+    ListConfig, ListEdits, ListRowDeletable, ListRowInsets, ListRowSwipeActions, ListRowTags,
+    ListScrollController, ListSection, ListSections, ListSelection, ListStyle, ListTagId,
+    SwipeEdge as WaterSwipeEdge,
 };
 use waterui_core::Computed;
 use waterui_core::id::Id as RawId;
@@ -63,10 +63,13 @@ use waterui_core::backend::MapSlots as _;
 #[cfg(target_os = "macos")]
 use cocoa_ui::appkit::{
     DeleteButton, ListTableView as TableView, RowCardPosition, RowContainer, SectionHeader,
-    SectionKind, TableRowView, TableSource, TableStyle,
+    SectionKind, SwipeActionItem, SwipeEdge as KitSwipeEdge, TableRowView, TableSource, TableStyle,
 };
 #[cfg(target_os = "ios")]
-use cocoa_ui::uikit::{IndexPath, SectionKind, TableCell, TableSource, TableStyle, TableView};
+use cocoa_ui::uikit::{
+    IndexPath, SectionKind, SwipeActionItem, SwipeActionsConfig, SwipeEdge as KitSwipeEdge,
+    TableCell, TableSource, TableStyle, TableView,
+};
 
 #[cfg(target_os = "macos")]
 const fn appkit_table_style(style: ListStyle) -> TableStyle {
@@ -118,6 +121,51 @@ fn row_height(content_height: f64, insets: KitInsets, minimum: f64) -> f64 {
 /// A resolved section `Text` as its live styled-string signal.
 fn resolve_text(text: &Text, env: &Environment) -> Computed<StyledStr> {
     text.resolve(env).into_content()
+}
+
+#[cfg(target_os = "macos")]
+type SwipeActionPlatformImage = cocoa_ui::objc2_app_kit::NSImage;
+#[cfg(target_os = "ios")]
+type SwipeActionPlatformImage = cocoa_ui::objc2_ui_kit::UIImage;
+
+/// Resolves a swipe action's icon slot into an SF Symbol name or a rasterized
+/// template image without coupling `list` to the `menu` feature.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn resolve_swipe_action_icon(
+    icon: Option<&waterui_controls::IconSlot<Held>>,
+    env: &Environment,
+) -> (
+    Option<alloc::string::String>,
+    Option<cocoa_ui::Retained<SwipeActionPlatformImage>>,
+) {
+    let Some(slot) = icon else {
+        return (None, None);
+    };
+    let mut probe = waterui_backend_core::SfSymbolProbe::default();
+    if slot.probe(&mut probe, env)
+        && let Some(symbol) = probe.name()
+    {
+        return (Some(alloc::string::String::from(symbol)), None);
+    }
+    let Some(mtm) = cocoa_ui::MainThreadMarker::new() else {
+        return (None, None);
+    };
+    let leaf = crate::contract::RenderContext::entry(env, mtm).realize(slot.build());
+    let size = leaf
+        .layout()
+        .measure(waterui_core::layout::ProposalSize {
+            width: None,
+            height: None,
+        })
+        .size;
+    cocoa_ui::view::set_frame(
+        leaf.view(),
+        cocoa_ui::Rect::new(0.0, 0.0, f64::from(size.width), f64::from(size.height)),
+    );
+    (
+        None,
+        cocoa_ui::bitmap::view_template_image(leaf.view(), 16.0),
+    )
 }
 
 /// `computeListSectionGroups`'s answer: a band's texts and how many items
@@ -674,6 +722,8 @@ struct Shared {
     /// The `ListRowDeletable` signal each rendered row resolved under, by item id.
     #[cfg(target_os = "ios")]
     deletable_rows: RefCell<HashMap<ItemId, Computed<bool>>>,
+    /// Custom row swipe actions and resolved row environment, by item id.
+    swipe_action_rows: RefCell<HashMap<ItemId, (ListRowSwipeActions, Environment)>>,
     /// Pending scroll request waiting for its target item identity to land
     /// in `item_ids` (e.g. a newly pushed row whose membership flush is queued).
     pending_scroll: Option<PendingListScroll>,
@@ -726,6 +776,9 @@ impl Shared {
             .retain(|id, _| seen.contains(id));
         #[cfg(target_os = "ios")]
         self.deletable_rows
+            .get_mut()
+            .retain(|id, _| seen.contains(id));
+        self.swipe_action_rows
             .get_mut()
             .retain(|id, _| seen.contains(id));
     }
@@ -809,6 +862,13 @@ impl Shared {
         self.deletable_rows
             .borrow_mut()
             .insert(id, deletable.clone());
+        if let Some(swipe_actions) = resolved_env.get::<ListRowSwipeActions>() {
+            self.swipe_action_rows
+                .borrow_mut()
+                .insert(id, (swipe_actions.clone(), resolved_env));
+        } else {
+            self.swipe_action_rows.borrow_mut().remove(&id);
+        }
         (insets, deletable, leaf)
     }
 
@@ -2242,6 +2302,79 @@ mod platform_impl {
             edits.delete(&env, id);
         }
 
+        fn swipe_actions(
+            &self,
+            _table: &TableView,
+            index: IndexPath,
+            edge: KitSwipeEdge,
+        ) -> Option<SwipeActionsConfig> {
+            let (swipe_actions, row_env) = {
+                let state = self.state.borrow();
+                let Some(DisplayRow::Live(flat)) = state.display_at(index.section, index.row)
+                else {
+                    return None;
+                };
+                let &id = state.item_ids.get(flat)?;
+                if let Some(entry) = state.swipe_action_rows.borrow().get(&id).cloned() {
+                    entry
+                } else {
+                    let _ = state.render_row(flat);
+                    state.swipe_action_rows.borrow().get(&id).cloned()?
+                }
+            };
+            let water_edge = match edge {
+                KitSwipeEdge::Leading => WaterSwipeEdge::Leading,
+                KitSwipeEdge::Trailing => WaterSwipeEdge::Trailing,
+            };
+            let edge_cfg = swipe_actions.for_edge(water_edge)?;
+            let allows_full_swipe = edge_cfg.full_swipe_enabled().snapshot();
+            let actions = edge_cfg
+                .actions()
+                .snapshot()
+                .into_iter()
+                .filter(|action| action.is_enabled().snapshot())
+                .map(|action| {
+                    let title = action
+                        .label()
+                        .semantic_text()
+                        .resolve(&row_env)
+                        .into_content()
+                        .snapshot()
+                        .to_plain()
+                        .to_string();
+                    let icon = action.icon_slot::<Held>();
+                    let (symbol_name, raster_image) =
+                        resolve_swipe_action_icon(icon.as_ref(), &row_env);
+                    let image = symbol_name
+                        .and_then(|name| {
+                            cocoa_ui::objc2_ui_kit::UIImage::systemImageNamed(
+                                &objc2_foundation::NSString::from_str(&name),
+                            )
+                        })
+                        .or(raster_image);
+                    let background_color = action.tint_color().map(|color| {
+                        crate::components::resolved_color::platform_color(
+                            &color.resolve(&row_env).snapshot(),
+                        )
+                    });
+                    let destructive = action.is_destructive();
+                    let shared = action.action().clone();
+                    let action_env = row_env.clone();
+                    SwipeActionItem {
+                        title,
+                        image,
+                        background_color,
+                        destructive,
+                        handler: Rc::new(move || shared.run(&action_env)),
+                    }
+                })
+                .collect();
+            Some(SwipeActionsConfig {
+                actions,
+                allows_full_swipe,
+            })
+        }
+
         fn can_move_row(&self, _table: &TableView, index: IndexPath) -> bool {
             let state = self.state.borrow();
             let Some(DisplayRow::Live(flat)) = state.display_at(index.section, index.row) else {
@@ -2877,6 +3010,82 @@ mod platform_impl {
             edits.move_row(&env, from_id, to_id, from_in_part, to_in_part);
             true
         }
+
+        fn swipe_actions(
+            &self,
+            _table: &TableView,
+            row: usize,
+            edge: KitSwipeEdge,
+        ) -> Vec<SwipeActionItem> {
+            let Some((swipe_actions, row_env)) = ({
+                let state = self.state.borrow();
+                match state.flat_layout.get(row) {
+                    Some(&FlatEntry::Row(flat)) => {
+                        let Some(&id) = state.item_ids.get(flat) else {
+                            return Vec::new();
+                        };
+                        if let Some(entry) = state.swipe_action_rows.borrow().get(&id).cloned() {
+                            Some(entry)
+                        } else {
+                            let _ = state.render_row(flat);
+                            state.swipe_action_rows.borrow().get(&id).cloned()
+                        }
+                    }
+                    _ => None,
+                }
+            }) else {
+                return Vec::new();
+            };
+            let water_edge = match edge {
+                KitSwipeEdge::Leading => WaterSwipeEdge::Leading,
+                KitSwipeEdge::Trailing => WaterSwipeEdge::Trailing,
+            };
+            let Some(edge_cfg) = swipe_actions.for_edge(water_edge) else {
+                return Vec::new();
+            };
+            edge_cfg
+                .actions()
+                .snapshot()
+                .into_iter()
+                .filter(|action| action.is_enabled().snapshot())
+                .map(|action| {
+                    let title = action
+                        .label()
+                        .semantic_text()
+                        .resolve(&row_env)
+                        .into_content()
+                        .snapshot()
+                        .to_plain()
+                        .to_string();
+                    let icon = action.icon_slot::<Held>();
+                    let (symbol_name, raster_image) =
+                        resolve_swipe_action_icon(icon.as_ref(), &row_env);
+                    let image = symbol_name
+                        .and_then(|name| {
+                            cocoa_ui::objc2_app_kit::NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                                &objc2_foundation::NSString::from_str(&name),
+                                None,
+                            )
+                        })
+                        .or(raster_image);
+                    let background_color = action.tint_color().map(|color| {
+                        crate::components::resolved_color::platform_color(
+                            &color.resolve(&row_env).snapshot(),
+                        )
+                    });
+                    let destructive = action.is_destructive();
+                    let shared = action.action().clone();
+                    let action_env = row_env.clone();
+                    SwipeActionItem {
+                        title,
+                        image,
+                        background_color,
+                        destructive,
+                        handler: Rc::new(move || shared.run(&action_env)),
+                    }
+                })
+                .collect()
+        }
     }
 }
 
@@ -3073,6 +3282,7 @@ fn render(config: &ListConfig<Held>, ctx: &RenderContext<'_>) -> NativeLeaf {
     let mut row_env = ctx.env().clone();
     row_env.remove::<ListRowDeletable>();
     row_env.remove::<ListRowInsets>();
+    row_env.remove::<ListRowSwipeActions>();
     let state = Rc::new(RefCell::new(Shared {
         contents: config.contents().clone(),
         snapshot: config.contents().snapshot(),
@@ -3112,6 +3322,7 @@ fn render(config: &ListConfig<Held>, ctx: &RenderContext<'_>) -> NativeLeaf {
         disabled_rows: RefCell::new(HashMap::new()),
         #[cfg(target_os = "ios")]
         deletable_rows: RefCell::new(HashMap::new()),
+        swipe_action_rows: RefCell::new(HashMap::new()),
         pending_scroll: None,
     }));
 

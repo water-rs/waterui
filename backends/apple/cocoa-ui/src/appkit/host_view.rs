@@ -1251,6 +1251,12 @@ impl HostView {
         self.ivars().accessibility_hidden.set(hidden);
     }
 
+    /// Whether this host explicitly hides its accessibility subtree.
+    #[must_use]
+    pub fn is_accessibility_hidden(&self) -> bool {
+        self.ivars().accessibility_hidden.get()
+    }
+
     /// Whether the intrinsic content size reports the height the current
     /// Auto Layout width produces.
     ///

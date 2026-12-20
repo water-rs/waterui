@@ -655,6 +655,28 @@ impl InspectorRuntime {
         InspectorLayer::new(Arc::clone(&self.hub))
     }
 
+    /// The accessibility node an attached inspector has asked to highlight
+    /// inside the running application, if any.
+    #[must_use]
+    pub fn highlighted_node(&self) -> Option<waterui_inspector_protocol::NodeId> {
+        self.hub.highlighted_node()
+    }
+
+    /// Sets or clears the highlighted node directly, notifying any registered
+    /// backend overlay listeners.
+    pub fn set_highlighted_node(&self, node: Option<waterui_inspector_protocol::NodeId>) {
+        self.hub.set_highlighted_node(node);
+    }
+
+    /// Registers a listener invoked whenever an inspector highlights a node
+    /// or clears the highlight.
+    pub fn on_highlight(
+        &self,
+        callback: impl Fn(Option<waterui_inspector_protocol::NodeId>) + Send + Sync + 'static,
+    ) {
+        self.hub.on_highlight(callback);
+    }
+
     /// Observes the reactive graph for as long as the returned scope lives.
     ///
     /// Must be called on the thread that owns the UI: the reactive graph is

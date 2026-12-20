@@ -3048,6 +3048,12 @@ crate::engine::cfg_async_fn! {
         ) -> Result<SurfaceRenderResult, FrameFailure>,
     } -> RenderWindowResult {
     let capture_snapshot = reader.captures();
+    #[cfg(hydrolysis_inspector)]
+    if super::inspector::frames_active(env) {
+        runtime.renderer.begin_layout_cost_capture();
+    } else {
+        runtime.renderer.clear_layout_cost_capture();
+    }
     runtime.platform.apply_properties(&runtime.window);
     #[cfg(all(hydrolysis_desktop_host, feature = "accessibility"))]
     runtime
@@ -3125,6 +3131,8 @@ crate::engine::cfg_async_fn! {
                     }
                     FrameFailure::Failed(error) => Some(error),
                 };
+                #[cfg(hydrolysis_inspector)]
+                runtime.renderer.clear_layout_cost_capture();
                 let (measurement_cache_hits, measurement_cache_misses) =
                     runtime.renderer.take_measurement_cache_stats();
                 let mount_stats = runtime.renderer.mount_stats();
@@ -3267,12 +3275,14 @@ crate::engine::cfg_async_fn! {
     }
     #[cfg(hydrolysis_inspector)]
     {
+        let view_costs = runtime.renderer.take_layout_costs();
         super::inspector::publish_frame(
             env,
             frame_mode,
             &profile,
             frame_pump_started_at.elapsed(),
             runtime.refresh_rate_hz,
+            view_costs,
         );
         #[cfg(feature = "accessibility")]
         if let Some(update) = runtime.renderer.peek_accessibility_tree_update() {
@@ -3946,9 +3956,8 @@ pub(super) fn sync_platform_input<P: PlatformWindow, E: crate::text::TextEngine>
     if let Some((x, y)) = runtime.pointer_position
         && !runtime.renderer.hosted_owns_cursor(x, y)
     {
-        runtime
-            .platform
-            .set_cursor_style(runtime.renderer.cursor_style_at(x, y));
+        let (style, bounds) = runtime.renderer.cursor_target_at(x, y);
+        runtime.platform.set_cursor_target(style, bounds);
     }
 }
 

@@ -14,6 +14,7 @@ use std::rc::{Rc, Weak};
 use cherenkov_record::Recorder;
 use kurbo::{Affine, Rect, Vec2};
 use waterui_animation::animation::Animation;
+use waterui_controls::list::SwipeEdge;
 use waterui_interaction::interaction::InteractionState;
 
 use crate::renderer::chrome::LiveSource;
@@ -39,6 +40,12 @@ pub struct RowMotion {
     swiping: Cell<bool>,
     /// Whether the row is lifted by a reorder drag.
     lifted: Cell<bool>,
+    /// Which logical edge currently has its swipe-action tray revealed.
+    revealed_edge: Cell<Option<SwipeEdge>>,
+    /// Resting horizontal offset of the revealed swipe-action tray (`0.0` when closed).
+    revealed_offset: Cell<f64>,
+    /// Current horizontal swipe offset applied to the row layer.
+    current_offset: Cell<f64>,
     dismiss: RefCell<Option<Dismiss>>,
 }
 
@@ -49,6 +56,9 @@ impl RowMotion {
             progress: Cell::new(0.0),
             swiping: Cell::new(false),
             lifted: Cell::new(false),
+            revealed_edge: Cell::new(None),
+            revealed_offset: Cell::new(0.0),
+            current_offset: Cell::new(0.0),
             dismiss: RefCell::new(None),
         }
     }
@@ -71,22 +81,64 @@ impl RowMotion {
     /// list the row's dismiss background.
     #[must_use]
     pub fn track_swipe(&self, offset: f64, width: f64, threshold: f64) -> bool {
+        let prev_offset = self.current_offset.replace(offset);
         let began = !self.swiping.replace(true);
         self.displace(Vec2::new(offset, 0.0), None);
         self.set_progress(swipe_progress(offset, width, threshold), None);
-        began
+        began || (prev_offset == 0.0 && offset != 0.0) || (prev_offset.signum() != offset.signum())
+    }
+
+    /// Reveals custom swipe actions on `edge`, settling the row open at
+    /// `offset` under `animation`.
+    pub fn reveal_actions(&self, edge: SwipeEdge, offset: f64, animation: &Animation) {
+        self.swiping.set(true);
+        self.revealed_edge.set(Some(edge));
+        self.revealed_offset.set(offset);
+        self.current_offset.set(offset);
+        self.displace(Vec2::new(offset, 0.0), Some(animation));
+        self.set_progress(0.0, Some(animation));
+    }
+
+    /// Closes any revealed swipe-action tray and returns the row to rest under
+    /// `animation`.
+    pub fn close_actions(&self, animation: &Animation) {
+        self.swiping.set(false);
+        self.revealed_edge.set(None);
+        self.revealed_offset.set(0.0);
+        self.current_offset.set(0.0);
+        self.settle(animation);
     }
 
     /// The row springs back to rest under `animation`.
     pub fn settle(&self, animation: &Animation) {
+        self.current_offset.set(0.0);
         self.displace(Vec2::ZERO, Some(animation));
         self.set_progress(0.0, Some(animation));
     }
 
     /// The row snaps to rest.
     pub fn rest(&self) {
+        self.swiping.set(false);
+        self.revealed_edge.set(None);
+        self.revealed_offset.set(0.0);
+        self.current_offset.set(0.0);
         self.displace(Vec2::ZERO, None);
         self.set_progress(0.0, None);
+    }
+
+    /// Which edge currently has its swipe-action tray revealed, if any.
+    pub const fn revealed_edge(&self) -> Option<SwipeEdge> {
+        self.revealed_edge.get()
+    }
+
+    /// Resting horizontal offset of the revealed swipe-action tray (`0.0` when closed).
+    pub const fn revealed_offset(&self) -> f64 {
+        self.revealed_offset.get()
+    }
+
+    /// Current horizontal swipe offset applied to the row layer.
+    pub const fn current_offset(&self) -> f64 {
+        self.current_offset.get()
     }
 
     /// Whether the row's dismiss background is listed.

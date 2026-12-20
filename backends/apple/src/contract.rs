@@ -532,6 +532,19 @@ impl Mounted {
         self.0.as_ref().expect(LIVE_MOUNTED).view()
     }
 
+    /// The platform view carrying the child's accessibility state: the
+    /// child's named control target when set, otherwise its own view.
+    ///
+    /// # Panics
+    ///
+    /// When called on a `Mounted` that is already unmounting — impossible
+    /// outside `Drop`.
+    #[cfg(target_os = "macos")]
+    #[must_use]
+    pub(crate) fn accessibility_target(&self) -> &PlatformView {
+        self.0.as_ref().expect(LIVE_MOUNTED).accessibility_target()
+    }
+
     /// The child's measure handle — the query its `SubView` layout face
     /// answers, cloned for measuring apart from the view.
     ///

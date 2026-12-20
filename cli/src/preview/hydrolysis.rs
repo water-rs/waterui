@@ -27,8 +27,8 @@ const HYDROLYSIS_PREVIEW_FEATURE: &str = "waterui-preview-mode";
 const HYDROLYSIS_PREVIEW_TEST_FEATURE: &str = "waterui-preview-test-mode";
 
 use waterui_preview_protocol::run::{
-    DEFAULT_CONTENT_DEADLINE, DEFAULT_PREVIEW_SCALE, PreviewColorScheme, PreviewRunConfig,
-    PreviewRunMode, VideoCaptureConfig,
+    DEFAULT_CONTENT_DEADLINE, DEFAULT_PREVIEW_SCALE, PreviewColorScheme, PreviewEdgeInsets,
+    PreviewRunConfig, PreviewRunMode, VideoCaptureConfig,
 };
 
 /// Theme package selected for Hydrolysis preview rendering.
@@ -101,8 +101,12 @@ pub struct HydrolysisPreviewRequest<'a> {
     pub content_deadline: Duration,
     /// Optional color scheme override (`None` follows the host default).
     pub color_scheme: Option<PreviewColorScheme>,
+    /// Optional BCP 47 locale tag override (`None` uses the host locale).
+    pub locale: Option<String>,
     /// Display scale factor applied to the captured image.
     pub scale: f32,
+    /// Optional window safe-area inset override (`None` uses host defaults).
+    pub safe_area: Option<PreviewEdgeInsets>,
     /// Capture extended-dynamic-range HDR output (`--hdr`).
     pub hdr: bool,
     /// `stow` binary used for compilation caching, when available.
@@ -329,7 +333,9 @@ pub async fn discover_hydrolysis_previews(
         explicit_frame: false,
         content_deadline: DEFAULT_CONTENT_DEADLINE,
         color_scheme: None,
+        locale: None,
         scale: DEFAULT_PREVIEW_SCALE,
+        safe_area: None,
         hdr: false,
         stow_path,
         progress,
@@ -362,7 +368,9 @@ pub async fn prepare_hydrolysis_batch_preview(
         explicit_frame: false,
         content_deadline: DEFAULT_CONTENT_DEADLINE,
         color_scheme: None,
+        locale: None,
         scale: DEFAULT_PREVIEW_SCALE,
+        safe_area: None,
         hdr: false,
         stow_path: stow_path.clone(),
         progress: progress.clone(),
@@ -400,7 +408,9 @@ pub async fn prepare_hydrolysis_batch_preview(
         explicit_frame: false,
         content_deadline: DEFAULT_CONTENT_DEADLINE,
         color_scheme: None,
+        locale: None,
         scale: DEFAULT_PREVIEW_SCALE,
+        safe_area: None,
         hdr: false,
         stow_path,
         progress,
@@ -534,7 +544,9 @@ async fn run_preview_binary(
         request.content_deadline,
     )
     .with_optional_color_scheme(request.color_scheme)
+    .with_optional_locale(request.locale.clone())
     .with_scale(request.scale)
+    .with_optional_safe_area(request.safe_area)
     .with_hdr(request.hdr);
     let backend_path = project.backend_path::<HydrolysisBackend>();
     let config_path = write_run_config(&backend_path, &config).await?;
@@ -607,7 +619,9 @@ async fn run_preview_test_binary(
         request.content_deadline,
     )
     .with_optional_color_scheme(request.color_scheme)
+    .with_optional_locale(request.locale.clone())
     .with_scale(request.scale)
+    .with_optional_safe_area(request.safe_area)
     .with_hdr(request.hdr);
     let backend_path = project.backend_path::<HydrolysisBackend>();
     let config_path = write_run_config(&backend_path, &config).await?;

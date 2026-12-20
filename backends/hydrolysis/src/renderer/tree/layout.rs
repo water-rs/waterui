@@ -212,14 +212,19 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
         proposal: ProposalSize,
     ) -> ViewDimensions {
         state.counters.measure_calls += 1;
-        match self {
+        #[cfg(hydrolysis_inspector)]
+        let measuring_cost = state.layout_costs.as_mut().is_some_and(|collector| {
+            collector.push(self.layout_cost_label(), CostPassKind::Measure);
+            true
+        });
+        let dimensions = match self {
             Self::Color(_) => ViewDimensions::new(Size::new(
                 proposal.width.unwrap_or(0.0),
                 proposal.height.unwrap_or(0.0),
             )),
             Self::Text(text) => text_dimensions(text, state, env, proposal),
             Self::Container(container) => {
-                let cell = RefCell::new(state);
+                let cell = RefCell::new(&mut *state);
                 let subs: Vec<NodeSubView<E>> = container
                     .children
                     .iter()
@@ -400,6 +405,65 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
             Self::Wrapper(node) => node.child.measure(state, &node.env, theme, proposal),
             Self::Fill(node) => node.child.measure(state, env, theme, proposal),
             Self::Widget(node) => node.behavior.measure(state, proposal, &node.env, theme),
+        };
+        #[cfg(hydrolysis_inspector)]
+        if measuring_cost && let Some(collector) = state.layout_costs.as_mut() {
+            collector.pop();
+        }
+        dimensions
+    }
+
+    #[cfg(hydrolysis_inspector)]
+    fn layout_cost_label(&self) -> String {
+        match self {
+            Self::Color(_) => String::from("Color"),
+            Self::Text(_) => String::from("Text"),
+            Self::Container(container) => {
+                let debug = format!("{:?}", &*container.layout);
+                let head = debug
+                    .split([' ', '(', '{', '<'])
+                    .next()
+                    .unwrap_or("Container");
+                if head.is_empty() {
+                    String::from("Container")
+                } else {
+                    head.to_string()
+                }
+            }
+            Self::Opacity(_) => String::from("Opacity"),
+            Self::Scale(_) => String::from("Scale"),
+            Self::Rotation(_) => String::from("Rotation"),
+            Self::Offset(_) => String::from("Offset"),
+            Self::Retain(_) => String::from("Retain"),
+            Self::Env(_) => String::from("Env"),
+            Self::Scroll(_) => String::from("Scroll"),
+            Self::Collection(_) => String::from("Collection"),
+            Self::LazyStack(_) => String::from("LazyStack"),
+            #[cfg(hydrolysis_canvas)]
+            Self::Canvas(_) => String::from("Canvas"),
+            #[cfg(hydrolysis_shader_paint)]
+            Self::ShaderPaint(_) => String::from("ShaderPaint"),
+            #[cfg(hydrolysis_gpu)]
+            Self::GpuContent(_) => String::from("GpuContent"),
+            #[cfg(hydrolysis_gpu)]
+            Self::ExternalFrame(_) => String::from("ExternalFrame"),
+            #[cfg(waterui_feature = "effects")]
+            Self::Filtered(_) => String::from("Filtered"),
+            Self::Dynamic(_) => String::from("Dynamic"),
+            Self::Wrapper(_) => String::from("Wrapper"),
+            Self::Fill(_) => String::from("Fill"),
+            Self::Widget(widget) => {
+                let raw = widget
+                    .type_name
+                    .split('<')
+                    .next()
+                    .unwrap_or(widget.type_name);
+                let tail = raw.rsplit("::").next().unwrap_or(raw);
+                tail.strip_suffix("Behavior")
+                    .or_else(|| tail.strip_suffix("State"))
+                    .unwrap_or(tail)
+                    .to_string()
+            }
         }
     }
 
@@ -428,7 +492,7 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
     ) -> Result<Option<ResolvedExtent>, LayoutError> {
         match self {
             Self::Container(container) => {
-                let cell = RefCell::new(state);
+                let cell = RefCell::new(&mut *state);
                 let subs: Vec<NodeSubView<E>> = container
                     .children
                     .iter()
@@ -616,10 +680,23 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
         bounds: Rect,
     ) {
         renderer.state.layout_depth += 1;
+        #[cfg(hydrolysis_inspector)]
+        let measuring_cost = renderer
+            .state
+            .layout_costs
+            .as_mut()
+            .is_some_and(|collector| {
+                collector.push(self.layout_cost_label(), CostPassKind::Layout);
+                true
+            });
         let core = self.core().clone();
         renderer.with_reader(&core, ReaderPhase::Layout, |renderer| {
             self.layout_inner(renderer, env, safe_area, proposal, bounds);
         });
+        #[cfg(hydrolysis_inspector)]
+        if measuring_cost && let Some(collector) = renderer.state.layout_costs.as_mut() {
+            collector.pop();
+        }
         renderer.state.layout_depth -= 1;
         if renderer.state.layout_depth == 0 && !renderer.state.pending_size_reports.is_empty() {
             let pending = core::mem::take(&mut renderer.state.pending_size_reports);

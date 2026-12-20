@@ -243,10 +243,27 @@ fn apply_hidden(target: &PlatformView, hidden: bool, original: bool) {
     a11y::set_hidden(target, if hidden { true } else { original });
 }
 
-/// Applies `hidden` — `apply(hidden:)`: unhiding restores `isAccessibilityElement`.
+/// Applies `hidden` — `apply(hidden:)`: unhiding restores the host's
+/// subtree-hidden flag and the `isAccessibilityElement` bit independently.
+/// Conflating them hid descendant views whenever an ancestor ran `hide`
+/// through the shared metadata channel.
 #[cfg(target_os = "macos")]
-fn apply_hidden(target: &PlatformView, hidden: bool, original_hidden: bool) {
-    a11y::set_hidden(target::of(target), hidden || original_hidden);
+fn apply_hidden(target: &PlatformView, hidden: bool, original: OriginalVisibility) {
+    use cocoa_ui::objc2_app_kit::NSAccessibility as _;
+    if let Some(host) = target.downcast_ref::<HostView>() {
+        host.set_accessibility_hidden(hidden || original.subtree_hidden);
+    }
+    target::of(target).setAccessibilityElement(!hidden && original.element);
+}
+
+/// The accessibility visibility the `hidden` channel restores on unhide:
+/// the element bit of the target itself and, when the target is a
+/// [`HostView`], whether that host hides its whole subtree.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy)]
+struct OriginalVisibility {
+    element: bool,
+    subtree_hidden: bool,
 }
 
 #[cfg(target_os = "ios")]
@@ -255,8 +272,13 @@ fn read_original_hidden(target: &PlatformView) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-fn read_original_hidden(target: &PlatformView) -> bool {
-    !a11y::is_element(target::of(target))
+fn read_original_hidden(target: &PlatformView) -> OriginalVisibility {
+    OriginalVisibility {
+        element: a11y::is_element(target::of(target)),
+        subtree_hidden: target
+            .downcast_ref::<HostView>()
+            .is_some_and(HostView::is_accessibility_hidden),
+    }
 }
 
 /// Shared bind for `AccessibilityState` (constant) and
@@ -320,11 +342,21 @@ fn render_state(
     }
     #[cfg(target_os = "macos")]
     {
+        use core::cell::Cell;
         let original_help = a11y::hint(target::of(&state_target));
         let original_hidden = read_original_hidden(&hidden_target);
+        let hid_by_state = Cell::new(false);
         leaf.bind(&merged, move |state| {
+            // A selection-only delivery restores the visibility in force,
+            // not the mount-time snapshot, or it unhides `a11y_hidden`.
+            let visibility = if state.hidden_state().is_some() || hid_by_state.get() {
+                original_hidden
+            } else {
+                read_original_hidden(&hidden_target)
+            };
+            hid_by_state.set(state.hidden_state().is_some());
             apply_state(&state_target, &state, original_help.as_deref(), manage_hint);
-            apply_hidden(&hidden_target, state.is_hidden(), original_hidden);
+            apply_hidden(&hidden_target, state.is_hidden(), visibility);
         });
     }
     leaf

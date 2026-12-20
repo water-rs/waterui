@@ -38,8 +38,8 @@ use crate::toolchain::Host;
 use waterui_meta::PreviewMeta;
 
 use waterui_preview_protocol::run::{
-    DEFAULT_CONTENT_DEADLINE, DEFAULT_PREVIEW_SCALE, PreviewColorScheme, PreviewRunConfig,
-    PreviewRunMode, VideoCaptureConfig,
+    DEFAULT_CONTENT_DEADLINE, DEFAULT_PREVIEW_SCALE, PreviewColorScheme, PreviewEdgeInsets,
+    PreviewRunConfig, PreviewRunMode, VideoCaptureConfig,
 };
 
 /// Request for Apple in-process preview rendering.
@@ -66,8 +66,12 @@ pub struct ApplePreviewRequest<'a> {
     pub content_deadline: Duration,
     /// Optional color scheme override (`None` follows the host default).
     pub color_scheme: Option<PreviewColorScheme>,
+    /// Optional BCP 47 locale tag override (`None` uses the host locale).
+    pub locale: Option<String>,
     /// Display scale factor applied to the captured image.
     pub scale: f32,
+    /// Optional window safe-area inset override (`None` uses host defaults).
+    pub safe_area: Option<PreviewEdgeInsets>,
     /// Capture extended-dynamic-range HDR output (`--hdr`).
     pub hdr: bool,
     /// Optional `stow` binary path.
@@ -154,8 +158,12 @@ pub struct ApplePreviewRenderOptions<'a> {
     pub content_deadline: Duration,
     /// Optional color-scheme override.
     pub color_scheme: Option<PreviewColorScheme>,
+    /// Optional BCP 47 locale tag override.
+    pub locale: Option<String>,
     /// Capture scale factor.
     pub scale: f32,
+    /// Optional window safe-area inset override.
+    pub safe_area: Option<PreviewEdgeInsets>,
     /// Capture extended-dynamic-range HDR output (`--hdr`).
     pub hdr: bool,
     /// Destination PNG path for single-image captures.
@@ -191,7 +199,9 @@ impl ApplePreviewBinary {
             height,
             content_deadline,
             color_scheme,
+            locale,
             scale,
+            safe_area,
             hdr,
             output_path,
             scenario,
@@ -226,7 +236,9 @@ impl ApplePreviewBinary {
         );
         let run_config = PreviewRunConfig::new(width, height, mode, content_deadline)
             .with_optional_color_scheme(color_scheme)
+            .with_optional_locale(locale)
             .with_scale(scale)
+            .with_optional_safe_area(safe_area)
             .with_hdr(hdr);
         let run_config_path = write_run_config(&crate_dir, &run_config).await?;
         let process_started = Instant::now();
@@ -468,7 +480,9 @@ pub async fn discover_apple_previews(
         explicit_frame: false,
         content_deadline: DEFAULT_CONTENT_DEADLINE,
         color_scheme: None,
+        locale: None,
         scale: DEFAULT_PREVIEW_SCALE,
+        safe_area: None,
         hdr: false,
         stow_path,
         progress,
@@ -486,10 +500,12 @@ pub async fn test_preview_with_apple(
     automation_body: &str,
     video: Option<&PreviewVideoOptions>,
 ) -> Result<String> {
-    let (content_deadline, color_scheme, scale, hdr) = (
+    let (content_deadline, color_scheme, locale, scale, safe_area, hdr) = (
         request.content_deadline,
         request.color_scheme,
+        request.locale.clone(),
         request.scale,
+        request.safe_area,
         request.hdr,
     );
     let (binary, _symbols, _catalog_symbols) =
@@ -517,7 +533,9 @@ pub async fn test_preview_with_apple(
         content_deadline,
     )
     .with_optional_color_scheme(color_scheme)
+    .with_optional_locale(locale)
     .with_scale(scale)
+    .with_optional_safe_area(safe_area)
     .with_hdr(hdr);
     let run_config_path = write_run_config(&crate_dir, &run_config).await?;
     let fps = video_target.as_ref().map(|(_, _, _, fps)| *fps);
@@ -565,7 +583,9 @@ pub async fn prepare_apple_batch_preview(
         explicit_frame: false,
         content_deadline: DEFAULT_CONTENT_DEADLINE,
         color_scheme: None,
+        locale: None,
         scale: DEFAULT_PREVIEW_SCALE,
+        safe_area: None,
         hdr: false,
         stow_path: stow_path.clone(),
         progress: progress.clone(),
@@ -598,7 +618,9 @@ pub async fn prepare_apple_batch_preview(
         explicit_frame: false,
         content_deadline: DEFAULT_CONTENT_DEADLINE,
         color_scheme: None,
+        locale: None,
         scale: DEFAULT_PREVIEW_SCALE,
+        safe_area: None,
         hdr: false,
         stow_path,
         progress,
@@ -630,10 +652,12 @@ pub async fn render_preview_with_apple(
     output_path: &Path,
     scenario: Option<&PreviewScenario>,
 ) -> Result<()> {
-    let (content_deadline, color_scheme, scale, hdr) = (
+    let (content_deadline, color_scheme, locale, scale, safe_area, hdr) = (
         request.content_deadline,
         request.color_scheme,
+        request.locale.clone(),
         request.scale,
+        request.safe_area,
         request.hdr,
     );
     let binary = build_preview_with_apple(request).await?;
@@ -644,7 +668,9 @@ pub async fn render_preview_with_apple(
             height,
             content_deadline,
             color_scheme,
+            locale,
             scale,
+            safe_area,
             hdr,
             output_path,
             scenario,

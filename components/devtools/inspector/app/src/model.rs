@@ -211,6 +211,88 @@ impl TreeRow {
     }
 }
 
+/// One row of the recent-frames list.
+#[derive(Debug, Clone, PartialEq, Identifiable)]
+#[non_exhaustive]
+pub struct FrameRow {
+    /// Monotonic frame sequence number, which is also its identity.
+    #[id]
+    id: u64,
+    /// Sample recorded for this frame.
+    sample: FrameSample,
+}
+
+impl FrameRow {
+    /// Monotonic frame sequence number (1-based).
+    #[must_use]
+    pub const fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Sample recorded for this frame.
+    #[must_use]
+    pub const fn sample(&self) -> &FrameSample {
+        &self.sample
+    }
+}
+
+/// One row of the per-view layout cost table for a selected frame.
+#[derive(Debug, Clone, PartialEq, Identifiable)]
+#[non_exhaustive]
+pub struct ViewCostRow {
+    /// Human-readable view label, which is also its row identity.
+    #[id]
+    view: Str,
+    /// Measure calls executed for this view during the frame.
+    measure_calls: u32,
+    /// Layout passes executed for this view during the frame.
+    layout_calls: u32,
+    /// Exclusive measure + layout time for this view, in microseconds.
+    self_us: u32,
+    /// Inclusive measure + layout time for this view subtree, in microseconds.
+    total_us: u32,
+    /// Share of the frame's layout cost (`0.0..=100.0`).
+    share_pct: f32,
+}
+
+impl ViewCostRow {
+    /// Human-readable view label.
+    #[must_use]
+    pub const fn view(&self) -> &Str {
+        &self.view
+    }
+
+    /// Measure calls executed for this view during the frame.
+    #[must_use]
+    pub const fn measure_calls(&self) -> u32 {
+        self.measure_calls
+    }
+
+    /// Layout passes executed for this view during the frame.
+    #[must_use]
+    pub const fn layout_calls(&self) -> u32 {
+        self.layout_calls
+    }
+
+    /// Exclusive measure + layout time for this view, in microseconds.
+    #[must_use]
+    pub const fn self_us(&self) -> u32 {
+        self.self_us
+    }
+
+    /// Inclusive measure + layout time for this view subtree, in microseconds.
+    #[must_use]
+    pub const fn total_us(&self) -> u32 {
+        self.total_us
+    }
+
+    /// Percentage share of the frame's layout time.
+    #[must_use]
+    pub const fn share_pct(&self) -> f32 {
+        self.share_pct
+    }
+}
+
 /// One row of the task table.
 #[derive(Debug, Clone, PartialEq, Eq, Identifiable)]
 #[non_exhaustive]
@@ -466,6 +548,8 @@ pub struct Model {
     pub section: Binding<Option<Section>>,
     /// The node the target last asked to show, highlighted in the tree.
     pub revealed: Binding<Option<u64>>,
+    /// The node the inspector is currently highlighting inside the running app.
+    pub highlighted: Binding<Option<u64>>,
     /// Connection lifecycle.
     pub connection: Binding<Connection>,
     /// Endpoint being inspected.
@@ -481,6 +565,10 @@ pub struct Model {
 
     /// Most recent frame.
     pub last_frame: Binding<Option<FrameSample>>,
+    /// Recent frames, newest first, bounded by `FRAME_HISTORY`.
+    pub frames: Binding<Vec<FrameRow>>,
+    /// Explicitly selected frame id in the frames pane, or `None` to follow the latest frame.
+    pub selected_frame: Binding<Option<u64>>,
     /// Frame durations, oldest first, for the timeline.
     pub frame_series: Binding<Vec<DataPoint>>,
     /// Frame budget in microseconds, for the timeline's reference line.
@@ -540,6 +628,8 @@ impl Model {
             subscribed: Binding::container(ChannelSet::default_subscription()),
             dropped: Binding::u64(0),
             last_frame: Binding::container(None),
+            frames: Binding::container(Vec::new()),
+            selected_frame: Binding::container(None),
             frame_series: Binding::container(Vec::new()),
             frame_budget_us: Binding::u32(0),
             frames_seen: Binding::u64(0),
@@ -551,6 +641,7 @@ impl Model {
             stalls: Binding::container(Vec::new()),
             section: Binding::container(Some(Section::Overview)),
             revealed: Binding::container(None),
+            highlighted: Binding::container(None),
             tracking: Rc::new(RefCell::new(Tracking::default())),
         }
     }
@@ -568,7 +659,11 @@ impl Model {
 
     /// Records a frame and advances the timeline.
     pub fn apply_frame(&self, sample: FrameSample) {
-        self.frames_seen.with_mut(|seen| *seen += 1);
+        let mut frame_number = 0;
+        self.frames_seen.with_mut(|seen| {
+            *seen += 1;
+            frame_number = *seen;
+        });
         self.frame_budget_us.set(sample.budget_us);
 
         self.frame_series.with_mut(|series| {
@@ -592,7 +687,84 @@ impl Model {
                 }
             }
         });
+        let row = FrameRow {
+            id: frame_number,
+            sample: sample.clone(),
+        };
+        self.frames.with_mut(|frames| {
+            frames.insert(0, row);
+            if frames.len() > FRAME_HISTORY {
+                frames.truncate(FRAME_HISTORY);
+            }
+        });
         self.last_frame.set(Some(sample));
+    }
+
+    /// Resolves which frame row the frames pane should display: the explicitly
+    /// selected frame when still in the history window, otherwise the newest
+    /// frame.
+    #[must_use]
+    pub fn resolve_selected_frame(frames: &[FrameRow], selected: Option<u64>) -> Option<FrameRow> {
+        selected
+            .and_then(|id| frames.iter().find(|row| row.id == id).cloned())
+            .or_else(|| frames.first().cloned())
+    }
+
+    /// Ranks the per-view layout costs of `sample` by exclusive layout cost
+    /// descending, breaking ties by inclusive cost, total call count, and view
+    /// name.
+    #[must_use]
+    pub fn ranked_view_costs(sample: &FrameSample) -> Vec<ViewCostRow> {
+        let self_sum: u64 = sample
+            .view_costs
+            .iter()
+            .map(|entry| u64::from(entry.self_us))
+            .sum();
+        let denominator = if sample.layout_us > 0 {
+            u64::from(sample.layout_us).max(self_sum)
+        } else {
+            self_sum
+        };
+
+        let mut rows: Vec<ViewCostRow> = sample
+            .view_costs
+            .iter()
+            .map(|entry| {
+                #[expect(
+                    clippy::cast_precision_loss,
+                    clippy::cast_possible_truncation,
+                    reason = "percentages in 0..=100 from microsecond totals fit f32"
+                )]
+                let share_pct = if denominator == 0 {
+                    0.0
+                } else {
+                    (f64::from(entry.self_us) / denominator as f64 * 100.0) as f32
+                };
+                ViewCostRow {
+                    view: Str::from(entry.view.clone()),
+                    measure_calls: entry.measure_calls,
+                    layout_calls: entry.layout_calls,
+                    self_us: entry.self_us,
+                    total_us: entry.total_us,
+                    share_pct,
+                }
+            })
+            .collect();
+
+        rows.sort_by(|left, right| {
+            right
+                .self_us
+                .cmp(&left.self_us)
+                .then_with(|| right.total_us.cmp(&left.total_us))
+                .then_with(|| {
+                    right
+                        .measure_calls
+                        .saturating_add(right.layout_calls)
+                        .cmp(&left.measure_calls.saturating_add(left.layout_calls))
+                })
+                .then_with(|| left.view.as_str().cmp(right.view.as_str()))
+        });
+        rows
     }
 
     /// Applies a tree update and re-flattens the display rows.
@@ -789,7 +961,10 @@ impl Model {
         self.signals.set(Vec::new());
         self.stalls.set(Vec::new());
         self.last_frame.set(None);
+        self.frames.set(Vec::new());
+        self.selected_frame.set(None);
         self.frame_series.set(Vec::new());
+        self.highlighted.set(None);
     }
 }
 
@@ -903,5 +1078,108 @@ mod tests {
         assert_eq!(short_type_name("core::future::Ready<i32>"), "Ready<i32>");
         assert_eq!(short_type_name("Short"), "Short");
         assert_eq!(short_type_name(&"x".repeat(100)).chars().count(), 48);
+    }
+
+    #[test]
+    fn ranked_view_costs_orders_by_self_then_total_then_name() {
+        use waterui_inspector_protocol::event::ViewLayoutCost;
+        use waterui_inspector_protocol::{FrameKind, FrameSample};
+
+        let sample = FrameSample {
+            kind: FrameKind::Refresh,
+            layout_us: 1000,
+            encode_us: 200,
+            present_us: 100,
+            total_us: 1300,
+            budget_us: 8333,
+            refresh_hz: 120.0,
+            layers: 4,
+            clip_depth: 1,
+            view_costs: vec![
+                ViewLayoutCost {
+                    view: String::from("PaddingLayout"),
+                    measure_calls: 2,
+                    layout_calls: 2,
+                    self_us: 100,
+                    total_us: 250,
+                },
+                ViewLayoutCost {
+                    view: String::from("Text"),
+                    measure_calls: 8,
+                    layout_calls: 4,
+                    self_us: 600,
+                    total_us: 600,
+                },
+                ViewLayoutCost {
+                    view: String::from("VStackLayout"),
+                    measure_calls: 1,
+                    layout_calls: 1,
+                    self_us: 100,
+                    total_us: 900,
+                },
+            ],
+        };
+
+        let ranked = Model::ranked_view_costs(&sample);
+        let names: Vec<&str> = ranked.iter().map(|row| row.view().as_str()).collect();
+        assert_eq!(names, vec!["Text", "VStackLayout", "PaddingLayout"]);
+        assert!((ranked[0].share_pct() - 60.0).abs() < 0.01);
+        assert!((ranked[1].share_pct() - 10.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn selecting_a_frame_pins_its_breakdown_and_reset_clears_selection() {
+        use waterui_inspector_protocol::event::ViewLayoutCost;
+        use waterui_inspector_protocol::{FrameKind, FrameSample};
+
+        let model = Model::new();
+        model.apply_frame(FrameSample {
+            kind: FrameKind::Refresh,
+            layout_us: 500,
+            encode_us: 100,
+            present_us: 50,
+            total_us: 650,
+            budget_us: 8333,
+            refresh_hz: 120.0,
+            layers: 2,
+            clip_depth: 1,
+            view_costs: vec![ViewLayoutCost {
+                view: String::from("Text"),
+                measure_calls: 3,
+                layout_calls: 1,
+                self_us: 400,
+                total_us: 400,
+            }],
+        });
+        model.apply_frame(FrameSample {
+            kind: FrameKind::Idle,
+            layout_us: 0,
+            encode_us: 0,
+            present_us: 0,
+            total_us: 0,
+            budget_us: 8333,
+            refresh_hz: 120.0,
+            layers: 2,
+            clip_depth: 1,
+            view_costs: Vec::new(),
+        });
+
+        let frames = model.frames.snapshot();
+        assert_eq!(frames.len(), 2);
+        // Without an explicit selection, the newest frame (#2) is displayed.
+        assert_eq!(
+            Model::resolve_selected_frame(&frames, None).map(|row| row.id()),
+            Some(2)
+        );
+        // Selecting frame #1 pins its view cost breakdown even after #2 arrived.
+        model.selected_frame.set(Some(1));
+        let pinned = Model::resolve_selected_frame(&frames, model.selected_frame.snapshot())
+            .expect("pinned frame");
+        assert_eq!(pinned.id(), 1);
+        assert_eq!(Model::ranked_view_costs(pinned.sample()).len(), 1);
+
+        model.reset_stream();
+        assert_eq!(model.frames.snapshot().len(), 0);
+        assert_eq!(model.selected_frame.snapshot(), None);
     }
 }

@@ -19,7 +19,7 @@ use tracing_subscriber::EnvFilter;
 use commands::test_runner;
 use commands::{
     bench, build, channel, clean, completions, components, create, device, devices, doctor, fetch,
-    gc, init, inspector, mcp, package, preview, run, skill, update,
+    gc, init, inspector, mcp, ota, package, preview, run, skill, update,
 };
 
 /// `WaterUI` command line interface.
@@ -88,6 +88,9 @@ enum Commands {
     /// Serve the app to an agent over MCP.
     Mcp(mcp::Args),
 
+    /// Manage OTA bundle signing keys and publish signed TypeScript view releases.
+    Ota(ota::Args),
+
     /// Install or refresh the `WaterUI` agent skill for the project.
     Skill(skill::Args),
 
@@ -118,6 +121,7 @@ impl Commands {
             Self::Preview(args) => Some(args.project_dir()),
             Self::Inspector(args) => Some(args.project_dir()),
             Self::Mcp(args) => Some(args.project_dir()),
+            Self::Ota(args) => Some(args.project_dir()),
             Self::Skill(args) => Some(args.project_dir()),
             Self::Channel(args) => Some(args.project_dir()),
             Self::Components(args) => Some(args.project_dir()),
@@ -274,6 +278,9 @@ async fn dispatch_command(
             .await
             .map(Some),
         Commands::Mcp(args) => until_interrupt(mcp::run(shell, args), &interrupt_rx).await,
+        Commands::Ota(args) => {
+            Box::pin(until_interrupt(ota::run(shell, args), &interrupt_rx)).await
+        }
         Commands::Skill(args) => {
             Box::pin(until_interrupt(skill::run(shell, args), &interrupt_rx)).await
         }
