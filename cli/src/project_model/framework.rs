@@ -4212,14 +4212,50 @@ pub(crate) mod test_fixtures {
         framework
     }
 
+    /// Initialize `root` as an empty git worktree for a fixture.
+    pub fn init_git_repo(root: &Path) -> std::io::Result<()> {
+        let status = git::std_command(&Host::current())?
+            .arg("-C")
+            .arg(root)
+            .args(["init", "-q"])
+            .status()
+            .expect("git must run");
+        assert!(status.success(), "git init failed");
+        Ok(())
+    }
+
     /// Commit all of `root`'s content under the fixture identity and return
     /// the `HEAD` revision — the git bookkeeping every repository fixture
     /// shares. `root` must already be a worktree.
     pub fn git_commit_all(root: &Path, message: &str) -> std::io::Result<String> {
+        let host = Host::current();
+        // Keep the fixture's signing identity outside the checkout and its index.
+        let signing = tempfile::tempdir()?;
+        let key = signing.path().join("signing-key");
+        let generated = host
+            .std_command("ssh-keygen")?
+            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+            .arg(&key)
+            .output()?;
+        assert!(
+            generated.status.success(),
+            "fixture key generation failed: {}",
+            String::from_utf8_lossy(&generated.stderr)
+        );
+        let mut signing_key = std::ffi::OsString::from("user.signingkey=");
+        signing_key.push(&key);
         let run_git = |args: &[&str]| -> std::io::Result<String> {
-            let output = git::std_command(&crate::toolchain::Host::current())?
+            let output = git::std_command(&host)?
                 .arg("-C")
                 .arg(root)
+                .args([
+                    "-c",
+                    "gpg.format=ssh",
+                    "-c",
+                    "gpg.ssh.program=ssh-keygen",
+                    "-c",
+                ])
+                .arg(&signing_key)
                 .args(args)
                 .output()
                 .expect("git must run");
@@ -4240,6 +4276,7 @@ pub(crate) mod test_fixtures {
             "-c",
             "user.email=waterui-test@waterui.dev",
             "commit",
+            "-S",
             "-qm",
             message,
         ])?;
@@ -4273,13 +4310,7 @@ pub(crate) mod test_fixtures {
             "[package]\nname = \"skill_snippets\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
         )
         .expect("skill snippets manifest");
-        let status = git::std_command(&crate::toolchain::Host::current())?
-            .arg("-C")
-            .arg(root)
-            .args(["init", "-q"])
-            .status()
-            .expect("git must run");
-        assert!(status.success(), "git init failed");
+        init_git_repo(root)?;
         git_commit_all(root, "init")?;
         Ok(())
     }

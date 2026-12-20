@@ -181,7 +181,7 @@ fn is_git_work_tree(host: &Host, root: &Path) -> std::io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::ffi::OsStr;
+    use crate::framework::test_fixtures::{git_commit_all, init_git_repo};
     use std::fs;
     use tempfile::tempdir;
 
@@ -190,7 +190,7 @@ mod tests {
         let dir = tempdir().expect("temp dir");
         init_git_repo(dir.path())?;
         write_runtime_file(dir.path(), "core/src/lib.rs", "pub fn a() {}\n");
-        commit_all(dir.path(), "init")?;
+        git_commit_all(dir.path(), "init")?;
 
         let fingerprint =
             compute_runtime_fingerprint_sync(&Host::current(), dir.path(), "waterui-core@0.0.1")
@@ -204,7 +204,7 @@ mod tests {
         let dir = tempdir().expect("temp dir");
         init_git_repo(dir.path())?;
         write_runtime_file(dir.path(), "core/src/lib.rs", "pub fn a() {}\n");
-        commit_all(dir.path(), "init")?;
+        git_commit_all(dir.path(), "init")?;
 
         let clean =
             compute_runtime_fingerprint_sync(&Host::current(), dir.path(), "waterui-core@0.0.1")
@@ -239,7 +239,7 @@ mod tests {
         let dir = tempdir().expect("temp dir");
         init_git_repo(dir.path())?;
         write_runtime_file(dir.path(), "core/src/lib.rs", "pub fn a() {}\n");
-        commit_all(dir.path(), "init")?;
+        git_commit_all(dir.path(), "init")?;
 
         let clean =
             compute_runtime_fingerprint_sync(&Host::current(), dir.path(), "waterui-core@0.0.1")
@@ -260,7 +260,7 @@ mod tests {
         let dir = tempdir().expect("temp dir");
         init_git_repo(dir.path())?;
         write_runtime_file(dir.path(), "core/src/lib.rs", "pub fn a() {}\n");
-        commit_all(dir.path(), "init")?;
+        git_commit_all(dir.path(), "init")?;
 
         let clean =
             compute_runtime_fingerprint_sync(&Host::current(), dir.path(), "waterui-core@0.0.1")
@@ -291,7 +291,7 @@ mod tests {
             "examples/demo/src/lib.rs",
             "pub fn preview() {}\n",
         );
-        commit_all(dir.path(), "init")?;
+        git_commit_all(dir.path(), "init")?;
 
         write_runtime_file(
             dir.path(),
@@ -311,7 +311,7 @@ mod tests {
         let dir = tempdir().expect("temp dir");
         init_git_repo(dir.path())?;
         write_runtime_file(dir.path(), "core/src/lib.rs", "pub fn a() {}\n");
-        commit_all(dir.path(), "init")?;
+        git_commit_all(dir.path(), "init")?;
 
         let clone_dir = tempdir().expect("clone dir");
         let cloned_repo = clone_dir.path().join("repo");
@@ -357,31 +357,5 @@ mod tests {
         fs::create_dir_all(path.parent().expect("runtime file must have parent"))
             .expect("create runtime parent");
         fs::write(path, contents).expect("write runtime file");
-    }
-
-    fn init_git_repo(root: &Path) -> std::io::Result<()> {
-        run_git(root, ["init"])?;
-        run_git(root, ["config", "user.name", "WaterUI Test"])?;
-        run_git(root, ["config", "user.email", "waterui-test@example.com"])
-    }
-
-    fn commit_all(root: &Path, message: &str) -> std::io::Result<()> {
-        run_git(root, ["add", "."])?;
-        run_git(root, ["commit", "-m", message])
-    }
-
-    fn run_git<I, S>(root: &Path, args: I) -> std::io::Result<()>
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<OsStr>,
-    {
-        let status = git::std_command(&Host::current())?
-            .arg("-C")
-            .arg(root)
-            .args(args)
-            .status()
-            .expect("git command should run");
-        assert!(status.success(), "git command failed in {}", root.display());
-        Ok(())
     }
 }
