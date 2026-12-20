@@ -33,7 +33,10 @@ use waterui_core::layout::{
 };
 use waterui_core::views::AnyViews;
 use waterui_core::views::AnyViewsSnapshot;
-use waterui_layout::container::LazyContainer;
+use waterui_layout::container::{LazyContainer, mirror_rect};
+use waterui_layout::grid::{
+    GridColumnEstimates, LazyGridConfig, ResolvedGridColumns, lazy_grid_config_for,
+};
 use waterui_layout::scroll::{Axis as ScrollAxis, ScrollCollectionId, ScrollItemTarget};
 use waterui_layout::stack::{Axis, LazyStackAxis, lazy_stack_axis_for, lazy_stack_cross_stretch};
 
@@ -105,60 +108,80 @@ fn resolve_visible_window(
     }
 }
 
-/// `LazyStackConfig`: the axis the layout virtualizes along plus the
-/// resolved spacing, or `None` when the layout is not a stack.
+/// `LazyConfig`: the stack axis or grid config the layout virtualizes with,
+/// or `None` when the layout is not virtualizable.
 #[derive(Debug, Clone)]
-struct LazyConfig {
-    /// Which direction items run and how they align across it.
-    axis: LazyStackAxis,
-    /// The resolved item gap.
-    spacing: f64,
+enum LazyConfig {
+    Stack {
+        /// Which direction items run and how they align across it.
+        axis: LazyStackAxis,
+        /// The resolved item gap.
+        spacing: f64,
+    },
+    Grid(LazyGridConfig),
 }
 
 impl LazyConfig {
-    /// `LazyStackConfig.init` — `None` when virtualization is disabled or the
-    /// layout is not a stack matching `virtualize_axes`.
+    /// `None` when virtualization is disabled or the layout is neither a stack
+    /// nor a grid matching `virtualize_axes`.
     fn new(layout: &dyn Layout, virtualize_axes: Option<ScrollAxis>) -> Option<Self> {
-        lazy_stack_axis_for(layout, virtualize_axes).map(|axis| {
+        if let Some(axis) = lazy_stack_axis_for(layout, virtualize_axes) {
             let spacing = match &axis {
                 LazyStackAxis::Vertical { spacing, .. }
                 | LazyStackAxis::Horizontal { spacing, .. } => f64::from(spacing.snapshot()),
             };
-            Self { axis, spacing }
-        })
+            return Some(Self::Stack { axis, spacing });
+        }
+        lazy_grid_config_for(layout, virtualize_axes).map(Self::Grid)
     }
 
-    /// The axis items run along.
+    /// The axis items/rows advance along.
     const fn main_axis(&self) -> Axis {
-        match self.axis {
-            LazyStackAxis::Vertical { .. } => Axis::Vertical,
-            LazyStackAxis::Horizontal { .. } => Axis::Horizontal,
+        match self {
+            Self::Stack {
+                axis: LazyStackAxis::Vertical { .. },
+                ..
+            }
+            | Self::Grid(_) => Axis::Vertical,
+            Self::Stack {
+                axis: LazyStackAxis::Horizontal { .. },
+                ..
+            } => Axis::Horizontal,
         }
     }
 }
 
 /// `mainAxisExtent` / `crossAxisExtent`: a measured size read on the
-/// stack's axes.
+/// container's main and cross axes.
 fn main_cross(size: cocoa_ui::Size, lazy: &LazyConfig) -> (f64, f64) {
     match lazy.main_axis() {
         Axis::Vertical => (size.height, size.width),
         Axis::Horizontal => (size.width, size.height),
-        _ => unreachable!("lazy stack axis is vertical or horizontal"),
+        _ => unreachable!("lazy container axis is vertical or horizontal"),
     }
 }
 
-/// `lazyChildProposal`: the cross constraint on the cross axis, the main
-/// axis left unspecified — the same value `measureLazyChild` negotiates
-/// with, delivered to the child's own layout pass at placement.
+/// `lazyChildProposal`: the cross constraint on the cross axis (or column width
+/// for a grid), the main axis left unspecified — the same value
+/// `measureLazyChild` negotiates with, delivered to the child's own layout
+/// pass at placement.
 #[expect(
     clippy::cast_possible_truncation,
     reason = "the layout contract is f32; kit geometry is f64"
 )]
 fn lazy_child_proposal(cross: f64, lazy: &LazyConfig) -> ProposalSize {
-    match lazy.main_axis() {
-        Axis::Vertical => ProposalSize::new((cross > 0.0).then_some(cross as f32), None),
-        Axis::Horizontal => ProposalSize::new(None, (cross > 0.0).then_some(cross as f32)),
-        _ => unreachable!("lazy stack axis is vertical or horizontal"),
+    match lazy {
+        LazyConfig::Grid(_) => {
+            // For a grid `cross` is the cell's own resolved column width —
+            // the pass computes it per column (`docs/layout-spec.md` §5);
+            // zero is a real constraint, only the unspecified marker is not.
+            ProposalSize::new(cross.is_finite().then_some(cross as f32), None)
+        }
+        LazyConfig::Stack { .. } => match lazy.main_axis() {
+            Axis::Vertical => ProposalSize::new((cross > 0.0).then_some(cross as f32), None),
+            Axis::Horizontal => ProposalSize::new(None, (cross > 0.0).then_some(cross as f32)),
+            _ => unreachable!("lazy stack axis is vertical or horizontal"),
+        },
     }
 }
 
@@ -180,6 +203,11 @@ struct ContainerState {
     host: Retained<HostView>,
     /// `lazy_stack_axis`'s answer plus its resolved spacing.
     lazy: Option<LazyConfig>,
+    /// Whether this leaf is a lazy grid inside a both-axes scroll — the one
+    /// case `pass_proposal` reads the host's absent proposal as
+    /// `UNSPECIFIED` rather than the host bounds (`docs/layout-spec.md`
+    /// §5). Set once at realization from the resolved config and env.
+    intrinsic_scroll_grid: bool,
     /// The computed layout direction, for the lazy path's RTL mirror.
     direction: Computed<LayoutDirection>,
     /// The collection's current ids, in order.
@@ -214,6 +242,11 @@ struct ContainerState {
     sampled_stretch: Option<(ItemId, StretchAxis)>,
     /// The cross-axis constraint the lazy measurements were taken under.
     last_cross: f64,
+    /// A grid's running per-column intrinsic widths — the widest natural
+    /// width realized cells in each column have reported. Scroll-out
+    /// preserves them; a membership change re-samples
+    /// (`docs/layout-spec.md` §5).
+    grid_estimates: GridColumnEstimates,
     /// How the parent layout placed this container: the proposal it
     /// selected and the offset its pixel alignment left.
     placement: Cell<Placement>,
@@ -481,6 +514,19 @@ fn measure_lazy_child_dimensions(
     let proposal = lazy_child_proposal(cross, lazy);
     let dimensions = child.measure(proposal);
     let intrinsic = dimensions.size;
+    if matches!(lazy, LazyConfig::Grid(_)) {
+        let width = if intrinsic.width.is_finite() {
+            f64::from(intrinsic.width)
+        } else {
+            0.0
+        };
+        let height = if intrinsic.height.is_finite() {
+            f64::from(intrinsic.height)
+        } else {
+            0.0
+        };
+        return (dimensions, cocoa_ui::Size::new(width, height), false);
+    }
     let (intrinsic_main, intrinsic_cross) = main_cross(
         cocoa_ui::Size::new(f64::from(intrinsic.width), f64::from(intrinsic.height)),
         lazy,
@@ -564,6 +610,94 @@ fn measure(
     })
 }
 
+/// `ensureGridColumnSeed`: measures the first item's natural width — the
+/// column-0 estimate's floor before any cell has been placed. Cells realized
+/// later deepen the estimates in `measure_lazy_grid_row`
+/// (`docs/layout-spec.md` §5).
+fn ensure_grid_column_seed(state: &mut ContainerState) {
+    let Some(&first) = state.item_ids.first() else {
+        return;
+    };
+    let natural = if state.rendered.contains_key(&first) {
+        state.rendered[&first]
+            .layout()
+            .measure(ProposalSize::UNSPECIFIED)
+            .size
+            .width
+    } else {
+        render_at(state, 0)
+            .layout()
+            .measure(ProposalSize::UNSPECIFIED)
+            .size
+            .width
+    };
+    state.grid_estimates.observe(0, natural);
+}
+
+/// The pass's resolved column geometry — column 0 seeded once on intrinsic
+/// passes only (`docs/layout-spec.md` §5). A finite proposal divides
+/// equally and never samples.
+fn resolve_grid_columns(
+    state: &mut ContainerState,
+    grid: &LazyGridConfig,
+    proposed_width: Option<f32>,
+    members: usize,
+) -> ResolvedGridColumns {
+    if proposed_width.is_none() && state.grid_estimates.width(0).is_none() {
+        ensure_grid_column_seed(state);
+    }
+    grid.resolve_columns(
+        proposed_width,
+        members.min(grid.columns.get()),
+        &state.grid_estimates,
+    )
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    reason = "the layout contract is f32; kit geometry is f64; item counts never approach 2^53"
+)]
+fn lazy_grid_size_that_fits(
+    state: &mut ContainerState,
+    lazy: &LazyConfig,
+    grid: &LazyGridConfig,
+    members: &[Member],
+    proposal: ProposalSize,
+) -> Size {
+    let constrained_width = proposal.width.filter(|w| w.is_finite()).map(|w| w.max(0.0));
+    if members.is_empty() {
+        return Size::new(constrained_width.unwrap_or(0.0), 0.0);
+    }
+    let resolved = resolve_grid_columns(state, grid, constrained_width, members.len());
+    let estimate = estimated_main_extent(state, f64::from(resolved.column(0).1), lazy);
+    let (_, v_spacing) = grid.resolved_spacing();
+    let columns = grid.columns.get();
+    let num_rows = members.len().div_ceil(columns);
+    let rows_height = members
+        .chunks(columns)
+        .map(|row| {
+            row.iter()
+                .map(|member| match member {
+                    Member::Id { id, .. } => {
+                        state.measured_main.get(id).copied().unwrap_or(estimate)
+                    }
+                    Member::Ghost(key) => f64::from(
+                        state.ghosts[key]
+                            .slot()
+                            .expect("a container ghost holds a slot")
+                            .size()
+                            .height,
+                    ),
+                })
+                .fold(0.0_f64, f64::max)
+        })
+        .sum::<f64>();
+    let total_height = f64::from(v_spacing).mul_add(num_rows.saturating_sub(1) as f64, rows_height);
+    let width = constrained_width.unwrap_or_else(|| resolved.total());
+    Size::new(width, total_height as f32)
+}
+
 /// `lazyStackSizeThatFits`: measured extents where known, the estimate
 /// where not, spacing between consecutive items.
 #[expect(
@@ -571,8 +705,18 @@ fn measure(
     reason = "the layout contract is f32; kit geometry is f64"
 )]
 fn lazy_size_that_fits(state: &mut ContainerState, proposal: ProposalSize) -> Size {
-    let lazy = state.lazy.clone().expect("lazy path under a stack layout");
+    let lazy = state
+        .lazy
+        .clone()
+        .expect("lazy path under a stack or grid layout");
     let members = members(state);
+    if let LazyConfig::Grid(grid) = &lazy {
+        return lazy_grid_size_that_fits(state, &lazy, grid, &members, proposal);
+    }
+    let stack_spacing = match &lazy {
+        LazyConfig::Stack { spacing, .. } => *spacing,
+        LazyConfig::Grid(_) => unreachable!("handled above"),
+    };
     if members.is_empty() {
         return Size::new(0.0, 0.0);
     }
@@ -599,7 +743,7 @@ fn lazy_size_that_fits(state: &mut ContainerState, proposal: ProposalSize) -> Si
         .enumerate()
         .fold(0.0_f64, |partial, (index, member)| {
             let spacing = if index + 1 < members.len() {
-                lazy.spacing
+                stack_spacing
             } else {
                 0.0
             };
@@ -845,6 +989,9 @@ fn update_virtual_ids(
     });
     depart_members(state, state_rc, reconciled.departed);
     state.item_ids = ids;
+    // A membership change or a same-id content update re-samples the grid's
+    // column estimates — the content that sized them may have left.
+    state.grid_estimates.reset();
     // The initial population mounts quiet; later joins play their
     // insertion on first materialization — a virtualized remount never
     // does.
@@ -951,14 +1098,10 @@ impl LazyPass<'_> {
     /// The frame a member at `cursor` lands in — the cursor-positioned
     /// frame inside the stack's response.
     fn member_frame(&self, cursor: f64, size: cocoa_ui::Size, stretches: bool) -> Rect {
-        let frame = member_frame(
-            &self.lazy.axis,
-            self.response.size,
-            cursor,
-            size,
-            stretches,
-            self.rtl,
-        );
+        let LazyConfig::Stack { axis, .. } = self.lazy else {
+            unreachable!("stack member_frame called on non-stack lazy container");
+        };
+        let frame = member_frame(axis, self.response.size, cursor, size, stretches, self.rtl);
         Rect::new(
             frame.origin.x + self.response.origin.x,
             frame.origin.y + self.response.origin.y,
@@ -1090,9 +1233,12 @@ fn main_span(viewport: Rect, lazy: &LazyConfig, response: Rect) -> (f64, f64) {
 }
 
 /// `performLazyStackLayout`: find the viewport window plus overscan, mount
-/// only it, place children along the main axis.
+/// only it, place children along the main axis (or row-by-row for a grid).
 fn perform_lazy_layout(state: &mut ContainerState) {
-    let lazy = state.lazy.clone().expect("lazy path under a stack layout");
+    let lazy = state
+        .lazy
+        .clone()
+        .expect("lazy path under a stack or grid layout");
     let response = commit_lazy_geometry(state);
     state.last_response = response;
     if state.item_ids.is_empty() {
@@ -1102,10 +1248,21 @@ fn perform_lazy_layout(state: &mut ContainerState) {
         return;
     }
     let bounds = view::bounds(&state.host);
-    let cross = match lazy.main_axis() {
-        Axis::Vertical => bounds.size.width,
-        Axis::Horizontal => bounds.size.height,
-        _ => unreachable!("lazy stack axis is vertical or horizontal"),
+    let proposal = pass_proposal(state);
+    // For a stack the cross constraint is the bounds' cross extent; for a
+    // grid it is the committed proposal width — `None`/infinite keeps the
+    // learned intrinsic columns, and the `last_cross` baseline keys on the
+    // proposal so intrinsic growth alone never wipes the measurements.
+    let cross = match &lazy {
+        LazyConfig::Grid(_) => proposal
+            .width
+            .filter(|width| width.is_finite())
+            .map_or(f64::INFINITY, f64::from),
+        LazyConfig::Stack { .. } => match lazy.main_axis() {
+            Axis::Vertical => bounds.size.width,
+            Axis::Horizontal => bounds.size.height,
+            _ => unreachable!("lazy stack axis is vertical or horizontal"),
+        },
     };
     #[expect(
         clippy::float_cmp,
@@ -1121,35 +1278,8 @@ fn perform_lazy_layout(state: &mut ContainerState) {
     }
 
     let viewport = current_viewport(state);
-    let estimate = estimated_main_extent(state, cross, &lazy);
-    let overscan = estimate.max(1.0) * 2.0;
     let (viewport_start, viewport_end) = main_span(viewport, &lazy, response);
     let members = members(state);
-    let count = members.len();
-    let window = resolve_visible_window(
-        count,
-        (viewport_start - overscan).max(0.0),
-        viewport_end + overscan,
-        |index| {
-            let extent = match &members[index] {
-                Member::Id { id, .. } => state.measured_main.get(id).copied().unwrap_or(estimate),
-                Member::Ghost(key) => {
-                    ghost_main_cross(
-                        state.ghosts[key]
-                            .slot()
-                            .expect("a container ghost holds a slot"),
-                        &lazy,
-                    )
-                    .0
-                }
-            };
-            extent + if index + 1 < count { lazy.spacing } else { 0.0 }
-        },
-    );
-
-    let mut active: HashSet<ItemId> = HashSet::new();
-    let mut cursor = window.leading_offset;
-    let mut needs_invalidation = false;
     let rtl = state.direction.snapshot().is_right_to_left();
     let pass = LazyPass {
         lazy: &lazy,
@@ -1159,28 +1289,48 @@ fn perform_lazy_layout(state: &mut ContainerState) {
         rtl,
     };
 
-    for (index, member) in members
-        .iter()
-        .enumerate()
-        .take(window.end)
-        .skip(window.start)
-    {
-        match *member {
-            Member::Ghost(key) => {
-                let main = place_ghost_member(state, &pass, key, cursor);
-                cursor += main + if index + 1 < count { lazy.spacing } else { 0.0 };
-            }
-            Member::Id {
-                id,
-                index: item_index,
-            } => {
-                active.insert(id);
-                let (main, remeasured) = place_live_member(state, &pass, id, item_index, cursor);
-                needs_invalidation |= remeasured;
-                cursor += main + if index + 1 < count { lazy.spacing } else { 0.0 };
-            }
+    let (active, needs_invalidation) = match &lazy {
+        LazyConfig::Stack {
+            spacing: stack_spacing,
+            ..
+        } => {
+            let estimate = estimated_main_extent(state, cross, &lazy);
+            let overscan = estimate.max(1.0) * 2.0;
+            perform_lazy_stack_rows(
+                state,
+                &lazy,
+                &pass,
+                &members,
+                estimate,
+                *stack_spacing,
+                (viewport_start - overscan).max(0.0),
+                viewport_end + overscan,
+            )
         }
-    }
+        LazyConfig::Grid(grid) => {
+            // Resolve once per pass — every cell shares this geometry even
+            // as its own observation grows the estimates the next pass
+            // reads.
+            let resolved = resolve_grid_columns(
+                state,
+                grid,
+                proposal.width.filter(|width| width.is_finite()),
+                members.len(),
+            );
+            let estimate = estimated_main_extent(state, f64::from(resolved.column(0).1), &lazy);
+            let overscan = estimate.max(1.0) * 2.0;
+            perform_lazy_grid_rows(
+                state,
+                grid,
+                &pass,
+                &members,
+                estimate,
+                &resolved,
+                (viewport_start - overscan).max(0.0),
+                viewport_end + overscan,
+            )
+        }
+    };
 
     let dropped: Vec<ItemId> = state
         .rendered
@@ -1203,22 +1353,342 @@ fn perform_lazy_layout(state: &mut ContainerState) {
     }
 }
 
-/// The proposal this pass lays the container out under. Placed by a Rust
-/// parent: the proposal it selected. Natively hosted: the boundary offer
-/// for the rect this container fills. Measure and place share it, as
-/// `measure_layout` does.
+/// Measures and places only the visible stack items in `[start_offset, end_offset)`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shares the precomputed pass geometry and visible span with perform_lazy_layout"
+)]
+fn perform_lazy_stack_rows(
+    state: &mut ContainerState,
+    lazy: &LazyConfig,
+    pass: &LazyPass<'_>,
+    members: &[Member],
+    estimate: f64,
+    stack_spacing: f64,
+    start_offset: f64,
+    end_offset: f64,
+) -> (HashSet<ItemId>, bool) {
+    let count = members.len();
+    let window = resolve_visible_window(count, start_offset, end_offset, |index| {
+        let extent = match &members[index] {
+            Member::Id { id, .. } => state.measured_main.get(id).copied().unwrap_or(estimate),
+            Member::Ghost(key) => {
+                ghost_main_cross(
+                    state.ghosts[key]
+                        .slot()
+                        .expect("a container ghost holds a slot"),
+                    lazy,
+                )
+                .0
+            }
+        };
+        extent
+            + if index + 1 < count {
+                stack_spacing
+            } else {
+                0.0
+            }
+    });
+
+    let mut active: HashSet<ItemId> = HashSet::new();
+    let mut cursor = window.leading_offset;
+    let mut needs_invalidation = false;
+    for (index, member) in members
+        .iter()
+        .enumerate()
+        .take(window.end)
+        .skip(window.start)
+    {
+        match *member {
+            Member::Ghost(key) => {
+                let main = place_ghost_member(state, pass, key, cursor);
+                cursor += main
+                    + if index + 1 < count {
+                        stack_spacing
+                    } else {
+                        0.0
+                    };
+            }
+            Member::Id {
+                id,
+                index: item_index,
+            } => {
+                active.insert(id);
+                let (main, remeasured) = place_live_member(state, pass, id, item_index, cursor);
+                needs_invalidation |= remeasured;
+                cursor += main
+                    + if index + 1 < count {
+                        stack_spacing
+                    } else {
+                        0.0
+                    };
+            }
+        }
+    }
+    (active, needs_invalidation)
+}
+
+/// Measures one row's cells under `resolved`'s per-column widths, feeding
+/// each newly realized cell's natural width into the column estimates
+/// (`docs/layout-spec.md` §5). Answers whether any column grew this row —
+/// the caller asks for the follow-up layout that re-resolves the columns.
+fn measure_lazy_grid_row(
+    state: &mut ContainerState,
+    row_members: &[Member],
+    resolved: &ResolvedGridColumns,
+    active: &mut HashSet<ItemId>,
+) -> (Vec<ViewDimensions>, f32, bool) {
+    let mut cell_dimensions = Vec::with_capacity(row_members.len());
+    let mut row_height = 0.0_f32;
+    let mut columns_grew = false;
+    for (col_idx, member) in row_members.iter().enumerate() {
+        match *member {
+            Member::Id {
+                id,
+                index: item_index,
+            } => {
+                active.insert(id);
+                if !state.rendered.contains_key(&id) {
+                    let insertion = state.pending_inserts.remove(&id);
+                    materialize(state, item_index, id, insertion);
+                }
+                // Only an intrinsic pass measures natural widths into the
+                // estimates (§5); realized cells re-report every pass, so a
+                // reactive width growth lands too — finite passes sample
+                // nothing.
+                if resolved.is_intrinsic() {
+                    let natural = state.rendered[&id]
+                        .layout()
+                        .measure(ProposalSize::UNSPECIFIED)
+                        .size
+                        .width;
+                    columns_grew |= state.grid_estimates.observe(col_idx, natural);
+                }
+                let (_, col_width) = resolved.column(col_idx);
+                let dimensions = state.rendered[&id]
+                    .layout()
+                    .measure(ProposalSize::new(Some(col_width), None));
+                if dimensions.size.height.is_finite() {
+                    row_height = row_height.max(dimensions.size.height.max(0.0));
+                }
+                cell_dimensions.push(dimensions);
+            }
+            Member::Ghost(key) => {
+                let size = state.ghosts[&key]
+                    .slot()
+                    .expect("a container ghost holds a slot")
+                    .size();
+                if size.height.is_finite() {
+                    row_height = row_height.max(size.height.max(0.0));
+                }
+                cell_dimensions.push(ViewDimensions::new(size));
+            }
+        }
+    }
+    (cell_dimensions, row_height, columns_grew)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "places one measured row using precomputed grid column and viewport geometry"
+)]
+fn place_lazy_grid_row(
+    state: &mut ContainerState,
+    grid: &LazyGridConfig,
+    row_members: &[Member],
+    cell_dimensions: Vec<ViewDimensions>,
+    row_origin: Point,
+    row_height: f32,
+    resolved: &ResolvedGridColumns,
+    response_layout: LayoutRect,
+    rtl: bool,
+    offset: cocoa_ui::view::SubpixelOffset,
+) -> bool {
+    let mut needs_invalidation = false;
+    for (col_idx, (member, mut dimensions)) in row_members.iter().zip(cell_dimensions).enumerate() {
+        let column = resolved.column(col_idx);
+        let mut placed_rect = grid.place_cell(column, row_origin, row_height, &dimensions);
+        if rtl {
+            placed_rect = mirror_rect(response_layout, placed_rect);
+        }
+        let frame = Rect::new(
+            f64::from(placed_rect.x()),
+            f64::from(placed_rect.y()),
+            f64::from(placed_rect.width()),
+            f64::from(placed_rect.height()),
+        );
+        match *member {
+            Member::Id { id, .. } => {
+                let mounted = &state.rendered[&id];
+                let proposal = ProposalSize::new(Some(column.1), None);
+                proposal::place(mounted.view(), frame, Some(proposal), offset);
+                let recorded_width = if dimensions.size.width.is_finite() {
+                    f64::from(dimensions.size.width.max(0.0))
+                } else {
+                    f64::from(column.1)
+                };
+                let recorded_height = if dimensions.size.height.is_finite() {
+                    f64::from(dimensions.size.height.max(0.0))
+                } else {
+                    0.0
+                };
+                dimensions.size = *placed_rect.size();
+                state.placed.insert(
+                    id,
+                    FrozenPlacement {
+                        dimensions,
+                        priority: mounted.layout().priority(),
+                    },
+                );
+                let remeasured = state.measured_main.get(&id) != Some(&recorded_height)
+                    || state.measured_cross.get(&id) != Some(&recorded_width);
+                if remeasured {
+                    state.measured_main.insert(id, recorded_height);
+                    state.measured_cross.insert(id, recorded_width);
+                    crate::measure_memo::invalidate();
+                    needs_invalidation = true;
+                }
+            }
+            Member::Ghost(key) => {
+                state.ghosts[&key].place(frame, offset);
+            }
+        }
+    }
+    needs_invalidation
+}
+
+/// Measures and places only the visible grid rows in `[start_offset, end_offset)`.
 #[expect(
     clippy::cast_possible_truncation,
     reason = "the layout contract is f32; kit geometry is f64"
 )]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is a placed quantity of this pass — the resolved columns ride along"
+)]
+fn perform_lazy_grid_rows(
+    state: &mut ContainerState,
+    grid: &LazyGridConfig,
+    pass: &LazyPass<'_>,
+    members: &[Member],
+    estimate: f64,
+    resolved: &ResolvedGridColumns,
+    start_offset: f64,
+    end_offset: f64,
+) -> (HashSet<ItemId>, bool) {
+    let columns = grid.columns.get();
+    let (_, v_spacing) = grid.resolved_spacing();
+    let v_spacing_f64 = f64::from(v_spacing);
+    let num_rows = members.len().div_ceil(columns);
+
+    let row_estimate_height = |row: usize| -> f64 {
+        let start = row * columns;
+        let end = (start + columns).min(members.len());
+        members[start..end]
+            .iter()
+            .map(|member| match member {
+                Member::Id { id, .. } => state.measured_main.get(id).copied().unwrap_or(estimate),
+                Member::Ghost(key) => f64::from(
+                    state.ghosts[key]
+                        .slot()
+                        .expect("a container ghost holds a slot")
+                        .size()
+                        .height,
+                ),
+            })
+            .fold(0.0_f64, f64::max)
+    };
+
+    let window = resolve_visible_window(num_rows, start_offset, end_offset, |row| {
+        row_estimate_height(row)
+            + if row + 1 < num_rows {
+                v_spacing_f64
+            } else {
+                0.0
+            }
+    });
+
+    let mut active = HashSet::new();
+    let mut cursor_y = window.leading_offset;
+    let mut needs_invalidation = false;
+    let response_layout = LayoutRect::new(
+        Point::new(pass.response.origin.x as f32, pass.response.origin.y as f32),
+        Size::new(
+            pass.response.size.width as f32,
+            pass.response.size.height as f32,
+        ),
+    );
+    let offset = state.placement.get().offset;
+
+    for row in window.start..window.end {
+        let cell_start = row * columns;
+        let cell_end = (cell_start + columns).min(members.len());
+        let (cell_dimensions, row_height, columns_grew) =
+            measure_lazy_grid_row(state, &members[cell_start..cell_end], resolved, &mut active);
+        // A column that grew mid-pass makes this pass's placement stale:
+        // the follow-up layout resolves the grown widths.
+        needs_invalidation |= columns_grew;
+        let row_origin = Point::new(
+            pass.response.origin.x as f32,
+            (pass.response.origin.y + cursor_y) as f32,
+        );
+        needs_invalidation |= place_lazy_grid_row(
+            state,
+            grid,
+            &members[cell_start..cell_end],
+            cell_dimensions,
+            row_origin,
+            row_height,
+            resolved,
+            response_layout,
+            pass.rtl,
+            offset,
+        );
+        cursor_y += f64::from(row_height)
+            + if row + 1 < num_rows {
+                v_spacing_f64
+            } else {
+                0.0
+            };
+    }
+
+    (active, needs_invalidation)
+}
+
+/// The pass-proposal branch: a committed proposal always wins — finite
+/// zero included — while an absent one reads as `UNSPECIFIED` only for a
+/// lazy grid under a both-axes scroll (where the host bounds would
+/// misread as a finite offer); everything else is bounds-proposed.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the layout contract is f32; kit geometry is f64"
+)]
+fn select_pass_proposal(
+    committed: Option<ProposalSize>,
+    intrinsic_scroll_grid: bool,
+    bounds: cocoa_ui::Size,
+) -> ProposalSize {
+    committed.unwrap_or_else(|| {
+        if intrinsic_scroll_grid {
+            ProposalSize::UNSPECIFIED
+        } else {
+            ProposalSize::new(Some(bounds.width as f32), Some(bounds.height as f32))
+        }
+    })
+}
+
+/// The proposal this pass lays the container out under. Placed by a Rust
+/// parent: the proposal it selected. Natively hosted: the boundary offer
+/// for the rect this container fills — `UNSPECIFIED` when this leaf is an
+/// intrinsic scroll grid (§5). Measure and place share it, as
+/// `measure_layout` does.
 fn pass_proposal(state: &ContainerState) -> ProposalSize {
     let bounds = view::bounds(&state.host);
-    state.placement.get().proposal.unwrap_or_else(|| {
-        ProposalSize::new(
-            Some(bounds.size.width as f32),
-            Some(bounds.size.height as f32),
-        )
-    })
+    select_pass_proposal(
+        state.placement.get().proposal,
+        state.intrinsic_scroll_grid,
+        bounds.size,
+    )
 }
 
 /// Retains the container's geometry for this pass — `response_rect` in the
@@ -1468,6 +1938,13 @@ fn lazy_live_slot_cursor(
     estimate: f64,
     target_live_index: usize,
 ) -> Option<(f64, f64)> {
+    let LazyConfig::Stack {
+        spacing: stack_spacing,
+        ..
+    } = lazy
+    else {
+        return None;
+    };
     let mut cursor = 0.0_f64;
     let mut idx = 0_usize;
     let mut iter = state.slots.iter().peekable();
@@ -1480,7 +1957,7 @@ fn lazy_live_slot_cursor(
             idx += 1;
         }
         let spacing = if iter.peek().is_some() {
-            lazy.spacing
+            *stack_spacing
         } else {
             0.0
         };
@@ -1531,6 +2008,45 @@ fn locate_scroll_item(
     } else {
         view::bounds(&state.host)
     };
+    match lazy {
+        LazyConfig::Grid(grid) => locate_grid_scroll_item(
+            state,
+            lazy,
+            grid,
+            &content_view,
+            raw_id,
+            estimate,
+            response,
+            animate,
+        ),
+        LazyConfig::Stack { spacing, .. } => locate_stack_scroll_item(
+            state,
+            lazy,
+            *spacing,
+            &content_view,
+            raw_id,
+            estimate,
+            response,
+            animate,
+        ),
+    }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::too_many_arguments,
+    reason = "kit geometry is f64 and scroll offsets are f32"
+)]
+fn locate_stack_scroll_item(
+    state: &ContainerState,
+    lazy: &LazyConfig,
+    stack_spacing: f64,
+    content_view: &PlatformView,
+    raw_id: ItemId,
+    estimate: f64,
+    response: Rect,
+    animate: bool,
+) -> Option<ResolvedScrollItem> {
     let rtl = matches!(lazy.main_axis(), Axis::Horizontal)
         && state.direction.snapshot().is_right_to_left();
     let viewport_start = animate.then(|| {
@@ -1566,7 +2082,7 @@ fn locate_scroll_item(
         }
         cursor += extent
             + if iter.peek().is_some() {
-                lazy.spacing
+                stack_spacing
             } else {
                 0.0
             };
@@ -1588,7 +2104,7 @@ fn locate_scroll_item(
             }
             _ => unreachable!("lazy stack axis is vertical or horizontal"),
         };
-        let mapped = view::convert_point(&state.host, local, &content_view);
+        let mapped = view::convert_point(&state.host, local, content_view);
         Point::new(mapped.x as f32, mapped.y as f32)
     };
 
@@ -1636,6 +2152,8 @@ pub fn realize_lazy_container<C: ChildView<AppleBackend>>(
         contents,
         renderer: ctx.with_env(&child_env).renderer(),
         host: host.clone(),
+        intrinsic_scroll_grid: matches!(lazy, Some(LazyConfig::Grid(_)))
+            && matches!(ctx.env().get::<ScrollAxis>(), Some(ScrollAxis::All)),
         lazy,
         direction,
         item_ids: Vec::new(),
@@ -1650,6 +2168,7 @@ pub fn realize_lazy_container<C: ChildView<AppleBackend>>(
         measured_cross: HashMap::new(),
         sampled_stretch: None,
         last_cross: -1.0,
+        grid_estimates: GridColumnEstimates::default(),
         placement: Cell::new(Placement::UNPLACED),
         scroll: None,
         layout_guards: Vec::new(),
@@ -1804,9 +2323,83 @@ pub fn realize_lazy_container<C: ChildView<AppleBackend>>(
     leaf
 }
 
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::too_many_arguments,
+    reason = "kit geometry is f64 and scroll offsets are f32"
+)]
+fn locate_grid_scroll_item(
+    state: &ContainerState,
+    lazy: &LazyConfig,
+    grid: &LazyGridConfig,
+    content_view: &PlatformView,
+    raw_id: ItemId,
+    estimate: f64,
+    response: Rect,
+    animate: bool,
+) -> Option<ResolvedScrollItem> {
+    let columns = grid.columns.get();
+    let (_, v_spacing) = grid.resolved_spacing();
+    let v_spacing = f64::from(v_spacing);
+    let slots: Vec<Slot<ItemId>> = state.slots.iter().collect();
+    let num_rows = slots.len().div_ceil(columns);
+    let viewport_start = animate.then(|| main_span(current_viewport(state), lazy, response).0);
+    let mut cursor_y = 0.0_f64;
+    let mut current_row: Option<usize> = None;
+    let mut target_row: Option<(usize, f64)> = None;
+    let mut row_offsets = Vec::with_capacity(num_rows);
+
+    for (row_idx, row_slots) in slots.chunks(columns).enumerate() {
+        row_offsets.push(cursor_y);
+        let row_height = row_slots
+            .iter()
+            .map(|slot| lazy_slot_extent(state, lazy, *slot, estimate))
+            .fold(0.0_f64, f64::max);
+        if let Some(vp_start) = viewport_start
+            && current_row.is_none()
+            && cursor_y + row_height > vp_start
+        {
+            current_row = Some(row_idx);
+        }
+        if row_slots
+            .iter()
+            .any(|slot| matches!(slot, Slot::Live(id) if *id == raw_id))
+        {
+            target_row = Some((row_idx, cursor_y));
+            if viewport_start.is_none() || current_row.is_some() {
+                break;
+            }
+        }
+        cursor_y += row_height
+            + if row_idx + 1 < num_rows {
+                v_spacing
+            } else {
+                0.0
+            };
+    }
+
+    let (target_row_idx, target_y) = target_row?;
+    let map_row_offset = |y: f64| {
+        let local = cocoa_ui::Point::new(response.origin.x, response.origin.y + y);
+        let mapped = view::convert_point(&state.host, local, content_view);
+        Point::new(mapped.x as f32, mapped.y as f32)
+    };
+    let approach_offset = animate
+        .then(|| animated_row_scroll_approach(current_row.unwrap_or(num_rows), target_row_idx))
+        .flatten()
+        .and_then(|row_idx| row_offsets.get(row_idx).copied())
+        .map(map_row_offset);
+    Some(ResolvedScrollItem {
+        offset: map_row_offset(target_y),
+        virtualized: true,
+        approach_offset,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::num::NonZeroUsize;
 
     #[test]
     fn visible_window_walks_extents_like_the_swift_loop() {
@@ -1965,7 +2558,7 @@ mod tests {
     fn lazy_child_measurement_resolves_stretch_axes() {
         for (lazy, proposal) in [
             (
-                LazyConfig {
+                LazyConfig::Stack {
                     axis: LazyStackAxis::Vertical {
                         spacing: Computed::constant(0.0),
                         alignment: HorizontalAlignment::Center,
@@ -1975,7 +2568,7 @@ mod tests {
                 ProposalSize::new(Some(200.0), None),
             ),
             (
-                LazyConfig {
+                LazyConfig::Stack {
                     axis: LazyStackAxis::Horizontal {
                         spacing: Computed::constant(0.0),
                         alignment: VerticalAlignment::Top,
@@ -2035,5 +2628,83 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn lazy_config_resolves_grid_layout_and_computes_column_proposal() {
+        use waterui_core::layout::Alignment;
+        use waterui_layout::grid::GridLayout;
+
+        let layout = GridLayout::new(
+            NonZeroUsize::new(3).unwrap(),
+            Size::new(6.0, 12.0),
+            Alignment::TopLeading,
+        );
+        assert!(LazyConfig::new(&layout, Some(ScrollAxis::Horizontal)).is_none());
+        assert!(LazyConfig::new(&layout, None).is_none());
+
+        let config = LazyConfig::new(&layout, Some(ScrollAxis::Vertical))
+            .expect("vertical scroll enables grid virtualization");
+        assert_eq!(config.main_axis(), Axis::Vertical);
+        let LazyConfig::Grid(grid) = &config else {
+            unreachable!("a GridLayout resolves to LazyConfig::Grid");
+        };
+
+        // A finite 312 proposal divides to 100-wide columns; what a cell
+        // measures under is its own column's resolved width — never the
+        // container's bounds.
+        let resolved = grid.resolve_columns(Some(312.0), 3, &GridColumnEstimates::default());
+        assert!(!resolved.is_intrinsic());
+        assert_eq!(resolved.column(1), (106.0, 100.0));
+        assert_eq!(
+            lazy_child_proposal(f64::from(resolved.column(1).1), &config),
+            ProposalSize::new(Some(100.0), None)
+        );
+        // A zero-width column is still a real proposal, not unspecified.
+        assert_eq!(
+            lazy_child_proposal(0.0, &config),
+            ProposalSize::new(Some(0.0), None)
+        );
+
+        // An unspecified proposal resolves per-column from the learned
+        // estimates — grow-only, scroll-out preserved.
+        let mut estimates = GridColumnEstimates::default();
+        assert!(estimates.observe(0, 30.0));
+        assert!(estimates.observe(1, 60.0));
+        assert!(
+            !estimates.observe(1, 40.0),
+            "a smaller answer never shrinks"
+        );
+        let intrinsic = grid.resolve_columns(None, 3, &estimates);
+        assert!(intrinsic.is_intrinsic());
+        assert_eq!(intrinsic.column(0), (0.0, 30.0));
+        assert_eq!(intrinsic.column(1), (36.0, 60.0));
+        assert_eq!(intrinsic.column(2), (102.0, 0.0));
+        assert_eq!(intrinsic.total(), 102.0);
+    }
+
+    /// The pass proposal: a committed proposal always wins — finite zero
+    /// included — and only a lazy grid inside a both-axes scroll reads an
+    /// absent proposal as `UNSPECIFIED`; every other leaf is
+    /// bounds-proposed.
+    #[test]
+    fn select_pass_proposal_prefers_the_committed_then_the_intrinsic_case() {
+        let bounds = cocoa_ui::Size::new(402.0, 600.0);
+        for width in [0.0_f32, 123.0] {
+            let explicit = ProposalSize::new(Some(width), None);
+            assert_eq!(select_pass_proposal(Some(explicit), true, bounds), explicit);
+            assert_eq!(
+                select_pass_proposal(Some(explicit), false, bounds),
+                explicit
+            );
+        }
+        assert_eq!(
+            select_pass_proposal(None, true, bounds),
+            ProposalSize::UNSPECIFIED
+        );
+        assert_eq!(
+            select_pass_proposal(None, false, bounds),
+            ProposalSize::new(Some(402.0), Some(600.0))
+        );
     }
 }

@@ -188,9 +188,16 @@ pivot on an `Anchor` (in the prelude; normalized, `(0, 0)` top-left: `CENTER`, `
 `TOP_RIGHT`, `BOTTOM_LEFT`, `BOTTOM_RIGHT`, or `Anchor::new(x, y)`). Factors and angles take
 signals (`Angle::degrees(..)`, `Angle::radians(..)`, `Angle::turns(..)`, `Angle::{ZERO, QUARTER, HALF, FULL}`); the anchor is a plain value.
 
-Grid — both `grid` and `grid_row` are in the prelude. Rows go in
-a tuple, which lets each row hold different views; an array or `Vec` works when every row
-has the same view types:
+Grid — `Grid`, `grid`, and `grid_row` are in the prelude. Static rows go in
+a tuple (different view types per row) or an array/`Vec` (uniform row type). For
+dynamic `Identifiable` collections, `Grid::for_each(columns, data, builder)` builds a
+reactive grid that diffs per item and virtualizes visible rows inside a vertical
+`scroll(..)` or a `scroll_both(..)` (call `.eager()` to realize all cells upfront).
+Under `scroll_both` the width proposal is unspecified, so each column sizes to the
+widest cell realized in it so far — growing only as newly visible cells report
+wider widths; under a finite width proposal columns divide equally like a static
+grid. Both static and reactive
+grids accept `.spacing(gap)` or separate `.horizontal_spacing(x).vertical_spacing(y)`:
 
 ```rust
 grid(3, (
@@ -198,6 +205,12 @@ grid(3, (
     grid_row((d, e)),          // short rows are fine
 ))
 .spacing(10.0)
+
+scroll(
+    Grid::for_each(2, items, |item| text(item.title))
+        .horizontal_spacing(8.0)
+        .vertical_spacing(12.0),
+)
 ```
 
 ## Absolute placement and overlays

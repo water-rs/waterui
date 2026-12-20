@@ -137,7 +137,8 @@ pub use window::{PatchOutcome, WindowLayoutState};
 #[allow(clippy::wildcard_imports)]
 use super::*;
 use crate::renderer::lazy::{
-    LazyStackAxisConfig, VirtualExtentIndex, lazy_stack_axis_config, place_lazy_stack_item,
+    LazyContainerConfig, LazyGridConfig, LazyStackAxisConfig, VirtualExtentIndex,
+    lazy_container_config, place_lazy_grid_cell, place_lazy_stack_item,
 };
 use crate::renderer::render::{MemoGate, NodeMeasureEntry};
 use crate::scroll::{ScrollHandle, ScrollRun, ScrollRunOutcome};

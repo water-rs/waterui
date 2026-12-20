@@ -1,9 +1,14 @@
 // glob import of the module vocabulary — the renderer internals are designed to be used wholesale
 #[allow(clippy::wildcard_imports)]
 use super::*;
+use core::num::NonZeroUsize;
 use waterui_core::contract_violation;
-use waterui_core::layout::{LayoutError, PlacementInput};
-use waterui_layout::container::directional_response;
+use waterui_core::layout::{Alignment, LayoutError, PlacementInput, Point, Size, ViewDimensions};
+use waterui_layout::container::{directional_response, mirror_rect};
+use waterui_layout::grid::{
+    GridColumnEstimates, GridLayout, LazyGridConfig as LayoutGridConfig, ResolvedGridColumns,
+    lazy_grid_config_for,
+};
 use waterui_layout::scroll::Axis as ScrollAxis;
 use waterui_layout::stack::{HStackLayout, LazyStackAxis, VStackLayout, lazy_stack_axis_for};
 
@@ -130,6 +135,165 @@ pub fn lazy_stack_axis_config(
             direction,
         },
     })
+}
+
+/// Grid virtualization configuration resolved from a [`GridLayout`].
+#[derive(Debug, Clone)]
+pub struct LazyGridConfig {
+    pub columns: NonZeroUsize,
+    pub spacing: nami::Computed<Size>,
+    pub alignment: Alignment,
+    pub direction: nami::Computed<waterui_core::layout::LayoutDirection>,
+}
+
+impl LazyGridConfig {
+    pub(crate) fn from_layout(
+        config: LayoutGridConfig,
+        direction: nami::Computed<waterui_core::layout::LayoutDirection>,
+    ) -> Self {
+        Self {
+            columns: config.columns,
+            spacing: config.spacing,
+            alignment: config.alignment,
+            direction,
+        }
+    }
+
+    pub(crate) fn resolve_extent(&self, input: PlacementInput) -> Result<LayoutRect, LayoutError> {
+        let direction = self.direction.snapshot();
+        directional_response(
+            &GridLayout::new(self.columns, self.spacing.snapshot(), self.alignment),
+            direction,
+            input,
+            &[],
+        )
+    }
+
+    pub(crate) fn resolved_spacing<E: crate::text::TextEngine>(
+        &self,
+        state: &mut HydroState<E>,
+    ) -> (f64, f64) {
+        let spacing = state.measure_signal(&self.spacing);
+        let sanitize = |value: f32, axis: &str| {
+            let value = f64::from(value);
+            if value.is_finite() && value >= 0.0 {
+                value
+            } else {
+                contract_violation!(
+                    "virtualized grid {axis} spacing {value} must be finite and non-negative; using 0.0"
+                );
+                0.0
+            }
+        };
+        (
+            sanitize(spacing.width, "horizontal"),
+            sanitize(spacing.height, "vertical"),
+        )
+    }
+
+    /// This config as the layout crate's [`LayoutGridConfig`], which owns
+    /// the shared column-resolution rules both backends follow.
+    fn layout_config(&self) -> LayoutGridConfig {
+        LayoutGridConfig {
+            columns: self.columns,
+            spacing: self.spacing.clone(),
+            alignment: self.alignment,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn column_width(&self, total_width: f32, horizontal_spacing: f32) -> f32 {
+        self.layout_config()
+            .column_width(total_width, horizontal_spacing)
+    }
+
+    /// The pass's resolved column geometry: a finite `proposed_width`
+    /// divides equally, an unspecified or infinite one resolves per column
+    /// from `estimates` (`docs/layout-spec.md` §5).
+    pub(crate) fn resolve_columns(
+        &self,
+        proposed_width: Option<f32>,
+        used_columns: usize,
+        estimates: &GridColumnEstimates,
+    ) -> ResolvedGridColumns {
+        self.layout_config()
+            .resolve_columns(proposed_width, used_columns, estimates)
+    }
+}
+
+/// Configuration for a virtualized [`LazyContainer`] (either a 1-D stack or a 2-D grid).
+#[derive(Debug, Clone)]
+pub enum LazyContainerConfig {
+    Stack(LazyStackAxisConfig),
+    Grid(LazyGridConfig),
+}
+
+impl LazyContainerConfig {
+    pub(crate) fn resolve_extent(&self, input: PlacementInput) -> Result<LayoutRect, LayoutError> {
+        match self {
+            Self::Stack(stack) => stack.resolve_extent(input),
+            Self::Grid(grid) => grid.resolve_extent(input),
+        }
+    }
+
+    pub(crate) const fn direction(&self) -> &nami::Computed<waterui_core::layout::LayoutDirection> {
+        match self {
+            Self::Stack(stack) => stack.direction(),
+            Self::Grid(grid) => &grid.direction,
+        }
+    }
+}
+
+/// Resolves a [`LazyContainer`]'s layout to a virtualized stack or grid config.
+#[must_use]
+pub fn lazy_container_config(
+    layout: &dyn Layout,
+    virtualize_axes: Option<ScrollAxis>,
+    direction: nami::Computed<waterui_core::layout::LayoutDirection>,
+) -> Option<LazyContainerConfig> {
+    if let Some(axis) = lazy_stack_axis_config(layout, virtualize_axes, direction.clone()) {
+        return Some(LazyContainerConfig::Stack(axis));
+    }
+    lazy_grid_config_for(layout, virtualize_axes)
+        .map(|grid| LazyContainerConfig::Grid(LazyGridConfig::from_layout(grid, direction)))
+}
+
+/// Places one cell inside a virtualized grid row, respecting alignment and
+/// RTL mirroring. `column` is the pass's resolved `(leading offset, width)`
+/// — per-column under an unspecified-width proposal, equal division under a
+/// finite one (`docs/layout-spec.md` §5).
+pub fn place_lazy_grid_cell(
+    grid: &LazyGridConfig,
+    column: (f32, f32),
+    bounds: kurbo::Rect,
+    cursor_y: f64,
+    row_height: f32,
+    size: waterui_core::layout::Size,
+) -> kurbo::Rect {
+    let row_origin = Point::new(
+        crate::num_cast::f64_as_f32(bounds.x0),
+        crate::num_cast::f64_as_f32(bounds.y0 + cursor_y),
+    );
+    let mut rect =
+        grid.layout_config()
+            .place_cell(column, row_origin, row_height, &ViewDimensions::new(size));
+    if grid.direction.snapshot().is_right_to_left() {
+        let bounds_layout = LayoutRect::new(
+            Point::new(
+                crate::num_cast::f64_as_f32(bounds.x0),
+                crate::num_cast::f64_as_f32(bounds.y0),
+            ),
+            Size::new(
+                crate::num_cast::f64_as_f32(bounds.width()),
+                crate::num_cast::f64_as_f32(bounds.height()),
+            ),
+        );
+        rect = mirror_rect(bounds_layout, rect);
+    }
+    kurbo::Rect::from_origin_size(
+        (f64::from(rect.x()), f64::from(rect.y())),
+        (f64::from(rect.width()), f64::from(rect.height())),
+    )
 }
 
 /// A lazy-stack item's cross extent and whether it stretches the cross axis,
@@ -649,5 +813,68 @@ mod tests {
                 "horizontal {alignment:?} {stretch:?} height={height}"
             );
         }
+    }
+
+    #[test]
+    fn grid_cell_placement_respects_spacing_alignment_and_rtl() {
+        use core::num::NonZeroUsize;
+        use waterui_core::layout::Alignment;
+
+        let grid = super::LazyGridConfig {
+            columns: NonZeroUsize::new(3).unwrap(),
+            spacing: Computed::constant(Size::new(6.0, 10.0)),
+            alignment: Alignment::TopLeading,
+            direction: Computed::constant(LayoutDirection::LeftToRight),
+        };
+        let bounds = kurbo::Rect::new(0.0, 0.0, 312.0, 200.0);
+        // Column width = (312 - 2 * 6) / 3 = 100, columns start at
+        // 0 / 106 / 212.
+        let col_w = grid.column_width(312.0, 6.0);
+        assert_eq!(col_w, 100.0);
+
+        let c0 = super::place_lazy_grid_cell(
+            &grid,
+            (0.0, col_w),
+            bounds,
+            10.0,
+            40.0,
+            Size::new(30.0, 20.0),
+        );
+        let c1 = super::place_lazy_grid_cell(
+            &grid,
+            (col_w + 6.0, col_w),
+            bounds,
+            10.0,
+            40.0,
+            Size::new(30.0, 20.0),
+        );
+        assert_eq!(c0, kurbo::Rect::new(0.0, 10.0, 30.0, 30.0));
+        assert_eq!(c1, kurbo::Rect::new(106.0, 10.0, 136.0, 30.0));
+
+        // Infinite width/height cell expands to its grid cell.
+        let stretched = super::place_lazy_grid_cell(
+            &grid,
+            (212.0, col_w),
+            bounds,
+            10.0,
+            40.0,
+            Size::new(f32::INFINITY, f32::INFINITY),
+        );
+        assert_eq!(stretched, kurbo::Rect::new(212.0, 10.0, 312.0, 50.0));
+
+        // RTL mirrors column 0 to the trailing edge of bounds.
+        let rtl_grid = super::LazyGridConfig {
+            direction: Computed::constant(LayoutDirection::RightToLeft),
+            ..grid
+        };
+        let rtl_c0 = super::place_lazy_grid_cell(
+            &rtl_grid,
+            (0.0, col_w),
+            bounds,
+            10.0,
+            40.0,
+            Size::new(30.0, 20.0),
+        );
+        assert_eq!(rtl_c0, kurbo::Rect::new(282.0, 10.0, 312.0, 30.0));
     }
 }

@@ -238,6 +238,7 @@ pub fn components_transforms_prose() {
 pub fn components_block_07() {
     let (a, b, c) = (text("a"), text("b"), text("c"));
     let (d, e) = (text("d"), text("e"));
+    let items: BindingList<Record> = BindingList::new();
 
     let _ = {
         grid(
@@ -248,6 +249,14 @@ pub fn components_block_07() {
             ),
         )
         .spacing(10.0)
+    };
+
+    let _ = {
+        scroll(
+            Grid::for_each(2, items, |item| text(item.title))
+                .horizontal_spacing(8.0)
+                .vertical_spacing(12.0),
+        )
     };
 }
 

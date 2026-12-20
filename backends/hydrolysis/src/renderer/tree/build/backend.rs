@@ -550,12 +550,12 @@ impl<E: crate::text::TextEngine> NativeBackend for HydroBackend<'_, E> {
                 }
             }))
         };
-        // A viewport-virtualizable stack layout becomes a virtualized
-        // LazyStack only when virtualization is enabled along its axis;
-        // otherwise it becomes an eager retained CollectionNode.
-        if let Some(axis) = lazy_stack_axis_config(layout.as_ref(), virtualize_axes, direction) {
+        // A viewport-virtualizable stack or grid layout becomes a virtualized
+        // LazyStack/LazyGrid node only when virtualization is enabled along its
+        // axis; otherwise it becomes an eager retained CollectionNode.
+        if let Some(config) = lazy_container_config(layout.as_ref(), virtualize_axes, direction) {
             return RenderNode::build_lazy_stack(
-                axis,
+                config,
                 &children,
                 scroll_collection,
                 env,

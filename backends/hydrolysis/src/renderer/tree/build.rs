@@ -424,11 +424,11 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
         }))
     }
 
-    /// Build a viewport-virtualized lazy stack: store the collection and subscribe
-    /// to membership changes (a change schedules a refresh so the visible window
-    /// re-resolves). Items are materialized lazily at flush, not here.
+    /// Build a viewport-virtualized lazy stack or grid: store the collection and
+    /// subscribe to membership changes (a change schedules a refresh so the
+    /// visible window re-resolves). Items are materialized lazily at flush, not here.
     fn build_lazy_stack(
-        axis: LazyStackAxisConfig,
+        config: LazyContainerConfig,
         views: &AnyViews<HeldChild<E>>,
         scroll_collection: Option<ScrollCollectionId>,
         env: &Environment,
@@ -477,7 +477,7 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
                 }
             }
         });
-        let direction_guard = axis.direction().watch({
+        let direction_guard = config.direction().watch({
             let cell = Weak::clone(&cell);
             move |_| {
                 if let Some(cell) = cell.upgrade() {
@@ -498,13 +498,15 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
         let first_snapshot = snapshot.borrow().clone();
         let node = Box::new(LazyStackNode {
             memo_slots: RefCell::default(),
-            axis,
+            config,
             snapshot,
             scroll_collection,
             env: env.clone(),
             accessibility_identity: Rc::new(()),
             core,
             safe_area: None,
+            layout_proposal: Cell::new(ProposalSize::UNSPECIFIED),
+            grid_estimates: RefCell::default(),
             #[cfg(feature = "accessibility")]
             geometry: None,
             #[cfg(feature = "accessibility")]
