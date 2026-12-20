@@ -5300,7 +5300,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
 }
 
 impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
-    #[cfg(any(test, feature = "list"))]
+    #[cfg(any(test, feature = "list", feature = "navigation"))]
     pub(crate) fn bind_interaction_target(
         &mut self,
         key: InteractionKey,

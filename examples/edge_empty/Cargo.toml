@@ -20,3 +20,4 @@ waterui = { workspace = true, features = ["gpu", "assets", "snackbar", "highligh
 
 [dev-dependencies]
 waterui-testing.workspace = true
+hydrolysis-m3.workspace = true

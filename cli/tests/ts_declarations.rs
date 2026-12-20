@@ -26,6 +26,8 @@ fn fixture_dir() -> PathBuf {
 fn stage_ts_mounts_crate(workspace: &Path) -> tempfile::TempDir {
     let staged = tempfile::tempdir().expect("tempdir for ts_mounts fixture");
     let root = staged.path();
+    std::fs::copy(workspace.join("Cargo.lock"), root.join("Cargo.lock"))
+        .expect("seed offline fixture resolution");
     std::fs::create_dir_all(root.join("src")).expect("create staged src/");
 
     let meta_path =
