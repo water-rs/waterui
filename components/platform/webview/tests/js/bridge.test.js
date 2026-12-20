@@ -71,6 +71,43 @@ describe("invoke", () => {
     expect(reply).rejects.toThrow("disk full");
   });
 
+  test("failed calls release their callbacks without losing an outstanding reply", async () => {
+    let pending;
+    class Requests extends Map {
+      constructor() {
+        super();
+        pending = this;
+      }
+    }
+    const failure = new Error("send failed");
+    const context = vm.createContext({
+      Map: Requests,
+      __wateruiSend(envelope) {
+        const request = JSON.parse(envelope);
+        if (request.name === "fail") throw failure;
+        sent.push(request);
+      },
+    });
+    vm.runInContext(source("bridge.js"), context);
+    const bridge = context.waterui;
+    const held = bridge.invoke("hold");
+    const cyclic = {};
+    cyclic.self = cyclic;
+    await expect(bridge.invoke("encode", cyclic)).rejects.toThrow();
+    expect(pending.size).toBe(1);
+    await expect(bridge.invoke("fail")).rejects.toBe(failure);
+    expect(pending.size).toBe(1);
+    expect(sent).toHaveLength(1);
+    resolve(context, sent[0].id, { json: "done" });
+    expect(await held).toBe("done");
+    expect(pending.size).toBe(0);
+  });
+
+  test("the transport can reply before send returns", async () => {
+    page.__wateruiSend = (envelope) => resolve(page, JSON.parse(envelope).id, { json: 42 });
+    expect(await waterui.invoke("immediate")).toBe(42);
+  });
+
   test("sends JSON payloads as JSON and binary ones as base64", () => {
     waterui.invoke("save", { a: 1 });
     expect(sent[0]).toMatchObject({ name: "save", json: { a: 1 } });
