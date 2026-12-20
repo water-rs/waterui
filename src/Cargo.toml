@@ -331,7 +331,7 @@ waterui = { path = "..", features = ["all", "ts"] }
 # payload — from the linked test binary.
 waterui-assets-planner.workspace = true
 waterui-meta.workspace = true
-object = { version = "0.40", default-features = false, features = ["read", "std"] }
+object.workspace = true
 
 [lints]
 workspace = true

@@ -83,7 +83,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 semver = "1.0"
 # Reads DT_NEEDED out of staged Android native libraries so packaging only
 # ships libc++_shared.so when a library actually links it.
-object = { version = "0.40", features = ["wasm"] }
+object = { workspace = true, features = ["compression", "wasm"] }
 which = "8.0.6"
 
 # Terminal UI dependencies

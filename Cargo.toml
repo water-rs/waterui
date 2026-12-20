@@ -415,6 +415,7 @@ objc2-foundation = "0.3"
 objc2-javascript-core = "0.3"
 serde = { version = "1.0", default-features = false, features = ["alloc"] }
 erased-serde = { version = "0.4.10", default-features = false, features = ["alloc"] }
+object = { version = "0.41.1", default-features = false, features = ["read", "std"] }
 # 31, the exact minor `cherenkov-gpu` builds against: an application can link
 # only one wgpu, and every `wgpu` type that crosses between the engine and a
 # `GpuContent` producer must be one type. Only target-neutral features live

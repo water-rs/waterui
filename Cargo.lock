@@ -7735,9 +7735,9 @@ dependencies = [
 
 [[package]]
 name = "object"
-version = "0.40.0"
+version = "0.41.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dd229a0361b9d0d4396176e02d65897f487eebeab7caa6d443855ee152ca0b9c"
+checksum = "61d294bc254b94d6535104c15fed6c315463ff2fd097f2c8ee4786c70431001b"
 dependencies = [
  "flate2",
  "memchr",
@@ -11867,9 +11867,9 @@ dependencies = [
 
 [[package]]
 name = "wasmparser"
-version = "0.255.0"
+version = "0.264.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e8e329ef4b5d46e73b91d3ac6924417cad55a8cbbf869c199283383427c3320b"
+checksum = "fef67d509e777f18cd3854c71b8ed194dec928860e306f620077d9b7c9b32224"
 dependencies = [
  "bitflags 2.13.2",
 ]
@@ -12690,7 +12690,7 @@ dependencies = [
 name = "waterui-catalog"
 version = "0.6.0"
 dependencies = [
- "object 0.40.0",
+ "object 0.41.1",
  "waterui",
  "waterui-meta",
 ]
@@ -12790,7 +12790,7 @@ dependencies = [
  "jiff 1.1.0",
  "libc",
  "nix 0.31.3",
- "object 0.40.0",
+ "object 0.41.1",
  "pathdiff",
  "plist",
  "rcgen",
@@ -13170,7 +13170,7 @@ name = "waterui-internal"
 version = "0.6.0"
 dependencies = [
  "nami",
- "object 0.40.0",
+ "object 0.41.1",
  "suiteki",
  "tracing",
  "waterui",
@@ -13648,7 +13648,7 @@ dependencies = [
  "getrandom 0.4.3",
  "hydrolysis-m3",
  "nami",
- "object 0.40.0",
+ "object 0.41.1",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -13710,7 +13710,7 @@ name = "waterui-ts-schema"
 version = "0.6.0"
 dependencies = [
  "const-fnv1a-hash",
- "object 0.40.0",
+ "object 0.41.1",
  "serde",
  "serde_json",
  "suiteki",
