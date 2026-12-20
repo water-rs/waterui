@@ -62,6 +62,7 @@ struct TwinRoot: View {
     case "gradient": GradientTwin()
     case "hover": HoverTwin()
     case "image": ImageTwin()
+    case "icons": IconsTwin()
     case "keyboard_panel": KeyboardPanelTwin()
     case "liquid_glass": LiquidGlassTwin()
     case "list": ListTwin()
