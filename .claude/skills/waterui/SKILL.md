@@ -651,7 +651,8 @@ a tool error. `WATER_HYDROLYSIS_FORCE_FALLBACK_ADAPTER=1` makes a software adapt
 over a real GPU, to reproduce a software-adapter run. When the client closes stdio the
 server stops the app and exits, so the client owns the session's lifetime.
 
-`water create` writes a project-level `.mcp.json` that points MCP clients at it:
+Both `water create` and `water skill` create this project-level `.mcp.json` if it is
+missing. Neither replaces an existing configuration:
 
 ```json
 {

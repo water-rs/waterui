@@ -91,7 +91,7 @@ enum Commands {
     /// Manage OTA bundle signing keys and publish signed TypeScript view releases.
     Ota(ota::Args),
 
-    /// Install or refresh the `WaterUI` agent skill for the project.
+    /// Refresh the project's `WaterUI` agent skill and create missing MCP configuration.
     Skill(skill::Args),
 
     /// Update the `water` CLI itself; `--check` reports without installing.
