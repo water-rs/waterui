@@ -387,3 +387,7 @@ date,run_id,event,sha,platform,runner,image,rustc,status,cold_verified,cli_insta
 2026-12-19,50464231049,schedule,0a3b96990a1acae6cea27877f97887475b1c004d,windows,windows-latest,,rustc 1.100.1 (20ddd0171 2026-11-25),success,True,1065,587,,0,994,1019,,,,5
 2026-12-19,50464231049,schedule,0a3b96990a1acae6cea27877f97887475b1c004d,linux,ubuntu-latest,ubuntu26 20261214.36.1,rustc 1.100.1 (20ddd0171 2026-11-25),success,True,524,357,,0,609,677,,,,8
 2026-12-19,50464231049,schedule,0a3b96990a1acae6cea27877f97887475b1c004d,android,ubuntu-latest,ubuntu26 20261214.36.1,rustc 1.100.1 (20ddd0171 2026-11-25),success,True,524,352,29,0,444,,592,462,,
+2026-12-20,50600874808,schedule,b837a5ccee90b605e6dc3eefb2d41741ec58a182,macos,xcode-27,macos27 20261216.0451.1,rustc 1.100.1 (20ddd0171 2026-11-25),success,True,832,544,,0,599,486,,,596,17
+2026-12-20,50600874808,schedule,b837a5ccee90b605e6dc3eefb2d41741ec58a182,windows,windows-latest,,rustc 1.100.1 (20ddd0171 2026-11-25),success,True,741,579,,0,1001,994,,,,5
+2026-12-20,50600874808,schedule,b837a5ccee90b605e6dc3eefb2d41741ec58a182,linux,ubuntu-latest,ubuntu26 20261214.36.1,rustc 1.100.1 (20ddd0171 2026-11-25),success,True,449,309,,0,527,600,,,,8
+2026-12-20,50600874808,schedule,b837a5ccee90b605e6dc3eefb2d41741ec58a182,android,ubuntu-latest,ubuntu26 20261214.36.1,rustc 1.100.1 (20ddd0171 2026-11-25),success,True,449,289,26,0,372,,495,393,,
