@@ -10,6 +10,8 @@ use std::ffi::OsStr;
 use std::fmt;
 use std::fs::{self, File};
 use std::io;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
 use std::thread;
@@ -544,24 +546,13 @@ fn run_smoke(config: &SmokeConfig) -> Result<(), SmokeError> {
 }
 
 fn prepare_runtime_dir(dir: &Path) -> Result<(), SmokeError> {
-    fs::create_dir_all(dir).map_err(|source| SmokeError::PrepareRuntimeDir {
+    let prepare_error = |source| SmokeError::PrepareRuntimeDir {
         path: dir.to_path_buf(),
         source,
-    })?;
-    set_private_dir_mode(dir).map_err(|source| SmokeError::PrepareRuntimeDir {
-        path: dir.to_path_buf(),
-        source,
-    })
-}
-
-#[cfg(unix)]
-fn set_private_dir_mode(dir: &Path) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
-}
-
-#[cfg(not(unix))]
-fn set_private_dir_mode(_dir: &Path) -> io::Result<()> {
+    };
+    fs::create_dir_all(dir).map_err(prepare_error)?;
+    #[cfg(unix)]
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(prepare_error)?;
     Ok(())
 }
 
@@ -938,6 +929,20 @@ mod tests {
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).expect("create temp test dir");
         path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preparing_an_existing_runtime_directory_restricts_its_permissions() {
+        let dir = temp_dir("runtime");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).expect("set initial mode");
+        prepare_runtime_dir(&dir).expect("prepare runtime directory");
+        let mode = fs::metadata(&dir)
+            .expect("runtime directory")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
+        fs::remove_dir(&dir).expect("remove empty runtime directory");
     }
 
     #[test]
