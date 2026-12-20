@@ -1,8 +1,8 @@
 //! Network Extension packet tunnel provider assembly.
 //!
-//! A crate whose provider class is defined in Rust emits a
-//! [`PACKET_TUNNEL_RECORD`] declaration into the project crate's artifact,
-//! naming the Objective-C class and the C symbol that registers it.
+//! A Rust provider emits a `PACKET_TUNNEL_RECORD` into the project crate's
+//! artifact. [`declared_packet_tunnel`](crate::apple::network_extension::declared_packet_tunnel)
+//! reads the Objective-C class name and the C symbol that registers it.
 //! Packaging generates the entry that calls the symbol before the runtime
 //! looks the class up, links it against the same `libwaterui_app` the app
 //! links, and writes the bundle the audience requires: an app extension for
