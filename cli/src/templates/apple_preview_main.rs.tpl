@@ -133,16 +133,11 @@ fn main() -> Result<(), waterui_apple::preview::PreviewError> {
         resources,
         config,
         move |session, config| {
-            waterui_testing::preview::drive_semantic(
-                session,
-                config.mode(),
-                config.content_deadline(),
-                |app| {
-                    // SAFETY: `run_semantic_fn` expects a valid `&mut SemanticApp<PreviewSession>`
-                    // built against the shared `apple-runtime` dylib in the same Cargo invocation.
-                    unsafe { run_semantic_fn(std::ptr::from_mut(app).cast()) }
-                },
-            )
+            waterui_testing::preview::drive_semantic(session, &config, |app| {
+                // SAFETY: `run_semantic_fn` expects a valid `&mut SemanticApp<PreviewSession>`
+                // built against the shared `apple-runtime` dylib in the same Cargo invocation.
+                unsafe { run_semantic_fn(std::ptr::from_mut(app).cast()) }
+            })
         },
     )
     {% else %}
