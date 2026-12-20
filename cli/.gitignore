@@ -2,3 +2,7 @@
 # pinned, hash-verified font at build time; the repository carries no binary
 # files.
 /tests/fixtures/fonts/*.ttf
+
+# The preview fixture depends only on the local waterui-meta crate. Cargo
+# records the checkout's version when the test builds it offline.
+/tests/fixtures/preview_meta/Cargo.lock
