@@ -3863,7 +3863,7 @@ const fn variant_index(variant: ShaderVariant) -> usize {
         ShaderVariant::CellFull => 11,
         ShaderVariant::Image => 6,
         ShaderVariant::Glyph => 7,
-        ShaderVariant::Composite => 8,
+        ShaderVariant::Composite | ShaderVariant::ClippedComposite => 8,
         ShaderVariant::Gradient => 12,
     }
 }

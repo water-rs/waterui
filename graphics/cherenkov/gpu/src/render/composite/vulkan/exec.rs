@@ -230,7 +230,7 @@ pub fn encode(
             ShaderVariant::LongGradient | ShaderVariant::Gradient => 4,
             ShaderVariant::Image => 6,
             ShaderVariant::Glyph => 7,
-            ShaderVariant::Composite => 8,
+            ShaderVariant::Composite | ShaderVariant::ClippedComposite => 8,
         };
         Draw {
             barrier,
