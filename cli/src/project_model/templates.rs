@@ -11467,6 +11467,20 @@ pub mod apple_preview {
             );
             assert!(!rendered.contains("mod preview_target;"), "{rendered}");
 
+            let apple_semantic = ApplePreviewMainTemplate {
+                apple_runtime_ident: None,
+                preamble: apple.preamble.as_deref(),
+                entry: apple.entry.as_str(),
+                semantic_session_entry: Some("waterui_apple::preview::run_session"),
+            }
+            .render()
+            .expect("render Apple semantic preview runner");
+            let compact: String = apple_semantic.split_whitespace().collect();
+            assert!(
+                compact.contains("waterui_testing::preview::drive_semantic(session,&config,|app|"),
+                "{apple_semantic}"
+            );
+
             let semantic = PreviewMainTemplate {
                 backend_label: "tui",
                 crate_name_ident: "demo_app",
