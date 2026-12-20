@@ -3069,19 +3069,12 @@ pub fn create_vulkan_device(
         .ok_or_else(|| EngineError::Backend("adapter is not Vulkan".into()))
 }
 
-/// Opens `adapter`'s Vulkan device so it can import `AHardwareBuffer`s —
-/// `create_vulkan_device`'s Android path, exported through
-/// [`crate::interop`] for hosts that open the shared device themselves
-/// (`waterui_graphics`' `request_device`; water-rs/waterui#3042).
+/// Opens a Vulkan device with the engine's tile features and supported
+/// hardware-buffer imports.
 ///
-/// `Ok(None)` only when `adapter` is not a Vulkan adapter. When the
-/// adapter cannot provide `wgpu_external_frame`'s [`DeviceRequirements`]
-/// — Vulkan 1.1, the import extensions, `samplerYcbcrConversion` — the
-/// device still opens with the engine's own request and a later import
-/// fails fast on it. `descriptor` asks for nothing the adapter lacks:
-/// `check_android_descriptor` verifies features and limits before
-/// Vulkan runs, and `TEXTURE_FORMAT_NV12` joins the request when the
-/// adapter offers it, aliasing defined-format YCbCr buffers as NV12.
+/// Returns `Ok(None)` for a non-Vulkan adapter. A Vulkan adapter that fails
+/// [`DeviceRequirements`] still gets the engine's tile features. When imports
+/// are supported, request `TEXTURE_FORMAT_NV12` if available.
 ///
 /// # Errors
 /// [`DeviceRequestError`] when `descriptor` asks for features or limits

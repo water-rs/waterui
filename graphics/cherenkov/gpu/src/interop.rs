@@ -277,11 +277,7 @@ pub fn open_vulkan_device(
     crate::render::create_vulkan_device(adapter, descriptor)
 }
 
-/// The engine's Vulkan device open, with `wgpu_external_frame`'s typed
-/// errors — `Ok(None)` only when `adapter` is not a Vulkan adapter.
-/// `waterui_graphics::gpu::device::request_device` routes through it so the
-/// shared device carries the `AHardwareBuffer` import requirements and the
-/// engine's own creation requirements together (water-rs/waterui#3042).
+/// Opens an Android Vulkan device with typed import and device request errors.
 #[cfg(target_os = "android")]
 pub use crate::render::try_open_android_vulkan_device;
 
