@@ -1,4 +1,4 @@
-// Solid atlas cells and full spans under a sharp rectangular clip.
+// Solid atlas cells, spans and sharp fills under rectangular clips.
 fn fs_full(fragment: VsOut) -> vec4<f32> {
     let in = device_quad_pixel(fragment);
     let i = in.instance;
@@ -12,6 +12,8 @@ fn fs_full(fragment: VsOut) -> vec4<f32> {
         let sample = rect_sample(inst_clip(i).half, pc);
         if in.meta_.x == KIND_SPAN {
             cov = sharp_span_coverage(in, pc, sample);
+        } else if in.meta_.x == KIND_FILL {
+            cov = sharp_fill_coverage(in, pc, sample);
         } else {
             cov *= clip_sample_coverage(in, sample);
         }
