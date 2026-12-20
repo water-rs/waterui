@@ -796,6 +796,7 @@ realization, swipe-to-delete, reordering, sections, selection).
 
 ```rust
 use waterui::component::list::{ListDelete, ListMove};   // NOT in the prelude
+use waterui::id::SelfId;
 use waterui::layout::scroll::scroll_horizontal;
 use waterui::views::ForEach;
 
@@ -817,6 +818,11 @@ List::for_each(records.clone(), |r| text(r.title))
         s.rows.move_item(m.from(), m.to());
     })
     .scroll_controller(&controller)
+
+// Each mailbox name is its own ID.
+let mailboxes = vec![SelfId::new("Inbox"), SelfId::new("Archive")];
+let selected: Binding<Option<&'static str>> = Binding::container(Some("Inbox"));
+List::for_each(mailboxes, |name: SelfId<&'static str>| text(*name)).selection(&selected)
 
 // Per-element two-way bindings: mutating fields updates only that row without rebuilding it.
 List::for_each(todos.bindings(), |todo: Binding<Todo>| {
@@ -909,6 +915,12 @@ selectable. Every selectable row of one list is selected by the same type; a sel
 of another type does not compile, and neither does a selection over a `List::content`
 whose rows are all untagged. Rows carrying the same value are selected together.
 At most one mode per list: a later call replaces an earlier one.
+
+In the mailbox example, the row builder gets a `SelfId<T>` and `*name` reads the wrapped
+value. The ID is `T`, so single selection holds `Option<T>` and multiple selection holds
+`BTreeSet<T>`. Reordering the vector keeps the same mailbox selected. Use a stable, unique
+value for each row. An array uses its indices instead, even if its elements are wrapped.
+
 `List::for_each` takes any collection whose items are `Clone`; `List::content` takes the
 structural tree above; `List::new(views)` takes pre-built `Views`. An
 enum row type implements `Identifiable` by hand (`type Id; fn id(&self)`),
