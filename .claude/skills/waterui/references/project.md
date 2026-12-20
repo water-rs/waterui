@@ -60,6 +60,8 @@ owns the program entry and the CLI generates and manages every backend project, 
 is no Xcode project or Gradle wrapper in your tree to maintain. `--package-manager` and
 `--vite-template` are valid only with a web frontend. The `[web] package_manager` key in
 `Water.toml` (`bun` default, `pnpm`, `npm`, `yarn`) records which one the CLI drives.
+For `water init --web ../site`, both copy and reference modes infer the manager from
+`../site`'s lockfile, not from the destination. Pass `--package-manager` to override it.
 
 ## Framework channels
 

@@ -82,8 +82,8 @@ impl From<WebMode> for ExistingFrontendMode {
 pub async fn run(shell: &Shell, args: Args) -> Result<()> {
     let host = Host::current();
     let project_root = host.cwd().to_path_buf();
-    let entries = top_level_entries(&project_root)?;
-    let answers = resolve_answers(shell, &args, &entries)?;
+    let entries = top_level_entries(&project_root).await?;
+    let answers = resolve_answers(shell, &args, &entries).await?;
     let actions = plan_init(&project_root, &entries, &answers)?;
     let package_manager = answers
         .package_manager()
@@ -131,19 +131,23 @@ pub async fn run(shell: &Shell, args: Args) -> Result<()> {
     Ok(())
 }
 
-fn top_level_entries(root: &std::path::Path) -> Result<Vec<String>> {
-    let mut entries = Vec::new();
-    for entry in std::fs::read_dir(root)? {
-        let entry = entry?;
-        entries.push(entry.file_name().to_string_lossy().into_owned());
-    }
-    entries.sort();
-    Ok(entries)
+async fn top_level_entries(root: &std::path::Path) -> Result<Vec<String>> {
+    let root = root.to_path_buf();
+    smol::unblock(move || {
+        let mut entries = Vec::new();
+        for entry in std::fs::read_dir(root)? {
+            let entry = entry?;
+            entries.push(entry.file_name().to_string_lossy().into_owned());
+        }
+        entries.sort();
+        Ok(entries)
+    })
+    .await
 }
 
 /// Fill every unset answer: flags first, prompts when interactive, defaults
 /// otherwise. Non-interactive runs never block on a prompt.
-fn resolve_answers(shell: &Shell, args: &Args, entries: &[String]) -> Result<InitAnswers> {
+async fn resolve_answers(shell: &Shell, args: &Args, entries: &[String]) -> Result<InitAnswers> {
     let interactive = shell.is_interactive();
     let has_frontend = entries.iter().any(|entry| entry == "package.json");
 
@@ -172,16 +176,25 @@ fn resolve_answers(shell: &Shell, args: &Args, entries: &[String]) -> Result<Ini
         _ => None,
     };
 
-    let package_manager = match args.package_manager {
-        Some(pm) => Some(pm),
-        None if interactive => {
-            let initial = web::lockfile_package_manager(entries).unwrap_or_default();
-            Some(super::web::prompt_package_manager(initial)?)
+    let package_manager = if let Some(manager) = args.package_manager {
+        manager
+    } else {
+        let detected = match &web {
+            Some(WebSource::Existing(source)) => {
+                web::lockfile_package_manager(&top_level_entries(source).await?)
+            }
+            None => web::lockfile_package_manager(entries),
+            Some(WebSource::New) => None,
+            Some(_) => bail!("unsupported frontend source"),
+        };
+        let initial = detected.unwrap_or_default();
+        if interactive {
+            super::web::prompt_package_manager(initial)?
+        } else {
+            initial
         }
-        None => Some(web::lockfile_package_manager(entries).unwrap_or_default()),
     };
-
-    Ok(InitAnswers::new(web, web_mode, package_manager))
+    Ok(InitAnswers::new(web, web_mode, Some(package_manager)))
 }
 
 fn prompt_web_source() -> Result<WebSource> {
@@ -309,4 +322,69 @@ async fn scaffold_shell(
     success!(shell, "Created Cargo.toml, src/lib.rs, and Water.toml");
     drop(project);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Args, PackageManager, resolve_answers};
+    use crate::shell::Shell;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct InitCommand {
+        #[command(flatten)]
+        args: Args,
+    }
+
+    fn selected(args: &[&str], entries: &[&str]) -> PackageManager {
+        let command = InitCommand::try_parse_from(args).expect("init arguments");
+        let entries: Vec<_> = entries.iter().map(|name| (*name).to_owned()).collect();
+        smol::block_on(resolve_answers(&Shell::new(true), &command.args, &entries))
+            .expect("resolve init options")
+            .package_manager()
+            .expect("resolved package manager")
+    }
+
+    #[test]
+    fn external_frontend_uses_its_own_lockfile_in_both_modes() {
+        let site = tempfile::tempdir().expect("frontend dir");
+        std::fs::write(site.path().join("package.json"), b"{}").expect("package.json");
+        std::fs::write(site.path().join("pnpm-lock.yaml"), b"").expect("pnpm lockfile");
+        let path = site.path().to_str().expect("frontend path");
+        for mode in ["copy", "reference"] {
+            assert_eq!(
+                selected(
+                    &["water", "--web", path, "--web-mode", mode],
+                    &["yarn.lock"]
+                ),
+                PackageManager::Pnpm
+            );
+        }
+        assert_eq!(
+            selected(
+                &["water", "--web", path, "--package-manager", "npm"],
+                &["yarn.lock"]
+            ),
+            PackageManager::Npm
+        );
+    }
+
+    #[test]
+    fn in_place_and_new_frontends_use_their_own_defaults() {
+        assert_eq!(
+            selected(&["water"], &["package.json", "yarn.lock"]),
+            PackageManager::Yarn
+        );
+        assert_eq!(
+            selected(&["water", "--web", "new"], &["yarn.lock"]),
+            PackageManager::Bun
+        );
+        let site = tempfile::tempdir().expect("frontend dir");
+        std::fs::write(site.path().join("package.json"), b"{}").expect("package.json");
+        let path = site.path().to_str().expect("frontend path");
+        assert_eq!(
+            selected(&["water", "--web", path], &["yarn.lock"]),
+            PackageManager::Bun
+        );
+    }
 }
