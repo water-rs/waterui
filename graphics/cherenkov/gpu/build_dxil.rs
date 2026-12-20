@@ -241,7 +241,6 @@ fn compile_dxc_job(job: &DxcJob) -> Result<Vec<u8>, String> {
             job.profile,
             "-HV",
             "2018",
-            "-no-warnings",
             "-Ges",
             "-enable-16bit-types",
         ])
@@ -250,24 +249,32 @@ fn compile_dxc_job(job: &DxcJob) -> Result<Vec<u8>, String> {
         .arg(&job.hlsl_path)
         .output()
         .map_err(|error| format!("{}: {}", job.stem, dxc_spawn_error(&error)))?;
-    if !output.status.success() {
-        return Err(format!(
-            "{}: `dxc` failed ({}):\n{}",
+    let failure = |reason: &str| {
+        format!(
+            "{}: {reason} ({}; {})\nstdout: {}\nstderr: {}",
             job.stem,
             output.status,
+            job.dxil_path.display(),
+            String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
-        ));
+        )
+    };
+    if !output.status.success() {
+        return Err(failure("`dxc` failed"));
     }
     let dxil = std::fs::read(&job.dxil_path)
-        .map_err(|error| format!("{}: cannot read DXIL: {error}", job.stem))?;
+        .map_err(|error| failure(&format!("cannot read DXIL: {error}")))?;
     if dxil.len() <= 20 || &dxil[..4] != b"DXBC" {
-        return Err(format!("{}: `dxc` wrote no DXIL container", job.stem));
+        return Err(failure(&format!(
+            "`dxc` wrote no DXIL container ({} bytes)",
+            dxil.len()
+        )));
     }
     if !dxil[4..20].iter().any(|&byte| byte != 0) {
-        return Err(format!(
-            "{}: the DXIL is unsigned; `dxc` needs `dxil.dll` beside it",
-            job.stem
-        ));
+        return Err(failure(&format!(
+            "the DXIL is unsigned ({} bytes); `dxc` needs `dxil.dll` beside it",
+            dxil.len()
+        )));
     }
     Ok(dxil)
 }
