@@ -39,7 +39,10 @@ runs:
     - name: Install Nix
       uses: DeterminateSystems/nix-installer-action@v23
 
+    # A merge group's temporary ref cannot warm the next group. Use Nix's
+    # upstream binary cache there instead of uploading each store path.
     - name: Restore Magic Nix Cache
+      if: github.event_name != 'merge_group'
       uses: DeterminateSystems/magic-nix-cache-action@v15
 
     - name: Provision Linux dependencies from flake.nix
