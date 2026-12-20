@@ -9,6 +9,10 @@ inputs:
   command:
     description: "`release-pr` or `release`."
     required: true
+  tools-artifact:
+    description: Same-run archive of the pinned tools. Omit to install them here.
+    required: false
+    default: ""
 outputs:
   report:
     description: >-
@@ -19,16 +23,20 @@ outputs:
 runs:
   using: composite
   steps:
-    - uses: ./.github/actions/cargo-semver-checks
-    # Built from the fork at a pinned commit and cached by that commit, so
-    # the compile is paid once per rev. Bump `rev` after rebasing the fork's
-    # `waterui/v0.3.161-fixes` branch onto a newer upstream commit or tag.
-    - uses: taiki-e/cache-cargo-install-action@v3
+    - if: inputs.tools-artifact == ''
+      uses: ./.github/actions/install-release-tools
+    - if: inputs.tools-artifact != ''
+      uses: actions/download-artifact@v4
       with:
-        tool: release-plz
-        git: https://github.com/water-rs/release-plz
-        rev: cc74eecc97cb2c07c780711b1d605fc907bcfaed
-        locked: true
+        name: ${{ inputs.tools-artifact }}
+        path: ${{ runner.temp }}/release-tools
+    - if: inputs.tools-artifact != ''
+      shell: bash
+      run: |
+        set -euo pipefail
+        tools="$RUNNER_TEMP/release-tools"
+        chmod +x "$tools/cargo-semver-checks" "$tools/release-plz"
+        echo "$tools" >> "$GITHUB_PATH"
     - uses: release-plz/git-config@v0.1.2
     # `-o json` puts the report on stdout and leaves the progress log on
     # stderr, so the report is captured without swallowing anything a failure

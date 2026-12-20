@@ -254,7 +254,7 @@ jobs:
           export XDG_RUNTIME_DIR="$runtime_dir"
           export WAYLAND_DISPLAY=waterui-nightly
           export WGPU_BACKEND=vulkan
-          dbus-run-session -- bash -euxo pipefail -c '
+          dbus-run-session -- bash -euxo pipefail -s <<'PROBE'
             weston --backend=headless-backend.so --socket="$WAYLAND_DISPLAY" --idle-time=0 &
             weston_pid=$!
             trap "kill $weston_pid 2>/dev/null || true" EXIT
@@ -264,7 +264,7 @@ jobs:
             done
             [ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]
             cargo run --locked -p hydrolysis --example window_api_probe --features accessibility,testing
-          '
+          PROBE
 
   coverage:
     name: Coverage
@@ -1835,14 +1835,49 @@ jobs:
           TAG: ${{ steps.snapshot.outputs.tag }}
         run: gh release edit "$TAG" --draft=false --prerelease --latest=false
 
+  # Build the two pinned binaries during certification. A cold install cost
+  # over 14 minutes of the release PR job on run 50600874808.
+  release-tools:
+    name: Prepare release tools
+    needs: target
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      artifact: ${{ steps.stage.outputs.artifact }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.target.outputs.sha }}
+      # Older workflow_dispatch targets install tools in their own release action.
+      - if: hashFiles('.github/actions/install-release-tools/action.yml') != ''
+        id: toolchain
+        uses: ./.github/actions/setup-rust
+        with:
+          stow: "false"
+      - if: steps.toolchain.outcome == 'success'
+        id: install
+        uses: ./.github/actions/install-release-tools
+      - id: stage
+        if: steps.install.outcome == 'success'
+        run: |
+          set -euo pipefail
+          install -Dt "$RUNNER_TEMP/release-tools" "$(command -v cargo-semver-checks)" "$(command -v release-plz)"
+          echo "artifact=release-tools-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - if: steps.stage.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.stage.outputs.artifact }}
+          path: ${{ runner.temp }}/release-tools
+          if-no-files-found: error
+
   release-pr:
     name: Prepare the next release
-    needs: [target, promote]
+    needs: [target, promote, release-tools]
     if: needs.promote.outputs.certified == 'true'
     runs-on: ubuntu-latest
-    # Cold-building cargo-semver-checks and release-plz takes ~14 min before
-    # release-plz walks git history across all workspace crates; 20 min cut
-    # the job off before release-pr finished or saved its tool caches.
     timeout-minutes: 60
     permissions:
       contents: write
@@ -1868,6 +1903,7 @@ jobs:
         id: release_plz
         with:
           command: release-pr
+          tools-artifact: ${{ needs.release-tools.outputs.artifact }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       # GitHub holds the pull_request runs of a pull request the Actions bot
