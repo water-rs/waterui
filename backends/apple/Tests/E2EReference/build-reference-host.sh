@@ -84,6 +84,10 @@ while IFS= read -r file; do
   SOURCES+=("$file")
 done < <(find "$ROOT/Sources" -name '*.swift' | sort)
 
+# Compile only the paths the twins use, from the same pinned packs as the examples.
+python3 "$ROOT/icon-paths.py" > "$OUT_DIR/IconPaths.swift"
+SOURCES+=("$OUT_DIR/IconPaths.swift")
+
 if [[ "$PLATFORM" == "ios" ]]; then
   # Select Clang's SDK context as well as Swift's explicit -sdk.
   xcrun --sdk iphonesimulator swiftc -O -o "$BIN_DIR/E2EReference" \
