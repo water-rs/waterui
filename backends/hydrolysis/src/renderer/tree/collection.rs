@@ -15,6 +15,7 @@ use nami::collection::CollectionChange;
 use waterui_core::backend::ChildSlot;
 use waterui_core::contract_violation;
 use waterui_core::layout::{LayoutError, PlacementInput, ResolvedExtent, resolve_layout_extent};
+use waterui_layout::grid::{GridColumnEstimates, ResolvedGridColumns};
 use waterui_layout::stack::{Axis as StackAxis, lazy_stack_cross_stretch};
 use waterui_structural_transition::{Ghost, GhostSlot, ReduceMotion, TransitionSpec};
 
@@ -239,6 +240,15 @@ pub struct LazyStackNode<E: crate::text::TextEngine> {
     /// storage, so a stack inside an unchanged retained sub-view still hands
     /// each materialized item its context at flush.
     pub(super) safe_area: Option<Box<safe_area::SafeAreaLayout>>,
+    /// The proposal the stack's last layout pass committed it with — the
+    /// virtualized grid's column resolution reads its width axis, never the
+    /// placed bounds: under an unspecified-width scroll both axes stay
+    /// intrinsic (`docs/layout-spec.md` §5).
+    pub(super) layout_proposal: Cell<ProposalSize>,
+    /// A grid's running per-column intrinsic widths — the widest natural
+    /// width realized cells in each column have reported. Scroll-out
+    /// preserves them; membership changes and replaced cells reset them.
+    pub(super) grid_estimates: RefCell<GridColumnEstimates>,
     /// The geometry this stack was committed with at its last layout, its
     /// response resolved by the stack rule from the lazy measurement; read
     /// by the naming scope it owns. `None` until the first layout.
@@ -1278,6 +1288,11 @@ impl<E: crate::text::TextEngine> LazyStackNode<E> {
             self.estimate_sample.set(None);
             self.floor_sample.set(None);
         }
+        if membership_changed || had_replaced {
+            // Column widths re-sample: a membership change or replaced cell
+            // set may carry narrower content than the estimates remember.
+            self.grid_estimates.borrow_mut().reset();
+        }
         if changed.structural || materialized || first_rebuilt {
             renderer.state.counters.structural_patches += 1;
         }
@@ -2095,6 +2110,9 @@ impl<E: crate::text::TextEngine> LazyStackNode<E> {
         }
     }
 
+    /// Re-measures the materialized visible rows under `resolved`'s
+    /// per-column widths so a reactive height lands in the extent index
+    /// before its measure.
     fn refresh_visible_grid_extents(
         &self,
         grid: &LazyGridConfig,
@@ -2102,13 +2120,12 @@ impl<E: crate::text::TextEngine> LazyStackNode<E> {
         state: &mut HydroState<E>,
         theme: &Rc<dyn crate::theme::WidgetTheme>,
         display: usize,
-        col_width: f32,
+        resolved: &ResolvedGridColumns,
     ) {
         let columns = grid.columns.get();
         let num_rows = display.div_ceil(columns);
         let visible = self.visible_range.borrow().clone();
         let cache = self.item_cache.borrow();
-        let proposal = ProposalSize::new(Some(col_width), None);
         for row in visible.start.min(num_rows)..visible.end.min(num_rows) {
             let cell_start = row * columns;
             let cell_end = (cell_start + columns).min(display);
@@ -2120,6 +2137,8 @@ impl<E: crate::text::TextEngine> LazyStackNode<E> {
                         else {
                             continue;
                         };
+                        let proposal =
+                            ProposalSize::new(Some(resolved.column(pos - cell_start).1), None);
                         let size =
                             item.measure_built_with_proposal(state, &self.env, theme, proposal);
                         let height = if size.height.is_finite() {
@@ -2158,32 +2177,35 @@ impl<E: crate::text::TextEngine> LazyStackNode<E> {
         }
         let columns = grid.columns.get();
         let num_rows = display.div_ceil(columns);
-        let (h_spacing, v_spacing) = grid.resolved_spacing(state);
-        let col_width = constrained_width
-            .map(|width| grid.column_width(width, crate::num_cast::f64_as_f32(h_spacing)));
-        let (sample, row_floor) = if count > 0 {
-            let sample = self.ensure_grid_estimate(grid, &snapshot, state, theme, col_width);
-            let floor = self.ensure_grid_floor(state, theme, col_width);
-            (sample, floor)
+        let (_, v_spacing) = grid.resolved_spacing(state);
+        // Column 0 seeds once from the pinned first item's natural width,
+        // so an unspecified-width measure answers real geometry before any
+        // cell has been placed; realized cells deepen the estimates at
+        // flush. Finite-width measures never sample.
+        let seed_col0 = count > 0
+            && constrained_width.is_none()
+            && self.grid_estimates.borrow().width(0).is_none();
+        if seed_col0 {
+            let natural = self
+                .measure_first_item(state, theme, ProposalSize::UNSPECIFIED)
+                .0
+                .width;
+            self.grid_estimates.borrow_mut().observe(0, natural);
+        }
+        let resolved = grid.resolve_columns(
+            constrained_width,
+            display.min(columns),
+            &self.grid_estimates.borrow(),
+        );
+        let col0_width = resolved.column(0).1;
+        let row_floor = if count > 0 {
+            self.ensure_grid_estimate(grid, &snapshot, state, theme, Some(col0_width));
+            self.ensure_grid_floor(state, theme, Some(col0_width))
         } else {
-            (Size::zero(), 0.0)
+            0.0
         };
         self.prepare_grid_extent_index(grid, state, count);
-        let resolved_col_width = col_width.unwrap_or_else(|| {
-            if sample.width.is_finite() {
-                sample.width.max(0.0)
-            } else {
-                0.0
-            }
-        });
-        self.refresh_visible_grid_extents(
-            grid,
-            &snapshot,
-            state,
-            theme,
-            display,
-            resolved_col_width,
-        );
+        self.refresh_visible_grid_extents(grid, &snapshot, state, theme, display, &resolved);
         let extent = self.extent_index.borrow().total_extent();
         let live_rows = count.div_ceil(columns);
         let floor = v_spacing.mul_add(
@@ -2194,15 +2216,7 @@ impl<E: crate::text::TextEngine> LazyStackNode<E> {
             Some(offer) if offer.is_finite() => extent.min(f64::from(offer)).max(floor),
             _ => extent,
         } as f32;
-        let width = constrained_width.unwrap_or_else(|| {
-            let used_columns = display.min(columns);
-            let total_cols = f64::mul_add(
-                h_spacing,
-                crate::num_cast::usize_as_f64(used_columns.saturating_sub(1)),
-                f64::from(resolved_col_width) * crate::num_cast::usize_as_f64(used_columns),
-            );
-            crate::num_cast::f64_as_f32(total_cols)
-        });
+        let width = constrained_width.unwrap_or_else(|| resolved.total());
         ViewDimensions::new(Size::new(width, height))
     }
 
@@ -2218,15 +2232,41 @@ impl<E: crate::text::TextEngine> LazyStackNode<E> {
         let display = self.transitions.display_len(count);
         let columns = grid.columns.get();
         let num_rows = display.div_ceil(columns);
-        let (h_spacing, v_spacing) = grid.resolved_spacing(&mut renderer.state);
-        let h_spacing_f32 = crate::num_cast::f64_as_f32(h_spacing);
-        let col_width = grid.column_width(
-            crate::num_cast::f64_as_f32(ctx.bounds().width()),
-            h_spacing_f32,
-        );
+        let (_, v_spacing) = grid.resolved_spacing(&mut renderer.state);
+        // The committed layout proposal — never the placed bounds: a scroll
+        // scrolling both axes proposes `None` width, so the columns keep
+        // their learned intrinsic widths instead of dividing the bounds.
+        let proposed_width = self
+            .layout_proposal
+            .get()
+            .width
+            .filter(|width| width.is_finite());
         let theme = renderer.theme();
+        // Same one-time seed as the measure path: only intrinsic passes
+        // sample, and only until column 0 has an estimate.
+        let seed_col0 = count > 0
+            && proposed_width.is_none()
+            && self.grid_estimates.borrow().width(0).is_none();
+        if seed_col0 {
+            let natural = self
+                .measure_first_item(&mut renderer.state, &theme, ProposalSize::UNSPECIFIED)
+                .0
+                .width;
+            self.grid_estimates.borrow_mut().observe(0, natural);
+        }
+        let resolved = grid.resolve_columns(
+            proposed_width,
+            display.min(columns),
+            &self.grid_estimates.borrow(),
+        );
         if count > 0 {
-            self.ensure_grid_estimate(grid, snapshot, &mut renderer.state, &theme, Some(col_width));
+            self.ensure_grid_estimate(
+                grid,
+                snapshot,
+                &mut renderer.state,
+                &theme,
+                Some(resolved.column(0).1),
+            );
         }
         self.prepare_grid_extent_index(grid, &mut renderer.state, count);
         let total_extent_before = self.extent_index.borrow().total_extent();
@@ -2241,7 +2281,7 @@ impl<E: crate::text::TextEngine> LazyStackNode<E> {
         *self.visible_range.borrow_mut() = window.start..window.end;
         let mut cursor_y = window.leading_offset;
         let stack_area = self.safe_area.as_deref();
-        let cell_proposal = ProposalSize::new(Some(col_width), None);
+        let columns_grew = Cell::new(false);
 
         for row in window.start..window.end {
             let cell_start = row * columns;
@@ -2253,9 +2293,8 @@ impl<E: crate::text::TextEngine> LazyStackNode<E> {
                 snapshot,
                 cell_start..cell_end,
                 cursor_y,
-                col_width,
-                h_spacing_f32,
-                cell_proposal,
+                &resolved,
+                &columns_grew,
                 stack_area,
             );
             self.extent_index
@@ -2265,6 +2304,11 @@ impl<E: crate::text::TextEngine> LazyStackNode<E> {
             if row + 1 < num_rows {
                 cursor_y += v_spacing;
             }
+        }
+        // A column that grew mid-pass makes this pass's placement stale:
+        // schedule the layout pass that resolves the grown widths.
+        if columns_grew.get() {
+            renderer.context_mark_layout();
         }
         total_extent_before
     }
@@ -2281,9 +2325,8 @@ impl<E: crate::text::TextEngine> LazyStackNode<E> {
         snapshot: &AnyViewsSnapshot<HeldChild<E>>,
         cell_range: Range<usize>,
         cursor_y: f64,
-        col_width: f32,
-        h_spacing_f32: f32,
-        cell_proposal: ProposalSize,
+        resolved: &ResolvedGridColumns,
+        columns_grew: &Cell<bool>,
         stack_area: Option<&safe_area::SafeAreaLayout>,
     ) -> f32 {
         enum GridCellSample {
@@ -2292,6 +2335,7 @@ impl<E: crate::text::TextEngine> LazyStackNode<E> {
                 id: CollectionItemId,
                 size: Size,
                 stretch: StretchAxis,
+                proposal: ProposalSize,
             },
             Ghost {
                 ghost_index: usize,
@@ -2300,6 +2344,7 @@ impl<E: crate::text::TextEngine> LazyStackNode<E> {
             Skip,
         }
 
+        let row_start = cell_range.start;
         let mut row_cells = Vec::with_capacity(cell_range.len());
         let mut row_height = 0.0_f32;
 
@@ -2311,8 +2356,25 @@ impl<E: crate::text::TextEngine> LazyStackNode<E> {
                             || RetainedSubview::held(item_view_or_empty(snapshot, index));
                         let mut cache = self.item_cache.borrow_mut();
                         let subview = cache.entry(id, materialize);
+                        let col = pos - row_start;
+                        // Only an intrinsic pass measures natural widths
+                        // into the estimates (§5): realized cells re-report
+                        // every pass, so a reactive width growth lands too.
+                        // A grown column leaves this pass's columns stale —
+                        // the caller asks for a layout pass.
+                        if resolved.is_intrinsic()
+                            && self.grid_estimates.borrow_mut().observe(
+                                col,
+                                subview
+                                    .measure(renderer, &self.env, ProposalSize::UNSPECIFIED)
+                                    .width,
+                            )
+                        {
+                            columns_grew.set(true);
+                        }
+                        let proposal = ProposalSize::new(Some(resolved.column(col).1), None);
                         let (size, stretch) =
-                            subview.patch_and_measure(renderer, &self.env, cell_proposal);
+                            subview.patch_and_measure(renderer, &self.env, proposal);
                         self.transitions.track(id, subview, renderer);
                         if size.height.is_finite() {
                             row_height = row_height.max(size.height.max(0.0));
@@ -2322,6 +2384,7 @@ impl<E: crate::text::TextEngine> LazyStackNode<E> {
                             id,
                             size,
                             stretch,
+                            proposal,
                         }
                     })
                 }
@@ -2343,38 +2406,28 @@ impl<E: crate::text::TextEngine> LazyStackNode<E> {
                     id,
                     size,
                     stretch,
+                    proposal,
                 } => {
                     let child_rect = place_lazy_grid_cell(
                         grid,
-                        col_idx,
+                        resolved.column(col_idx),
                         ctx.bounds(),
                         cursor_y,
-                        col_width,
                         row_height,
-                        h_spacing_f32,
                         size,
                     );
                     self.flush_placed_subview(
-                        renderer,
-                        ctx,
-                        snapshot,
-                        index,
-                        id,
-                        cell_proposal,
-                        stretch,
-                        child_rect,
+                        renderer, ctx, snapshot, index, id, proposal, stretch, child_rect,
                         stack_area,
                     );
                 }
                 GridCellSample::Ghost { ghost_index, size } => {
                     let child_rect = place_lazy_grid_cell(
                         grid,
-                        col_idx,
+                        resolved.column(col_idx),
                         ctx.bounds(),
                         cursor_y,
-                        col_width,
                         row_height,
-                        h_spacing_f32,
                         size,
                     );
                     self.flush_placed_ghost(renderer, ctx, ghost_index, child_rect, stack_area);

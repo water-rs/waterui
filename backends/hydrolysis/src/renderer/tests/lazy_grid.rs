@@ -195,6 +195,82 @@ fn grid_for_each_updates_per_item_on_insert_remove_and_replace() {
     );
 }
 
+/// `scroll_both` virtualizes `Grid::for_each` by row exactly like a
+/// vertical scroll — its axis set includes vertical — so a deep jump
+/// materializes the target's row without building the cells in between
+/// (`docs/layout-spec.md` §5 for the intrinsic columns it also carries).
+#[test]
+fn scroll_both_grid_for_each_virtualizes_deep_jumps() {
+    use waterui::layout::scroll::scroll_both;
+
+    let builds = Rc::new(Cell::new(0_usize));
+    let items = make_items(10_000);
+    let controller = ScrollController::new(Point::zero());
+    let built_deep = Rc::new(Cell::new(false));
+
+    let mut runtime = {
+        let builds = Rc::clone(&builds);
+        let built_deep = Rc::clone(&built_deep);
+        let controller = controller.clone();
+        runtime_for(300, 400, move || {
+            let builds = Rc::clone(&builds);
+            let built_deep = Rc::clone(&built_deep);
+            AnyView::new(
+                scroll_both(
+                    Grid::for_each(3, items.clone(), move |item: GridCellItem| {
+                        builds.set(builds.get() + 1);
+                        if item.id == 1200 {
+                            built_deep.set(true);
+                        }
+                        cell_view(&item)
+                    })
+                    .horizontal_spacing(6.0)
+                    .vertical_spacing(10.0),
+                )
+                .scroll_controller(&controller),
+            )
+        })
+    };
+
+    let start = Instant::now();
+    let _ = runtime.pump_at(false, start);
+    assert!(
+        builds.get() > 0 && builds.get() < 50,
+        "10k-item Grid::for_each under scroll_both must realize only visible cells (built {})",
+        builds.get()
+    );
+    assert!(
+        !built_deep.get(),
+        "deep cell 1200 must not be built initially"
+    );
+
+    // Deep jump to y = 24_000 (row 400 → item 1200).
+    controller.scroll_to(Point::new(0.0, 24_000.0));
+    for frame in 1..=4 {
+        let _ = runtime.pump_at(false, start + Duration::from_millis(frame * 16));
+    }
+    assert!(
+        built_deep.get(),
+        "deep cell 1200 must materialize after scrolling to row 400"
+    );
+    assert!(
+        builds.get() < 120,
+        "deep jump under scroll_both must not realize intermediate cells (built {})",
+        builds.get()
+    );
+
+    // Back to the top: the return trip stays virtualized too.
+    controller.scroll_to(Point::zero());
+    for frame in 5..=7 {
+        let _ = runtime.pump_at(false, start + Duration::from_millis(frame * 16));
+    }
+    assert!(
+        builds.get() < 160,
+        "scrolling back must not materialize the scrolled-out region (built {})",
+        builds.get()
+    );
+}
+
 #[test]
 fn grid_for_each_scroll_controller_scrolls_to_item_by_id() {
     let builds = Rc::new(Cell::new(0_usize));

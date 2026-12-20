@@ -342,6 +342,99 @@ fn align_child_in_cell(
     Rect::new(Point::new(child_x, child_y), child_size)
 }
 
+/// The running per-column intrinsic widths a virtualized grid learns from
+/// the cells it realizes.
+///
+/// `Grid::for_each`'s cross-axis answer when the width proposal is
+/// unspecified or infinite (`docs/layout-spec.md` §5). Each column's
+/// estimate is the widest natural width a cell realized in it has reported:
+/// estimates only ever grow, scroll-out preserves them, and
+/// [`Self::reset`] clears them so a membership change or a replaced cell set
+/// re-samples.
+#[derive(Clone, Debug, Default)]
+pub struct GridColumnEstimates {
+    /// The widest intrinsic width observed per column — `0` marks columns no
+    /// realized cell has produced an estimate for yet.
+    widths: Vec<f32>,
+}
+
+impl GridColumnEstimates {
+    /// Records `ideal` as a width observed in `column`, answering whether
+    /// the estimate grew. Non-finite and non-positive answers are no
+    /// observation at all.
+    pub fn observe(&mut self, column: usize, ideal: f32) -> bool {
+        if !ideal.is_finite() || ideal <= 0.0 {
+            return false;
+        }
+        if self.widths.len() <= column {
+            self.widths.resize(column + 1, 0.0);
+        }
+        let width = &mut self.widths[column];
+        if ideal <= *width {
+            return false;
+        }
+        *width = ideal;
+        true
+    }
+
+    /// `column`'s current estimate: `None` until a realized cell produced
+    /// one.
+    #[must_use]
+    pub fn width(&self, column: usize) -> Option<f32> {
+        self.widths
+            .get(column)
+            .copied()
+            .filter(|width| *width > 0.0)
+    }
+
+    /// Drops every observation — the next pass re-seeds from the cells it
+    /// realizes.
+    pub fn reset(&mut self) {
+        self.widths.clear();
+    }
+}
+
+/// One pass's resolved column geometry.
+///
+/// Each configured column's leading offset and width, plus the grid's total
+/// width — shared so a virtualized grid's measurement and placement agree
+/// on both backends (`docs/layout-spec.md` §5).
+#[derive(Clone, Debug)]
+pub struct ResolvedGridColumns {
+    /// `(leading_offset, width)` per configured column.
+    columns: Vec<(f32, f32)>,
+    /// The grid's resolved total width, column gaps included.
+    total: f32,
+    /// Whether the widths came from the per-column intrinsic estimates —
+    /// the unspecified/infinite proposal case — rather than dividing a
+    /// finite proposal equally.
+    intrinsic: bool,
+}
+
+impl ResolvedGridColumns {
+    /// Column `index`'s `(leading_offset, width)`.
+    ///
+    /// Panics when `index` is not a configured column — every caller loops
+    /// over known-valid indices.
+    #[must_use]
+    pub fn column(&self, index: usize) -> (f32, f32) {
+        self.columns[index]
+    }
+
+    /// The grid's resolved total width, column gaps included.
+    #[must_use]
+    pub const fn total(&self) -> f32 {
+        self.total
+    }
+
+    /// Whether this resolution came from the intrinsic estimates — only
+    /// then do passes measure cells' natural widths into them.
+    #[must_use]
+    pub const fn is_intrinsic(&self) -> bool {
+        self.intrinsic
+    }
+}
+
 /// Virtualization configuration resolved from a [`GridLayout`] inside a
 /// [`LazyContainer`](crate::container::LazyContainer).
 #[derive(Debug, Clone)]
@@ -381,22 +474,68 @@ impl LazyGridConfig {
         grid_column_width(self.columns, total_width, horizontal_spacing)
     }
 
-    /// Places a cell at `column_index` in a row starting at `row_origin`.
+    /// Resolves the grid's columns for one pass. A finite `proposed_width` —
+    /// `0` included — divides it equally across the configured columns; an
+    /// unspecified or infinite width resolves each column from `estimates`,
+    /// the running per-column intrinsic widths realized cells have reported.
+    /// `used_columns` bounds the occupied span: the intrinsic total covers
+    /// only the first `min(used_columns, columns)` columns and the gaps
+    /// between them (`docs/layout-spec.md` §5).
+    #[must_use]
+    pub fn resolve_columns(
+        &self,
+        proposed_width: Option<f32>,
+        used_columns: usize,
+        estimates: &GridColumnEstimates,
+    ) -> ResolvedGridColumns {
+        let (horizontal_spacing, _) = self.resolved_spacing();
+        let num_columns = self.columns.get();
+        if let Some(total) = proposed_width.filter(|width| width.is_finite()) {
+            let total = total.max(0.0);
+            let width = grid_column_width(self.columns, total, horizontal_spacing);
+            return ResolvedGridColumns {
+                columns: (0..num_columns)
+                    .map(|index| (usize_to_f32(index) * (width + horizontal_spacing), width))
+                    .collect(),
+                total,
+                intrinsic: false,
+            };
+        }
+        let mut columns = Vec::with_capacity(num_columns);
+        let mut offset = 0.0;
+        for index in 0..num_columns {
+            let width = estimates.width(index).unwrap_or(0.0);
+            columns.push((offset, width));
+            offset += width + horizontal_spacing;
+        }
+        let used = used_columns.min(num_columns);
+        let total = if used == 0 {
+            0.0
+        } else {
+            let (leading, width) = columns[used - 1];
+            leading + width
+        };
+        ResolvedGridColumns {
+            columns,
+            total,
+            intrinsic: true,
+        }
+    }
+
+    /// Places a cell inside `column` — its resolved `(leading offset,
+    /// width)` — in the row band starting at `row_origin`, aligned by the
+    /// grid's alignment.
     #[must_use]
     pub fn place_cell(
         &self,
-        column_index: usize,
+        column: (f32, f32),
         row_origin: Point,
-        column_width: f32,
         row_height: f32,
-        horizontal_spacing: f32,
         dimensions: &ViewDimensions,
     ) -> Rect {
-        let cell_x =
-            row_origin.x + usize_to_f32(column_index) * (column_width + horizontal_spacing);
         let cell_frame = Rect::new(
-            Point::new(cell_x, row_origin.y),
-            Size::new(column_width, row_height),
+            Point::new(row_origin.x + column.0, row_origin.y),
+            Size::new(column.1, row_height),
         );
         align_child_in_cell(cell_frame, dimensions, self.alignment)
     }
@@ -665,7 +804,11 @@ where
     /// identifies each cell by its index, and a reactive `List` of
     /// `Identifiable` items by each item's id. Inside a vertical
     /// [`ScrollView`](crate::scroll::ScrollView), cells virtualize by row
-    /// unless [`eager`](Self::eager) is called.
+    /// unless [`eager`](Self::eager) is called. A finite width proposal
+    /// divides the columns equally like the static grid; under an
+    /// unspecified or infinite width — `scroll_both` asks for one — each
+    /// column sizes to the widest cell realized in it so far, growing only
+    /// as newly visible cells report wider natural widths.
     pub fn for_each(columns: usize, data: C, builder: F) -> Self {
         let columns = non_zero_columns(columns);
         let default_spacing = Computed::constant(8.0);
@@ -1184,5 +1327,48 @@ mod tests {
             waterui_core::views::ForEach::new([0_usize, 1], |_| ()),
         );
         assert_eq!(direct.virtualize_axes(), Some(ScrollAxis::Vertical));
+    }
+
+    #[test]
+    fn lazy_grid_columns_track_estimates_grow_only() {
+        let config = LazyGridConfig {
+            columns: NonZeroUsize::new(2).unwrap(),
+            spacing: Computed::constant(Size::new(6.0, 0.0)),
+            alignment: Alignment::Center,
+        };
+        let mut estimates = GridColumnEstimates::default();
+        assert!(estimates.observe(0, 20.0));
+        assert!(estimates.observe(1, 50.0));
+
+        // Unequal observed widths: column offsets accumulate width + gap.
+        let resolved = config.resolve_columns(None, 2, &estimates);
+        assert!(resolved.is_intrinsic());
+        assert_eq!(resolved.column(0), (0.0, 20.0));
+        assert_eq!(resolved.column(1), (26.0, 50.0));
+        assert_eq!(resolved.total(), 76.0);
+
+        // A wider cell grows its column; smaller observations never shrink it.
+        assert!(estimates.observe(0, 40.0));
+        assert!(!estimates.observe(0, 30.0));
+        assert!(!estimates.observe(1, 40.0));
+        let resolved = config.resolve_columns(None, 2, &estimates);
+        assert_eq!(resolved.column(0), (0.0, 40.0));
+        assert_eq!(resolved.column(1), (46.0, 50.0));
+        assert_eq!(resolved.total(), 96.0);
+
+        // A finite proposal — `0` included — keeps equal division.
+        let resolved = config.resolve_columns(Some(106.0), 2, &estimates);
+        assert!(!resolved.is_intrinsic());
+        assert_eq!(resolved.column(0), (0.0, 50.0));
+        assert_eq!(resolved.column(1), (56.0, 50.0));
+        assert_eq!(resolved.total(), 106.0);
+
+        estimates.reset();
+        let resolved = config.resolve_columns(None, 2, &estimates);
+        assert!(resolved.is_intrinsic());
+        assert_eq!(resolved.column(0), (0.0, 0.0));
+        assert_eq!(resolved.column(1), (6.0, 0.0));
+        // Widths clear; the gap between the two used columns remains.
+        assert_eq!(resolved.total(), 6.0);
     }
 }

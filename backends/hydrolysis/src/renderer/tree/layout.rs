@@ -946,6 +946,11 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
             // rule from the lazy measurement, read by the naming scope the
             // stack owns.
             Self::LazyStack(node) => {
+                // The committed proposal, retained unconditionally: the
+                // virtualized grid resolves its columns from the proposal
+                // width — `None`/infinite means intrinsic per-column widths —
+                // never from the bounds the parent placed it in.
+                node.layout_proposal.set(proposal);
                 #[cfg(feature = "accessibility")]
                 {
                     let resolved = resolved_or_collapsed(

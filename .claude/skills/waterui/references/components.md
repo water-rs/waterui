@@ -192,7 +192,11 @@ Grid — `Grid`, `grid`, and `grid_row` are in the prelude. Static rows go in
 a tuple (different view types per row) or an array/`Vec` (uniform row type). For
 dynamic `Identifiable` collections, `Grid::for_each(columns, data, builder)` builds a
 reactive grid that diffs per item and virtualizes visible rows inside a vertical
-`scroll(..)` (call `.eager()` to realize all cells upfront). Both static and reactive
+`scroll(..)` or a `scroll_both(..)` (call `.eager()` to realize all cells upfront).
+Under `scroll_both` the width proposal is unspecified, so each column sizes to the
+widest cell realized in it so far — growing only as newly visible cells report
+wider widths; under a finite width proposal columns divide equally like a static
+grid. Both static and reactive
 grids accept `.spacing(gap)` or separate `.horizontal_spacing(x).vertical_spacing(y)`:
 
 ```rust

@@ -505,6 +505,8 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
             accessibility_identity: Rc::new(()),
             core,
             safe_area: None,
+            layout_proposal: Cell::new(ProposalSize::UNSPECIFIED),
+            grid_estimates: RefCell::default(),
             #[cfg(feature = "accessibility")]
             geometry: None,
             #[cfg(feature = "accessibility")]

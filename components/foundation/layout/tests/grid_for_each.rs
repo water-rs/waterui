@@ -295,3 +295,144 @@ fn static_grid_supports_separate_horizontal_and_vertical_spacing() {
         "vertical spacing 18.0 separates 30pt rows by 48pt: a1={a1:?} b1={b1:?}"
     );
 }
+
+/// A two-axis scroll still virtualizes `Grid::for_each` by row — its axis
+/// set includes vertical — while `.eager()` materializes every cell under
+/// the same shell.
+#[test]
+fn grid_for_each_virtualizes_under_scroll_both_unless_eager() {
+    use waterui::layout::scroll::scroll_both;
+
+    for eager in [false, true] {
+        let builds = Rc::new(Cell::new(0_usize));
+        let items = make_items(90);
+        let _app = ui()
+            .viewport(200, 100)
+            .theme(TestStyle::new())
+            .mount_offscreen({
+                let builds = Rc::clone(&builds);
+                move || {
+                    let builds = Rc::clone(&builds);
+                    let grid = Grid::for_each(3, items.clone(), move |item: GridItem| {
+                        builds.set(builds.get() + 1);
+                        cell_card(item.label, 20.0)
+                    });
+                    scroll_both(if eager { grid.eager() } else { grid })
+                }
+            });
+        if eager {
+            assert_eq!(
+                builds.get(),
+                90,
+                ".eager() must materialize every cell under scroll_both"
+            );
+        } else {
+            assert!(
+                builds.get() < 50,
+                "scroll_both must virtualize Grid::for_each rows (built {})",
+                builds.get()
+            );
+        }
+    }
+}
+
+/// `scroll_both` leaves the width proposal unspecified, so the grid
+/// resolves its columns from the learned intrinsic widths
+/// (`docs/layout-spec.md` §5): a wider cell realized deep in the collection
+/// widens its column — and the widened column holds on the way back, since
+/// the estimates only grow and scroll-out preserves them.
+#[test]
+fn scroll_both_grid_columns_learn_intrinsic_widths() {
+    use waterui::layout::scroll::scroll_both;
+
+    let builds = Rc::new(Cell::new(0_usize));
+    let items = make_items(10_000);
+    let controller = ScrollController::new(Point::zero());
+    let built_wide = Rc::new(Cell::new(false));
+
+    // Distinct intrinsic widths per column — col0 20, col1 60, col2 30 —
+    // so column 1's cells start at x 26. The deep cell 1200 (row 400,
+    // column 0) is 80 wide.
+    let mut app = ui()
+        .viewport(110, 300)
+        .theme(TestStyle::new())
+        .mount_offscreen({
+            let builds = Rc::clone(&builds);
+            let built_wide = Rc::clone(&built_wide);
+            let controller = controller.clone();
+            move || {
+                let builds = Rc::clone(&builds);
+                let built_wide = Rc::clone(&built_wide);
+                scroll_both(
+                    Grid::for_each(3, items.clone(), move |item: GridItem| {
+                        builds.set(builds.get() + 1);
+                        if item.id == 1200 {
+                            built_wide.set(true);
+                        }
+                        let width = match item.id % 3 {
+                            0 => {
+                                if item.id == 1200 {
+                                    80.0
+                                } else {
+                                    20.0
+                                }
+                            }
+                            1 => 60.0,
+                            _ => 30.0,
+                        };
+                        text(item.label).size(width, 20.0)
+                    })
+                    .horizontal_spacing(6.0)
+                    .vertical_spacing(10.0),
+                )
+                .scroll_controller(&controller)
+            }
+        });
+
+    let label_x = |app: &mut waterui_testing::OffscreenApp, label: &str| {
+        app.query()
+            .role(Role::LABEL)
+            .label(label)
+            .single()
+            .bounds()
+            .x()
+    };
+
+    let x1_before = label_x(&mut app, "cell-1");
+    let x2_before = label_x(&mut app, "cell-2");
+    let gap_before = x2_before - x1_before;
+
+    // Deep jump to row 400 (row pitch 30 = height 20 + spacing 10)
+    // realizes the wide cell 1200.
+    controller.scroll_to(Point::new(0.0, 12_000.0));
+    app.settle();
+    assert!(
+        built_wide.get(),
+        "the wide deep cell must be realized by the jump"
+    );
+    assert!(
+        builds.get() < 120,
+        "the deep jump must not materialize intermediate cells (built {})",
+        builds.get()
+    );
+
+    // Back at the top the learned width holds: column 0 grew 20→80, so
+    // columns 1 and 2 each shifted right 60pt and their gap is unchanged.
+    controller.scroll_to(Point::zero());
+    app.settle();
+    let x1_after = label_x(&mut app, "cell-1");
+    let x2_after = label_x(&mut app, "cell-2");
+    assert!(
+        (x1_after - x1_before - 60.0).abs() <= 1.0,
+        "cell-1 must shift 60pt once column 0 learned the wide cell: {x1_before} → {x1_after}"
+    );
+    assert!(
+        (x2_after - x2_before - 60.0).abs() <= 1.0,
+        "cell-2 must shift with the columns: {x2_before} → {x2_after}"
+    );
+    assert!(
+        ((x2_after - x1_after) - gap_before).abs() <= 1.0,
+        "the column gap is unchanged: gap {gap_before} → {}",
+        x2_after - x1_after
+    );
+}

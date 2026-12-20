@@ -494,9 +494,23 @@ place of the stack's own transition for that page.
   `AspectRatio`, `Background`) leaves it a 1-pt-high horizontal rule. Its
   stretch is `CrossAxis` either way; the line is drawn in the `BorderColor`
   theme slot.
-- **Lazy containers** (`List`, lazy stacks): virtualised along one axis with
-  the same per-child protocol over the realised children; membership diffs by
-  identity. Stretch is §3.
+- **Lazy containers** (`List`, lazy stacks, `Grid::for_each`): virtualised
+  along one axis with the same per-child protocol over the realised
+  children; membership diffs by identity. Stretch is §3. A virtualized grid
+  resolves its columns once per pass, before it places any row: a finite
+  width proposal — `0` included — divides it equally exactly as the eager
+  grid; an unspecified or infinite width resolves each column from a running
+  per-column intrinsic estimate — the widest natural-width answer a cell
+  realised in that column has reported, seeded once for column 0 by the
+  pinned first item's natural width. Only an intrinsic pass samples natural
+  widths — a finite-width pass never measures them — and each realised cell
+  re-reports its natural width every pass, so a reactive width growth lands
+  in the next layout as surely as a newly realized cell's does. Estimates
+  only ever grow, scroll-out preserves them, and a membership change or cell
+  replacement clears them so the columns re-sample. Every realised cell
+  remeasures at its own column's resolved width for the row-height pass, and
+  a column that grows mid-pass requests a follow-up layout rather than
+  restacking inside it.
 
 ### 5.1 Response rectangles
 
