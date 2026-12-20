@@ -277,6 +277,10 @@ pub fn open_vulkan_device(
     crate::render::create_vulkan_device(adapter, descriptor)
 }
 
+/// Opens an Android Vulkan device with typed import and device request errors.
+#[cfg(target_os = "android")]
+pub use crate::render::try_open_android_vulkan_device;
+
 /// Allocator policy for the backend a device is opened on (#170).
 ///
 /// `Manual { 4 MiB..16 MiB }` was measured only on Vulkan (Mali-G715,

@@ -65,6 +65,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 #[cfg(target_os = "android")]
 use waterui_contract::contract_violation;
 use wgpu::util::DeviceExt;
+#[cfg(target_os = "android")]
+use wgpu_external_frame::ahardware_buffer::{DeviceRequestError, DeviceRequirements};
 
 use crate::interop::ExternalFrame;
 use crate::{
@@ -2896,29 +2898,18 @@ fn create_device(
     Ok((instance, adapter, device, queue))
 }
 
-/// `create_device`'s Vulkan branch (issue #166): opens the device through
-/// `open_with_callback` so the external-frame extensions and the YCbCr
-/// sampler-conversion feature bit are enabled at creation — first import
-/// would be too late — then hands the opened device back through
-/// `create_device_from_hal` with wgpu's requirements intact.
+/// Opens the Vulkan device with the engine's tile and external-frame features.
 ///
-/// The on-chip composition capabilities (issue #2191) are enabled here
-/// for the same reason: `as_hal` cannot turn on an extension after
-/// `vkCreateDevice`, so a device that was not opened through this path
-/// composes portably for the rest of its life. Every host that shares a
-/// device with the engine therefore opens it here —
-/// [`crate::interop::open_vulkan_device`] is this function.
+/// On an import-capable Android adapter, `DeviceRequirements::add_to` supplies
+/// the YCbCr feature even if the driver omits the promoted extension name.
+/// Otherwise the engine requests conversion independently of buffer import.
 #[cfg(all(unix, not(target_vendor = "apple"), not(target_arch = "wasm32")))]
-pub fn create_vulkan_device(
-    adapter: &wgpu::Adapter,
+fn open_vulkan_hal(
+    hal_adapter: &wgpu::hal::vulkan::Adapter,
     descriptor: &wgpu::DeviceDescriptor<'_>,
-) -> Result<(wgpu::Device, wgpu::Queue), EngineError> {
+    #[cfg(target_os = "android")] import: Option<&mut DeviceRequirements>,
+) -> Result<wgpu::hal::OpenDevice<wgpu::hal::vulkan::Api>, wgpu::hal::DeviceError> {
     use external::vulkan;
-    // SAFETY: `adapter` is the engine's own wgpu adapter; `as_hal`
-    // borrows it for this scope and reports `None` off-Vulkan.
-    let Some(hal_adapter) = (unsafe { adapter.as_hal::<wgpu::hal::vulkan::Api>() }) else {
-        return Err(EngineError::Backend("adapter is not Vulkan".into()));
-    };
     let caps = hal_adapter.physical_device_capabilities();
     let supported = |name: &core::ffi::CStr| caps.supports_extension(name);
     // SAFETY: the instance owns the physical device this adapter wraps,
@@ -2935,8 +2926,20 @@ pub fn create_vulkan_device(
         .filter(|ext| supported(ext))
         .collect();
     extensions.extend(tile.extensions(supported));
-    // The YCbCr conversion feature is keyed to its extension's presence.
+    #[cfg(target_os = "android")]
+    let has_import = import.is_some();
+    #[cfg(not(target_os = "android"))]
+    let has_import = false;
+    // The YCbCr conversion feature is keyed to its extension's presence —
+    // never chained twice: `import`'s `add_to` owns it on Android, but an
+    // Android device without the import requirements keeps the chain when
+    // it still supports conversion.
+    #[cfg(not(target_os = "android"))]
     let ycbcr = supported(ash::khr::sampler_ycbcr_conversion::NAME);
+    #[cfg(target_os = "android")]
+    let ycbcr = !has_import
+        && supported(ash::khr::sampler_ycbcr_conversion::NAME)
+        && supports_ycbcr(hal_adapter);
     // `create_info.p_next` points at these structs until `vkCreateDevice`
     // runs inside `open_with_callback`; the `FnOnce` callback is dropped
     // before that call, so they are boxed in this scope instead of being
@@ -2953,16 +2956,14 @@ pub fn create_vulkan_device(
     // asked for is dropped.
     let tile_chain = unsafe { tile.chain(core::ptr::null()) };
     let access = tile.access();
+    let head = if ycbcr {
+        ycbcr_features.p_next = tile_chain.unwrap_or(core::ptr::null()).cast_mut();
+        core::ptr::from_ref(&*ycbcr_features).cast::<core::ffi::c_void>()
+    } else {
+        tile_chain.unwrap_or(core::ptr::null())
+    };
     let callback: Option<Box<wgpu::hal::vulkan::CreateDeviceCallback<'_>>> =
-        if ycbcr || !extensions.is_empty() {
-            if ycbcr {
-                ycbcr_features.p_next = tile_chain.unwrap_or(core::ptr::null()).cast_mut();
-            }
-            let head = if ycbcr {
-                core::ptr::from_ref(&*ycbcr_features).cast::<core::ffi::c_void>()
-            } else {
-                tile_chain.unwrap_or(core::ptr::null())
-            };
+        if !head.is_null() || !extensions.is_empty() || has_import {
             Some(Box::new(
                 move |args: wgpu::hal::vulkan::CreateDeviceCallbackArgs<'_, '_, '_>| {
                     for ext in &extensions {
@@ -2970,8 +2971,13 @@ pub fn create_vulkan_device(
                             args.extensions.push(ext);
                         }
                     }
-                    if !head.is_null() {
-                        args.create_info.p_next = head;
+                    args.create_info.p_next = head;
+                    #[cfg(target_os = "android")]
+                    if let Some(requirements) = import {
+                        // `add_to` prepends the import's YCbCr feature
+                        // struct ahead of the tile chain just assigned.
+                        let mut args = args;
+                        requirements.add_to(&mut args);
                     }
                 },
             ))
@@ -2982,8 +2988,9 @@ pub fn create_vulkan_device(
     tracing::info!(?access, "vulkan on-chip composition");
     // SAFETY: `callback` pins the feature chains in this scope, which
     // outlive the `vkCreateDevice` call inside `open_with_callback` (the
-    // `FnOnce` runs there, not later).
-    let opened = unsafe {
+    // `FnOnce` runs there, not later); `import` borrows the caller's
+    // `DeviceRequirements`, which outlives it too.
+    unsafe {
         hal_adapter.open_with_callback(
             descriptor.required_features,
             &descriptor.required_limits,
@@ -2991,7 +2998,56 @@ pub fn create_vulkan_device(
             callback,
         )
     }
-    .map_err(|e| EngineError::Backend(format!("vulkan device creation: {e}")))?;
+}
+
+/// Whether `adapter`'s physical device has the `samplerYcbcrConversion`
+/// feature — the second half of the Android non-import check: the
+/// extension's listing does not promise the feature bit.
+#[cfg(target_os = "android")]
+fn supports_ycbcr(adapter: &wgpu::hal::vulkan::Adapter) -> bool {
+    let mut ycbcr = ash::vk::PhysicalDeviceSamplerYcbcrConversionFeatures::default();
+    let mut features = ash::vk::PhysicalDeviceFeatures2::default().push_next(&mut ycbcr);
+    // SAFETY: the instance and physical device come from the live hal
+    // adapter guard, so they are valid and belong together; `features`
+    // points at the live chain of out structs above.
+    unsafe {
+        adapter
+            .shared_instance()
+            .raw_instance()
+            .get_physical_device_features2(adapter.raw_physical_device(), &mut features);
+    }
+    ycbcr.sampler_ycbcr_conversion == ash::vk::TRUE
+}
+
+/// `create_device`'s Vulkan branch (issue #166): opens the device through
+/// `open_with_callback` so the external-frame extensions and the YCbCr
+/// sampler-conversion feature bit are enabled at creation — first import
+/// would be too late — then hands the opened device back through
+/// `create_device_from_hal` with wgpu's requirements intact.
+///
+/// The on-chip composition capabilities (issue #2191) are enabled here
+/// for the same reason: `as_hal` cannot turn on an extension after
+/// `vkCreateDevice`, so a device that was not opened through this path
+/// composes portably for the rest of its life. Every host that shares a
+/// device with the engine therefore opens it here —
+/// [`crate::interop::open_vulkan_device`] is this function.
+#[cfg(all(
+    unix,
+    not(target_vendor = "apple"),
+    not(target_arch = "wasm32"),
+    not(target_os = "android")
+))]
+pub fn create_vulkan_device(
+    adapter: &wgpu::Adapter,
+    descriptor: &wgpu::DeviceDescriptor<'_>,
+) -> Result<(wgpu::Device, wgpu::Queue), EngineError> {
+    // SAFETY: `adapter` is the engine's own wgpu adapter; `as_hal`
+    // borrows it for this scope and reports `None` off-Vulkan.
+    let Some(hal_adapter) = (unsafe { adapter.as_hal::<wgpu::hal::vulkan::Api>() }) else {
+        return Err(EngineError::Backend("adapter is not Vulkan".into()));
+    };
+    let opened = open_vulkan_hal(&hal_adapter, descriptor)
+        .map_err(|e| EngineError::Backend(format!("vulkan device creation: {e}")))?;
     drop(hal_adapter);
     // SAFETY: `opened` came from `hal_adapter.open_with_callback` on
     // this same adapter just above — the pairing contract.
@@ -2999,6 +3055,101 @@ pub fn create_vulkan_device(
         unsafe { adapter.create_device_from_hal::<wgpu::hal::vulkan::Api>(opened, descriptor) }
             .map_err(|e| EngineError::Backend(format!("vulkan device from hal: {e}")))?;
     Ok((device, queue))
+}
+
+/// Android's `create_vulkan_device`: `try_open_android_vulkan_device`'s
+/// adapter check and typed errors, repackaged into `EngineError`.
+#[cfg(target_os = "android")]
+pub fn create_vulkan_device(
+    adapter: &wgpu::Adapter,
+    descriptor: &wgpu::DeviceDescriptor<'_>,
+) -> Result<(wgpu::Device, wgpu::Queue), EngineError> {
+    try_open_android_vulkan_device(adapter, descriptor)
+        .map_err(|e| EngineError::Backend(format!("vulkan device creation: {e}")))?
+        .ok_or_else(|| EngineError::Backend("adapter is not Vulkan".into()))
+}
+
+/// Opens a Vulkan device with the engine's tile features and supported
+/// hardware-buffer imports.
+///
+/// Returns `Ok(None)` for a non-Vulkan adapter. A Vulkan adapter that fails
+/// [`DeviceRequirements`] still gets the engine's tile features. When imports
+/// are supported, request `TEXTURE_FORMAT_NV12` if available.
+///
+/// # Errors
+/// [`DeviceRequestError`] when `descriptor` asks for features or limits
+/// the adapter lacks, or the device cannot be created.
+#[cfg(target_os = "android")]
+pub fn try_open_android_vulkan_device(
+    adapter: &wgpu::Adapter,
+    descriptor: &wgpu::DeviceDescriptor<'_>,
+) -> Result<Option<(wgpu::Device, wgpu::Queue)>, DeviceRequestError> {
+    // Read what the descriptor check and the NV12 alias need before the
+    // `as_hal` guard: neither may reenter the adapter while it is held.
+    let adapter_features = adapter.features();
+    let adapter_limits = adapter.limits();
+    // SAFETY: `adapter` is the engine's own wgpu adapter; `as_hal`
+    // borrows it for this scope and reports `None` off-Vulkan.
+    let Some(hal_adapter) = (unsafe { adapter.as_hal::<wgpu::hal::vulkan::Api>() }) else {
+        return Ok(None);
+    };
+    let mut import = match DeviceRequirements::new(&hal_adapter) {
+        Ok(requirements) => Some(requirements),
+        Err(reason) => {
+            tracing::info!(%reason, "opening Vulkan without AHardwareBuffer import");
+            None
+        }
+    };
+    let mut descriptor = descriptor.clone();
+    if import.is_some() {
+        descriptor.required_features |= adapter_features & wgpu::Features::TEXTURE_FORMAT_NV12;
+    }
+    check_android_descriptor(&descriptor, adapter_features, &adapter_limits)?;
+    let opened = open_vulkan_hal(&hal_adapter, &descriptor, import.as_mut())
+        .map_err(DeviceRequestError::Open)?;
+    drop(hal_adapter);
+    // SAFETY: `opened` came from `hal_adapter`'s `open_with_callback` on
+    // this same adapter just above — the pairing contract — and
+    // `descriptor` asks only what `check_android_descriptor` verified.
+    let pair =
+        unsafe { adapter.create_device_from_hal::<wgpu::hal::vulkan::Api>(opened, &descriptor) }?;
+    Ok(Some(pair))
+}
+
+/// The feature/limit validation `Adapter::request_device` performs,
+/// re-stated for the `open_with_callback` path that bypasses it — the
+/// same rules `wgpu_external_frame`'s `check_descriptor` carries.
+#[cfg(target_os = "android")]
+fn check_android_descriptor(
+    descriptor: &wgpu::DeviceDescriptor<'_>,
+    features: wgpu::Features,
+    limits: &wgpu::Limits,
+) -> Result<(), DeviceRequestError> {
+    let unsupported = descriptor.required_features - features;
+    if !unsupported.is_empty() {
+        return Err(DeviceRequestError::UnsupportedFeatures(unsupported));
+    }
+    let experimental = descriptor
+        .required_features
+        .intersection(wgpu::Features::all_experimental_mask());
+    if !experimental.is_empty() && !descriptor.experimental_features.is_enabled() {
+        return Err(DeviceRequestError::ExperimentalFeaturesNotEnabled(
+            experimental,
+        ));
+    }
+    let mut exceeded = None;
+    descriptor.required_limits.check_limits_with_fail_fn(
+        limits,
+        true,
+        |name, requested, allowed| {
+            exceeded.get_or_insert(DeviceRequestError::LimitExceeded {
+                name,
+                requested,
+                allowed,
+            });
+        },
+    );
+    exceeded.map_or(Ok(()), Err)
 }
 
 #[cfg(not(target_arch = "wasm32"))]

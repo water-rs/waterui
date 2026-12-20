@@ -33,6 +33,7 @@ use cherenkov_gpu::{
         wgpu,
     },
 };
+use wgpu_external_frame::ahardware_buffer::{DEVICE_EXTENSIONS, DeviceRequirements};
 
 /// The engine device and the native import context — the Pixel must
 /// provide every capability the import relies on, so absence fails.
@@ -43,6 +44,24 @@ fn setup() -> (SharedDevice, vulkan::Device) {
         wgpu::Backend::Vulkan,
         "the Pixel test must run on Vulkan"
     );
+    // SAFETY: the assert above proved the adapter is Vulkan, so `as_hal`
+    // exposes its hal adapter; the guard only reads capabilities and is
+    // dropped before the device is inspected.
+    let adapter =
+        unsafe { shared.adapter.as_hal::<wgpu::hal::vulkan::Api>() }.expect("Vulkan adapter");
+    DeviceRequirements::new(&adapter).expect("Pixel supports hardware buffer imports");
+    drop(adapter);
+    // SAFETY: `setup` asserts the adapter is Vulkan and the engine opened
+    // this device through its Vulkan path; the hal view borrows `shared`,
+    // which outlives the extension read.
+    let hal = unsafe { shared.device.as_hal::<wgpu::hal::vulkan::Api>() }.expect("Vulkan device");
+    for extension in DEVICE_EXTENSIONS {
+        assert!(
+            hal.enabled_device_extensions().contains(&extension),
+            "missing import extension {extension:?}"
+        );
+    }
+    drop(hal);
     let device = vulkan::Device::new(&shared).expect("vulkan import device");
     let caps = device.caps();
     eprintln!("device caps: {caps:?}");

@@ -1783,6 +1783,7 @@ dependencies = [
  "waterui-frame-rate",
  "web-sys",
  "wgpu",
+ "wgpu-external-frame",
 ]
 
 [[package]]
