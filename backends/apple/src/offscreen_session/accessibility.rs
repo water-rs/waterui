@@ -227,6 +227,14 @@ impl Walk<'_> {
         if let Some(help) = string(help) {
             node.set_description(help);
         }
+        // Read the owning element, not the cell that supplies its role.
+        if let Some(identifier) = object
+            .downcast_ref::<NSView>()
+            .and_then(cocoa_ui::view::accessibility_identifier)
+            .filter(|id| !id.is_empty())
+        {
+            node.set_author_id(identifier);
+        }
         if !enabled {
             node.set_disabled();
         }

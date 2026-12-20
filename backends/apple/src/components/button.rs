@@ -426,6 +426,10 @@ fn bind_accessibility(
     label_container: &HostView,
     label: &Computed<StyledStr>,
 ) {
+    // The control — not the leaf's container view — is the accessibility
+    // element `a11y_id` lands on.
+    #[cfg(target_os = "macos")]
+    leaf.set_accessibility_target(as_view(button));
     let button_view = view::retain_base(as_view(button));
     leaf.bind(label, move |styled| {
         let plain = cocoa_ui::text::strip_bidi_controls(styled.to_plain().as_str());
