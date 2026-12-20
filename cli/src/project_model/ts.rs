@@ -855,7 +855,7 @@ fn resolve_ts_feature_for_manifest(
 }
 
 /// Builds the project's host `.rlib` with TypeScript catalog metadata enabled
-/// and decodes [`waterui_meta_ts_catalog`].
+/// and decodes the [`waterui_meta_ts_catalog`](crate::artifact_symbols::TS_CATALOG_META_NAME) record.
 ///
 /// # Errors
 /// Returns an error if TS feature resolution fails, the host `.rlib` build

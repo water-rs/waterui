@@ -295,8 +295,7 @@ pub struct PreviewRequest {
     platform: CliPreviewPlatform,
     /// Resolved rendering backend and the target it builds for or serves.
     backend: ResolvedPreviewBackend,
-    /// Hydrolysis theme package — `Some` iff `backend` is
-    /// [`ResolvedPreviewBackend::Hydrolysis`].
+    /// The theme package when [`ResolvedPreviewBackend::is_hydrolysis`] is true.
     hydrolysis_theme: Option<HydrolysisPreviewTheme>,
     /// What to render.
     target: PreviewTarget,
@@ -411,8 +410,7 @@ impl PreviewRequest {
         &self.backend
     }
 
-    /// Hydrolysis theme package — `Some` iff `backend` is
-    /// [`ResolvedPreviewBackend::Hydrolysis`].
+    /// The theme package when [`ResolvedPreviewBackend::is_hydrolysis`] is true.
     #[must_use]
     pub const fn hydrolysis_theme(&self) -> Option<HydrolysisPreviewTheme> {
         self.hydrolysis_theme
