@@ -2519,6 +2519,104 @@ mod suite {
             rgba,
             Alpha::Premultiplied,
         )?;
+
+        assert_visibility_preserved_after_toggle(mtm, &env, Instant::now())?;
+        Ok(())
+    }
+
+    /// The second mount of `offscreen_session_toggle_run`: a `selected`
+    /// container keeps its accessibility subtree and `a11y_id` reaches the
+    /// tree's `author_id`; `a11y_hidden` removes and restores it.
+    #[cfg(all(
+        feature = "gpu_surface",
+        feature = "offscreen-session",
+        target_os = "macos"
+    ))]
+    fn assert_visibility_preserved_after_toggle(
+        mtm: MainThreadMarker,
+        env: &Environment,
+        start: Instant,
+    ) -> Result<(), Box<dyn StdError>> {
+        use accesskit::{Role, TreeUpdate};
+        use waterui_apple::native_test_support::view_renderer::AppleOffscreenRenderer;
+        use waterui_backend_core::offscreen::{MountRequest, OffscreenMount, OffscreenSession};
+
+        let hidden = binding(false);
+        let selected = binding(true);
+        let mut session = AppleOffscreenRenderer::new(mtm).mount(
+            {
+                let hidden = hidden.clone();
+                let selected = selected.clone();
+                move || {
+                    hstack((
+                        button("Close")
+                            .action(|| {})
+                            .width(80.0)
+                            .height(26.0)
+                            .a11y_id("tab.close"),
+                        button("Other").action(|| {}),
+                    ))
+                    .a11y_id("tab.group")
+                    .selected(selected.clone())
+                    .a11y_hidden(hidden.clone())
+                }
+            },
+            env,
+            MountRequest::new(waterui::layout::Size::new(240.0, 80.0), 2.0),
+        )?;
+        let close_button = |update: &TreeUpdate| {
+            update.nodes.iter().any(|(_, node)| {
+                node.role() == Role::Button
+                    && node.label() == Some("Close")
+                    && node.author_id() == Some("tab.close")
+            })
+        };
+        let has_button = |update: &TreeUpdate| {
+            update
+                .nodes
+                .iter()
+                .any(|(_, node)| node.role() == Role::Button)
+        };
+        let update = session
+            .pump_at(start, false)
+            .tree_update
+            .ok_or("the second mount's first pump reports a tree")?;
+        assert!(
+            close_button(&update),
+            "a sized control keeps its own identifier under selection"
+        );
+        assert!(
+            update.nodes.iter().any(|(_, node)| {
+                node.role() == Role::Button
+                    && node.label() == Some("Other")
+                    && node.author_id() != Some("tab.group")
+            }),
+            "a stack's identifier never lands on a child"
+        );
+        hidden.set(true);
+        let update = session
+            .pump_at(start + Duration::from_millis(16), false)
+            .tree_update
+            .ok_or("the hidden pump reports a tree")?;
+        assert!(!has_button(&update), "a11y_hidden removes the subtree");
+        selected.set(false);
+        let update = session
+            .pump_at(start + Duration::from_millis(32), false)
+            .tree_update
+            .ok_or("the selection-only pump reports a tree")?;
+        assert!(
+            !has_button(&update),
+            "a selected delivery stays hidden under an explicit a11y_hidden"
+        );
+        hidden.set(false);
+        let update = session
+            .pump_at(start + Duration::from_millis(48), false)
+            .tree_update
+            .ok_or("the restored pump reports a tree")?;
+        assert!(
+            close_button(&update),
+            "unhiding restores the subtree with selection left a property"
+        );
         Ok(())
     }
 

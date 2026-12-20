@@ -325,6 +325,12 @@ fn render_fixed_container<C>(
             state: Rc::clone(&state),
         },
     );
+    // A frame wraps one control. A stack must not assign its identifier to
+    // any one child.
+    #[cfg(target_os = "macos")]
+    if let [child] = state.borrow().children.as_slice() {
+        leaf.set_accessibility_target(child.accessibility_target());
+    }
     state.borrow_mut().geometry = leaf.drive_geometry();
     leaf.keep(sink_guard);
     leaf.keep(layout_guards);

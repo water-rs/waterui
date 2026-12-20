@@ -34,6 +34,9 @@ pub fn realize_accessibility_identifier_metadata(
     ctx: &RenderContext<'_>,
 ) -> NativeLeaf {
     let mut leaf = ctx.realize(metadata.content);
+    #[cfg(target_os = "macos")]
+    let target = view::retain_base(leaf.accessibility_target());
+    #[cfg(target_os = "ios")]
     let target = view::retain_base(leaf.view());
     set_identifier(&target, &NSString::from_str(metadata.value.as_str()));
     leaf.keep(target);
