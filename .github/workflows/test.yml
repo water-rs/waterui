@@ -1094,7 +1094,7 @@ jobs:
       # through `dxc` for Windows targets (#2726).
       - uses: ./.github/actions/install-dxc
       # The Wayland runner also builds on Windows, where its Unix-only setup is absent.
-      - run: cargo clippy --timings --locked --profile ci-check -p hydrolysis -p hydrolysis-smoke --features hydrolysis/accessibility --target x86_64-pc-windows-msvc -- -D warnings
+      - run: cargo clippy --timings --locked --profile ci-check -p hydrolysis -p hydrolysis-smoke --features accessibility --target x86_64-pc-windows-msvc -- -D warnings
       - uses: ./.github/actions/upload-cargo-timings
         if: always()
         with:
