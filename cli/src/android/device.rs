@@ -1,4 +1,4 @@
-use eyre::eyre;
+use eyre::{WrapErr as _, eyre};
 use smol::channel::{Receiver, Sender};
 use smol::io::AsyncWriteExt;
 use smol::spawn;
@@ -1048,19 +1048,20 @@ fn command_targets_avd(command: &[OsString], avd_name: &OsStr) -> bool {
         .any(|arguments| arguments[0] == "-avd" && arguments[1] == avd_name)
 }
 
-async fn avd_process_is_running(avd_name: &str) -> bool {
+async fn avd_process_is_running(avd_name: &str) -> eyre::Result<bool> {
     let avd_name = OsString::from(avd_name);
     smol::unblock(move || {
-        let mut processes = System::new();
+        let mut processes =
+            System::new().wrap_err("failed to inspect Android emulator processes")?;
         processes.refresh_processes_specifics(
             ProcessesToUpdate::All,
             true,
             ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
         );
-        processes
+        Ok(processes
             .processes()
             .values()
-            .any(|process| command_targets_avd(process.cmd(), &avd_name))
+            .any(|process| command_targets_avd(process.cmd(), &avd_name)))
     })
     .await
 }
@@ -1637,9 +1638,9 @@ impl AndroidEmulator {
     /// emulator answers that device again without asking adb.
     ///
     /// # Errors
-    /// Returns an error when the emulator is missing, exits before it is
-    /// ready, reports a different ABI than its config, or is not ready
-    /// within five minutes.
+    /// Returns an error when emulator processes cannot be inspected, the
+    /// emulator is missing, exits before it is ready, reports a different
+    /// ABI than its config, or is not ready within five minutes.
     pub async fn boot(&self, host: &Host) -> eyre::Result<&AndroidDevice> {
         if let Some(device) = self.device.get() {
             return Ok(device);
@@ -1648,7 +1649,7 @@ impl AndroidEmulator {
             .ok_or_else(|| eyre::eyre!("Android emulator not found"))?;
         let adb = Adb::locate(host).await?;
 
-        let mut emulator_process = if avd_process_is_running(&self.avd_name).await {
+        let mut emulator_process = if avd_process_is_running(&self.avd_name).await? {
             debug!(
                 "AVD '{}' already has a running emulator process; waiting for it to become ready",
                 self.avd_name
@@ -1684,7 +1685,7 @@ impl AndroidEmulator {
             if let Some(process) = emulator_process.as_mut()
                 && let Some(status) = process.try_wait()?
             {
-                if avd_process_is_running(&self.avd_name).await {
+                if avd_process_is_running(&self.avd_name).await? {
                     debug!(
                         "Launched emulator process exited with {status}, but another process owns AVD '{}'; waiting for that instance",
                         self.avd_name
@@ -1696,7 +1697,7 @@ impl AndroidEmulator {
                         self.avd_name
                     );
                 }
-            } else if emulator_process.is_none() && !avd_process_is_running(&self.avd_name).await {
+            } else if emulator_process.is_none() && !avd_process_is_running(&self.avd_name).await? {
                 eyre::bail!(
                     "Existing emulator process for AVD '{}' exited before becoming ready.",
                     self.avd_name

@@ -173,7 +173,8 @@ impl ResourceSampler {
             get_current_pid().expect("waterui-testing perf: failed to resolve current process id")
         });
         let system = self.system.get_or_insert_with(|| {
-            let mut system = System::new();
+            let mut system =
+                System::new().expect("waterui-testing perf: failed to initialize process sampling");
             system.refresh_processes_specifics(
                 ProcessesToUpdate::Some(&[pid]),
                 true,

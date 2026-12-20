@@ -438,9 +438,9 @@ jni = "0.22"
 windows = { version = "0.62", features = ["Devices_Geolocation", "Foundation"] }
 web-time = "1.1"
 cpu-time = "1.0"
-# Only the process table is read (`ProcessesToUpdate`, `Pid`), so the disk,
-# network, component-temperature and user backends are not built.
-sysinfo = { version = "0.39", default-features = false, features = ["system"] }
+# Process discovery, resource sampling and CPU identification need only the
+# system feature, not disk, network, temperature or user enumeration.
+sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
 sys-locale = "0.3"
 iana-time-zone = "0.1"
 dirs = "7"
