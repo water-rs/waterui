@@ -3,9 +3,10 @@
 
 use cherenkov::kurbo::{Affine, Rect};
 use cherenkov::{__engine_test as split_test, __engine_wait as wait};
-use cherenkov::{Draw, WorkingColor};
+use cherenkov::{Draw, Group, WorkingColor};
 use cherenkov::{Engine, EngineError, Offscreen, OffscreenFormat};
 use cherenkov_gpu::{Gpu, GpuConfig};
+use cherenkov_oracle::{F32Image, metrics::assert_images_match};
 
 const GREY: WorkingColor = WorkingColor::new([0.8, 0.8, 0.8, 1.0]);
 const RED: WorkingColor = WorkingColor::new([1.0, 0.0, 0.0, 1.0]);
@@ -105,6 +106,42 @@ fn an_overlapping_opacity_layer_still_isolates() -> Result<(), Box<dyn std::erro
             && (a - 1.0).abs() < 1e-6,
         "red: {r} {g} {b} {a}"
     );
+    Ok(())
+}
+}
+
+split_test! {
+fn a_skewed_clip_covers_the_isolated_group_once() -> Result<(), Box<dyn std::error::Error>> {
+    let engine = match wait!(Engine::<Gpu>::new(GpuConfig::default())) {
+        Ok(engine) => engine,
+        Err(EngineError::Backend(_)) => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let surface = wait!(engine.surface(Offscreen::new((64, 64), OffscreenFormat::LinearF16), || {}))?;
+    surface.clear_color(GREY);
+    let clip = Rect::new(17.25, 9.5, 51.75, 53.25);
+    let transform = Affine::skew(-0.2, 0.0);
+    surface.update(|tx| {
+        tx[surface.root()].content(surface.record(|c| {
+            c.transform(transform, |c| c.clip(clip, |c| {
+                c.group(Group::new().opacity(0.5), |c| {
+                    c.fill(Rect::new(8., 4., 60., 60.), RED);
+                    c.fill(Rect::new(11., 6., 56., 58.), BLUE);
+                });
+            }));
+        }));
+    });
+    wait!(engine.render(cherenkov::FrameTime::now()))?;
+    let actual = wait!(surface.readback())?;
+    // The opaque blue fill hides the red throughout the clip, before group opacity.
+    surface.update(|tx| {
+        tx[surface.root()].content(surface.record(|c| {
+            c.transform(transform, |c| c.fill(clip, WorkingColor::new([0., 0., 1., 0.5])));
+        }));
+    });
+    wait!(engine.render(cherenkov::FrameTime::now()))?;
+    let expected = wait!(surface.readback())?;
+    assert_images_match(&F32Image::from(expected), &F32Image::from(actual));
     Ok(())
 }
 }

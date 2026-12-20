@@ -145,6 +145,8 @@ pub enum ShaderVariant {
     Glyph,
     /// An unclipped source-over span sampling a rendered layer in its stored space.
     Composite,
+    /// Source-over span under a sharp rectangle. Metal needs the clip-aware vertex path here.
+    ClippedComposite,
     /// Unclipped, unmasked plain short-gradient fills and spans (`<= GRADIENT_LINEAR_STOPS`).
     Gradient,
 }
@@ -1920,21 +1922,28 @@ fn variant_of(inst: &Instance, stops: &[Stop]) -> ShaderVariant {
         if (inst.meta[3] & super::image_storage::SOURCE) != 0 && inst.meta[1] == PAINT_IMAGE {
             return ShaderVariant::Image;
         }
+        let sharp_clip = || {
+            crate::render::instance::read_clip_stops(stops, inst.clip_stop())
+                .1
+                .radii
+                == [0.0; 4]
+        };
         if matches!(inst.meta[0], KIND_GLYPH | KIND_SPAN)
             && inst.meta[1] == PAINT_SOLID
-            && ((flags & FLAG_HAS_CLIP) == 0
-                || crate::render::instance::read_clip_stops(stops, inst.clip_stop())
-                    .1
-                    .radii
-                    == [0.0; 4])
+            && ((flags & FLAG_HAS_CLIP) == 0 || sharp_clip())
         {
             return ShaderVariant::Glyph;
         }
         if inst.meta[0] == KIND_SPAN
             && inst.meta[1] == PAINT_TEXTURE
-            && (inst.meta[3] & !((FLAG_TEX_SRGB | FLAG_BLEND_SRC) << 24)) == 0
+            && (inst.meta[3] & !((FLAG_TEX_SRGB | FLAG_BLEND_SRC | FLAG_HAS_CLIP) << 24)) == 0
         {
-            return ShaderVariant::Composite;
+            if flags & FLAG_HAS_CLIP == 0 {
+                return ShaderVariant::Composite;
+            }
+            if sharp_clip() {
+                return ShaderVariant::ClippedComposite;
+            }
         }
         return ShaderVariant::Full;
     }
@@ -22282,6 +22291,35 @@ mod tests {
             )?;
         }
         Ok(())
+    }
+
+    #[test]
+    fn sharp_clip_specializes_only_source_over_composites() {
+        let mut stops = Vec::new();
+        let mut span = Instance::new(KIND_SPAN);
+        span.meta[1] = PAINT_TEXTURE;
+        assert_eq!(variant_of(&span, &stops), ShaderVariant::Composite);
+        let mut shape = Shape::rect([10.0, 8.0]);
+        let inv = affine(Affine::skew(0.25, 0.0));
+        span.set_clip_stop(push_clip_stops(&mut stops, inv, shape));
+        for flags in [
+            0,
+            FLAG_TEX_SRGB,
+            FLAG_BLEND_SRC,
+            FLAG_TEX_SRGB | FLAG_BLEND_SRC,
+        ] {
+            span.meta[3] = (flags | FLAG_HAS_CLIP) << 24;
+            assert_eq!(variant_of(&span, &stops), ShaderVariant::ClippedComposite);
+        }
+        span.meta[3] |= FLAG_HAS_MASK << 24;
+        assert_eq!(variant_of(&span, &stops), ShaderVariant::Full);
+        span.meta[3] = (FLAG_HAS_CLIP << 24)
+            | (blend_code(cherenkov::BlendMode::Multiply) << BLEND_CODE_SHIFT);
+        assert_eq!(variant_of(&span, &stops), ShaderVariant::Full);
+        shape.radii[2] = 2.0;
+        span.set_clip_stop(push_clip_stops(&mut stops, inv, shape));
+        span.meta[3] = FLAG_HAS_CLIP << 24;
+        assert_eq!(variant_of(&span, &stops), ShaderVariant::Full);
     }
 
     /// An isolated group's composite quad is a `KIND_SPAN`: full coverage

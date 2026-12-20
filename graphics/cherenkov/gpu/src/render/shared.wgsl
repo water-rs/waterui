@@ -994,6 +994,15 @@ fn clip_sample_planes(in: VsOut, pc: vec2<f32>, sample: DistanceSample, sharp: b
     return out;
 }
 
+fn sharp_span_coverage(in: VsOut, pc: vec2<f32>, sample: DistanceSample) -> f32 {
+    let cp = clip_sample_planes(in, pc, sample, true);
+    var planes: JointPlanes;
+    for (var k = 0u; k < cp.n; k = k + 1u) {
+        planes[k] = cp.p[k];
+    }
+    return planes_coverage(planes, cp.n);
+}
+
 
 // The clip's atlas-or-texture mask texel at the fragment, or 1 where the
 // clip carries no mask. The mask stays a coverage product: a raster cell

@@ -772,6 +772,7 @@ pub fn encode(
                 ShaderVariant::LongGradient | ShaderVariant::Gradient => 4,
                 ShaderVariant::Image => 6,
                 ShaderVariant::Glyph => 7,
+                ShaderVariant::ClippedComposite => 8,
                 ShaderVariant::Composite => {
                     let instances = &surf.frame.instances
                         [range.instances.start as usize..range.instances.end as usize];

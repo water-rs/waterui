@@ -11,12 +11,7 @@ fn fs_full(fragment: VsOut) -> vec4<f32> {
         let pc = apply(inst_clip_inv(i), in.device);
         let sample = rect_sample(inst_clip(i).half, pc);
         if in.meta_.x == KIND_SPAN {
-            let cp = clip_sample_planes(in, pc, sample, true);
-            var planes: JointPlanes;
-            for (var k = 0u; k < cp.n; k = k + 1u) {
-                planes[k] = cp.p[k];
-            }
-            cov = planes_coverage(planes, cp.n);
+            cov = sharp_span_coverage(in, pc, sample);
         } else {
             cov *= clip_sample_coverage(in, sample);
         }
