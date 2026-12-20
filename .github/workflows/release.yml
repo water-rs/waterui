@@ -66,7 +66,7 @@ jobs:
             subject="$(jq -r '.commit.message | split("\n")[0]' <<< "${commit_json}")"
             if [[ "${subject}" =~ ^Merge\ pull\ request\ \#([0-9]+)\ from\  ]]; then
               pr_num="${BASH_REMATCH[1]}"
-              for attempt in 1 2 3 4 5; do
+              for _ in 1 2 3 4 5; do
                 pr_json="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${pr_num}")"
                 pr_head="$(jq -r '.head.ref // ""' <<< "${pr_json}")"
                 pr_merged="$(jq -r '.merged_at // ""' <<< "${pr_json}")"
@@ -181,6 +181,7 @@ jobs:
             echo "::error::crates.io has never published: ${unclaimed[*]} — trusted publishing cannot mint a first version; claim each name by publishing an empty 0.0.0 once from a maintainer machine, then configure trusted publishing on crates.io (see RELEASING.md)."
             exit 1
           fi
+      - uses: ./.github/actions/install-release-tools
       # Mint a short-lived crates.io token from the GitHub OIDC identity
       # (trusted publishing is configured per crate on crates.io). The
       # guard above keeps the run from reaching this step while a managed

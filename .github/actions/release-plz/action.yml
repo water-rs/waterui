@@ -1,18 +1,15 @@
 name: release-plz
 description: >-
-  Runs one release-plz command with the water-rs/release-plz build. The fork
-  rewinds submodules when it checks historical commits out to compare packages
-  with the registry (#313), which upstream release-plz-v0.3.161 does not;
-  everything else mirrors what MarcoIeni/release-plz-action@v0.5 does around
-  the binary.
+  Runs one release-plz command with the water-rs/release-plz build; callers
+  put the pinned cargo-semver-checks and release-plz binaries on PATH.
+  The fork rewinds submodules when it checks historical commits out to
+  compare packages with the registry (#313), which upstream
+  release-plz-v0.3.161 does not; everything else mirrors what
+  MarcoIeni/release-plz-action@v0.5 does around the binary.
 inputs:
   command:
     description: "`release-pr` or `release`."
     required: true
-  tools-artifact:
-    description: Same-run archive of the pinned tools. Omit to install them here.
-    required: false
-    default: ""
 outputs:
   report:
     description: >-
@@ -23,20 +20,6 @@ outputs:
 runs:
   using: composite
   steps:
-    - if: inputs.tools-artifact == ''
-      uses: ./.github/actions/install-release-tools
-    - if: inputs.tools-artifact != ''
-      uses: actions/download-artifact@v4
-      with:
-        name: ${{ inputs.tools-artifact }}
-        path: ${{ runner.temp }}/release-tools
-    - if: inputs.tools-artifact != ''
-      shell: bash
-      run: |
-        set -euo pipefail
-        tools="$RUNNER_TEMP/release-tools"
-        chmod +x "$tools/cargo-semver-checks" "$tools/release-plz"
-        echo "$tools" >> "$GITHUB_PATH"
     - uses: release-plz/git-config@v0.1.2
     # `-o json` puts the report on stdout and leaves the progress log on
     # stderr, so the report is captured without swallowing anything a failure

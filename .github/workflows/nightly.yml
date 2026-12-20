@@ -1848,26 +1848,21 @@ jobs:
     outputs:
       artifact: ${{ steps.stage.outputs.artifact }}
     steps:
+      # Tool pins belong to the workflow revision on main, never to a
+      # separately requested project revision.
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.target.outputs.sha }}
-      # Older workflow_dispatch targets install tools in their own release action.
-      - if: hashFiles('.github/actions/install-release-tools/action.yml') != ''
-        id: toolchain
-        uses: ./.github/actions/setup-rust
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
         with:
           stow: "false"
-      - if: steps.toolchain.outcome == 'success'
-        id: install
-        uses: ./.github/actions/install-release-tools
+      - uses: ./.github/actions/install-release-tools
       - id: stage
-        if: steps.install.outcome == 'success'
         run: |
           set -euo pipefail
           install -Dt "$RUNNER_TEMP/release-tools" "$(command -v cargo-semver-checks)" "$(command -v release-plz)"
           echo "artifact=release-tools-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
-      - if: steps.stage.outcome == 'success'
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.stage.outputs.artifact }}
           path: ${{ runner.temp }}/release-tools
@@ -1899,11 +1894,20 @@ jobs:
       # The same native libraries as release.yml: computing the next versions
       # also builds the workspace's metadata against every crate's dependencies.
       - uses: ./.github/actions/setup-linux-deps
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.release-tools.outputs.artifact }}
+          path: ${{ runner.temp }}/release-tools
+      - name: Use the pinned release tools
+        run: |
+          set -euo pipefail
+          tools="$RUNNER_TEMP/release-tools"
+          chmod +x "$tools/cargo-semver-checks" "$tools/release-plz"
+          echo "$tools" >> "$GITHUB_PATH"
       - uses: ./.github/actions/release-plz
         id: release_plz
         with:
           command: release-pr
-          tools-artifact: ${{ needs.release-tools.outputs.artifact }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       # GitHub holds the pull_request runs of a pull request the Actions bot
