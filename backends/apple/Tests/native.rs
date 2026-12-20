@@ -318,6 +318,10 @@ fn chrome_trials() -> Vec<Trial> {
                 Ok(())
             },
         ),
+        Trial::test("menus::menu_arrow_matches_trigger_chrome", || {
+            menus::menu_arrow_matches_trigger_chrome();
+            Ok(())
+        }),
         #[cfg(feature = "text_field")]
         Trial::test(
             "text_selection::a_selection_menu_command_edits_the_live_selection",
@@ -2784,11 +2788,20 @@ mod menus {
     use std::rc::Rc;
 
     use cocoa_ui::appkit::{Command, Menu, MenuButton, MenuItem};
-    use cocoa_ui::objc2_app_kit::{NSApplication, NSEventModifierFlags};
+    use cocoa_ui::objc2::Message;
+    use cocoa_ui::objc2_app_kit::{NSApplication, NSEventModifierFlags, NSPopUpButton};
+    use cocoa_ui::view::subviews;
     use waterui::component::menu::{CloseWindowPlacement, Shortcut};
     use waterui_apple::native_test_support::menus::window_menu_rows;
 
     use crate::mtm;
+
+    fn find_popup(view: &crate::PlatformView) -> Option<crate::Retained<NSPopUpButton>> {
+        if let Some(button) = view.downcast_ref::<NSPopUpButton>() {
+            return Some(Message::retain(button));
+        }
+        subviews(view).into_iter().find_map(|sub| find_popup(&sub))
+    }
 
     /// The standard macOS menu bar's Window menu starts with the standard Close item —
     /// ⌘W, untargeted `performClose:`, disabled while no key window takes
@@ -2871,21 +2884,11 @@ mod menus {
     pub fn a_menu_command_with_a_pack_icon_renders_a_nonempty_nsmenu_image() {
         use core::ptr::null_mut;
 
-        use cocoa_ui::objc2::Message;
-        use cocoa_ui::objc2_app_kit::NSPopUpButton;
         use cocoa_ui::objc2_foundation::NSString;
-        use cocoa_ui::view::subviews;
         use waterui::component::label::label;
         use waterui::component::menu::{Command as MenuCommand, Menu as MenuView};
         use waterui::prelude::button;
         use waterui_icons_lucide as lucide;
-
-        fn find_popup(view: &crate::PlatformView) -> Option<crate::Retained<NSPopUpButton>> {
-            if let Some(button) = view.downcast_ref::<NSPopUpButton>() {
-                return Some(Message::retain(button));
-            }
-            subviews(view).into_iter().find_map(|sub| find_popup(&sub))
-        }
 
         let leaf = crate::resolve::render(MenuView::new(
             "Actions",
@@ -2910,6 +2913,37 @@ mod menus {
             let cg = unsafe { image.CGImageForProposedRect_context_hints(null_mut(), None, None) }
                 .expect("NSImage yields a CGImage");
             super::assert_menu_cgimage_nonempty(&cg);
+        }
+    }
+
+    /// A chromeless trigger hands its whole face to the label, so `AppKit`'s
+    /// independently drawn pull-down arrow is hidden; bordered chrome keeps
+    /// it. The popup still mounts and carries its menu either way.
+    pub fn menu_arrow_matches_trigger_chrome() {
+        use cocoa_ui::objc2_app_kit::{NSPopUpArrowPosition, NSPopUpButtonCell};
+        use waterui::component::button::{ButtonStyle, button};
+        use waterui::component::menu::Menu as MenuView;
+
+        for (style, has_arrow) in [
+            (ButtonStyle::Plain, false),
+            (ButtonStyle::Link, false),
+            (ButtonStyle::Borderless, false),
+            (ButtonStyle::Bordered, true),
+        ] {
+            let leaf = crate::resolve::render(
+                MenuView::new("Actions", button("Ping").action(|| {})).style(style),
+            );
+            let popup = find_popup(leaf.view()).expect("Menu mounts an NSPopUpButton");
+            let cell = popup
+                .cell()
+                .and_then(|cell| cell.downcast::<NSPopUpButtonCell>().ok())
+                .expect("a menu trigger has an NSPopUpButtonCell");
+            assert_eq!(
+                cell.arrowPosition() != NSPopUpArrowPosition::NoArrow,
+                has_arrow,
+                "{style:?}"
+            );
+            assert!(popup.menu().is_some(), "{style:?}");
         }
     }
 }
