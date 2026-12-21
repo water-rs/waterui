@@ -52,7 +52,7 @@ cargo_metadata.workspace = true
 # Cargo configuration load and resolution — the same hierarchical merge,
 # environment and `target.<triple>`/`target.<cfg>` precedence Cargo applies,
 # resolving the rustflags a build's flag set joins.
-cargo-config2 = "0.1.45"
+cargo-config2 = { version = "0.1.49", default-features = false }
 # Icon and asset pipeline: reads a project's source icon (PNG/JPEG/WebP) and
 # writes PNG plus the Windows ICO container. `default-formats` additionally
 # pulls `image`'s AVIF *encoder* (ravif -> rav1e), which nothing here calls.
@@ -65,7 +65,7 @@ futures-util = { version = "0.3", default-features = false, features = ["std", "
 futures-lite = "2.6"
 async-channel = "2.5"
 async-lock = "3.4"
-reflink-copy = "0.1.30"
+reflink-copy = { version = "0.1.34", default-features = false }
 # Stamps a staged copy's mtime by path rather than through a file handle:
 # on Windows `SetFileTime` needs `FILE_WRITE_ATTRIBUTES`, which `File::open`
 # does not request — and the copy may keep its read-only source's mode.
@@ -74,7 +74,7 @@ serde = { version = "1.0", default-features = false, features = ["alloc", "deriv
 serde_json = "1.0"
 schemars = { version = "1.2", features = ["derive"] }
 smol = "2.0.2"
-target-lexicon = "0.13.5"
+target-lexicon = { version = "0.13.6", default-features = false }
 thiserror = "2.0.21"
 jiff.workspace = true
 toml = "1.1.8"
@@ -84,7 +84,7 @@ semver = "1.0"
 # Reads DT_NEEDED out of staged Android native libraries so packaging only
 # ships libc++_shared.so when a library actually links it.
 object = { workspace = true, features = ["compression", "wasm"] }
-which = "8.0.6"
+which = { version = "8.0.7", default-features = false, features = ["real-sys"] }
 
 # Terminal UI dependencies
 clap = { version = "4", features = ["derive"] }
@@ -182,7 +182,7 @@ axoupdater = "0.10.2"
 # actually drive.
 tokio = { version = "1.54", default-features = false, features = ["rt", "net", "time"] }
 # MSIX block compression and ZIP record checksums.
-flate2 = { version = "1.1.10", default-features = false, features = ["rust_backend"] }
+flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 crc32fast = "1.5"
 
 [features]
