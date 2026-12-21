@@ -111,6 +111,46 @@ fn an_overlapping_opacity_layer_still_isolates() -> Result<(), Box<dyn std::erro
 }
 
 split_test! {
+fn a_clip_inside_a_group_covers_each_fill_before_opacity() -> Result<(), Box<dyn std::error::Error>> {
+    let engine = match wait!(Engine::<Gpu>::new(GpuConfig::default())) {
+        Ok(engine) => engine,
+        Err(EngineError::Backend(_)) => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let surface = wait!(engine.surface(Offscreen::new((64, 64), OffscreenFormat::LinearF16), || {}))?;
+    surface.clear_color(GREY);
+    let clip = Rect::new(17.25, 9.5, 51.75, 53.25);
+    for transform in [Affine::IDENTITY, Affine::skew(-0.2, 0.0)] {
+        surface.update(|tx| {
+            tx[surface.root()].content(surface.record(|c| {
+                c.transform(transform, |c| c.group(Group::new().opacity(0.5), |c| {
+                    c.clip(clip, |c| {
+                        c.fill(clip, RED);
+                        c.fill(Rect::new(8., 20.25, 60., 45.5), BLUE);
+                    });
+                }));
+            }));
+        });
+        wait!(engine.render(cherenkov::FrameTime::now()))?;
+        let actual = wait!(surface.readback())?;
+        // Intersect each rectangle geometrically, keeping their overlap inside the group.
+        surface.update(|tx| {
+            tx[surface.root()].content(surface.record(|c| {
+                c.transform(transform, |c| c.group(Group::new().opacity(0.5), |c| {
+                    c.fill(clip, RED);
+                    c.fill(Rect::new(clip.x0, 20.25, clip.x1, 45.5), BLUE);
+                }));
+            }));
+        });
+        wait!(engine.render(cherenkov::FrameTime::now()))?;
+        let expected = wait!(surface.readback())?;
+        assert_images_match(&F32Image::from(expected), &F32Image::from(actual));
+    }
+    Ok(())
+}
+}
+
+split_test! {
 fn a_skewed_clip_covers_the_isolated_group_once() -> Result<(), Box<dyn std::error::Error>> {
     let engine = match wait!(Engine::<Gpu>::new(GpuConfig::default())) {
         Ok(engine) => engine,

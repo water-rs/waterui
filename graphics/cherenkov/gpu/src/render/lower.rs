@@ -141,7 +141,7 @@ pub enum ShaderVariant {
     /// image paint whose texture keeps its source encoding (non-zero
     /// `image_storage` source flags).
     Image,
-    /// Solid atlas cells and full spans with sharp rectangular clips and optional masks.
+    /// Solid atlas cells, spans and sharp fills under rectangular clips.
     Glyph,
     /// An unclipped source-over span sampling a rendered layer in its stored space.
     Composite,
@@ -1928,6 +1928,14 @@ fn variant_of(inst: &Instance, stops: &[Stop]) -> ShaderVariant {
                 .radii
                 == [0.0; 4]
         };
+        if inst.meta[0] == KIND_FILL
+            && inst.meta[1] == PAINT_SOLID
+            && flags == FLAG_HAS_CLIP
+            && inst.shape.radii == [0.0; 4]
+            && sharp_clip()
+        {
+            return ShaderVariant::Glyph;
+        }
         if matches!(inst.meta[0], KIND_GLYPH | KIND_SPAN)
             && inst.meta[1] == PAINT_SOLID
             && ((flags & FLAG_HAS_CLIP) == 0 || sharp_clip())
@@ -22294,6 +22302,23 @@ mod tests {
     }
 
     #[test]
+    fn sharp_fill_specialization_requires_two_sharp_rectangles() {
+        let mut stops = Vec::new();
+        let mut fill = Instance::new(KIND_FILL);
+        fill.shape = Shape::rect([8.0, 6.0]);
+        fill.meta[1] = PAINT_SOLID;
+        let inv = affine(Affine::IDENTITY);
+        fill.set_clip_stop(push_clip_stops(&mut stops, inv, fill.shape));
+        fill.meta[3] = FLAG_HAS_CLIP << 24;
+        assert_eq!(variant_of(&fill, &stops), ShaderVariant::Glyph);
+        fill.shape.radii[1] = 1.0;
+        assert_eq!(variant_of(&fill, &stops), ShaderVariant::Full);
+        fill.set_clip_stop(push_clip_stops(&mut stops, inv, fill.shape));
+        fill.shape.radii[1] = 0.0;
+        assert_eq!(variant_of(&fill, &stops), ShaderVariant::Full);
+    }
+
+    #[test]
     fn sharp_clip_specializes_only_source_over_composites() {
         let mut stops = Vec::new();
         let mut span = Instance::new(KIND_SPAN);
@@ -23895,6 +23920,48 @@ mod tests {
             )
             .expect("lowered");
         frame
+    }
+
+    #[test]
+    fn clipped_rectangles_inside_an_opacity_group_avoid_the_full_shader() {
+        use cherenkov::{Draw as _, Group, Picture};
+        let Some((device, _queue)) = device_and_queue() else {
+            return;
+        };
+        for transform in [Affine::IDENTITY, Affine::skew(0.2, 0.0)] {
+            let clip = Rect::new(10.25, 20.5, 100.75, 100.25);
+            let content = ContentData::new(Picture::record(|c| {
+                c.transform(transform, |c| {
+                    c.group(Group::new().opacity(0.5), |c| {
+                        c.clip(clip, |c| {
+                            c.fill(clip, WorkingColor::WHITE);
+                            c.fill(Rect::new(20.0, 25.0, 80.0, 55.0), WorkingColor::BLACK);
+                        });
+                    });
+                });
+            }));
+            let frame = lower_clipped_root(&device, Rect::new(0.0, 0.0, 128.0, 128.0), content);
+            let scratch = frame
+                .passes
+                .iter()
+                .find(|pass| matches!(pass.target, Target::Scratch(_)))
+                .expect("overlapping fills require isolation");
+            assert!(!scratch.ranges.is_empty());
+            assert!(
+                scratch
+                    .ranges
+                    .iter()
+                    .any(|r| r.variant == ShaderVariant::Glyph)
+            );
+            assert!(
+                scratch
+                    .ranges
+                    .iter()
+                    .all(|r| matches!(r.variant, ShaderVariant::Glyph | ShaderVariant::Simple)),
+                "{transform:?}: {:?}",
+                scratch.ranges
+            );
+        }
     }
 
     #[test]

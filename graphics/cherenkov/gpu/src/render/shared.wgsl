@@ -895,8 +895,11 @@ struct ShapeEval {
 }
 
 fn shape_eval(s: Shape, p: vec2<f32>, m: array<vec4<f32>, 2>, specialize_quadratic: bool) -> ShapeEval {
+    return shape_sample_eval(s, p, m, sdf_sample(s, p, specialize_quadratic));
+}
+
+fn shape_sample_eval(s: Shape, p: vec2<f32>, m: array<vec4<f32>, 2>, sample: DistanceSample) -> ShapeEval {
     var out: ShapeEval;
-    let sample = sdf_sample(s, p, specialize_quadratic);
     let g = sample.gradient;
     // A sharp corner inside this pixel: the exact area inside both
     // half-planes. `a`, `sgn`, and the quadrant radius mirror `sdf_sample`;
@@ -1001,6 +1004,20 @@ fn sharp_span_coverage(in: VsOut, pc: vec2<f32>, sample: DistanceSample) -> f32 
         planes[k] = cp.p[k];
     }
     return planes_coverage(planes, cp.n);
+}
+
+// Coincident fill and clip edges cut the pixel once, not once per shape.
+fn sharp_fill_coverage(in: VsOut, pc: vec2<f32>, sample: DistanceSample) -> f32 {
+    let s = Shape(in.shape_a.xy, in.shape_a.z, in.shape_a.w, in.shape_radii);
+    let m = array<vec4<f32>, 2>(in.affine0, in.affine1);
+    let draw = shape_sample_eval(s, in.local, m, rect_sample(s.half, in.local)).planes;
+    let clip = clip_sample_planes(in, pc, sample, true);
+    var planes: JointPlanes;
+    planes[0] = draw.p[0];
+    planes[1] = draw.p[1];
+    planes[draw.n] = clip.p[0];
+    planes[draw.n + 1u] = clip.p[1];
+    return planes_coverage(planes, draw.n + clip.n);
 }
 
 
