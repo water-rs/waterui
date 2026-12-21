@@ -180,7 +180,7 @@ axoupdater = "0.10.2"
 # smol-based CLI does not run; self-update calls drive it on a scratch
 # current-thread runtime. `net`/`time` are what reqwest needs the reactor to
 # actually drive.
-tokio = { version = "1.54", default-features = false, features = ["rt", "net", "time"] }
+tokio = { workspace = true, features = ["rt", "net", "time"] }
 # MSIX block compression and ZIP record checksums.
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 crc32fast = "1.5"

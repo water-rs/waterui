@@ -69,7 +69,7 @@ skia-safe = { version = "0.153", optional = true }
 skia-bindings = { version = "0.153", optional = true, default-features = false, features = ["no-compile"] }
 
 wgpu = { workspace = true, optional = true }
-pollster = { version = "1.0", optional = true }
+pollster = { workspace = true, optional = true }
 peniko = "0.6"
 skrifa = "0.48"
 read-fonts = "0.45"

@@ -18,7 +18,7 @@ bench = []
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 blocking = { workspace = true, default-features = false }
-pollster = "1.0"
+pollster.workspace = true
 rayon = { version = "1.12.0", default-features = false, optional = true }
 
 # Each native target renders through its one backend, the target table of

@@ -16,7 +16,7 @@ testing = []
 colr = ["cherenkov-record/colr"]
 
 [dependencies]
-arc-swap = "1"
+arc-swap.workspace = true
 cherenkov-record = { version = "0.1.0", path = "record", features = ["serde"] }
 web-time = "1"
 filtrate-core = { version = "0.3.0", path = "../filtrate/core" }
