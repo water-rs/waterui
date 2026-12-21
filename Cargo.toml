@@ -713,6 +713,11 @@ opt-level = 2
 [profile.test.package.cherenkov]
 opt-level = 1
 
+# The unoptimized Hydrolysis test binary exceeds the 24-bit DWARF offset
+# range in Apple's compact unwind table. Keep assertions and line tables.
+[profile.test.package.hydrolysis]
+opt-level = 1
+
 [profile.ci-check]
 inherits = "dev"
 debug = false
