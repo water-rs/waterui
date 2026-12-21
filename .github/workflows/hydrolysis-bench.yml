@@ -121,12 +121,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --locked --timings -p waterui-cli --bin water
           mkdir -p "$RUNNER_TEMP/water-cli/bin"
           if [ "$RUNNER_OS" = "Windows" ]; then
-            cp target/debug/water.exe "$RUNNER_TEMP/water-cli/bin/water.exe"
+            # Only the driver uses ci-check. The examples run under nextest
+            # with the test profile and WARP staged in target/debug.
+            cargo build --locked --timings --profile ci-check -p waterui-cli --bin water
+            cp target/ci-check/water.exe "$RUNNER_TEMP/water-cli/bin/water.exe"
             cygpath --windows "$RUNNER_TEMP/water-cli/bin" >> "$GITHUB_PATH"
           else
+            cargo build --locked --timings -p waterui-cli --bin water
             cp target/debug/water "$RUNNER_TEMP/water-cli/bin/water"
             echo "$RUNNER_TEMP/water-cli/bin" >> "$GITHUB_PATH"
           fi
