@@ -259,4 +259,4 @@ workspace = true
 roxmltree = "0.21"
 # Framework-resolution fixtures synthesize `.crate` archives on every test host.
 tar = { version = "0.4.46", default-features = false }
-syn = { version = "3.0.9", default-features = false, features = ["parsing", "full"] }
+syn = { workspace = true, features = ["parsing", "full"] }
