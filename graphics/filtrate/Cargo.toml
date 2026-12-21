@@ -99,7 +99,7 @@ wgpu = { workspace = true, features = ["naga-ir"], optional = true }
 # runs it on a blocking-pool thread rather than the GPU host thread.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 blocking = { version = "1.7.0", default-features = false, optional = true }
-pollster = { version = "1.0.1", default-features = false, optional = true }
+pollster = { workspace = true, optional = true }
 
 # `std::time::Instant::now` panics on wasm32-unknown-unknown; web-time backs it
 # with `performance.now()` there and delegates to std everywhere else.
@@ -114,7 +114,7 @@ cherenkov-oracle = { path = "../cherenkov/oracle" }
 # the linearity of `LINEAR` filters.
 cherenkov-shader = { version = "0.2.0", path = "../cherenkov/shader", features = ["eval"] }
 divan = "0.1"
-pollster = "1.0"
+pollster.workspace = true
 
 [[bench]]
 name = "filter_trait"

@@ -249,7 +249,7 @@ clippy.multiple_crate_versions =  { level = "allow", priority = 1 }
 [workspace.dependencies]
 aither-core = "0.10"
 aither-mcp = { version = "0.10", default-features = false }
-arc-swap = "1.9.3"
+arc-swap = { version = "1.9.5", default-features = false }
 # Held at 2 on purpose. `bincode` 3.0.0 is not a release: it is a name
 # reservation whose entire `lib.rs` is a `compile_error!`, with no dependencies
 # and no features, so `cargo upgrade --incompatible` proposes it and every
@@ -431,8 +431,8 @@ toml = "1.1.8"
 wgpu-hal = { version = "31.0.1", default-features = false, features = ["metal"] }
 zenwave = { version = "0.14.0", default-features = false, features = ["hyper-backend"] }
 pastey = "0.2.3"
-tracing-panic = "0.1.3"
-pollster = "1.0"
+tracing-panic = { version = "0.1.4", default-features = false, features = ["capture-backtrace"] }
+pollster = { version = "1.0.3", default-features = false }
 jiff = { version = "1.0", features = ["serde"] }
 async-channel = "2.5"
 rustc-hash = "2.1.3"
@@ -449,7 +449,7 @@ dirs = "7"
 pulldown-cmark = "0.13"
 tree-sitter = "0.27"
 tree-sitter-md = "0.5.4"
-tokio = { version = "1.54.1", default-features = false }
+tokio = { version = "1.55.0", default-features = false }
 
 
 [dependencies]
