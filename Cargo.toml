@@ -301,7 +301,7 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 thiserror = "2.0.21"
 url = "2.5"
-uuid = { version = "1.28.0", default-features = false, features = ["v4", "std"] }
+uuid = { version = "1.29.3", default-features = false, features = ["v4", "std"] }
 walkdir = { version = "3.1.1", default-features = false }
 waterui-core = { version = "0.6.0", path = "core" }
 waterui-capture = { version = "0.6.0", path = "components/foundation/capture", default-features = false }
@@ -415,7 +415,8 @@ block2 = "0.6"
 objc2-foundation = "0.3"
 objc2-javascript-core = "0.3"
 serde = { version = "1.0", default-features = false, features = ["alloc"] }
-erased-serde = { version = "0.4.10", default-features = false, features = ["alloc"] }
+erased-serde = { version = "0.4.12", default-features = false, features = ["alloc"] }
+syn = { version = "3.0.10", default-features = false }
 object = { version = "0.41.1", default-features = false, features = ["read", "std"] }
 # 31, the exact minor `cherenkov-gpu` builds against: an application can link
 # only one wgpu, and every `wgpu` type that crosses between the engine and a
