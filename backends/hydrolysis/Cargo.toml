@@ -127,7 +127,7 @@ raw-window-handle = { version = "0.6", default-features = false, optional = true
 # tree onto the input view, `tracing-panic` forwards panics to the unified log,
 # and `objc2-ui-kit` rasterizes runtime SF Symbols.
 [target.'cfg(target_os = "ios")'.dependencies]
-accesskit_ios = { version = "0.2.2", default-features = false, optional = true }
+accesskit_ios = { version = "0.3.0", default-features = false, optional = true }
 # Routes a panic's message and location through `tracing`, so it reaches the
 # unified log on a device whose stderr nothing reads.
 tracing-panic = { workspace = true, optional = true }
@@ -211,7 +211,7 @@ futures-core = { version = "0.3", optional = true }
 # the `cocoa-ui` input view, `macos_blur_behind` hosts an `NSVisualEffectView`,
 # `sf_symbols` rasterizes SF Symbols, and `webview-system` bridges `WKWebView`.
 [target.'cfg(target_os = "macos")'.dependencies]
-accesskit_macos = { version = "0.27.1", optional = true }
+accesskit_macos = { version = "0.27.3", default-features = false, optional = true }
 block2 = { workspace = true, optional = true }
 cookie = { version = "0.18", optional = true }
 futures = { workspace = true, optional = true }
@@ -336,7 +336,7 @@ windows = { workspace = true, optional = true, features = [
     "Win32_UI_TextServices",
     "Win32_UI_WindowsAndMessaging",
 ] }
-accesskit_windows = { version = "0.35.1", optional = true }
+accesskit_windows = { version = "0.35.3", default-features = false, optional = true }
 windows-core = { version = "0.62.2", optional = true }
 
 # The native menu bar's test creates real windows for its bars to attach to.
