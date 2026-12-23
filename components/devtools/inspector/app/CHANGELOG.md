@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0](https://github.com/water-rs/waterui/compare/waterui-inspector-app-v0.6.0...waterui-inspector-app-v0.7.0) - 2026-12-23
+
+### Added
+
+- *(inspector)* attribute frame layout cost to views
+- *(inspector)* highlight selected node in running app
+- *(devtools)* include audit pane preview
+- *(inspector)* filter logs by structured fields and propagate semantic ids
+- *(devtools)* add preview entry points for inspector panes
+- *(inspector)* add accessibility audit pane
+
 ## [0.6.0](https://github.com/water-rs/waterui/compare/waterui-inspector-app-v0.5.2...waterui-inspector-app-v0.6.0) - 2026-12-12
 
 ### Added

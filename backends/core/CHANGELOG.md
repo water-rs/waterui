@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.1](https://github.com/water-rs/waterui/compare/waterui-backend-core-v0.6.0...waterui-backend-core-v0.6.1) - 2026-12-23
+
+### Other
+
+- updated the following local packages: waterui-macros, waterui-meta, waterui-animation, waterui-signal, waterui-text, waterui-accessibility, waterui-capture, waterui-capture, waterui-interaction, waterui-layout, waterui-graphics, waterui-controls, waterui-resources, waterui-navigation, waterui-webview, waterui-inspector-runtime, waterui-core, waterui-locale, waterui-structural-transition, waterui-shape, waterui-video, waterui-media, waterui-form, waterui-map
+
 ## [0.6.0](https://github.com/water-rs/waterui/compare/waterui-backend-core-v0.5.2...waterui-backend-core-v0.6.0) - 2026-12-12
 
 ### Added

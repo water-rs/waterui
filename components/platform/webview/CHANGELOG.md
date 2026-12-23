@@ -4,6 +4,13 @@ All notable changes to `waterui-webview` are documented in this file.
 
 ## [Unreleased]
 
+## [0.7.0](https://github.com/water-rs/waterui/compare/waterui-webview-v0.6.0...waterui-webview-v0.7.0) - 2026-12-23
+
+### Fixed
+
+- *(webview)* release reply callbacks when an invoke fails to send
+- *(apple,webview)* run iOS WKWebView native trials in native_app with a scene window
+
 ## [0.5.0](https://github.com/water-rs/waterui/compare/waterui-webview-v0.4.1...waterui-webview-v0.5.0) - 2026-09-20
 
 ### Added

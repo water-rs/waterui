@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.1](https://github.com/water-rs/waterui/compare/waterui-assets-macros-v0.6.0...waterui-assets-macros-v0.6.1) - 2026-12-23
+
+### Other
+
+- updated the following local packages: waterui-assets-planner, waterui-assets-core
+
 ## [0.5.0](https://github.com/water-rs/waterui/compare/waterui-assets-macros-v0.1.2...waterui-assets-macros-v0.5.0) - 2026-09-20
 
 ### Added

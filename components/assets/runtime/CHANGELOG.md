@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.1](https://github.com/water-rs/waterui/compare/assets-v0.6.0...assets-v0.6.1) - 2026-12-23
+
+### Other
+
+- updated the following local packages: waterui-resources, waterui-core, waterui-url, waterui-assets-core, waterui-video, waterui-media
+
 ## [0.6.0](https://github.com/water-rs/waterui/compare/assets-v0.5.1...assets-v0.6.0) - 2026-12-12
 
 ### Added

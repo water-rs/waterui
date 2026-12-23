@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0](https://github.com/water-rs/waterui/compare/macros-v0.6.0...macros-v0.7.0) - 2026-12-23
+
+### Fixed
+
+- *(skill)* align examples with WaterUI lints and preserve field diagnostics
+
+### Other
+
+- *(deps)* share syn 3 across macro consumers and update serialization dependencies
+
 ## [0.5.0](https://github.com/water-rs/waterui/compare/macros-v0.3.1...macros-v0.5.0) - 2026-09-20
 
 ### Added

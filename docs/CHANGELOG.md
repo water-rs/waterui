@@ -7,6 +7,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0](https://github.com/water-rs/waterui/compare/v0.6.1...v0.7.0) - 2026-12-23
+
+### Added
+
+- *(waterui-controls)* [**breaking**] use the same line limits for text fields
+- *(navigation)* add standalone reactive TabStrip control
+- *(inspector)* attribute frame layout cost to views
+- *(list)* add row swipe actions on Apple and Hydrolysis
+- *(apple)* emit startup phase timings, layout counters, and threshold diagnostics in E2E
+- *(cli)* add water components --json catalog command
+- *(controls,apple,hydrolysis)* add TextFieldStyle::Plain borderless style
+- *(cli)* install and refresh WaterUI agent skill
+- *(cli)* launch prebuilt artifacts via water run --artifact
+
+### Fixed
+
+- *(skill)* align examples with WaterUI lints and preserve field diagnostics
+- *(cli)* infer the package manager from the frontend water init adopts
+- *(cli)* restore missing project MCP configuration with water skill
+- *(hydrolysis)* apply Wayland runtime directory permissions only on Unix
+- *(ci)* sample the process whose simulator cleanup timed out
+- *(ci)* separate simulator termination from local child reaping
+- *(layout)* learn intrinsic widths per virtualized grid column
+- *(ci)* restore offline fixtures, rendered examples and nightly reports
+- *(apple)* restore the release fixture and empty list parity
+- *(cli)* default Linux builds to Hydrolysis and report outdated GTK4 clearly
+- *(ci)* gate Linux-only installer prerequisite checks on Linux
+
+### Other
+
+- *(deps)* share syn 3 across macro consumers and update serialization dependencies
+- *(hydrolysis)* build the Windows bench driver with the CI profile
+- *(deps)* share runtime dependencies across the CLI and renderers
+- *(hydrolysis)* keep DWARF offsets within the compact unwind range
+- *(cli)* use walkdir 3 for asset planning and CLI traversal
+- *(ts)* use rquickjs 0.15 and drain jobs past a thrown exception
+- *(deps)* share object 0.41.1 across artifact readers
+- *(skill)* document WaterUI lints and assert test wait outcomes
+- *(skill)* show the selection type for rows wrapped in SelfId
+- install release tools from the trusted workflow revision
+- prepare pinned release tools alongside nightly certification
+- enable accessibility on the Windows Hydrolysis target itself
+- *(deps)* share sysinfo 0.40.5 across the CLI, testing and benchmarks
+- skip ref-scoped Nix cache uploads in merge groups
+- *(hydrolysis)* require a rendered frame for every steady redraw
+- move the affected scope's gates into affected-crates groups
+- *(hydrolysis)* add perf bench workflow driving water bench examples
+- *(ci)* register new edge examples in nextest test-fonts and gpu-device filters
+- *(skill)* document golden snapshot testing APIs
+- *(skill)* document water bench artifact flags
+- *(graphics)* upgrade parley and fontique to 0.14
+- *(hydrolysis)* replace wayland smoke inner script with baked binary
+- *(skill)* document Grid::for_each and split grid spacing
+- add element-level long_press and secondary_click
+
 ## [0.6.1] - 2026-12-13
 
 ### Added

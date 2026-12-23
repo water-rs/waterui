@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.1](https://github.com/water-rs/waterui/compare/form-v0.6.0...form-v0.6.1) - 2026-12-23
+
+### Other
+
+- updated the following local packages: waterui-macros, waterui-text, waterui-accessibility, waterui-interaction, waterui-layout, waterui-graphics, waterui-controls, waterui-core, waterui-locale, waterui-url, waterui-shape
+
 ## [0.5.0](https://github.com/water-rs/waterui/compare/form-v0.3.2...form-v0.5.0) - 2026-09-20
 
 ### Added

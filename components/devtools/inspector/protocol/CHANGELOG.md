@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0](https://github.com/water-rs/waterui/compare/inspector-protocol-v0.6.0...inspector-protocol-v0.7.0) - 2026-12-23
+
+### Added
+
+- *(inspector)* attribute frame layout cost to views
+- *(inspector)* highlight selected node in running app
+
 ## [0.5.0](https://github.com/water-rs/waterui/compare/inspector-protocol-v0.1.2...inspector-protocol-v0.5.0) - 2026-09-20
 
 ### Other

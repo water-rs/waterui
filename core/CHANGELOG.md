@@ -4,6 +4,12 @@ All notable changes to `waterui-core` are documented in this file.
 
 ## [Unreleased]
 
+## [0.6.1](https://github.com/water-rs/waterui/compare/core-v0.6.0...core-v0.6.1) - 2026-12-23
+
+### Other
+
+- updated the following local packages: waterui-contract, waterui-macros, waterui-meta
+
 ## [0.5.0](https://github.com/water-rs/waterui/compare/core-v0.3.2...core-v0.5.0) - 2026-09-20
 
 ### Added

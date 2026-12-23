@@ -1,6 +1,6 @@
 [package]
 name = "cherenkov"
-version = "0.1.0"
+version = "0.1.1"
 description = "GPU 2D rendering engine for modern hardware"
 edition.workspace = true
 rust-version.workspace = true
@@ -17,7 +17,7 @@ colr = ["cherenkov-record/colr"]
 
 [dependencies]
 arc-swap.workspace = true
-cherenkov-record = { version = "0.1.0", path = "record", features = ["serde"] }
+cherenkov-record = { version = "0.1.1", path = "record", features = ["serde"] }
 web-time = "1"
 filtrate-core = { version = "0.3.0", path = "../filtrate/core" }
 kurbo = { version = "0.13.1", features = ["serde"] }

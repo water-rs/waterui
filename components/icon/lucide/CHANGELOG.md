@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0](https://github.com/water-rs/waterui/compare/waterui-icons-lucide-v0.6.0...waterui-icons-lucide-v0.7.0) - 2026-12-23
+
+### Fixed
+
+- *(icons)* preserve relative moveto origins in Lucide paths
+
 ## [0.6.0](https://github.com/water-rs/waterui/compare/waterui-icons-lucide-v0.5.1...waterui-icons-lucide-v0.6.0) - 2026-12-12
 
 ### Added

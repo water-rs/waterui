@@ -1,6 +1,6 @@
 [package]
 name = "cherenkov-gpu"
-version = "0.1.0"
+version = "0.1.1"
 description = "wgpu backend for the Cherenkov 2D rendering engine"
 edition.workspace = true
 rust-version.workspace = true
@@ -30,10 +30,10 @@ wgpu = { workspace = true, features = ["dx12"] }
 wgpu = { workspace = true, features = ["vulkan"] }
 
 [dependencies]
-filtrate = { version = "0.3.0", path = "../../filtrate" }
+filtrate = { version = "0.3.1", path = "../../filtrate" }
 filtrate-core = { version = "0.3.0", path = "../../filtrate/core" }
-cherenkov = { version = "0.1.0", path = "..", features = ["colr"] }
-cherenkov-stroke = { version = "0.2.0", path = "../stroke" }
+cherenkov = { version = "0.1.1", path = "..", features = ["colr"] }
+cherenkov-stroke = { version = "0.2.1", path = "../stroke" }
 wgpu.workspace = true
 bytemuck = { version = "1", features = ["derive"] }
 kurbo = "0.13"
@@ -130,7 +130,7 @@ apple-availability = { workspace = true, features = ["metal-build"] }
 filtrate-core = { version = "0.3.0", path = "../../filtrate/core" }
 # `BackdropUnion::MAX_MEMBERS` and `SPIRV_WRITER_FLAGS` stay single-sourced
 # across packaged crates without `#[path = "../..."]` outside the crate root.
-cherenkov-record = { version = "0.1.0", path = "../record" }
+cherenkov-record = { version = "0.1.1", path = "../record" }
 cherenkov-shader = { version = "0.2.0", path = "../shader" }
 # The WGSL engine shaders are compiled once at build time (issue #57), at
 # the naga version wgpu 31 links.

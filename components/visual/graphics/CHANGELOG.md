@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0](https://github.com/water-rs/waterui/compare/graphics-v0.6.0...graphics-v0.7.0) - 2026-12-23
+
+### Added
+
+- *(graphics)* let input-receiving surfaces set pointer cursor style
+
+### Fixed
+
+- *(android)* open shared Vulkan devices with import and tile features together
+- *(graphics)* satisfy clippy on iOS and test targets
+
+### Other
+
+- *(graphics)* gate waterui-interaction dep on input feature
+- *(graphics)* upgrade parley and fontique to 0.14
+- *(graphics)* fix broken and redundant rustdoc links
+- *(graphics)* cover HDR headroom and surface-format selection
+- release v0.6.0
+
 ## [0.5.0](https://github.com/water-rs/waterui/compare/graphics-v0.4.1...graphics-v0.5.0) - 2026-09-20
 
 ### Added

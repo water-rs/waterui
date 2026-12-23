@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0](https://github.com/water-rs/waterui/compare/assets-planner-v0.6.0...assets-planner-v0.7.0) - 2026-12-23
+
+### Fixed
+
+- *(assets)* reject incomplete bundle walks
+
+### Other
+
+- *(cli)* use walkdir 3 for asset planning and CLI traversal
+
 ## [0.5.0](https://github.com/water-rs/waterui/compare/assets-planner-v0.2.0...assets-planner-v0.5.0) - 2026-09-20
 
 ### Other

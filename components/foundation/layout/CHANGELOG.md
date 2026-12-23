@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0](https://github.com/water-rs/waterui/compare/layout-v0.6.0...layout-v0.7.0) - 2026-12-23
+
+### Added
+
+- *(layout)* add reactive virtualized Grid::for_each
+
+### Fixed
+
+- *(layout)* learn intrinsic widths per virtualized grid column
+
 ## [0.5.0](https://github.com/water-rs/waterui/compare/layout-v0.3.2...layout-v0.5.0) - 2026-09-20
 
 ### Added
