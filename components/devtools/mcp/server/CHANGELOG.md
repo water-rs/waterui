@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.1](https://github.com/water-rs/waterui/compare/mcp-v0.7.0...mcp-v0.7.1) - 2026-12-23
+
+### Fixed
+
+- *(mcp)* include overflowing popup windows in screenshots
+
+### Other
+
+- expose scroll_up, sideways scroll, scroll_by, and scroll_into_view
+
 ## [0.6.0](https://github.com/water-rs/waterui/compare/mcp-v0.5.1...mcp-v0.6.0) - 2026-12-12
 
 ### Added

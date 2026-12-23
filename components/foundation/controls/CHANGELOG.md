@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0](https://github.com/water-rs/waterui/compare/controls-v0.6.0...controls-v0.7.0) - 2026-12-23
+
+### Added
+
+- *(waterui-controls)* [**breaking**] use the same line limits for text fields
+- *(list)* add row swipe actions on Apple and Hydrolysis
+- *(controls,apple,hydrolysis)* add TextFieldStyle::Plain borderless style
+
+### Fixed
+
+- *(ci)* restore offline fixtures, rendered examples and nightly reports
+
+### Other
+
+- release v0.6.0
+
 ## [0.5.0](https://github.com/water-rs/waterui/compare/controls-v0.3.2...controls-v0.5.0) - 2026-09-20
 
 ### Added

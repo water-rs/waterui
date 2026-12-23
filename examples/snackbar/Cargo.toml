@@ -16,5 +16,5 @@ publish = false
 workspace = true
 
 [dependencies]
-waterui = { version = "0.6.0", path = "../..", default-features = false, features = ["snackbar"] }
+waterui = { version = "0.7.0", path = "../..", default-features = false, features = ["snackbar"] }
 waterui-icons-material-icon.workspace = true

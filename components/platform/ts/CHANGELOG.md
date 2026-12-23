@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0](https://github.com/water-rs/waterui/compare/waterui-ts-v0.6.0...waterui-ts-v0.7.0) - 2026-12-23
+
+### Added
+
+- *(ts)* cover typography, label icons, ranges, sections, secure entry, and dialogs in JSX catalog
+- *(ts)* add JSX a11yRole and a11yState modifiers
+
+### Other
+
+- *(deps)* share object 0.41.1 across artifact readers
+
 ## [0.6.0](https://github.com/water-rs/waterui/compare/waterui-ts-v0.0.0...waterui-ts-v0.6.0) - 2026-12-12
 
 ### Added

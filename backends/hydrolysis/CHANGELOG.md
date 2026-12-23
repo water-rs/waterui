@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0](https://github.com/water-rs/waterui/compare/hydrolysis-v0.7.0...hydrolysis-v0.8.0) - 2026-12-23
+
+### Added
+
+- *(waterui-controls)* [**breaking**] use the same line limits for text fields
+- *(navigation)* add standalone reactive TabStrip control
+- *(hydrolysis)* support UIPointerEffect hover cursor on iPadOS
+- *(inspector)* attribute frame layout cost to views
+- *(list)* add row swipe actions on Apple and Hydrolysis
+- *(preview)* support locale and safe-area overrides per render
+- *(hydrolysis)* support EME DRM on the web video player
+- *(inspector)* highlight selected node in running app
+- *(hydrolysis)* realize Material on the HWUI render target
+- *(graphics)* let input-receiving surfaces set pointer cursor style
+- *(controls,apple,hydrolysis)* add TextFieldStyle::Plain borderless style
+- *(layout)* add reactive virtualized Grid::for_each
+
+### Fixed
+
+- *(layout)* learn intrinsic widths per virtualized grid column
+- *(ci)* restore offline fixtures, rendered examples and nightly reports
+- *(graphics)* satisfy clippy on iOS and test targets
+- *(hydrolysis)* remove dead field_spec and gate FieldChrome default look helpers
+- *(mcp)* include overflowing popup windows in screenshots
+- *(hydrolysis)* expose hosted WKWebView accessibility subtree on macOS
+
+### Other
+
+- *(hydrolysis)* update the Apple and Windows AccessKit adapters
+- *(hydrolysis)* require a rendered frame for every steady redraw
+- *(graphics)* upgrade parley and fontique to 0.14
+- *(hydrolysis)* replace wayland smoke inner script with baked binary
+
 ## [0.6.0](https://github.com/water-rs/waterui/compare/hydrolysis-v0.3.1...hydrolysis-v0.6.0) - 2026-12-12
 
 ### Added

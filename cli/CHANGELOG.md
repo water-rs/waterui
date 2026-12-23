@@ -7,6 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0](https://github.com/water-rs/waterui/compare/cli/v0.6.3...cli/v0.7.0) - 2026-12-23
+
+### Added
+
+- *(cli)* add water ota keygen and publish
+- *(preview)* support locale and safe-area overrides per render
+- *(cli)* add water components --json catalog command
+- *(cli)* extract tsx mounts and generate .d.ts declarations
+- *(cli)* install and refresh WaterUI agent skill
+- *(cli)* build and run portable water bench artifacts
+- *(cli)* launch prebuilt artifacts via water run --artifact
+
+### Fixed
+
+- *(cli)* infer the package manager from the frontend water init adopts
+- *(cli)* restore missing project MCP configuration with water skill
+- *(cli)* resolve a local draft’s Cargo layout on first use
+- *(cli)* borrow inspector scaffold inputs instead of cloning them into a future
+- *(ci)* restore offline fixtures, rendered examples and nightly reports
+- *(cli)* preserve skill line endings and limit executable bits to Unix
+- *(cli)* pass the complete run config to Apple semantic previews
+- *(cli)* [**breaking**] retain target metadata across Cargo build directory cleanup
+- *(cli)* expect clippy::unnecessary_wraps on Windows for host_windows_msvc_target
+
+### Other
+
+- *(deps)* share syn 3 across macro consumers and update serialization dependencies
+- *(deps)* share runtime dependencies across the CLI and renderers
+- *(cli)* update toolchain resolution and packaging dependencies
+- *(cli)* repair packet tunnel, backend and catalog links
+- *(cli)* sign fixture commits with a temporary identity
+- *(cli)* use walkdir 3 for asset planning and CLI traversal
+- *(deps)* share object 0.41.1 across artifact readers
+- *(cli)* check the same MCP registration on create and refresh
+- *(deps)* share sysinfo 0.40.5 across the CLI, testing and benchmarks
+
 ## [0.6.3](https://github.com/water-rs/waterui/compare/cli/v0.6.2...cli/v0.6.3) - 2026-12-13
 
 ### Fixed

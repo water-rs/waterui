@@ -33,9 +33,9 @@ cherenkov = { path = ".." }
 cherenkov-scene = { path = "../scene" }
 # The WGSL preludes shader paints and backdrop shaders are written against,
 # and the reference interpreter that evaluates them.
-cherenkov-record = { version = "0.1.0", path = "../record", features = ["colr"] }
+cherenkov-record = { version = "0.1.1", path = "../record", features = ["colr"] }
 cherenkov-shader = { version = "0.2.0", path = "../shader", features = ["eval"] }
-cherenkov-stroke = { version = "0.2.0", path = "../stroke" }
+cherenkov-stroke = { version = "0.2.1", path = "../stroke" }
 half = "2"
 kurbo = "0.13"
 libm = "0.2"

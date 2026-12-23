@@ -4,6 +4,17 @@ All notable changes to `waterui-internal` are documented in this file.
 
 ## [Unreleased]
 
+## [0.6.1](https://github.com/water-rs/waterui/compare/waterui-internal-v0.6.0...waterui-internal-v0.6.1) - 2026-12-23
+
+### Added
+
+- *(list)* add row swipe actions on Apple and Hydrolysis
+- *(controls,apple,hydrolysis)* add TextFieldStyle::Plain borderless style
+
+### Other
+
+- *(deps)* share object 0.41.1 across artifact readers
+
 ## [0.6.0](https://github.com/water-rs/waterui/compare/waterui-internal-v0.5.1...waterui-internal-v0.6.0) - 2026-12-12
 
 ### Added

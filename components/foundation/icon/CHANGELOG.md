@@ -4,6 +4,12 @@ All notable changes to `waterui-icon` are documented in this file.
 
 ## [Unreleased]
 
+## [0.6.1](https://github.com/water-rs/waterui/compare/icon-v0.6.0...icon-v0.6.1) - 2026-12-23
+
+### Other
+
+- updated the following local packages: waterui-signal, waterui-text, waterui-accessibility, waterui-layout, waterui-core, waterui-shape
+
 ## [0.6.0](https://github.com/water-rs/waterui/compare/icon-v0.5.1...icon-v0.6.0) - 2026-12-12
 
 ### Added

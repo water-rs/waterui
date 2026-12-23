@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0](https://github.com/water-rs/waterui/compare/navigation-v0.6.0...navigation-v0.7.0) - 2026-12-23
+
+### Added
+
+- *(navigation)* add standalone reactive TabStrip control
+
 ## [0.5.0](https://github.com/water-rs/waterui/compare/navigation-v0.3.2...navigation-v0.5.0) - 2026-09-20
 
 ### Added
