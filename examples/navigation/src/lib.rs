@@ -552,7 +552,6 @@ fn compose_page(
 fn send_draft(mail: &Mail, dismiss: &Dismiss) {
     let messages = mail.messages.snapshot();
     let next_id = messages
-        .as_slice()
         .iter()
         .map(|message| message.id)
         .max()
