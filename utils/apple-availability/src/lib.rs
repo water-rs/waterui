@@ -45,6 +45,7 @@ macro_rules! implement {
                 #[cfg_attr(
                     apple_availability_met = $cfg,
                     deprecated(
+                        since = "0.5.1",
                         note = "always true: this build's deployment target already meets this version; delete the older realization"
                     )
                 )]
