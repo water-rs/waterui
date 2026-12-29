@@ -2312,7 +2312,7 @@ impl Atlas {
     fn live_cells(&mut self) {
         let mut plan_all = std::mem::take(&mut self.plan_all);
         plan_all.clear();
-        self.each_surviving_cell(|_, _, w, h| plan_all.push((w, h)));
+        self.each_surviving_cell(|_, _, _, w, h| plan_all.push((w, h)));
         plan_all.extend_from_slice(&self.plan_cells);
         self.plan_all = plan_all;
     }
@@ -2353,18 +2353,21 @@ impl Atlas {
     }
 
     /// Every surviving cached cell in placement order — glyphs, paths,
-    /// masks, shadow masks — yielding `(owner, old texel origin, w, h)`. Entries
+    /// masks, shadow masks — yielding `(owner, shelf, old texel origin, w, h)`. Entries
     /// owning no pixels appear nowhere here but stay valid entries.
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
         reason = "cell rects and mask sizes are small positive floats"
     )]
-    fn each_surviving_cell(&self, mut f: impl FnMut(CellOwner, (u32, u32), u32, u32)) {
+    fn each_surviving_cell(&self, mut f: impl FnMut(CellOwner, u32, (u32, u32), u32, u32)) {
         for (key, cached) in &self.map {
-            if cached.shelf.is_some() && self.glyph_survives(key, cached) {
+            if let Some(slot) = cached.shelf
+                && self.glyph_survives(key, cached)
+            {
                 f(
                     CellOwner::Glyph(*key),
+                    slot,
                     (u32::from(cached.entry.x), u32::from(cached.entry.y)),
                     u32::from(cached.entry.w),
                     u32::from(cached.entry.h),
@@ -2376,6 +2379,7 @@ impl Atlas {
                 for (i, cell) in emit.cells.iter().enumerate() {
                     f(
                         CellOwner::Path(key, i),
+                        cell.slot,
                         (u32::from(cell.x), u32::from(cell.y)),
                         (cell.rect[2] - cell.rect[0]).round().max(0.0) as u32,
                         (cell.rect[3] - cell.rect[1]).round().max(0.0) as u32,
@@ -2387,6 +2391,7 @@ impl Atlas {
             if self.mask_survives(key, mask) {
                 f(
                     CellOwner::Mask(key),
+                    mask.slot,
                     (mask.atlas[0] as u32, mask.atlas[1] as u32),
                     mask.size[0].ceil().max(0.0) as u32,
                     mask.size[1].ceil().max(0.0) as u32,
@@ -2397,6 +2402,7 @@ impl Atlas {
             if self.shadow_mask_survives(key, cached) {
                 f(
                     CellOwner::ShadowMask(*key),
+                    cached.slot,
                     (u32::from(cached.entry.x), u32::from(cached.entry.y)),
                     u32::from(cached.entry.w),
                     u32::from(cached.entry.h),
@@ -3135,6 +3141,7 @@ impl Atlas {
             && self.dedupe_glyphs.is_empty()
             && self.dedupe_paths.is_empty()
             && self.dedupe_masks.is_empty()
+            && self.dedupe_shadow_masks.is_empty()
             && let Some(compacted) = self.try_compact_shelves(size, pages, tick)
         {
             let (layout, shelf_blits, moves) = compacted;
@@ -3225,7 +3232,7 @@ impl Atlas {
             // untouched.
             let mut moves: Vec<CellMove> = Vec::new();
             let mut fits = true;
-            self.each_surviving_cell(|owner, src, w, h| {
+            self.each_surviving_cell(|owner, _, src, w, h| {
                 if !fits {
                     return;
                 }
@@ -3579,69 +3586,26 @@ impl Atlas {
             shelf_blits.push([old_y, dst_y, x, h]);
         }
 
-        let moves = self.collect_compacted_moves(&slot_remap)?;
-        Some((layout, shelf_blits, moves))
-    }
-
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "cell rects and mask sizes are small positive floats"
-    )]
-    fn collect_compacted_moves(&self, slot_remap: &[Option<[u32; 3]>]) -> Option<Vec<CellMove>> {
+        // Use the same survivors as per-cell repacking. Every retained entry
+        // needs a new shelf index even when its texels move as part of a band.
         let mut moves = Vec::new();
-        for (key, cached) in &self.map {
-            let Some(old_slot) = cached.shelf else {
-                continue;
+        let mut fits = true;
+        self.each_surviving_cell(|owner, slot, src, w, h| {
+            let Some([dst_slot, old_y, dst_y]) = slot_remap[usize::try_from(slot).expect("slot")]
+            else {
+                fits = false;
+                return;
             };
-            if !self.shelf_touched(old_slot) {
-                continue;
-            }
-            let [dst_slot, old_y, dst_y] = slot_remap[usize::try_from(old_slot).expect("slot")]?;
-            let src = (u32::from(cached.entry.x), u32::from(cached.entry.y));
             moves.push(CellMove {
-                owner: CellOwner::Glyph(*key),
+                owner,
                 src,
                 dst: (src.0, dst_y + (src.1 - old_y)),
                 dst_slot,
-                w: u32::from(cached.entry.w),
-                h: u32::from(cached.entry.h),
+                w,
+                h,
             });
-        }
-        for (&key, emit) in &self.paths {
-            if !emit.cells.iter().all(|c| self.shelf_touched(c.slot)) {
-                continue;
-            }
-            for (i, cell) in emit.cells.iter().enumerate() {
-                let [dst_slot, old_y, dst_y] =
-                    slot_remap[usize::try_from(cell.slot).expect("slot")]?;
-                let src = (u32::from(cell.x), u32::from(cell.y));
-                moves.push(CellMove {
-                    owner: CellOwner::Path(key, i),
-                    src,
-                    dst: (src.0, dst_y + (src.1 - old_y)),
-                    dst_slot,
-                    w: (cell.rect[2] - cell.rect[0]).round().max(0.0) as u32,
-                    h: (cell.rect[3] - cell.rect[1]).round().max(0.0) as u32,
-                });
-            }
-        }
-        for (&key, mask) in &self.masks {
-            if !self.shelf_touched(mask.slot) {
-                continue;
-            }
-            let [dst_slot, old_y, dst_y] = slot_remap[usize::try_from(mask.slot).expect("slot")]?;
-            let src = (mask.atlas[0] as u32, mask.atlas[1] as u32);
-            moves.push(CellMove {
-                owner: CellOwner::Mask(key),
-                src,
-                dst: (src.0, dst_y + (src.1 - old_y)),
-                dst_slot,
-                w: mask.size[0].ceil().max(0.0) as u32,
-                h: mask.size[1].ceil().max(0.0) as u32,
-            });
-        }
-        Some(moves)
+        });
+        fits.then_some((layout, shelf_blits, moves))
     }
 
     /// Whether `slot` currently holds a live band at `epoch` — the
@@ -6857,21 +6821,12 @@ mod tests {
         assert_eq!(after.rect, before_rect);
     }
 
-    #[test]
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "atlas texel origins are nonnegative integer coordinates"
-    )]
-    fn page_shrink_compacts_surviving_shelves_intact() {
-        let Some((device, _queue)) = device_and_queue() else {
-            return;
-        };
-        let mut atlas = Atlas::new(&device, 16 * 1024 * 1024);
-        atlas.ensure_storage(&device);
+    fn two_shelf_atlas(device: &wgpu::Device) -> (Atlas, ShadowMaskKey, (u32, u32)) {
+        let mut atlas = Atlas::new(device, 16 * 1024 * 1024);
+        atlas.ensure_storage(device);
         let old_size = atlas.size;
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        assert!(atlas.relocate(&device, &mut encoder, old_size, 2).is_some());
+        assert!(atlas.relocate(device, &mut encoder, old_size, 2).is_some());
         assert_eq!(atlas.pages, 2);
 
         let mut writes = CellWrites::default();
@@ -6919,6 +6874,30 @@ mod tests {
                 )
                 .is_some()
         );
+        let shadow = ShadowMaskKey {
+            ex: 256,
+            ey: 256,
+            radius: 0,
+        };
+        let (before_shadow, slot) = atlas
+            .place_shadow_mask(shadow, 24, 24, vec![3; 24 * 24], &mut writes)
+            .expect("shadow mask");
+        assert_eq!(slot, Some(atlas.mask(2).expect("mask 2").slot));
+        (atlas, shadow, before_shadow)
+    }
+
+    #[test]
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "atlas texel origins are nonnegative integer coordinates"
+    )]
+    fn page_shrink_compacts_surviving_shelves_intact() {
+        let Some((device, _queue)) = device_and_queue() else {
+            return;
+        };
+        let (mut atlas, shadow, before_shadow) = two_shelf_atlas(&device);
+        let old_size = atlas.size;
         let keep2 = atlas.mask(2).expect("mask 2");
         let keep3 = atlas.mask(3).expect("mask 3");
         let keep_slot = keep2.slot;
@@ -6938,6 +6917,16 @@ mod tests {
         assert!(atlas.mask(1).is_none(), "cold shelf must drop on shrink");
         let after2 = atlas.mask(2).expect("mask 2 survives");
         let after3 = atlas.mask(3).expect("mask 3 survives");
+        let after_shadow = atlas.shadow_mask(&shadow).expect("shadow survives");
+        let destination = relocation
+            .cell(before_shadow.0, before_shadow.1)
+            .expect("shadow relocation");
+        assert_eq!(
+            (destination.x, destination.y),
+            (u32::from(after_shadow.x), u32::from(after_shadow.y))
+        );
+        assert_eq!(atlas.shadow_masks[&shadow].slot, after2.slot);
+        assert_eq!(u32::from(after_shadow.x), before_shadow.0);
         // Whole-shelf compaction keeps each surviving cell's x position intact.
         assert_eq!(after2.atlas[0], before2[0]);
         assert_eq!(after3.atlas[0], before3[0]);
@@ -6955,6 +6944,29 @@ mod tests {
         assert_eq!(
             (loc3.x, loc3.y),
             (after3.atlas[0] as u32, after3.atlas[1] as u32)
+        );
+    }
+
+    #[test]
+    fn page_shrink_retains_pending_shadows_on_untouched_shelves() {
+        let Some((device, _queue)) = device_and_queue() else {
+            return;
+        };
+        let (mut atlas, shadow, before_shadow) = two_shelf_atlas(&device);
+        let old_size = atlas.size;
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        atlas.begin_commit(&[]);
+        atlas.dedupe_shadow_masks.insert(shadow);
+        let repack = atlas
+            .relocate(&device, &mut encoder, old_size, 1)
+            .expect("shrink");
+        let pending = atlas.shadow_mask(&shadow).expect("pending shadow survives");
+        let moved = repack
+            .cell(before_shadow.0, before_shadow.1)
+            .expect("pending relocation");
+        assert_eq!(
+            (moved.x, moved.y),
+            (u32::from(pending.x), u32::from(pending.y))
         );
     }
 }

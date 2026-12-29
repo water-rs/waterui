@@ -77,7 +77,7 @@ fn a_dropped_context_after_waiter_does_not_block_publication() {
     let runtime = runtime();
     let stale = runtime.context();
     {
-        let mut waiter = Box::pin(runtime.context_after(stale.generation()));
+        let mut waiter = std::pin::pin!(runtime.context_after(stale.generation()));
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);
         assert!(std::future::Future::poll(waiter.as_mut(), &mut cx).is_pending());

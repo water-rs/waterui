@@ -1148,7 +1148,7 @@ impl<V: View + Clone> Views for Vec<V> {
     type Snapshot = SliceSnapshot<V>;
 
     fn len(&self) -> Computed<usize> {
-        Computed::constant(self.as_slice().len())
+        Computed::constant(self.len())
     }
 
     fn snapshot(&self) -> Self::Snapshot {

@@ -582,7 +582,7 @@ impl SpanElement {
                     .rects(range.clone())
                     .into_iter()
                     .map(CGRect::from)
-                    .reduce(|a, b| NSUnionRect(a, b))
+                    .reduce(NSUnionRect)
                     .unwrap_or(CGRect::ZERO)
             }
         };

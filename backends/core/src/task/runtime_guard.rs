@@ -605,7 +605,7 @@ mod tests {
         {
             let waker = core::task::Waker::noop();
             let mut cx = core::task::Context::from_waker(waker);
-            let mut fut = Box::pin(fut);
+            let mut fut = std::pin::pin!(fut);
             let output = match fut.as_mut().poll(&mut cx) {
                 core::task::Poll::Ready(output) => output,
                 core::task::Poll::Pending => {

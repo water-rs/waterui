@@ -211,7 +211,9 @@ jobs:
           base=$(git merge-base "$(fetch_rev "$IR_BASE")" "$head")
           echo "base=$base" >> "$GITHUB_OUTPUT"
           echo "head=$head" >> "$GITHUB_OUTPUT"
-      - name: Measure the merge base
+      # Cargo can reuse the base executable, whose CARGO_MANIFEST_DIR
+      # points at the base worktree. Keep its scene links until both runs finish.
+      - name: Measure the merge base and gate the merge commit
         run: |
           base_wt="$RUNNER_TEMP/cherenkov-ir-base"
           rm -rf "$base_wt"
@@ -224,8 +226,6 @@ jobs:
           done
           (cd "$base_wt" && CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" \
             cargo bench --timings --locked -p cherenkov-cpu --features testing --bench kernels_ir -- --save-baseline=main)
-      - name: Measure the merge commit and gate
-        run: |
           if [ "$(git rev-parse HEAD)" != "${{ steps.pair.outputs.head }}" ]; then
             git checkout "${{ steps.pair.outputs.head }}"
           fi

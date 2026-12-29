@@ -146,7 +146,7 @@ fn weights(from: usize, to: usize) -> Vec<Vec<(usize, f32)>> {
             (lo.floor() as usize..(hi.ceil() as usize).min(from))
                 .filter_map(|j| {
                     let overlap = hi.min((j + 1) as f64) - lo.max(j as f64);
-                    (overlap > 0.0).then(|| (j, (overlap / s) as f32))
+                    (overlap > 0.0).then_some((j, (overlap / s) as f32))
                 })
                 .collect()
         })

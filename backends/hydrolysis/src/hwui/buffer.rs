@@ -266,6 +266,47 @@ fn event(op: Op, fields: &[Field<'_>]) -> String {
     out
 }
 
+/// A fixed-capacity field list, so building a record allocates nothing.
+#[derive(Debug)]
+pub struct Fields<'a> {
+    items: [Field<'a>; 24],
+    len: usize,
+}
+
+impl<'a> Fields<'a> {
+    /// An empty list.
+    pub const fn new() -> Self {
+        Self {
+            items: [Field::Pad(0); 24],
+            len: 0,
+        }
+    }
+
+    /// Appends `field`.
+    ///
+    /// # Panics
+    ///
+    /// Panics past 24 fields; the largest record layout has 20.
+    pub const fn push(&mut self, field: Field<'a>) -> &mut Self {
+        self.items[self.len] = field;
+        self.len += 1;
+        self
+    }
+
+    /// Appends every field of `fields`.
+    pub fn extend(&mut self, fields: &[Field<'a>]) -> &mut Self {
+        for field in fields {
+            self.push(*field);
+        }
+        self
+    }
+
+    /// The fields pushed so far.
+    pub fn as_slice(&self) -> &[Field<'a>] {
+        &self.items[..self.len]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{CommandBuffer, Field};
@@ -343,46 +384,5 @@ mod tests {
         assert!(buffer.finish().is_err());
         buffer.op(Op::EndRecord, &[]).unwrap();
         assert!(buffer.finish().is_ok());
-    }
-}
-
-/// A fixed-capacity field list, so building a record allocates nothing.
-#[derive(Debug)]
-pub struct Fields<'a> {
-    items: [Field<'a>; 24],
-    len: usize,
-}
-
-impl<'a> Fields<'a> {
-    /// An empty list.
-    pub const fn new() -> Self {
-        Self {
-            items: [Field::Pad(0); 24],
-            len: 0,
-        }
-    }
-
-    /// Appends `field`.
-    ///
-    /// # Panics
-    ///
-    /// Panics past 24 fields; the largest record layout has 20.
-    pub const fn push(&mut self, field: Field<'a>) -> &mut Self {
-        self.items[self.len] = field;
-        self.len += 1;
-        self
-    }
-
-    /// Appends every field of `fields`.
-    pub fn extend(&mut self, fields: &[Field<'a>]) -> &mut Self {
-        for field in fields {
-            self.push(*field);
-        }
-        self
-    }
-
-    /// The fields pushed so far.
-    pub fn as_slice(&self) -> &[Field<'a>] {
-        &self.items[..self.len]
     }
 }

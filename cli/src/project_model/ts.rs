@@ -1111,13 +1111,10 @@ fn render_mount_checks_ts(
         } else {
             format!("./{rel_source}")
         };
-        let dts_rel = module_dts_relative_path(module.module())?;
-        let dts_rel_no_ext = dts_rel
+        let dts_rel = module_dts_relative_path(module.module())?
             .to_string_lossy()
-            .replace('\\', "/")
-            .strip_suffix(".d.ts")
-            .unwrap_or(&dts_rel.to_string_lossy())
-            .to_owned();
+            .replace('\\', "/");
+        let dts_rel_no_ext = dts_rel.strip_suffix(".d.ts").unwrap_or(&dts_rel);
         let source_lit = serde_json::to_string(&source_specifier)?;
         let dts_lit =
             serde_json::to_string(&format!("./{GENERATED_MODULES_DIR}/{dts_rel_no_ext}"))?;

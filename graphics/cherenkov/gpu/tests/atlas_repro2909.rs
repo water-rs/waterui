@@ -102,7 +102,7 @@ fn huge_text_frame_grows_atlas() -> Result<(), Box<dyn std::error::Error>> {
 split_test! {
 /// Big→small→big content churn at a tight atlas budget: each frame
 /// re-lowers with a different live set, so the commit repeatedly grows,
-/// shrinks and evicts. No frame may panic or report AtlasExhausted.
+/// shrinks and evicts. No frame may panic or report `AtlasExhausted`.
 fn churning_batches_never_exhaust() -> Result<(), Box<dyn std::error::Error>> {
     let config = GpuConfig {
         budget: Budget {

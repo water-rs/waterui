@@ -6,6 +6,26 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+macro_rules! impl_str_conversions {
+    ($name:ty) => {
+        impl std::str::FromStr for $name {
+            type Err = String;
+
+            fn from_str(value: &str) -> Result<Self, Self::Err> {
+                Self::try_from(value.to_owned())
+            }
+        }
+
+        impl TryFrom<&str> for $name {
+            type Error = String;
+
+            fn try_from(value: &str) -> Result<Self, Self::Error> {
+                value.parse()
+            }
+        }
+    };
+}
+
 /// Canonical `Cargo` crate name used by a `WaterUI` project and its generated backends.
 ///
 /// Validation is `cargo`'s own package-name grammar: `validate_name` in
@@ -136,13 +156,7 @@ impl TryFrom<String> for CrateName {
     }
 }
 
-impl TryFrom<&str> for CrateName {
-    type Error = String;
-
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
-        Self::try_from(value.to_string())
-    }
-}
+impl_str_conversions!(CrateName);
 
 impl From<CrateName> for String {
     fn from(value: CrateName) -> Self {
@@ -277,13 +291,7 @@ impl TryFrom<String> for BundleIdentifier {
     }
 }
 
-impl TryFrom<&str> for BundleIdentifier {
-    type Error = String;
-
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
-        Self::try_from(value.to_string())
-    }
-}
+impl_str_conversions!(BundleIdentifier);
 
 impl From<BundleIdentifier> for String {
     fn from(value: BundleIdentifier) -> Self {
@@ -448,13 +456,7 @@ impl TryFrom<String> for AppleBundleIdentifier {
     }
 }
 
-impl TryFrom<&str> for AppleBundleIdentifier {
-    type Error = String;
-
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
-        Self::try_from(value.to_string())
-    }
-}
+impl_str_conversions!(AppleBundleIdentifier);
 
 impl fmt::Display for AppleBundleIdentifier {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

@@ -492,15 +492,12 @@ impl BrowserRunner {
             false
         } else if matches!(self.runtime.mode, FrameMode::Refresh) || redraw_requested {
             true
-        } else if self.runtime.mode.is_pending()
-            || matches!(self.runtime.engine_next, Next::At { .. })
-        {
-            self_paced.is_none()
-                || self
-                    .next_paced_due
-                    .is_none_or(|due| Instant::now() + Duration::from_micros(500) >= due)
         } else {
-            false
+            (self.runtime.mode.is_pending() || matches!(self.runtime.engine_next, Next::At { .. }))
+                && (self_paced.is_none()
+                    || self
+                        .next_paced_due
+                        .is_none_or(|due| Instant::now() + Duration::from_micros(500) >= due))
         };
         if should_render {
             let frame = render_window(&mut self.runtime, &self.env, &mut || {
