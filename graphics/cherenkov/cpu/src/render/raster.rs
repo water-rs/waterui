@@ -7373,7 +7373,7 @@ fn capture_pyramid(
         if r0 < r1 {
             let src: &[[f32; 4]] = levels
                 .last()
-                .map_or_else(|| canvas, |prev| prev.buf.as_slice());
+                .map_or(canvas, |prev| prev.buf.as_slice());
             match item.pyramid {
                 cherenkov::CapturePyramid::Box => {
                     reduce_rows(src, sw, (src_y0, gy0 + sh), (r0, r1), &mut dst);

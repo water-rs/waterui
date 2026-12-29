@@ -13492,8 +13492,8 @@ impl GpuCore {
         // here. A surface with no epoch to record opens none, so an
         // unplanned frame costs nothing (#2191).
         #[cfg(all(unix, not(target_vendor = "apple")))]
-        let tile_frame = if surf.composition.epochs().next().is_some() {
-            match self.tile_mirror.ensure_ready(
+        let tile_frame = surf.composition.epochs().next().is_some()
+            && match self.tile_mirror.ensure_ready(
                 &self.device,
                 &self.adapter,
                 self.config.pipeline_cache.as_deref(),
@@ -13509,10 +13509,7 @@ impl GpuCore {
                     true
                 }
                 None => false,
-            }
-        } else {
-            false
-        };
+            };
         #[cfg(unix)]
         let mut fast_encoded = false;
         #[cfg(not(unix))]

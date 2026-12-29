@@ -255,7 +255,7 @@ impl<C: ViewBuilder, T: WindowToolbar> Windows for WindowChannel<C, T> {
 
 impl<C: ViewBuilder, T: WindowToolbar> Windows for Vec<Window<C, T>> {
     fn len(&self) -> usize {
-        self.as_slice().len()
+        self.len()
     }
 
     fn for_each<S: WindowSink>(self, sink: &mut S) {
