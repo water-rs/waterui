@@ -398,7 +398,7 @@ jobs:
         run: cargo clippy --timings -pcherenkov-oracle --bin compare-screenshots --features apple-screenshots --locked -- -D warnings
       - name: Compile screenshot comparer tests
         if: steps.apple-scope.outputs.cherenkov_oracle == 'true'
-        timeout-minutes: 2
+        timeout-minutes: 3
         run: cargo test --timings -pcherenkov-oracle --bin compare-screenshots --features apple-screenshots --locked --no-run
       - name: Test screenshot comparer
         if: steps.apple-scope.outputs.cherenkov_oracle == 'true'
@@ -550,7 +550,7 @@ jobs:
         run: cargo clippy --timings -pcherenkov-oracle --bin compare-screenshots --features apple-screenshots --locked -- -D warnings
       - name: Compile screenshot comparer tests
         if: needs.scope.outputs.packages == 'workspace' || contains(format(' {0} ', needs.scope.outputs.packages), ' cherenkov-oracle ')
-        timeout-minutes: 2
+        timeout-minutes: 3
         run: cargo test --timings -pcherenkov-oracle --bin compare-screenshots --features apple-screenshots --locked --no-run
       - name: Test screenshot comparer
         if: needs.scope.outputs.packages == 'workspace' || contains(format(' {0} ', needs.scope.outputs.packages), ' cherenkov-oracle ')
