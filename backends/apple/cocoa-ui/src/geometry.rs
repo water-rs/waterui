@@ -400,6 +400,16 @@ pub fn anchored_screen_frame(
     ))
 }
 
+/// A two-component `(section, row)` coordinate a table view hands its
+/// callbacks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct IndexPath {
+    /// The section component.
+    pub section: usize,
+    /// The row component.
+    pub row: usize,
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Point, Rect, Size};
@@ -420,14 +430,4 @@ mod tests {
         assert_eq!(Size::from(CGSize::new(5.0, 6.0)), Size::new(5.0, 6.0));
         assert_eq!(Rect::ZERO, Rect::default());
     }
-}
-
-/// A two-component `(section, row)` coordinate a table view hands its
-/// callbacks.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct IndexPath {
-    /// The section component.
-    pub section: usize,
-    /// The row component.
-    pub row: usize,
 }

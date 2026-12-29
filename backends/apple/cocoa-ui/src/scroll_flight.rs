@@ -49,7 +49,7 @@ impl DisplayClock {
     fn tick_time(&self) -> f64 {
         self.0
             .current_target_timestamp()
-            .unwrap_or_else(|| CACurrentMediaTime())
+            .unwrap_or_else(CACurrentMediaTime)
     }
     /// Starts ticking for `view`'s current attachment.
     fn start(&self, view: &PlatformView) {

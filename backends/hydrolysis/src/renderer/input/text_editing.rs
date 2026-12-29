@@ -188,7 +188,6 @@ impl<E: crate::text::TextEngine> TextEditingState<E> {
     /// The stable identity of this frame's target at `index`.
     pub(crate) fn key_at(&self, index: usize) -> Option<&InteractionKey> {
         self.text_input_targets
-            .as_slice()
             .get(index)
             .map(|target| &target.interaction_key)
     }
@@ -206,9 +205,7 @@ impl<E: crate::text::TextEngine> TextEditingState<E> {
 
     /// This frame's focused target, if it is still emitted.
     pub(crate) fn focused_target(&self) -> Option<&TextInputTarget<E>> {
-        self.text_input_targets
-            .as_slice()
-            .get(self.focused_index()?)
+        self.text_input_targets.get(self.focused_index()?)
     }
 
     pub(crate) fn is_focused(&self, key: &InteractionKey) -> bool {
@@ -1572,7 +1569,6 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         for (index, row) in overlay.rows.iter().enumerate() {
             let next_is_divider = overlay
                 .rows
-                .as_slice()
                 .get(index + 1)
                 .is_some_and(|next| matches!(next.node, PopupMenuNode::Divider));
             if index + 1 < overlay.rows.len()
@@ -1955,7 +1951,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         point: kurbo::Point,
         click_count: u8,
     ) -> Option<(usize, usize, bool)> {
-        let Some(target) = self.text_editing.text_input_targets.as_slice().get(index) else {
+        let Some(target) = self.text_editing.text_input_targets.get(index) else {
             self.text_editing.active_text_selection_drag = None;
             return None;
         };
@@ -1980,7 +1976,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         let Some(drag) = self.text_editing.active_text_selection_drag.clone() else {
             return false;
         };
-        let Some(target) = self.text_editing.text_input_targets.as_slice().get(index) else {
+        let Some(target) = self.text_editing.text_input_targets.get(index) else {
             self.text_editing.active_text_selection_drag = None;
             return false;
         };
@@ -2028,7 +2024,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         point: kurbo::Point,
         extend: bool,
     ) -> bool {
-        let Some(target) = self.text_editing.text_input_targets.as_slice().get(index) else {
+        let Some(target) = self.text_editing.text_input_targets.get(index) else {
             self.text_editing.active_text_selection_drag = None;
             return false;
         };
@@ -2416,13 +2412,7 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         point: kurbo::Point,
         env: &Environment,
     ) -> bool {
-        let Some(target) = self
-            .text_editing
-            .text_input_targets
-            .as_slice()
-            .get(index)
-            .cloned()
-        else {
+        let Some(target) = self.text_editing.text_input_targets.get(index).cloned() else {
             return false;
         };
         let target_key = target.interaction_key.clone();
@@ -2448,13 +2438,7 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         point: kurbo::Point,
         env: &Environment,
     ) -> bool {
-        let Some(target) = self
-            .text_editing
-            .text_input_targets
-            .as_slice()
-            .get(index)
-            .cloned()
-        else {
+        let Some(target) = self.text_editing.text_input_targets.get(index).cloned() else {
             return false;
         };
         let target_key = target.interaction_key.clone();

@@ -688,7 +688,7 @@ impl SpanElement {
                 .rects(range.clone())
                 .into_iter()
                 .map(CGRect::from)
-                .reduce(|a, b| NSUnionRect(a, b));
+                .reduce(NSUnionRect);
             union.map_or(CGRect::ZERO, |rect| {
                 UIAccessibilityConvertFrameToScreenCoordinates(rect, &label)
             })

@@ -200,13 +200,12 @@ define_class!(
                 {
                     client.perform_return();
                     true
-                } else if selector == sel!(cancelOperation:) {
-                    client.marked_range().is_some_and(|marked| {
-                        client.replace(marked, "");
-                        true
-                    })
                 } else {
-                    false
+                    selector == sel!(cancelOperation:)
+                        && client.marked_range().is_some_and(|marked| {
+                            client.replace(marked, "");
+                            true
+                        })
                 };
                 if handled {
                     self.ivars()
