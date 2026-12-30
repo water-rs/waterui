@@ -1,52 +1,53 @@
-//! `CAMetalLayer` presentation driven by a `CAMetalDisplayLink` — the
-//! platform's own presentation primitive for Metal content.
+//! Demand-driven Metal presentation. On macOS a window display link
+//! schedules at most one off-main drawable acquisition. On iOS the
+//! Metal display link supplies its drawable with the update.
 //!
-//! A [`MetalPresenter`] owns the presentation `CAMetalLayer` and one
-//! `CAMetalDisplayLink` on the main run loop. Drawables arrive only through
-//! link updates — `nextDrawable` is never called, so there is never a
-//! blocking wait, a polling clock, a timer fallback, or a CPU pixel transfer
-//! on the presentation path.
-//!
-//! The lease: at most one drawable is outstanding. A link update that arrives
-//! while a [`DrawableFrame`] lives drops the delivered drawable unpresented
-//! and keeps demand; dropping the frame releases the lease without
-//! presenting. `present` consumes a frame only while its generation is
-//! current and its recorded drawable size still matches the layer's —
-//! everything else settles the lease and shows nothing.
-//!
-//! # Safety
-//!
-//! All types here are main-thread only (`MainThreadOnly`, !Send/!Sync via
-//! `Rc`/`Cell`): `CAMetalLayer`, `CAMetalDisplayLink` and the
-//! delegate are used on the main thread, and the link posts updates on the
-//! run loop it was added to — the main one.
+//! Acquisition and rendering share one lease. Resize, device changes and
+//! detach invalidate old work. A paused surface schedules no acquisitions.
+//! All presenter state and callbacks stay on the main thread.
 
 use std::cell::Cell;
 use std::fmt;
 use std::marker::PhantomData;
 use std::rc::{Rc, Weak};
 
+#[cfg(target_os = "macos")]
+use crate::display_link::FrameClock;
+#[cfg(target_os = "macos")]
+use dispatch2::{DispatchQoS, DispatchQueue, GlobalQueueIdentifier, MainThreadBound};
+#[cfg(target_os = "ios")]
 use objc2::AnyThread;
+use objc2::MainThreadMarker;
 use objc2::rc::Retained;
-use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
+#[cfg(target_os = "macos")]
+use objc2::rc::autoreleasepool;
+use objc2::runtime::ProtocolObject;
+#[cfg(target_os = "ios")]
+use objc2::runtime::{NSObject, NSObjectProtocol};
+#[cfg(target_os = "ios")]
+use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send};
 use objc2_core_foundation::{CGFloat, CGSize};
+#[cfg(target_os = "ios")]
 use objc2_foundation::{NSRunLoop, NSRunLoopCommonModes};
 use objc2_metal::{MTLDevice, MTLDrawable, MTLTexture};
+#[cfg(target_os = "ios")]
 use objc2_quartz_core::{
     CAFrameRateRange, CAMetalDisplayLink, CAMetalDisplayLinkDelegate, CAMetalDisplayLinkUpdate,
-    CAMetalDrawable, CAMetalLayer,
 };
+use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use waterui_frame_rate::FrameRate;
 
+#[cfg(target_os = "ios")]
 use crate::callback::guarded;
 
+#[cfg(target_os = "ios")]
 /// The link's delegate; holds the presenter state weakly so an update
 /// landing after the owner dropped the presenter fires nothing.
 struct LinkDelegateIvars {
     inner: Weak<PresenterInner>,
 }
 
+#[cfg(target_os = "ios")]
 define_class!(
     // SAFETY: `NSObject` has no subclassing requirements; the ivar is a weak
     // presenter and the class implements no `Drop`.
@@ -79,6 +80,7 @@ define_class!(
     }
 );
 
+#[cfg(target_os = "ios")]
 impl LinkDelegate {
     /// A delegate targeting `inner`, upgraded per update.
     fn new(mtm: MainThreadMarker, inner: &Rc<PresenterInner>) -> Retained<Self> {
@@ -265,6 +267,10 @@ impl PresentedFrame {
 /// What the presenter hands to one link update — the owned state the
 /// delegate reaches weakly.
 struct PresenterInner {
+    #[cfg(target_os = "macos")]
+    clock: FrameClock,
+    #[cfg(target_os = "macos")]
+    demand_epoch: Cell<u64>,
     /// The presentation layer the link is bound to.
     layer: Retained<CAMetalLayer>,
     /// The issuing generation — advanced on drawable-size/format/colour
@@ -282,18 +288,50 @@ struct PresenterInner {
 }
 
 impl PresenterInner {
-    /// A link update: issue a [`DrawableFrame`] unless a lease is already
-    /// outstanding — in that case the delivered drawable is dropped
-    /// unpresented and demand stays as it was. The drawable's own texture
-    /// carries the frame's real pixel size: a resize/update race cannot
-    /// mislabel an old-size drawable as the new configuration.
+    #[cfg(target_os = "ios")]
     fn deliver_update(&self, update: &CAMetalDisplayLinkUpdate) {
-        let drawable = update.drawable();
-        if self.lease.get() {
+        if !self.lease.replace(true) {
+            self.deliver(update.drawable(), update.targetPresentationTimestamp());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn acquire(&self, mtm: MainThreadMarker) {
+        if self.clock.is_paused() || self.lease.replace(true) {
             return;
         }
+        let generation = self.generation.get();
+        let epoch = self.demand_epoch.get();
+        let target = self
+            .clock
+            .current_target_timestamp()
+            .expect("inside the frame clock callback");
+        let owner = MainThreadBound::new(self.this.clone(), mtm);
+        let request = Acquisition(self.layer.clone());
+        DispatchQueue::global_queue(GlobalQueueIdentifier::QualityOfService(
+            DispatchQoS::UserInteractive,
+        ))
+        .exec_async(move || {
+            let reply = autoreleasepool(|_| request.run());
+            crate::main_queue::enqueue(move |mtm| {
+                let Some(inner) = owner.into_inner(mtm).upgrade() else {
+                    return;
+                };
+                if let Some(drawable) = reply.take()
+                    && generation == inner.generation.get()
+                    && epoch == inner.demand_epoch.get()
+                    && !inner.clock.is_paused()
+                {
+                    inner.deliver(drawable, target);
+                } else {
+                    inner.lease.set(false);
+                }
+            });
+        });
+    }
+
+    fn deliver(&self, drawable: Retained<ProtocolObject<dyn CAMetalDrawable>>, target_time: f64) {
         let texture = drawable.texture();
-        self.lease.set(true);
         let frame = DrawableFrame {
             #[expect(
                 clippy::cast_precision_loss,
@@ -301,7 +339,7 @@ impl PresenterInner {
             )]
             drawable_size: CGSize::new(texture.width() as f64, texture.height() as f64),
             drawable,
-            target_time: update.targetPresentationTimestamp(),
+            target_time,
             generation: self.generation.get(),
             owner: self.this.clone(),
         };
@@ -309,16 +347,53 @@ impl PresenterInner {
     }
 }
 
-/// A `CAMetalLayer` + `CAMetalDisplayLink` presenter: one link on the main
-/// run loop in common modes, at most one outstanding drawable lease.
-///
-/// Not `Clone`; main-thread only.
+#[cfg(target_os = "macos")]
+struct Acquisition(Retained<CAMetalLayer>);
+
+#[cfg(target_os = "macos")]
+#[expect(
+    clippy::non_send_fields_in_send_ty,
+    reason = "only nextDrawable runs on the rendering thread, never arbitrary CALayer access"
+)]
+// SAFETY: Metal supports nextDrawable on a rendering thread. This
+// single-use handle only retains the layer and calls that method. Layer
+// configuration and every interaction with the view stay on the main thread.
+unsafe impl Send for Acquisition {}
+
+#[cfg(target_os = "macos")]
+impl Acquisition {
+    fn run(self) -> Acquired {
+        Acquired(self.0.nextDrawable())
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct Acquired(Option<Retained<ProtocolObject<dyn CAMetalDrawable>>>);
+
+#[cfg(target_os = "macos")]
+#[expect(
+    clippy::non_send_fields_in_send_ty,
+    reason = "exclusive transfer of the retained Metal drawable to the main queue"
+)]
+// SAFETY: Metal drawables can cross rendering threads. The worker moves
+// its only retained result to the main queue and never uses it again.
+unsafe impl Send for Acquired {}
+
+#[cfg(target_os = "macos")]
+impl Acquired {
+    fn take(self) -> Option<Retained<ProtocolObject<dyn CAMetalDrawable>>> {
+        self.0
+    }
+}
+
+/// A main-thread presenter with at most one outstanding drawable lease.
 pub struct MetalPresenter {
     /// The owned state the delegate reaches weakly — `layer`, the
     /// issuing generation, the lease and the frame sink.
     inner: Rc<PresenterInner>,
     /// The display link scheduled on the main run loop — never absent:
     /// `Drop` invalidates it, and nothing else may run it down earlier.
+    #[cfg(target_os = "ios")]
     link: Retained<CAMetalDisplayLink>,
     /// The link's delegate — `CAMetalDisplayLink` keeps it weak, so the
     /// presenter retains it for the link's lifetime.
@@ -326,6 +401,7 @@ pub struct MetalPresenter {
         dead_code,
         reason = "the delegate is kept for the link's lifetime, never read"
     )]
+    #[cfg(target_os = "ios")]
     delegate: Retained<LinkDelegate>,
 }
 
@@ -340,10 +416,7 @@ impl fmt::Debug for MetalPresenter {
 }
 
 impl MetalPresenter {
-    /// Creates the presentation layer's presenter: builds the
-    /// `CAMetalDisplayLink` on `layer`, adds it to the main run loop in
-    /// common modes (paused — the owner unpauses when demand exists), and
-    /// wires the delegate that issues [`DrawableFrame`]s to `on_frame`.
+    /// Creates a paused presenter for the attached view.
     ///
     /// `layer` is retained by the presenter; the caller adds it to the view
     /// hierarchy and owns its frame/hidden/contents-gravity bookkeeping.
@@ -355,12 +428,24 @@ impl MetalPresenter {
     ///
     #[must_use]
     pub fn new(
-        mtm: MainThreadMarker,
+        view: &crate::PlatformView,
         layer: Retained<CAMetalLayer>,
         on_frame: Rc<dyn Fn(DrawableFrame)>,
         readable: bool,
     ) -> Self {
-        let inner = Rc::new_cyclic(|this| PresenterInner {
+        let mtm = objc2::MainThreadOnly::mtm(view);
+        let inner = Rc::new_cyclic(|this: &Weak<PresenterInner>| PresenterInner {
+            #[cfg(target_os = "macos")]
+            clock: FrameClock::new(mtm, {
+                let weak = this.clone();
+                move || {
+                    if let Some(inner) = weak.upgrade() {
+                        inner.acquire(mtm);
+                    }
+                }
+            }),
+            #[cfg(target_os = "macos")]
+            demand_epoch: Cell::new(0),
             layer,
             generation: Cell::new(0),
             lease: Cell::new(false),
@@ -383,24 +468,33 @@ impl MetalPresenter {
         inner
             .layer
             .setContentsGravity(unsafe { objc2_quartz_core::kCAGravityResize });
-        // SAFETY: `initWithMetalLayer:` is `CAMetalDisplayLink`'s designated
-        // initializer, binding the link to `inner`'s layer.
-        let link =
-            CAMetalDisplayLink::initWithMetalLayer(CAMetalDisplayLink::alloc(), &inner.layer);
-        let delegate = LinkDelegate::new(mtm, &inner);
-        // The delegate is a plain `NSObject` protocol adoption;
-        // `CAMetalDisplayLink` keeps it weak, the presenter retains it.
-        link.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
-        link.setPaused(true);
-        // SAFETY: the link is scheduled on the main run loop in common
-        // modes; `NSRunLoopCommonModes` is a system constant.
-        unsafe {
-            link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes);
+        #[cfg(target_os = "macos")]
+        {
+            inner.clock.set_paused(true);
+            inner.clock.start(view);
+            Self { inner }
         }
-        Self {
-            inner,
-            link,
-            delegate,
+        #[cfg(target_os = "ios")]
+        {
+            // SAFETY: `initWithMetalLayer:` is `CAMetalDisplayLink`'s designated
+            // initializer, binding the link to `inner`'s layer.
+            let link =
+                CAMetalDisplayLink::initWithMetalLayer(CAMetalDisplayLink::alloc(), &inner.layer);
+            let delegate = LinkDelegate::new(mtm, &inner);
+            // The delegate is a plain `NSObject` protocol adoption;
+            // `CAMetalDisplayLink` keeps it weak, the presenter retains it.
+            link.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+            link.setPaused(true);
+            // SAFETY: the link is scheduled on the main run loop in common
+            // modes; `NSRunLoopCommonModes` is a system constant.
+            unsafe {
+                link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes);
+            }
+            Self {
+                inner,
+                link,
+                delegate,
+            }
         }
     }
 
@@ -431,6 +525,11 @@ impl MetalPresenter {
     /// Whether the link is paused — a paused link delivers no updates.
     #[must_use]
     pub fn is_paused(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.inner.clock.is_paused()
+        }
+        #[cfg(target_os = "ios")]
         self.link.isPaused()
     }
 
@@ -438,6 +537,16 @@ impl MetalPresenter {
     /// is attached, effectively visible, in an active scene and has demand;
     /// everything else pauses.
     pub fn set_paused(&self, paused: bool) {
+        #[cfg(target_os = "macos")]
+        {
+            if paused && !self.inner.clock.is_paused() {
+                self.inner
+                    .demand_epoch
+                    .set(self.inner.demand_epoch.get().wrapping_add(1));
+            }
+            self.inner.clock.set_paused(paused);
+        }
+        #[cfg(target_os = "ios")]
         self.link.setPaused(paused);
     }
 
@@ -445,6 +554,9 @@ impl MetalPresenter {
     /// `display_peak_fps`.
     pub fn set_frame_rate(&self, vote: FrameRate, display_peak_fps: f32) {
         let clamped = vote.clamped(display_peak_fps);
+        #[cfg(target_os = "macos")]
+        self.inner.clock.set_frame_rate(clamped);
+        #[cfg(target_os = "ios")]
         self.link.setPreferredFrameRateRange(CAFrameRateRange::new(
             clamped.minimum(),
             clamped.maximum(),
@@ -453,11 +565,18 @@ impl MetalPresenter {
     }
 
     /// Returns the link's currently configured `(minimum, maximum, preferred)`
-    /// preferred frame-rate range.
+    /// preferred frame-rate range, or None without an armed display link.
     #[must_use]
-    pub fn preferred_frame_rate_range(&self) -> (f32, f32, f32) {
-        let range = self.link.preferredFrameRateRange();
-        (range.minimum, range.maximum, range.preferred)
+    pub fn preferred_frame_rate_range(&self) -> Option<(f32, f32, f32)> {
+        #[cfg(target_os = "macos")]
+        {
+            self.inner.clock.preferred_frame_rate_range()
+        }
+        #[cfg(target_os = "ios")]
+        {
+            let range = self.link.preferredFrameRateRange();
+            Some((range.minimum, range.maximum, range.preferred))
+        }
     }
 
     /// Swaps the device the drawable pool renders for — context
@@ -483,13 +602,18 @@ impl MetalPresenter {
     /// delegate's weak target makes a queued update after teardown inert.
     /// `Drop` runs this; nothing else may — teardown has one owner.
     fn invalidate(&self) {
-        // SAFETY: the link was added to the main run loop; removing it
-        // and invalidating is main-thread work by contract.
-        unsafe {
-            self.link
-                .removeFromRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes);
+        #[cfg(target_os = "macos")]
+        self.inner.clock.stop();
+        #[cfg(target_os = "ios")]
+        {
+            // SAFETY: the link was added to the main run loop; removing it
+            // and invalidating is main-thread work by contract.
+            unsafe {
+                self.link
+                    .removeFromRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes);
+            }
+            self.link.invalidate();
         }
-        self.link.invalidate();
         self.advance_generation();
     }
 }
