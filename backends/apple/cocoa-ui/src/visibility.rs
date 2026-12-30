@@ -71,6 +71,10 @@ use crate::scroll::{ScrollObservation, ScrollView};
 /// `visibleRect` — `AppKit`'s own account of clipping ancestors —
 /// intersects the view's bounds.
 ///
+/// An offscreen window driven by a virtual timeline has a presentation
+/// destination even when the window server cannot display it. Its view
+/// hierarchy and clipping still determine visibility.
+///
 /// The test is deliberately conservative: intersecting bounding
 /// rectangles only proves a pixel *may* be on screen. Exact opaque
 /// occlusion and mask-path coverage are never claimed — `false` means
@@ -537,7 +541,10 @@ mod imp {
         let Some(window) = view.window() else {
             return false;
         };
-        if !window_presentable(&window) || !crate::view::has_visible_ancestry(view) {
+        if (!window_presentable(&window)
+            && crate::display_link::timeline_media_time(view).is_none())
+            || !crate::view::has_visible_ancestry(view)
+        {
             return false;
         }
         // `convertRect:toView:nil` — every rectangle lands in the window's
@@ -616,7 +623,8 @@ mod imp {
         let Some(window) = view.window() else {
             return false;
         };
-        if !window_presentable(&window) {
+        if !window_presentable(&window) && crate::display_link::timeline_media_time(view).is_none()
+        {
             return false;
         }
         let mut ancestor: Option<objc2::rc::Retained<NSView>> =

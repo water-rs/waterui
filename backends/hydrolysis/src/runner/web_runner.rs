@@ -477,7 +477,12 @@ impl BrowserRunner {
         if should_close || self.runtime.window.state().snapshot() == WindowState::Closed {
             return false;
         }
-        let mut next_deadline = advance_runtime(&mut self.runtime, &self.env, Instant::now());
+        let now = Instant::now();
+        if !self.runtime.is_hidden() {
+            self.runtime.renderer.set_frame_instant(now);
+            self.runtime.renderer.tick_animation_frames();
+        }
+        let mut next_deadline = advance_runtime(&mut self.runtime, &self.env, now);
         // A hidden window produces no frame — a tick already posted when
         // the occluding listener landed must not present either — and a
         // wake that carried no armed work answers without one. Only armed
@@ -552,6 +557,7 @@ impl BrowserRunner {
         // into a parked pump.
         !self.runtime.is_hidden()
             && (self.runtime.platform.has_redraw_request()
+                || self.runtime.renderer.wants_animation_frame()
                 || self.runtime.renderer.has_pending_frame_request()
                 || self.runtime.mode.is_pending()
                 || matches!(self.runtime.engine_next, Next::At { .. })

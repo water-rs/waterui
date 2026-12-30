@@ -516,6 +516,9 @@ impl<P: PlatformWindow, E: crate::text::TextEngine> RuntimeWindow<P, E> {
             return;
         }
         self.hidden = hidden;
+        if hidden {
+            self.renderer.suspend_animation_frames();
+        }
         tracing::debug!(hidden, "window pump visibility changed");
         if !hidden {
             self.request_refresh();
@@ -870,6 +873,15 @@ pub(super) fn run_frame_transaction<H: FrameHost>(
     host.before_input();
     let should_close = (host.input_ready() && host.dispatch_input()) || host.should_close();
     host.poll_submitted_frame();
+    let attached = host.presentation_attached() && !host.rendering_ended();
+    {
+        let runtime = host.parts().0;
+        if attached && !runtime.hidden && !runtime.platform.is_occluded() {
+            runtime.renderer.tick_animation_frames();
+        } else {
+            runtime.renderer.suspend_animation_frames();
+        }
+    }
     let mut deadline = {
         let (runtime, env) = host.parts();
         let deadline = advance_runtime(runtime, env, now);
@@ -912,11 +924,14 @@ pub(super) fn run_frame_transaction<H: FrameHost>(
             runtime.is_hidden(),
         )
     };
-    // A window whose rendering ended draws nothing again, and a frame in
-    // flight wakes the host on its completion: neither owes a frame.
-    let wants_next_frame = host.frame_transaction().finish(occluded, demand)
-        && !host.rendering_ended()
-        && !frame_in_flight;
+    // A submitted frame wakes the renderer on completion. Animation observers
+    // can keep the window clock running without queuing another submission.
+    let render = host.frame_transaction().finish(occluded, demand) && !frame_in_flight;
+    let observe = !hidden
+        && !occluded
+        && host.presentation_attached()
+        && host.parts().0.renderer.wants_animation_frame();
+    let wants_next_frame = !host.rendering_ended() && (render || observe);
     host.finished(wants_next_frame || frame_in_flight);
     // A rendered frame commits fresh scene deadlines (and may retire old
     // ones), so refresh the renderer wake deadline from post-render state

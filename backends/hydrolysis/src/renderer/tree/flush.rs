@@ -43,6 +43,7 @@ fn with_caster_clip<E: TextEngine, R>(
             | WrapperEffect::GestureObserver(_)
             | WrapperEffect::Focused(_)
             | WrapperEffect::FrameRate(_)
+            | WrapperEffect::AnimationFrame(_)
             | WrapperEffect::LifeCycle(_)
             | WrapperEffect::ReportSize(_)
             | WrapperEffect::MaterialGroup
@@ -829,6 +830,12 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
                             node.child.flush(r, ctx, child_env, kurbo::Affine::IDENTITY);
                         });
                     }
+                    WrapperEffect::AnimationFrame(observer) => {
+                        let geometry = (renderer.current_placement(), ctx.bounds());
+                        renderer.update_animation_observer(observer, child_env, Some(geometry));
+                        node.child
+                            .flush(renderer, ctx, child_env, kurbo::Affine::IDENTITY);
+                    }
                     WrapperEffect::FrameRate(value) => {
                         let vote = renderer.read_signal(value.signal());
                         if let Some(rate) = vote
@@ -1333,6 +1340,10 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
                         HydrolysisRenderer::apply_focused_semantic(renderer, value, |r| {
                             node.child.emit_accessibility(r, child_env);
                         });
+                    }
+                    WrapperEffect::AnimationFrame(observer) => {
+                        renderer.update_animation_observer(observer, child_env, None);
+                        node.child.emit_accessibility(renderer, child_env);
                     }
                     WrapperEffect::FrameRate(value) => {
                         let vote = renderer.read_signal(value.signal());

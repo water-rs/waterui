@@ -1133,6 +1133,7 @@ pub(super) enum WrapperEffect<E: crate::text::TextEngine> {
     /// A `.frame_rate(...)` modifier contributing its active vote while
     /// mounted and visible.
     FrameRate(FrameRateVote),
+    AnimationFrame(Rc<crate::renderer::AnimationObserver>),
     /// An `.on_appear`/`.on_disappear` lifecycle hook, owned by this node rather
     /// than by a frame-ordered slot, so it cannot drift onto another subtree's
     /// hook. Appear fires after the child's first flush; disappear

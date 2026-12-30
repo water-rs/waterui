@@ -55,6 +55,7 @@ use core::fmt::{Debug, Formatter, Result as FmtResult};
 use waterui_accessibility::AccessibilityRole;
 use waterui_core::{Computed, Str};
 
+pub mod animation_frame;
 #[cfg(feature = "runtime")]
 pub mod app;
 pub mod child;

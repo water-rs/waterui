@@ -1052,6 +1052,8 @@ native_backend! {
         report_size: waterui_layout::report_size::ReportSize,
         /// A view subtree's refresh-rate vote.
         frame_rate: FrameRateVote,
+        /// An active view's window animation clock.
+        on_animation_frame: crate::animation_frame::OnAnimationFrame,
         /// A lifecycle hook.
         lifecycle_hook: waterui_interaction::event::LifeCycleHook,
         /// A view-scoped asynchronous task hook.

@@ -252,6 +252,11 @@ mod suite {
     fn offscreen_session_trials() -> Vec<Trial> {
         vec![
             png_trial(
+                "preview::animation_frame_follows_virtual_time_and_active_demand",
+                "offscreen_session_animation_frame",
+                None,
+            ),
+            png_trial(
                 "preview::offscreen_session_toggles_through_accessibility_and_captures",
                 "offscreen_session_toggle",
                 None,
@@ -1369,6 +1374,7 @@ mod suite {
         matches!(
             slug,
             "offscreen_session_toggle"
+                | "offscreen_session_animation_frame"
                 | "offscreen_session_rotation_end"
                 | "offscreen_session_morph_late"
         )
@@ -1382,6 +1388,7 @@ mod suite {
     fn offscreen_session_child(slug: &str) -> Result<(), Box<dyn StdError>> {
         match slug {
             "offscreen_session_toggle" => offscreen_session_toggle_run(),
+            "offscreen_session_animation_frame" => offscreen_animation_frame_run(),
             "offscreen_session_rotation_end" => offscreen_session_rotation_run(),
             "offscreen_session_morph_late" => offscreen_session_morph_run(),
             other => panic!("unknown offscreen-session preview child trial {other}"),
@@ -2425,6 +2432,90 @@ mod suite {
                 Alpha::Premultiplied,
             )?;
         }
+        Ok(())
+    }
+
+    #[cfg(all(
+        feature = "gpu_surface",
+        feature = "offscreen-session",
+        target_os = "macos"
+    ))]
+    fn offscreen_animation_frame_run() -> Result<(), Box<dyn StdError>> {
+        use cocoa_ui::appkit::{ActivationPolicy, Application};
+        use std::{cell::RefCell, rc::Rc};
+        use waterui::{AnimationFrame, ViewExt as _};
+        use waterui_apple::native_test_support::gpu_surface;
+        use waterui_apple::native_test_support::view_renderer::{
+            AppleOffscreenRenderer, GpuRuntime,
+        };
+        use waterui_apple::native_test_support::{block_on_main, install_gpu, window_environment};
+        use waterui_backend_core::offscreen::{MountRequest, OffscreenMount, OffscreenSession};
+        use waterui_preview_protocol::run::{Alpha, write_png};
+
+        let mtm = mtm();
+        gpu_surface::initialize_process();
+        let app = Application::shared(mtm);
+        if app.activation_policy() != ActivationPolicy::Prohibited {
+            assert!(app.set_activation_policy(ActivationPolicy::Prohibited));
+        }
+        let (mut env, _theme) = window_environment(mtm);
+        let runtime = block_on_main(30.0, GpuRuntime::new())
+            .map_err(|error| format!("GPU runtime failed: {error:?}"))?;
+        install_gpu(&mut env, runtime);
+        let enabled = nami::Binding::bool(true);
+        let events = Rc::new(RefCell::new(Vec::<AnimationFrame>::new()));
+        let content = {
+            let enabled = enabled.clone();
+            let events = Rc::clone(&events);
+            move || {
+                let seen = Rc::clone(&events);
+                waterui::prelude::text("Animation clock").on_animation_frame(
+                    enabled.clone(),
+                    move |frame: AnimationFrame| {
+                        seen.borrow_mut().push(frame);
+                    },
+                )
+            }
+        };
+        let mut session = AppleOffscreenRenderer::new(mtm).mount(
+            content,
+            &env,
+            MountRequest::new(waterui::layout::Size::new(200.0, 100.0), 2.0),
+        )?;
+        let start = Instant::now();
+        session.pump_at(start, false);
+        session.pump_at(start + Duration::from_millis(125), false);
+        enabled.set(false);
+        session.pump_at(start + Duration::from_secs(1), false);
+        enabled.set(true);
+        let last = session.pump_at(start + Duration::from_secs(2), true);
+        let samples = events.borrow();
+        assert_eq!(samples.len(), 3);
+        assert_eq!(samples[0].delta(), Duration::ZERO);
+        assert_eq!(samples[1].delta(), Duration::from_millis(125));
+        assert_eq!(samples[2].delta(), Duration::ZERO);
+        assert_eq!(
+            samples[2]
+                .presentation_time()
+                .unwrap()
+                .duration_since(samples[0].presentation_time().unwrap()),
+            Duration::from_secs(2)
+        );
+        drop(samples);
+        drop(session);
+        assert_eq!(
+            Rc::strong_count(&events),
+            1,
+            "detaching must release the handler"
+        );
+        let (rgba, width, height) = last.frame.ok_or("missing frame")?.into_parts();
+        write_png(
+            &output_dir().join("offscreen_session_animation_frame.png"),
+            width,
+            height,
+            rgba,
+            Alpha::Premultiplied,
+        )?;
         Ok(())
     }
 

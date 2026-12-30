@@ -1320,6 +1320,24 @@ impl<E: crate::text::TextEngine> NativeBackend for HydroBackend<'_, E> {
         RenderNode::build_wrapper(WrapperEffect::Focused(value), content, env, renderer)
     }
 
+    fn on_animation_frame<C: ChildView<Self>>(
+        &mut self,
+        metadata: Metadata<waterui_backend_core::animation_frame::OnAnimationFrame, C>,
+        env: &Environment,
+        (): (),
+    ) -> RenderNode<E> {
+        mark_reached!("on_animation_frame");
+        let Metadata { content, value } = metadata.map_content(C::into_child);
+        let renderer = &mut *self.renderer;
+        let observer = renderer.mount_animation_observer(value);
+        RenderNode::build_wrapper(
+            WrapperEffect::AnimationFrame(observer),
+            content,
+            env,
+            renderer,
+        )
+    }
+
     fn frame_rate<C: ChildView<Self>>(
         &mut self,
         metadata: Metadata<FrameRateVote, C>,
