@@ -33,7 +33,7 @@ use waterui::metadata::{Metadata, MetadataKey, Retain};
 // Animation primitives, curves, and angles.
 use waterui::animation::{Animation, ChangeAnimation, FrameRate, FrameRateVote, NoAnimation};
 use waterui::easing::{EasingCurve, Interpolatable};
-use waterui::{Angle, Animatable, AnimationExt, AnimationTrack};
+use waterui::{Angle, Animatable, AnimationExt, AnimationFrame, AnimationTrack, OnAnimationFrame};
 
 // Declarative sensory feedback and imperative haptic triggers.
 #[cfg(feature = "haptics")]

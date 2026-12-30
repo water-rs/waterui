@@ -704,6 +704,7 @@ mod tests {
             secure: waterui_controls::secure::Secure,
             dynamic_range: waterui_controls::secure::DynamicRangeMetadata,
             frame_rate: waterui_animation::animation::FrameRateVote,
+            on_animation_frame: waterui_backend_core::animation_frame::OnAnimationFrame,
             #[cfg(waterui_feature = "dialog")]
             dialog: waterui_controls::dialog::Dialog,
             #[cfg(waterui_feature = "navigation")]

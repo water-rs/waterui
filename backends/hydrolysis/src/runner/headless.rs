@@ -1983,6 +1983,9 @@ impl HeadlessRuntime {
         let _ = handle_input_events(&mut inner.runtime, &inner.env);
         let input = input_started_at.elapsed();
         let animation_started_at = Instant::now();
+        if !inner.runtime.is_hidden() {
+            inner.runtime.renderer.tick_animation_frames();
+        }
         let _ = advance_runtime(&mut inner.runtime, &inner.env, at);
         let animation = animation_started_at.elapsed();
         self.mount_pending_popup_windows();
@@ -1994,6 +1997,10 @@ impl HeadlessRuntime {
         for popup in &mut inner.popup_windows {
             popup.renderer.set_frame_instant(at);
             let _ = handle_input_events(popup, &inner.env);
+            if !popup.is_hidden() {
+                popup.renderer.set_frame_instant(at);
+                popup.renderer.tick_animation_frames();
+            }
             let _ = advance_runtime(popup, &inner.env, at);
             if matches!(popup.engine_next, crate::renderer::Next::At { time, .. } if time <= at) {
                 popup.request_redraw();

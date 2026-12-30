@@ -525,6 +525,76 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         self.read_signal(&resolved.content())
     }
 
+    pub(super) fn mount_animation_observer(
+        &mut self,
+        hook: OnAnimationFrame,
+    ) -> Rc<AnimationObserver> {
+        let observer = Rc::new(AnimationObserver {
+            hook,
+            mounted: RefCell::new(None),
+        });
+        self.animation_observers.push(Rc::downgrade(&observer));
+        observer
+    }
+
+    pub(super) fn update_animation_observer(
+        &mut self,
+        observer: &AnimationObserver,
+        env: &Environment,
+        geometry: Option<(Rc<Placement>, kurbo::Rect)>,
+    ) {
+        if self.is_frame_rate_vote_visible(env) && self.read_signal(observer.hook.active()) {
+            observer.mounted.replace(Some(AnimationMount {
+                env: env.clone(),
+                geometry,
+            }));
+        } else {
+            observer.mounted.take();
+            observer.hook.suspend();
+        }
+    }
+
+    pub(crate) fn wants_animation_frame(&self) -> bool {
+        self.animation_observers
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|observer| {
+                observer
+                    .mounted
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|mount| mount.visible(self.hit_test.window_bounds))
+                    && observer.hook.active().snapshot()
+            })
+    }
+
+    pub(crate) fn suspend_animation_frames(&self) {
+        for observer in self.animation_observers.iter().filter_map(Weak::upgrade) {
+            observer.hook.suspend();
+        }
+    }
+
+    pub(crate) fn tick_animation_frames(&mut self) {
+        let at = self.frame_instant;
+        #[cfg(all(target_os = "android", not(hydrolysis_hwui)))]
+        let target = self.presentation_target;
+        #[cfg(not(all(target_os = "android", not(hydrolysis_hwui))))]
+        let target = None;
+        self.animation_observers.retain(|weak| {
+            let Some(observer) = weak.upgrade() else {
+                return false;
+            };
+            if let Some(mount) = observer.mounted.borrow().as_ref()
+                && mount.visible(self.hit_test.window_bounds)
+            {
+                observer.hook.tick(at, target, &mount.env);
+            } else {
+                observer.hook.suspend();
+            }
+            true
+        });
+    }
+
     pub(crate) fn set_frame_instant(&mut self, at: Instant) {
         self.frame_instant = at;
         self.signals.set_frame_clock(at);

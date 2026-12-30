@@ -205,6 +205,24 @@ pub trait ViewExt: View + Sized {
         Metadata::new(self, FrameRateVote::new(rate))
     }
 
+    /// Observes window animation frames on the UI thread while this view
+    /// is visible and `active` is true. The first frame after activation or
+    /// resuming has a zero delta. A callback alone requests no repaint.
+    ///
+    /// The handler receives an [`AnimationFrame`](crate::AnimationFrame)
+    /// followed by any environment extractors, just like [`Self::on_change`].
+    /// Use [`Self::frame_rate`] to express a refresh rate preference.
+    fn on_animation_frame<H, Args>(
+        self,
+        active: impl IntoSignal<bool>,
+        handler: H,
+    ) -> Metadata<crate::OnAnimationFrame, Self>
+    where
+        H: EventHandler<crate::AnimationFrame, Args>,
+    {
+        Metadata::new(self, crate::OnAnimationFrame::new(active, handler))
+    }
+
     /// Sets the visibility of this view.
     ///
     /// # Arguments

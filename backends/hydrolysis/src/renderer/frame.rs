@@ -221,6 +221,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
             || self.animations_active()
             || self.motions_active(perpetual)
             || self.engine_tracks_active(perpetual)
+            || (perpetual == PerpetualAnimation::Counts && self.wants_animation_frame())
             || self.scene_frames_requested(perpetual)
             || self.next_gesture_deadline().is_some()
             || self.has_gliding_smooth_scrolls()

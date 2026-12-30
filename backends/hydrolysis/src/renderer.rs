@@ -138,6 +138,8 @@ use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::{Rc, Weak};
+use waterui_backend_core::animation_frame::OnAnimationFrame;
+
 #[cfg(hydrolysis_gpu_painter)]
 use std::sync::Arc;
 
@@ -576,6 +578,41 @@ pub struct MaterializedPlatformView<E: crate::text::TextEngine> {
     _phantom: std::marker::PhantomData<fn() -> E>,
 }
 
+struct AnimationObserver {
+    hook: OnAnimationFrame,
+    mounted: RefCell<Option<AnimationMount>>,
+}
+
+impl std::fmt::Debug for AnimationObserver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AnimationObserver")
+            .field("hook", &self.hook)
+            .field("mounted", &self.mounted.borrow().is_some())
+            .finish()
+    }
+}
+
+struct AnimationMount {
+    env: Environment,
+    // Semantic sessions have no painted geometry.
+    geometry: Option<(Rc<Placement>, kurbo::Rect)>,
+}
+
+impl AnimationMount {
+    fn visible(&self, window: kurbo::Rect) -> bool {
+        let Some((placement, bounds)) = &self.geometry else {
+            return true;
+        };
+        let (transform, clip, alpha) = placement.resolved_chain(false);
+        let viewport = clip.map_or(window, |rect| rect.intersect(window));
+        alpha > 0.0
+            && !transform
+                .transform_rect_bbox(*bounds)
+                .intersect(viewport)
+                .is_zero_area()
+    }
+}
+
 /// A platform view's paint chain under wrapper motions: where the view
 /// sits and the motions that move it, so a frame places it on their tracks
 /// (water-rs/waterui#2203).
@@ -661,6 +698,7 @@ pub struct SemanticCore<E: crate::text::TextEngine> {
     /// Combined active `.frame_rate(...)` vote collected from mounted, visible
     /// subtrees during the latest flush.
     app_frame_rate_vote: Option<waterui_frame_rate::FrameRate>,
+    animation_observers: Vec<Weak<AnimationObserver>>,
     /// Nesting depth of zero-opacity wrappers during a flush, suppressing
     /// invisible `.frame_rate(...)` votes inside them.
     zero_opacity_depth: u32,
@@ -1112,6 +1150,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
             animation_controller: AnimationController::default(),
             animation_owner_pins: AnimationOwnerPins::default(),
             app_frame_rate_vote: None,
+            animation_observers: Vec::new(),
             zero_opacity_depth: 0,
             #[cfg(hydrolysis_cherenkov)]
             engine_rate_vote: None,

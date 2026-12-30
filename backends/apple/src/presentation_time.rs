@@ -9,10 +9,13 @@
 //! would add callback jitter, and independent per-presenter anchors would
 //! map the same media timestamp to different instants.
 
+#[cfg(feature = "gpu_surface")]
 use std::rc::Rc;
 use std::time::Duration;
 
-use waterui_graphics::backend::cherenkov::{FrameTime, Instant};
+use std::time::Instant;
+#[cfg(feature = "gpu_surface")]
+use waterui_graphics::backend::cherenkov::FrameTime;
 
 /// The anchor all presenters under one GPU runtime share.
 #[derive(Debug)]
@@ -40,12 +43,13 @@ impl PresentationTime {
     /// Maps a display link's `targetPresentationTimestamp` onto the shared
     /// `Instant` axis as the frame's reported presentation time.
     #[must_use]
+    #[cfg(feature = "gpu_surface")]
     pub fn map(&self, media_time: f64) -> FrameTime {
         FrameTime::presented_at(self.instant_at(media_time))
     }
 
     /// Maps a `CACurrentMediaTime` timestamp onto the shared `Instant` axis.
-    fn instant_at(&self, media_time: f64) -> Instant {
+    pub(crate) fn instant_at(&self, media_time: f64) -> Instant {
         let delta = media_time - self.anchor_media;
         // A timestamp behind the anchor is legal (a queued update's target
         // can predate install). One the monotonic `Instant` axis cannot
@@ -74,6 +78,7 @@ impl PresentationTime {
     /// capture instant, mapped through the same anchor rather than a
     /// borrowed on-screen future timestamp. No platform target is reported.
     #[must_use]
+    #[cfg(feature = "gpu_surface")]
     pub fn capture_time(&self) -> FrameTime {
         FrameTime::unpresented_at(self.instant_at(objc2_quartz_core::CACurrentMediaTime()))
     }
@@ -84,6 +89,7 @@ impl PresentationTime {
     /// # Panics
     ///
     /// When an anchor was already installed on this environment.
+    #[cfg(feature = "gpu_surface")]
     pub fn install(env: &mut waterui_backend_core::Environment) {
         assert!(
             env.get::<Rc<Self>>().is_none(),
@@ -99,6 +105,7 @@ impl PresentationTime {
     /// When no anchor was installed — [`install`] runs inside
     /// [`crate::gpu_runtime::prepare`] before any mount exists.
     #[must_use]
+    #[cfg(feature = "gpu_surface")]
     pub fn get(env: &waterui_backend_core::Environment) -> Rc<Self> {
         env.get::<Rc<Self>>()
             .expect("`install` runs inside `gpu_runtime::prepare` before any mount exists")

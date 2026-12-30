@@ -176,3 +176,120 @@ fn lower_app_vote_never_lowers_active_fade_rate() {
         Some(FrameRate::SLOW)
     );
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn animation_frame_observes_the_active_view_without_requesting_paint() {
+    use std::{cell::RefCell, rc::Rc};
+    use waterui::{AnimationFrame, State};
+
+    let mut renderer = test_renderer();
+    let env = test_environment();
+    let bounds = Rect::new(0.0, 0.0, 200.0, 200.0);
+    let active = Binding::bool(true);
+    let mounted = Binding::bool(true);
+    let opacity = Binding::container(1.0_f32);
+    let events = Rc::new(RefCell::new(Vec::<Duration>::new()));
+    let view = || {
+        let active = active.clone();
+        let opacity = opacity.clone();
+        let events = Rc::clone(&events);
+        when(mounted.clone(), move || {
+            text("Clock")
+                .on_animation_frame(
+                    active.clone(),
+                    |frame: AnimationFrame, State(times): State<Rc<RefCell<Vec<Duration>>>>| {
+                        times.borrow_mut().push(frame.delta());
+                    },
+                )
+                .state(&events)
+                .opacity(opacity.clone())
+        })
+    };
+    capture_root_window(&mut renderer, view(), &env, bounds);
+    assert!(renderer.wants_animation_frame());
+    let _ = renderer.take_redraw_request();
+    let start = renderer.frame_instant();
+    let step = Duration::from_millis(16);
+    renderer.tick_animation_frames();
+    renderer.set_frame_instant(start + step);
+    renderer.tick_animation_frames();
+    assert!(!renderer.take_redraw_request());
+    assert_eq!(*events.borrow(), [Duration::ZERO, step]);
+    renderer.suspend_animation_frames();
+    renderer.set_frame_instant(start + step * 3);
+    renderer.tick_animation_frames();
+    assert_eq!(*events.borrow(), [Duration::ZERO, step, Duration::ZERO]);
+
+    active.set(false);
+    capture_root_window(&mut renderer, view(), &env, bounds);
+    assert!(!renderer.wants_animation_frame());
+    active.set(true);
+    capture_root_window(&mut renderer, view(), &env, bounds);
+    renderer.set_frame_instant(start + step * 5);
+    renderer.tick_animation_frames();
+    opacity.set(0.0);
+    capture_root_window(&mut renderer, view(), &env, bounds);
+    assert!(!renderer.wants_animation_frame());
+    opacity.set(1.0);
+    capture_root_window(&mut renderer, view(), &env, bounds);
+    renderer.set_frame_instant(start + step * 8);
+    renderer.tick_animation_frames();
+    mounted.set(false);
+    capture_root_window(&mut renderer, view(), &env, bounds);
+    assert!(!renderer.wants_animation_frame());
+    renderer.set_frame_instant(start + step * 10);
+    renderer.tick_animation_frames();
+    assert_eq!(
+        *events.borrow(),
+        [
+            Duration::ZERO,
+            step,
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::ZERO
+        ]
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn animation_clock_suspends_when_the_paint_chain_is_clipped() {
+    use std::{cell::RefCell, rc::Rc};
+    use waterui::AnimationFrame;
+
+    let mut renderer = test_renderer();
+    let env = test_environment();
+    let bounds = Rect::new(0.0, 0.0, 200.0, 200.0);
+    let samples = Rc::new(RefCell::new(Vec::new()));
+    let seen = Rc::clone(&samples);
+    let view = text("Clock").on_animation_frame(true, move |frame: AnimationFrame| {
+        seen.borrow_mut().push(frame.delta());
+    });
+    capture_root_window(&mut renderer, view, &env, bounds);
+    let observer = renderer.animation_observers[0].upgrade().unwrap();
+    let placement = Rc::clone(
+        &observer
+            .mounted
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .geometry
+            .as_ref()
+            .unwrap()
+            .0,
+    );
+    let start = renderer.frame_instant();
+    let _ = renderer.take_redraw_request();
+    renderer.tick_animation_frames();
+    placement.set_clip(Some(Rect::new(300.0, 300.0, 400.0, 400.0)));
+    assert!(!renderer.wants_animation_frame());
+    renderer.set_frame_instant(start + Duration::from_secs(1));
+    renderer.tick_animation_frames();
+    placement.set_clip(None);
+    assert!(renderer.wants_animation_frame());
+    renderer.set_frame_instant(start + Duration::from_secs(2));
+    renderer.tick_animation_frames();
+    assert_eq!(*samples.borrow(), [Duration::ZERO, Duration::ZERO]);
+    assert!(!renderer.take_redraw_request());
+}

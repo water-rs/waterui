@@ -1295,6 +1295,19 @@ impl NativeBackend for AppleBackend {
         crate::components::dynamic_range::realize_dynamic_range_metadata(metadata, &self.entry(env))
     }
 
+    fn on_animation_frame<C: ChildView<Self>>(
+        &mut self,
+        metadata: Metadata<waterui_backend_core::animation_frame::OnAnimationFrame, C>,
+        env: &Environment,
+        (): (),
+    ) -> NativeLeaf {
+        mark_reached!("on_animation_frame");
+        crate::components::frame_rate::realize_animation_frame(
+            metadata.map_content(C::into_child),
+            &self.entry(env),
+        )
+    }
+
     fn frame_rate<C: ChildView<Self>>(
         &mut self,
         metadata: Metadata<FrameRateVote, C>,

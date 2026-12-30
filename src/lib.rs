@@ -116,6 +116,7 @@ pub mod prelude {
         self, ColorScheme, ColorSettings, FontSettings, SystemColorScheme, Theme, Tint,
     };
 
+    pub use super::AnimationFrame;
     pub use super::animation::Animation;
     pub use super::key::{Key, KeyHandling, KeyPress, Modifiers, NamedKey};
     pub use super::reactive::signal::IntoSignal;
@@ -315,6 +316,7 @@ pub use waterui_assets_macros::include_web;
 #[cfg(feature = "assets")]
 pub use waterui_assets_macros::{asset, assets, include_bundle};
 pub use waterui_backend_core::ResourceContext;
+pub use waterui_backend_core::animation_frame::{AnimationFrame, OnAnimationFrame};
 /// The component catalog: one key per entry of the backend realization list.
 pub use waterui_backend_core::catalog;
 pub use waterui_url::Url;
