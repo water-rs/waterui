@@ -1,13 +1,11 @@
 //! The `gpu_surface` leaf: `Native<GpuView>` and
 //! `Native<ExternalFrameView>` as a kit surface view presenting through a
-//! `CAMetalLayer` driven by a `CAMetalDisplayLink` — the platform's own
-//! presentation primitive.
+//! `CAMetalLayer` driven by the display clock.
 //!
 //! Cherenkov owns content rendering and composition: a
 //! [`GpuContentRenderer`] (`ExternalFrameRenderer` for external frames) draws
-//! each frame and composites it into the drawable the link delivers. The
-//! link is the only drawable source — `nextDrawable` is never called — and
-//! it is unpaused only while the surface is attached, effectively visible,
+//! each frame and composites it into the presenter's drawable. The
+//! display clock is unpaused only while the surface is attached, effectively visible,
 //! in an active scene and has demand. Surfaces also implement the kit's
 //! [`CapturableSurface`] so an enclosing capture (`view_effect`,
 //! `applied_filter`) can draw their content into its target.
@@ -1801,7 +1799,7 @@ fn attach(state: &Rc<SurfaceState>, view: &Retained<SurfaceView>) {
         }
     });
     let presenter = MetalPresenter::new(
-        objc2::MainThreadOnly::mtm(&**view),
+        view.as_platform_view(),
         layer,
         on_frame,
         state.armed.is_some(),

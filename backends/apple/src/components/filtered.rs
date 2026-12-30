@@ -3,7 +3,7 @@
 //! captured offscreen through the kit's `ViewCapture`; each erased effect in
 //! the chain encodes into one shared command buffer — innermost first,
 //! chained through private intermediate targets — and the last pass lands in
-//! the output view's `CAMetalLayer`, driven by a `CAMetalDisplayLink`
+//! the output view's `CAMetalLayer`, driven by the display clock
 //! through `cocoa_ui::metal_presenter`. The output registers as a
 //! `CapturableSurface` on its host view's slot, so a nested
 //! filter never captures a blank Metal layer.
@@ -613,10 +613,10 @@ fn attach_if_needed(
     }
     state.input_size.set((width, height));
     // One presenter per attach: the persistent layer gets a fresh
-    // `CAMetalDisplayLink` bound to the current context's device and the
+    // presenter bound to the current context's device and the
     // drawable size this attach measures.
     let presenter = MetalPresenter::new(
-        objc2::MainThreadOnly::mtm(&*state.view),
+        &state.output_view,
         state.presentation_layer.clone(),
         Rc::clone(&state.frame_sink),
         state.armed.is_some(),
@@ -2859,7 +2859,7 @@ fn wire_filtered_state(
 
     // `setupOutputView`: a layer-backed sibling drawn last. Its
     // presentation is the `CAMetalLayer` sublayer the
-    // `CAMetalDisplayLink` presenter fills — explicit capture, never
+    // Metal presenter fills — explicit capture, never
     // `CALayer.contents`.
     let output_view = cocoa_ui::PlatformView::new(mtm);
     #[cfg(target_os = "macos")]
