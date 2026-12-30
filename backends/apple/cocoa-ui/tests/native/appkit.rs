@@ -141,7 +141,7 @@ pub fn trials() -> Vec<Trial> {
         ),
         case!(
             "appkit::metal_presenter",
-            an_armed_presenter_constructs_pauses_and_invalidates_cleanly
+            a_presenter_resumes_after_idle_and_rejects_stale_frames
         ),
         case!(
             "appkit::metal_presenter",
@@ -1816,13 +1816,9 @@ fn stream_text_input_client_delivers_key_before_text_and_cjk_compositions() {
     window.close();
 }
 
-/// Checks the presenter's arm lifecycle on an on-screen host: it
-/// constructs paused, `set_paused` toggles the link's arm state,
-/// `invalidate` stops delivery for good, and nothing arrives afterwards.
-/// Actual `CAMetalDisplayLink` delivery is never observed on this runner
-/// (the paravirtual display paces nothing), so the link's delivery count
-/// is asserted silent rather than counted.
-fn an_armed_presenter_constructs_pauses_and_invalidates_cleanly() {
+/// Hold the first lease across display ticks, retire it, then present
+/// more frames than the drawable pool can hold on every resume.
+fn a_presenter_resumes_after_idle_and_rejects_stale_frames() {
     use cocoa_ui::metal_presenter::MetalPresenter;
     use cocoa_ui::objc2_app_kit::{NSScreen, NSView};
     use cocoa_ui::objc2_foundation::{NSPoint, NSRect, NSSize};
@@ -1848,30 +1844,73 @@ fn an_armed_presenter_constructs_pauses_and_invalidates_cleanly() {
     window.native().setContentView(Some(&view));
     window.native().orderFrontRegardless();
 
-    let updates = Rc::new(Cell::new(0u32));
+    let device = cocoa_ui::objc2_metal::MTLCreateSystemDefaultDevice().expect("Metal device");
+    let frames = Rc::new(RefCell::new(Vec::new()));
     let presenter = MetalPresenter::new(
-        mtm,
+        &view,
         layer,
         {
-            let updates = Rc::clone(&updates);
-            Rc::new(move |_| updates.set(updates.get() + 1))
+            let frames = Rc::clone(&frames);
+            Rc::new(move |frame| frames.borrow_mut().push(frame))
         },
         false,
     );
-
-    // The presenter starts paused; arming schedules link updates on the
-    // main run loop. Delivery itself cannot be asserted on this runner —
-    // the paravirtual display paces `CAMetalDisplayLink` for nothing, not
-    // even a plain Swift window — so the check is contract-level only:
-    // arming and re-pausing are accepted, and drop stays silent.
+    presenter.set_device(&device);
+    presenter.set_drawable_size(cocoa_ui::metal_presenter::drawable_size(200, 200));
+    let ticks = Rc::new(Cell::new(0));
+    let clock = cocoa_ui::display_link::FrameClock::new(mtm, {
+        let ticks = ticks.clone();
+        move || ticks.set(ticks.get() + 1)
+    });
+    clock.start(&view);
+    let wait_ticks = || {
+        let end = ticks.get() + 5;
+        assert!(crate::harness::pump_main_until(2.0, || ticks.get() >= end));
+    };
+    let next = || {
+        assert!(crate::harness::pump_main_until(2.0, || !frames
+            .borrow()
+            .is_empty()));
+        assert_eq!(frames.borrow().len(), 1);
+        frames.borrow_mut().pop().unwrap()
+    };
     assert!(presenter.is_paused());
+    assert!(presenter.preferred_frame_rate_range().is_some());
     presenter.set_paused(false);
-    assert!(!presenter.is_paused());
-    presenter.set_paused(true);
-    presenter.set_paused(false);
+    let stale = next();
+    wait_ticks();
+    assert!(
+        frames.borrow().is_empty(),
+        "lease did not apply backpressure"
+    );
+    presenter.advance_generation();
+    assert!(stale.present().is_none());
+    for round in 0..3 {
+        presenter.set_paused(true);
+        if round == 0 {
+            // The paravirtual display stopped delivering Metal updates
+            // after four seconds with no active display link.
+            clock.set_paused(true);
+            crate::harness::pump_main_until(4.0, || !frames.borrow().is_empty());
+        } else {
+            wait_ticks();
+        }
+        assert!(frames.borrow().is_empty(), "paused link issued a drawable");
+        presenter.set_paused(false);
+        for _ in 0..5 {
+            let frame = next();
+            assert!(frame.target_time() > 0.0);
+            let receipt = frame.present().expect("present a current drawable");
+            assert_eq!(receipt.generation(), presenter.generation());
+        }
+        clock.set_paused(false);
+    }
     drop(presenter);
-    crate::harness::pump_main_until(0.3, || false);
-    assert_eq!(updates.get(), 0, "a dropped link delivered a frame");
+    wait_ticks();
+    assert!(
+        frames.borrow().is_empty(),
+        "a dropped link delivered a frame"
+    );
     window.close();
 }
 
@@ -1909,7 +1948,7 @@ fn a_presenter_on_a_screenless_window_delivers_nothing() {
 
     let updates = Rc::new(Cell::new(0u32));
     let presenter = MetalPresenter::new(
-        mtm,
+        &view,
         layer,
         {
             let updates = Rc::clone(&updates);
@@ -1918,6 +1957,7 @@ fn a_presenter_on_a_screenless_window_delivers_nothing() {
         false,
     );
 
+    assert!(presenter.preferred_frame_rate_range().is_none());
     presenter.set_paused(false);
     crate::harness::pump_main_until(0.5, || false);
     assert_eq!(
