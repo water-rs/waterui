@@ -746,10 +746,13 @@ let view = tsx!(
   another view, and a modifier attribute may never arrive through a spread.
 - Component tags import from `"waterui"` and resolve against the catalog
   (`<VStack>` `<HStack>` `<Text>` `<Button>` `<Toggle>` `<Slider>` `<List>` `<Tabs>` …),
-  with `<Show>` `<For by>` `<Box>` for control flow and `createSignal`,
-  `createMemo`, `createContext`/`useContext`, `useTheme`, `useLocale`, `t` from the same
+  with `<Show>` `<For by>` `<Suspense>` `<Box>` for control flow and `createSignal`,
+  `createMemo`, `createResource`, `createContext`/`useContext`, `useTheme`, `useLocale`, `t` from the same
   module. Runtime JS strings and `<Avatar name>` are verbatim; only JSX literal/interpolated
   text (`{ key }` / `{ key, args }`) and `t` calls look up `TranslationCatalog`.
+- Async data is `const [user, { refetch }] = createResource(source, fetcher)`. `user()` is
+  `undefined` until the first value, so read it as `user()?.name`; `<Suspense fallback>`
+  waits for the resources its children read, once. `user.error` holds a failure.
 - Tests are ordinary `#[waterui::test]`s over the mounted tree. The test host loads its
   bundle from the path in the `WATERUI_TS_BUNDLE` environment variable; `water` has no
   `test` subcommand and `water preview` does not set it, so a `tsx!` mount fails naming

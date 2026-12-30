@@ -40,6 +40,17 @@ export interface SetStore<T> {
 }
 export declare function createStore<T extends object>(initial: T): [Store<T>, SetStore<T>];
 
+export interface Resource<T> extends Accessor<T | undefined> {
+  readonly loading: boolean;
+  readonly error: unknown;
+}
+export interface ResourceActions {
+  refetch(): void;
+}
+export type AbsentSource = undefined | null | false;
+export declare function createResource<S, T>(source: () => S | AbsentSource, fetcher: (source: S) => T | PromiseLike<T>): [Resource<T>, ResourceActions];
+export declare function createResource<S, T>(source: S | AbsentSource, fetcher: (source: S) => T | PromiseLike<T>): [Resource<T>, ResourceActions];
+
 export type TextArgValue = string | number | bigint;
 export type TextArg = TextArgValue | (() => TextArgValue) | Accessor<TextArgValue>;
 export interface LocalizedText {
@@ -97,6 +108,11 @@ export type ForProps<T> = {
   children: (item: T, index: Accessor<number>) => Element;
 } & ([T] extends [Key] ? { by?: (item: T) => Key } : { by: (item: T) => Key });
 export declare function For<T>(props: ForProps<T>): Element;
+export interface SuspenseProps {
+  fallback?: Element | (() => Element);
+  children?: Element | (() => Element);
+}
+export declare function Suspense(props: SuspenseProps): Element;
 export type BoxProps = {
   children: Element;
 } & WateruiModifiers;

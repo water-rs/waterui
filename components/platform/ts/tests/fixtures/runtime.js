@@ -373,6 +373,8 @@
       "text",
       "show",
       "each",
+      "suspense",
+      "report",
       "environment",
       "invoke",
     ]) {

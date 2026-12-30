@@ -58,8 +58,10 @@ Everything the runtime hands the host is one of four shapes:
  * @property {(component: string, config: object, children: unknown[]) => Handle} create
  * @property {(handle: Handle, name: string, value: unknown) => Handle} modify
  * @property {(content: unknown) => Handle} text
- * @property {(when: unknown, render: (item: () => unknown) => Branch, fallback?: () => Branch) => Handle} show
+ * @property {(when: unknown, render: () => Branch, fallback?: () => Branch) => Handle} show
  * @property {(each: unknown, render: (item: unknown, index: () => number) => Branch, by?: (item: unknown) => unknown) => Handle} each
+ * @property {(pending: unknown, render: () => Branch, fallback?: () => Branch) => Handle} suspense
+ * @property {(message: string) => void} report
  * @property {() => HostEnvironment} environment
  * @property {(id: number, ...args: unknown[]) => unknown} invoke
  * @property {ReadonlySet<string> | readonly string[]} modifiers
@@ -133,13 +135,14 @@ A reactive `content` updates the leaf in place.
 
 ## `show(when, render, fallback?) -> Handle`
 
-Maps to WaterUI's `When`. `when` is a reactive input; while it reads truthy
-the host presents `render(item)` where `item` is an accessor yielding the
-current value, otherwise it presents `fallback?.()` or nothing. Each
-activation calls the callback once and presents the returned branch's handle;
-each deactivation calls the branch's `dispose`. Re-evaluating `when` while it
-stays on the same side does not recreate the branch — the value accessor
-carries the update.
+Maps to WaterUI's `When`. `when` is a reactive boolean; while it reads true
+the host presents `render()`, otherwise it presents `fallback?.()` or nothing.
+Each activation calls the callback once and presents the returned branch's
+handle; each deactivation calls the branch's `dispose`.
+
+`<Show>` reduces the author's `when` to its truth before it gets here, and
+hands a function child the accessor of the value itself. The value therefore
+never crosses the seam and may be one that cannot, such as an `Error`.
 
 ## `each(each, render, by?) -> Handle`
 
@@ -156,6 +159,22 @@ retained handles and functions), and otherwise disposes its previous branch
 and calls `render(item, index)` again to replace that row's branch without
 disturbing sibling rows; and a removed key's branch is disposed. `render`
 receives the item and an accessor of its current index.
+
+## `suspense(pending, render, fallback?) -> Handle`
+
+Maps to WaterUI's `Suspense`. The host calls `render()` first and then reads
+`pending`: building the children is what reads the resources that make the
+boundary pending. While `pending` is true it presents `fallback?.()`, or
+WaterUI's default loading indicator when there is none. The first time it reads
+false the host presents the branch it already has, disposes the fallback, and
+stops following `pending` — a boundary reveals once. Unmounting it earlier
+disposes both.
+
+## `report(message)`
+
+Logs an error nothing in the module handled. A promise settles with no caller
+on the stack, so a failed resource whose `error` nobody reads would otherwise
+vanish.
 
 ## `environment() -> HostEnvironment`
 

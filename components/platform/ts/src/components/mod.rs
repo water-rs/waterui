@@ -139,6 +139,16 @@ impl HostTable for Components {
     ) -> Result<AnyView, Error> {
         Ok(collection::each(bridge, items, render, by)?)
     }
+
+    fn suspense(
+        &self,
+        bridge: &Bridge,
+        pending: &JsValue,
+        render: &JsFunction,
+        fallback: Option<&JsFunction>,
+    ) -> Result<AnyView, Error> {
+        Ok(control_flow::suspense(bridge, pending, render, fallback)?)
+    }
 }
 
 /// One element, built from its configuration and its children.

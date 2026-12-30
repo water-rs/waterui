@@ -30,7 +30,7 @@ use nami::Binding;
 use nami::collection::{BindingList, SignalCollection};
 use waterui::component::list::{List, Section};
 use waterui::component::table::{col, table};
-use waterui::component::{Link, button, field, label, progress, slider, stepper, toggle};
+use waterui::component::{Link, button, field, label, loading, progress, slider, stepper, toggle};
 use waterui::dialog::{Dialog, DialogAction};
 use waterui::form::picker::{Picker, PickerItem};
 use waterui::form::secure::{Secure, SecureField};
@@ -1765,6 +1765,75 @@ fn ts_show_presents_one_branch_at_a_time() {
     app.settle();
     app.query().label("Signed in").assert_exists();
     app.query().label("Signed out").assert_not_exists();
+}
+
+#[test]
+fn ts_show_takes_a_value_that_cannot_cross_the_seam() {
+    let module = Module::mount(&stateful(
+        "globalThis.failure = waterui.createSignal(undefined);",
+        r#"waterui.jsx(waterui.Show, {
+            when: globalThis.failure,
+            children: (failure) => waterui.jsx("Text", { children: () => failure().message }),
+        })"#,
+    ));
+    let mut app = module.app();
+    module.eval(r#"globalThis.failure.set(new Error("offline"))"#);
+    app.settle();
+    app.query().label("offline").assert_exists();
+}
+
+/// A `<Suspense>` over one resource, whose promise the test settles through
+/// `globalThis.run`.
+fn suspended(fallback: &str) -> Module {
+    Module::mount(&format!(
+        r#"wateruiRuntime.installRuntimeGlobal({{ main: () => {{
+            const [user] = waterui.createResource("me", () =>
+                new Promise((resolve, reject) => {{ globalThis.run = {{ resolve, reject }}; }}));
+            return waterui.jsx(waterui.Suspense, {{
+                {fallback}
+                get children() {{
+                    return waterui.jsx("VStack", {{ children: [
+                        waterui.jsx("Text", {{ children: () => user()?.name }}),
+                        waterui.jsx(waterui.Show, {{
+                            get when() {{ return user.error; }},
+                            children: () => waterui.jsx("Text", {{ children: "Failed" }}),
+                        }}),
+                    ] }});
+                }},
+            }});
+        }} }});"#
+    ))
+}
+
+const LOADING: &str = r#"fallback: () => waterui.jsx("Text", { children: "Loading" }),"#;
+
+#[test]
+fn ts_suspense_presents_the_fallback_until_the_resource_resolves() {
+    let module = suspended(LOADING);
+    let mut app = module.app();
+    app.settle();
+    app.query().label("Loading").assert_exists();
+
+    module.eval(r#"globalThis.run.resolve({ name: "Ada" })"#);
+    app.settle();
+    app.query().label("Ada").assert_exists();
+    app.query().label("Loading").assert_not_exists();
+}
+
+#[test]
+fn ts_suspense_reveals_its_children_when_the_resource_fails() {
+    let module = suspended(LOADING);
+    let mut app = module.app();
+    module.eval(r#"globalThis.run.reject(new Error("offline"))"#);
+    app.settle();
+    app.query().label("Failed").assert_exists();
+    app.query().label("Loading").assert_not_exists();
+}
+
+#[test]
+fn ts_suspense_without_a_fallback_shows_the_loading_indicator() {
+    let module = suspended("");
+    assert_eq!(module.tree(), rust_tree(loading()));
 }
 
 #[test]

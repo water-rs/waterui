@@ -990,6 +990,11 @@ fn render_waterui_index_dts(named_types: &str) -> String {
          export type Store<T> = T;\n\
          export interface SetStore<T> {\n  (producer: (store: Store<T>) => void | T): void;\n  (...args: unknown[]): void;\n}\n\
          export declare function createStore<T extends object>(initial: T): [Store<T>, SetStore<T>];\n\n\
+         export interface Resource<T> extends Accessor<T | undefined> {\n  readonly loading: boolean;\n  readonly error: unknown;\n}\n\
+         export interface ResourceActions {\n  refetch(): void;\n}\n\
+         export type AbsentSource = undefined | null | false;\n\
+         export declare function createResource<S, T>(source: () => S | AbsentSource, fetcher: (source: S) => T | PromiseLike<T>): [Resource<T>, ResourceActions];\n\
+         export declare function createResource<S, T>(source: S | AbsentSource, fetcher: (source: S) => T | PromiseLike<T>): [Resource<T>, ResourceActions];\n\n\
          export type TextArgValue = string | number | bigint;\n\
          export type TextArg = TextArgValue | (() => TextArgValue) | Accessor<TextArgValue>;\n\
          export interface LocalizedText {\n  readonly key: string;\n  readonly args?: Readonly<Record<string, TextArg>>;\n}\n\
@@ -1005,6 +1010,8 @@ fn render_waterui_index_dts(named_types: &str) -> String {
          export type Key = string | number | bigint | boolean;\n\
          export type ForProps<T> = {\n  each: MaybeReactive<readonly T[]>;\n  children: (item: T, index: Accessor<number>) => Element;\n} & ([T] extends [Key] ? { by?: (item: T) => Key } : { by: (item: T) => Key });\n\
          export declare function For<T>(props: ForProps<T>): Element;\n\
+         export interface SuspenseProps {\n  fallback?: Element | (() => Element);\n  children?: Element | (() => Element);\n}\n\
+         export declare function Suspense(props: SuspenseProps): Element;\n\
          export type BoxProps = {\n  children: Element;\n} & WateruiModifiers;\n\
          export declare function Box(props: BoxProps): Element;\n\
          export declare function Fragment(props: { children?: unknown }): Element;\n\
@@ -1023,8 +1030,8 @@ fn render_waterui_jsx_runtime_dts(catalog: &Catalog, hoisted: &HoistedTypes) -> 
          import type { Accessor, LocalizedText, MaybeReactive, Signal } from \"./index\";\n\n\
          export type Element = { readonly __brand: \"waterui.element\" };\n\
          export type Children = Element | readonly Children[] | null | undefined | false;\n\
-         export type LabelChildren = Element | string | LocalizedText | Accessor<string> | Accessor<LocalizedText> | (() => string | LocalizedText) | readonly LabelChildren[];\n\
-         export type TextChildren = string | number | bigint | LocalizedText | Accessor<string | number | bigint | LocalizedText> | (() => string | number | bigint | LocalizedText) | readonly TextChildren[];\n\n",
+         export type LabelChildren = Element | string | LocalizedText | Accessor<string | null | undefined> | Accessor<LocalizedText | null | undefined> | (() => string | LocalizedText | null | undefined) | readonly LabelChildren[];\n\
+         export type TextChildren = string | number | bigint | LocalizedText | Accessor<string | number | bigint | LocalizedText | null | undefined> | (() => string | number | bigint | LocalizedText | null | undefined) | readonly TextChildren[];\n\n",
     );
     hoisted.emit_definitions(&mut out, TypeContext::JsxAttribute)?;
     if !hoisted.definitions.is_empty() {

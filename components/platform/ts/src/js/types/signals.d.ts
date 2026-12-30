@@ -63,7 +63,10 @@ export declare function createMemo<T>(
 
 export declare function createEffect(fn: (previous: unknown) => void): void;
 
-export declare function createRoot<T>(fn: (dispose: () => void) => T): T;
+export declare function createRoot<T>(
+  fn: (dispose: () => void) => T,
+  contextOwner?: Owner | null,
+): T;
 
 export declare function createScope<T>(fn: (dispose: () => void) => T): T;
 
