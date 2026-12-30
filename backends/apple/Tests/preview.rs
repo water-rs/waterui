@@ -2469,10 +2469,12 @@ mod suite {
             let events = Rc::clone(&events);
             move || {
                 let seen = Rc::clone(&events);
-                waterui::prelude::text("Animation clock")
-                    .on_animation_frame(enabled.clone(), move |frame: AnimationFrame| {
+                waterui::prelude::text("Animation clock").on_animation_frame(
+                    enabled.clone(),
+                    move |frame: AnimationFrame| {
                         seen.borrow_mut().push(frame);
-                    })
+                    },
+                )
             }
         };
         let mut session = AppleOffscreenRenderer::new(mtm).mount(
