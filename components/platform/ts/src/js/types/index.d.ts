@@ -2,6 +2,8 @@
 
 export * from "./signals.js";
 export * from "./components.js";
+export { createResource } from "./resource.js";
+export type { AbsentSource, Resource, ResourceActions } from "./resource.js";
 export { useLocale, useTheme } from "./contexts.js";
 export type { Color, Locale, Theme } from "./contexts.js";
 export { t } from "./i18n.js";

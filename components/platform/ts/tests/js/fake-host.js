@@ -103,6 +103,7 @@ function displayKey(value) {
 export function createFakeHost(environment = {}) {
   const calls = [];
   const invocations = [];
+  const reports = [];
   let nextId = 1;
 
   const host = {
@@ -144,12 +145,43 @@ export function createFakeHost(environment = {}) {
           }
           side = truthy;
           slot.branch?.dispose();
-          slot.branch = truthy ? render(condition) : fallback ? fallback() : null;
+          slot.branch = truthy ? render() : fallback ? fallback() : null;
         });
         return dispose;
       });
       return slot;
     },
+
+    // Presents once, as the Rust table does: the first time `pending` reads
+    // false the fallback is disposed and the children stay.
+    suspense(pending, render, fallback) {
+      const slot = { id: nextId, type: "suspense", branch: null };
+      nextId += 1;
+      const content = render();
+      slot.content = content;
+      slot.dispose = createRoot((dispose) => {
+        const waiting = toSignal(pending);
+        createEffect(() => {
+          if (slot.branch === content) {
+            return;
+          }
+          if (waiting()) {
+            slot.branch ??= fallback ? fallback() : null;
+            return;
+          }
+          slot.branch?.dispose();
+          slot.branch = content;
+        });
+        return dispose;
+      });
+      return slot;
+    },
+
+    report(message) {
+      reports.push(message);
+    },
+
+    reports,
 
     each(each, render, by) {
       const slot = { id: nextId, type: "each", entries: [] };

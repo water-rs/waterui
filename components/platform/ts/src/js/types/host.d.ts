@@ -26,8 +26,8 @@ export interface Host {
   modify(handle: Handle, name: string, value: unknown): Handle;
   text(content: MaybeReactive<string | number>): Handle;
   show(
-    when: ReactiveInput<unknown>,
-    render: (item: Accessor<unknown>) => Branch,
+    when: ReactiveInput<boolean>,
+    render: () => Branch,
     fallback?: () => Branch,
   ): Handle;
   each(
@@ -35,6 +35,13 @@ export interface Host {
     render: (item: unknown, index: Accessor<number>) => Branch,
     by?: (item: unknown) => unknown,
   ): Handle;
+  suspense(
+    pending: ReactiveInput<boolean>,
+    render: () => Branch,
+    fallback?: () => Branch,
+  ): Handle;
+  /** Logs an error nothing in the module handled. */
+  report(message: string): void;
   environment(): HostEnvironment;
   /**
    * Dispatches one Rust closure held in the bridge's registry. `makeCallback`

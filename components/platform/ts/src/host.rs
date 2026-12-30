@@ -106,6 +106,20 @@ pub trait HostTable: 'static {
         render: &JsFunction,
         by: Option<&JsFunction>,
     ) -> Result<AnyView, Error>;
+
+    /// `<Suspense>`: presents the fallback until `pending` first reads
+    /// `false`, then the children.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error`] when a branch cannot be rendered.
+    fn suspense(
+        &self,
+        bridge: &Bridge,
+        pending: &JsValue,
+        render: &JsFunction,
+        fallback: Option<&JsFunction>,
+    ) -> Result<AnyView, Error>;
 }
 
 /// The property of `__waterui_host` one host function is registered under,
@@ -136,6 +150,14 @@ const EACH: HostEntry = HostEntry {
     name: "each",
     source: "globalThis.__waterui_host.each",
 };
+const SUSPENSE: HostEntry = HostEntry {
+    name: "suspense",
+    source: "globalThis.__waterui_host.suspense",
+};
+const REPORT: HostEntry = HostEntry {
+    name: "report",
+    source: "globalThis.__waterui_host.report",
+};
 const ENVIRONMENT: HostEntry = HostEntry {
     name: "environment",
     source: "globalThis.__waterui_host.environment",
@@ -152,7 +174,17 @@ const INVOKE: HostEntry = HostEntry {
 };
 
 /// Every entry the table object carries, in the order it is built.
-const ENTRIES: [HostEntry; 7] = [INVOKE, CREATE, MODIFY, TEXT, SHOW, EACH, ENVIRONMENT];
+const ENTRIES: [HostEntry; 9] = [
+    INVOKE,
+    CREATE,
+    MODIFY,
+    TEXT,
+    SHOW,
+    EACH,
+    SUSPENSE,
+    REPORT,
+    ENVIRONMENT,
+];
 
 /// The script name the host reads are attributed to in a stack trace.
 const SOURCE_NAME: &str = "waterui:host";
@@ -244,6 +276,23 @@ pub fn register(bridge: &Bridge, table: &Rc<dyn HostTable>) -> Result<HostFuncti
             table.each(bridge, items, render, by)
         }),
     )?;
+
+    engine.register(
+        SUSPENSE.name,
+        host_call(bridge, table, |table, bridge, args| {
+            let pending = argument(args, 0, "suspense(pending, render, fallback?)")?;
+            let render = function_argument(args, 1, "suspense(pending, render, fallback?)")?;
+            let fallback =
+                optional_function_argument(args, 2, "suspense(pending, render, fallback?)")?;
+            table.suspense(bridge, pending, render, fallback)
+        }),
+    )?;
+
+    engine.register(REPORT.name, |args: &[JsValue]| {
+        let message = string_argument(args, 0, "report(message)")?;
+        tracing::error!("{message}");
+        Ok(JsValue::Undefined)
+    })?;
 
     engine.register(ENVIRONMENT.name, {
         let weak = bridge.downgrade();

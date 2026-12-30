@@ -42,10 +42,12 @@
     createSignal: () => createSignal,
     createScope: () => createScope,
     createRoot: () => createRoot,
+    createResource: () => createResource,
     createMemo: () => createMemo,
     createEffect: () => createEffect,
     createContext: () => createContext,
     batch: () => batch,
+    Suspense: () => Suspense,
     Show: () => Show,
     Fragment: () => Fragment,
     For: () => For,
@@ -341,17 +343,17 @@
     node.compute = compute;
     node.equals = equalsOf(options);
     evaluate(node);
-    const memo = function() {
-      return readTracked(node);
-    };
-    memo.map = (f) => createMemo(() => f(memo()));
-    memo.peek = () => {
+    return readOnlyAccessor(() => readTracked(node), () => {
       updateIfNecessary(node);
       return node.value;
-    };
-    memo[MEMO] = true;
-    memo[EQUALS] = node.equals;
-    return memo;
+    }, node.equals);
+  }
+  function readOnlyAccessor(accessor, peek, equals) {
+    accessor.map = (f) => createMemo(() => f(accessor()));
+    accessor.peek = peek;
+    accessor[MEMO] = true;
+    accessor[EQUALS] = equals;
+    return accessor;
   }
   function createEffect(fn) {
     const node = newNode(Owner);
@@ -359,8 +361,9 @@
     node.isEffect = true;
     evaluate(node);
   }
-  function createRoot(fn) {
+  function createRoot(fn, contextOwner = null) {
     const root = newNode(null);
+    root.owner = contextOwner;
     const prevOwner = Owner;
     const prevListener = Listener;
     Owner = root;
@@ -653,6 +656,8 @@
       "text",
       "show",
       "each",
+      "suspense",
+      "report",
       "environment",
       "invoke"
     ]) {
@@ -723,7 +728,7 @@
         callback(value);
       });
       return dispose;
-    });
+    }, getOwner());
   }
   function toAccessor(value) {
     if (typeof value === "function") {
@@ -832,6 +837,123 @@
     return jsx(type, props);
   }
 
+  // src/js/resource.js
+  var SuspenseContext = createContext(null);
+  function createBoundary() {
+    const waiting = createSignal(0);
+    return {
+      pending: createMemo(() => waiting() > 0),
+      enter: () => waiting.update((count) => count + 1),
+      leave: () => waiting.update((count) => count - 1)
+    };
+  }
+  function isAbsent(source) {
+    return source === undefined || source === null || source === false;
+  }
+  function describe(error) {
+    return error instanceof Error ? `${error}
+${error.stack ?? ""}`.trimEnd() : String(error);
+  }
+  function createResource(source, fetcher) {
+    if (typeof fetcher !== "function") {
+      throw new TypeError("createResource(source, fetcher) requires a fetcher function");
+    }
+    const input = toSignal(source);
+    const value = createSignal(undefined);
+    const loading = createSignal(false);
+    const error = createSignal(undefined);
+    const boundaries = new Set;
+    let run = 0;
+    let resolved = false;
+    let errorObserved = false;
+    const finish = () => {
+      loading.set(false);
+      for (const boundary of boundaries) {
+        boundary.leave();
+      }
+      boundaries.clear();
+    };
+    const succeed = (id, next) => {
+      if (id !== run) {
+        return;
+      }
+      batch(() => {
+        resolved = true;
+        value.set(() => next);
+        finish();
+      });
+    };
+    const fail = (id, reason) => {
+      if (id !== run) {
+        return;
+      }
+      const failure = reason ?? new Error("a resource's fetcher rejected without a reason");
+      batch(() => {
+        error.set(() => failure);
+        finish();
+      });
+      if (!errorObserved) {
+        getHost().report(`a resource failed and nothing reads its \`error\`: ${describe(failure)}`);
+      }
+    };
+    const load = (current) => {
+      run += 1;
+      const id = run;
+      if (isAbsent(current)) {
+        batch(() => {
+          error.set(undefined);
+          finish();
+        });
+        return;
+      }
+      batch(() => {
+        error.set(undefined);
+        loading.set(true);
+      });
+      let result;
+      try {
+        result = untrack(() => fetcher(current));
+      } catch (reason) {
+        fail(id, reason);
+        return;
+      }
+      if (typeof result?.then === "function") {
+        result.then((next) => succeed(id, next), (reason) => fail(id, reason));
+      } else {
+        succeed(id, result);
+      }
+    };
+    createEffect(() => {
+      load(input());
+    });
+    if (getOwner() !== null) {
+      onCleanup(() => {
+        run += 1;
+        batch(finish);
+      });
+    }
+    const resource = readOnlyAccessor(() => {
+      if (!resolved && loading.peek()) {
+        const boundary = useContext(SuspenseContext);
+        if (boundary !== null && !boundaries.has(boundary)) {
+          boundaries.add(boundary);
+          boundary.enter();
+        }
+      }
+      return value();
+    }, value.peek, comparatorOf(value));
+    Object.defineProperties(resource, {
+      loading: { get: () => loading() },
+      error: {
+        get: () => {
+          errorObserved = true;
+          return error();
+        }
+      }
+    });
+    return [resource, { refetch: () => load(input.peek()) }];
+  }
+
   // src/js/components.js
   function branch(render) {
     const owner = getOwner();
@@ -845,10 +967,11 @@
   }
   function Show(props) {
     const host = getHost();
+    const when = toSignal(reactiveInput(props, "when"));
     const children = propValue(props, "children");
-    const render = isFunctionValue(children) ? branch((item) => children(item)) : branch(() => resolveElement(lazyProp(props, "children")()));
+    const render = isFunctionValue(children) ? branch(() => children(when)) : branch(() => resolveElement(lazyProp(props, "children")()));
     const fallback = propValue(props, "fallback") === undefined ? undefined : branch(() => resolveElement(lazyProp(props, "fallback")()));
-    return host.show(reactiveInput(props, "when"), render, fallback);
+    return host.show(createMemo(() => Boolean(when())), render, fallback);
   }
   function For(props) {
     const host = getHost();
@@ -857,6 +980,15 @@
       throw new TypeError("<For> requires a function child: <For each={items}>{(item, index) => …}</For>");
     }
     return host.each(reactiveInput(props, "each"), branch((item, index) => renderFn(item, index)), propValue(props, "by"));
+  }
+  function Suspense(props) {
+    const host = getHost();
+    const fallback = propValue(props, "fallback") === undefined ? undefined : branch(() => resolveElement(lazyProp(props, "fallback")()));
+    const boundary = createBoundary();
+    return SuspenseContext.Provider({
+      value: boundary,
+      children: () => host.suspense(boundary.pending, branch(() => resolveElement(lazyProp(props, "children")())), fallback)
+    });
   }
   function Box(props) {
     const host = getHost();

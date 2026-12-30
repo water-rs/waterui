@@ -442,17 +442,32 @@ export function createMemo(compute, options) {
   node.compute = compute;
   node.equals = equalsOf(options);
   evaluate(node);
-  const memo = function () {
-    return readTracked(node);
-  };
-  memo.map = (f) => createMemo(() => f(memo()));
-  memo.peek = () => {
-    updateIfNecessary(node);
-    return node.value;
-  };
-  memo[MEMO] = true;
-  memo[EQUALS] = node.equals;
-  return memo;
+  return readOnlyAccessor(
+    () => readTracked(node),
+    () => {
+      updateIfNecessary(node);
+      return node.value;
+    },
+    node.equals,
+  );
+}
+
+/**
+ * Dresses a tracked read as the read-only accessor `createMemo` returns.
+ * Library-internal: a primitive whose read does more than return a memo's
+ * value — a resource, which tells the enclosing `<Suspense>` it is pending —
+ * is still an accessor to everything that receives it.
+ *
+ * @param {() => unknown} accessor - The tracked read, which becomes the accessor.
+ * @param {() => unknown} peek - The same value without tracking.
+ * @param {(a: unknown, b: unknown) => boolean} equals
+ */
+export function readOnlyAccessor(accessor, peek, equals) {
+  accessor.map = (f) => createMemo(() => f(accessor()));
+  accessor.peek = peek;
+  accessor[MEMO] = true;
+  accessor[EQUALS] = equals;
+  return accessor;
 }
 
 /**
@@ -469,9 +484,14 @@ export function createEffect(fn) {
 /**
  * Runs `fn` under a fresh detached owner and returns its result. `fn` receives
  * the scope's `dispose`, which tears down everything the scope owns.
+ *
+ * `contextOwner` lends the root its context chain without owning it: the root
+ * still outlives that owner, but `useContext` inside it resolves as it would
+ * where the root was created.
  */
-export function createRoot(fn) {
+export function createRoot(fn, contextOwner = null) {
   const root = newNode(null);
+  root.owner = contextOwner;
   const prevOwner = Owner;
   const prevListener = Listener;
   Owner = root;

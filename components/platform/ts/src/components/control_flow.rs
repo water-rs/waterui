@@ -1,4 +1,4 @@
-//! `<Show>`: one branch presented at a time.
+//! `<Show>` and `<Suspense>`: one branch presented at a time.
 //!
 //! A branch is a JavaScript render callback's `{ handle, dispose }`: the view
 //! it built, and the teardown for the reactive scope it built it under. The
@@ -8,7 +8,7 @@
 //!
 //! [`Branch::render`] is also where a render callback's *exports* get an
 //! owner. A callback reaches back into the host while it builds — a nested
-//! `<Show>` exports its `when` accessor, a control registers a callback, a
+//! `<Show>` materializes its `when`, a control registers a callback, a
 //! `<For>` materializes its list — and every one of those lands in whatever
 //! mount scope is open. The scope open around a render callback is therefore
 //! the branch's own: opened before the call, closed into a [`ScopeOwner`] the
@@ -18,9 +18,12 @@
 //! the mount.
 
 use core::cell::RefCell;
+use core::future::poll_fn;
+use core::task::{Poll, Waker};
 use std::rc::Rc;
 
-use nami::{Computed, Signal, SignalExt as _};
+use nami::{Computed, Signal as _};
+use waterui_controls::suspense::Suspense;
 use waterui_core::{AnyView, Dynamic, Metadata, Retain};
 use waterui_ts::engine::{JsError, JsFunction, JsValue};
 
@@ -119,27 +122,24 @@ impl Drop for Branch {
     }
 }
 
-/// `<Show>`: presents the children while `when` reads truthy, the fallback
+/// `<Show>`: presents the children while `when` reads true, the fallback
 /// otherwise.
 ///
-/// The branch is built once per activation, not once per change: `when` is
-/// read as a truth value through a distinct signal, so a value that changes
-/// while staying on the same side updates the accessor the branch was handed
-/// and leaves the branch itself — and everything it owns — alone.
+/// The branch is built once per activation. The library reduces the author's
+/// `when` to a truth value and hands a function child its own accessor, so a
+/// value that changes while staying truthy never reaches this side.
 ///
 /// # Errors
 ///
-/// Returns [`JsError`] when `when` cannot be materialized, when the accessor
-/// cannot be exported, or when the first branch cannot be rendered.
+/// Returns [`JsError`] when `when` cannot be materialized or the first branch
+/// cannot be rendered.
 pub fn show(
     bridge: &Bridge,
     when: &JsValue,
     render: &JsFunction,
     fallback: Option<&JsFunction>,
 ) -> Result<AnyView, JsError> {
-    let source: Computed<JsValue> = bridge.materialize_computed(when)?;
-    let item = bridge.export_computed(&source)?;
-    let presented: Computed<bool> = source.map(|value| truthy(&value)).distinct().computed();
+    let presented: Computed<bool> = bridge.materialize_computed(when)?;
 
     let current: Rc<RefCell<Option<Branch>>> = Rc::new(RefCell::new(None));
     let build = {
@@ -149,11 +149,7 @@ pub fn show(
         let current = Rc::clone(&current);
         move |presented: bool| -> Result<AnyView, JsError> {
             let rendered = if presented {
-                Some(Branch::render(
-                    &bridge,
-                    &render,
-                    core::slice::from_ref(&item),
-                )?)
+                Some(Branch::render(&bridge, &render, &[])?)
             } else {
                 fallback
                     .as_ref()
@@ -179,27 +175,81 @@ pub fn show(
             "a <Show> branch could not be rendered, so it keeps its last view: {error}"
         ),
     });
-    // `presented` is retained beside its guard, and `source` beside it: a
-    // watch registration keeps neither alive, and `source` owns the
-    // JavaScript subscription that drives both.
+    // `presented` is retained beside its guard: a watch registration does not
+    // keep it alive, and it owns the JavaScript subscription that drives it.
     Ok(AnyView::new(Metadata::new(
         dynamic,
-        Retain::new((guard, current, presented, source)),
+        Retain::new((guard, current, presented)),
     )))
 }
 
-/// JavaScript truthiness, which is what `<Show when={…}>` reads.
-fn truthy(value: &JsValue) -> bool {
-    match value {
-        JsValue::Undefined | JsValue::Null => false,
-        JsValue::Bool(value) => *value,
-        JsValue::Number(value) => *value != 0.0 && !value.is_nan(),
-        JsValue::BigInt(_) => value.as_i64() != Some(0),
-        JsValue::String(value) => !value.is_empty(),
-        JsValue::Array(_)
-        | JsValue::Object(_)
-        | JsValue::Function(_)
-        | JsValue::ObjectRef(_)
-        | JsValue::Opaque(_) => true,
+/// `<Suspense>`: presents the fallback until nothing the children read is
+/// pending, then the children.
+///
+/// The children are built first, because building them is what reads the
+/// resources that make the boundary pending. When none is, they are the view.
+/// Otherwise they wait inside `WaterUI`'s own [`Suspense`], which presents the
+/// loading view, holds a capture until the content is in, and drops both
+/// branches if the boundary is unmounted while it waits. With no fallback the
+/// loading view is the one [`Suspense`] defaults to.
+///
+/// # Errors
+///
+/// Returns [`JsError`] when `pending` cannot be materialized or a branch
+/// cannot be rendered.
+pub fn suspense(
+    bridge: &Bridge,
+    pending: &JsValue,
+    render: &JsFunction,
+    fallback: Option<&JsFunction>,
+) -> Result<AnyView, JsError> {
+    let content = owned_branch(bridge, render)?;
+    let pending: Computed<bool> = bridge.materialize_computed(pending)?;
+    if !pending.snapshot() {
+        return Ok(content);
     }
+    let fallback = fallback
+        .map(|fallback| owned_branch(bridge, fallback))
+        .transpose()?;
+    let suspended = Suspense::new(async move {
+        settled(&pending).await;
+        content
+    });
+    Ok(match fallback {
+        Some(fallback) => AnyView::new(suspended.loading(fallback)),
+        None => AnyView::new(suspended),
+    })
+}
+
+/// Renders a branch as a view that disposes it when the view is dropped.
+fn owned_branch(bridge: &Bridge, render: &JsFunction) -> Result<AnyView, JsError> {
+    let (view, branch) = Branch::render(bridge, render, &[])?;
+    Ok(AnyView::new(Metadata::new(view, Retain::new(branch))))
+}
+
+/// Resolves once `pending` reads `false`.
+#[expect(
+    clippy::future_not_send,
+    reason = "polled by the main-thread executor, where the bridge and its signals live"
+)]
+async fn settled(pending: &Computed<bool>) {
+    let waker: Rc<RefCell<Option<Waker>>> = Rc::default();
+    let _guard = pending.watch({
+        let waker = Rc::clone(&waker);
+        move |_| {
+            let woken = waker.borrow_mut().take();
+            if let Some(woken) = woken {
+                woken.wake();
+            }
+        }
+    });
+    poll_fn(|context| {
+        if pending.snapshot() {
+            *waker.borrow_mut() = Some(context.waker().clone());
+            Poll::Pending
+        } else {
+            Poll::Ready(())
+        }
+    })
+    .await;
 }

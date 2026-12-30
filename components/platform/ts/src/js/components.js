@@ -12,9 +12,10 @@
 // or the render function itself. Reading `props.when` once would snapshot
 // `get when() { return flag() }` into a boolean the host could never update.
 
-import { getHost, isSignal } from "./host.js";
-import { createScope, getOwner, isMemo, runWithOwner } from "./signals.js";
+import { getHost, isSignal, toSignal } from "./host.js";
+import { createMemo, createScope, getOwner, isMemo, runWithOwner } from "./signals.js";
 import { hasSpread, lazyProp, propValue, reactiveInput } from "./jsx-runtime.js";
+import { SuspenseContext, createBoundary } from "./resource.js";
 
 function branch(render) {
   const owner = getOwner();
@@ -42,18 +43,22 @@ function isFunctionValue(value) {
  * is truthy, the fallback otherwise. A function child is a render prop that
  * receives an accessor of the current truthy value. The non-function form
  * re-reads the child on every activation so a disposed branch never resurfaces.
+ *
+ * Only the truth of `when` reaches the host. The value itself stays here, so
+ * it may be one that cannot cross the seam, such as an `Error`.
  */
 export function Show(props) {
   const host = getHost();
+  const when = toSignal(reactiveInput(props, "when"));
   const children = propValue(props, "children");
   const render = isFunctionValue(children)
-    ? branch((item) => children(item))
+    ? branch(() => children(when))
     : branch(() => resolveElement(lazyProp(props, "children")()));
   const fallback =
     propValue(props, "fallback") === undefined
       ? undefined
       : branch(() => resolveElement(lazyProp(props, "fallback")()));
-  return host.show(reactiveInput(props, "when"), render, fallback);
+  return host.show(createMemo(() => Boolean(when())), render, fallback);
 }
 
 /**
@@ -76,6 +81,32 @@ export function For(props) {
     branch((item, index) => renderFn(item, index)),
     propValue(props, "by"),
   );
+}
+
+/**
+ * `<Suspense fallback={…}>…</Suspense>` — presents the fallback until every
+ * resource its children read has produced a value or failed, then the
+ * children. The children are built immediately, reading `undefined` from what
+ * is pending, and presented once: a later `refetch` keeps them on screen with
+ * the last value. The fallback is built outside the boundary, so a resource it
+ * reads suspends an enclosing `<Suspense>` rather than this one.
+ */
+export function Suspense(props) {
+  const host = getHost();
+  const fallback =
+    propValue(props, "fallback") === undefined
+      ? undefined
+      : branch(() => resolveElement(lazyProp(props, "fallback")()));
+  const boundary = createBoundary();
+  return SuspenseContext.Provider({
+    value: boundary,
+    children: () =>
+      host.suspense(
+        boundary.pending,
+        branch(() => resolveElement(lazyProp(props, "children")())),
+        fallback,
+      ),
+  });
 }
 
 /**

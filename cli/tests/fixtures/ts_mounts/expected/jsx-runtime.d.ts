@@ -4,8 +4,8 @@ import type { Accessor, LocalizedText, MaybeReactive, Signal } from "./index";
 
 export type Element = { readonly __brand: "waterui.element" };
 export type Children = Element | readonly Children[] | null | undefined | false;
-export type LabelChildren = Element | string | LocalizedText | Accessor<string> | Accessor<LocalizedText> | (() => string | LocalizedText) | readonly LabelChildren[];
-export type TextChildren = string | number | bigint | LocalizedText | Accessor<string | number | bigint | LocalizedText> | (() => string | number | bigint | LocalizedText) | readonly TextChildren[];
+export type LabelChildren = Element | string | LocalizedText | Accessor<string | null | undefined> | Accessor<LocalizedText | null | undefined> | (() => string | LocalizedText | null | undefined) | readonly LabelChildren[];
+export type TextChildren = string | number | bigint | LocalizedText | Accessor<string | number | bigint | LocalizedText | null | undefined> | (() => string | number | bigint | LocalizedText | null | undefined) | readonly TextChildren[];
 
 export interface WateruiModifiers {
   /**

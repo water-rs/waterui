@@ -111,7 +111,7 @@ the locale — arrive as `Accessor`s.
 
 ## Control flow
 
-Four control-flow components ship with the library. Each branch callback
+Control-flow components ship with the library. Each branch callback
 runs under a fresh reactive scope, so a disposed branch's signals and
 `onCleanup`s die with it.
 
@@ -158,6 +158,44 @@ modifier twice, which JSX's duplicate-attribute rule otherwise forbids:
 
 `<Box>` takes only modifier attributes — a configuration attribute or a
 non-element child is an error.
+
+## Loading asynchronous values
+
+`createResource` turns an async function into a signal, and `<Suspense>`
+presents its fallback until every resource its children read has a value:
+
+```tsx
+import { Suspense, createResource } from "waterui";
+
+function Profile(props) {
+  const [user, { refetch }] = createResource(() => props.userId, props.loadUser);
+  return (
+    <Suspense fallback={<Text>Loading…</Text>}>
+      <VStack>
+        <Text>{user()?.name}</Text>
+        <Show when={user.error}>
+          <Button onTap={refetch}>Try again</Button>
+        </Show>
+      </VStack>
+    </Suspense>
+  );
+}
+```
+
+The fetcher runs for the source's current value and again whenever the source
+changes; `undefined`, `null` and `false` mean there is nothing to fetch yet.
+Only the latest run counts, so a slow answer never replaces a newer one.
+
+`user()` is `undefined` until the first value arrives and keeps the last value
+after that, while a later run is in flight and when one fails. `user.loading`
+and `user.error` describe the latest run. A failure also ends the wait, so
+the children are where it is shown; one whose `error` nothing reads is logged.
+
+The children are built right away and presented once. Read a resource with
+`user()?.name`, not `user().name`: the first read happens before there is a
+value. A resource a revealed boundary meets later does not bring the fallback
+back — give that part of the view its own `<Suspense>`. Without a `fallback`,
+the platform's loading indicator is shown.
 
 ## Mounting from Rust
 

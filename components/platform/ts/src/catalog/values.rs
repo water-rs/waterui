@@ -213,6 +213,10 @@ impl FromJs for TextContent {
     fn from_js(value: &JsValue, bridge: &Bridge) -> Result<Self, JsError> {
         match value {
             JsValue::String(text) => Ok(Self::Verbatim(Str::from(text.clone()))),
+            // JSX renders an absent child as nothing. A constant one is gone
+            // before it reaches the host; this is the reactive one, such as a
+            // field of a resource that is still pending.
+            JsValue::Undefined | JsValue::Null => Ok(Self::Verbatim(Str::new())),
             JsValue::Number(number) => Ok(Self::Verbatim(Str::from(number.to_string()))),
             JsValue::BigInt(_) => value
                 .as_i64()

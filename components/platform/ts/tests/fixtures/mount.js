@@ -297,17 +297,17 @@
     node.compute = compute;
     node.equals = equalsOf(options);
     evaluate(node);
-    const memo = function() {
-      return readTracked(node);
-    };
-    memo.map = (f) => createMemo(() => f(memo()));
-    memo.peek = () => {
+    return readOnlyAccessor(() => readTracked(node), () => {
       updateIfNecessary(node);
       return node.value;
-    };
-    memo[MEMO] = true;
-    memo[EQUALS] = node.equals;
-    return memo;
+    }, node.equals);
+  }
+  function readOnlyAccessor(accessor, peek, equals) {
+    accessor.map = (f) => createMemo(() => f(accessor()));
+    accessor.peek = peek;
+    accessor[MEMO] = true;
+    accessor[EQUALS] = equals;
+    return accessor;
   }
   function createEffect(fn) {
     const node = newNode(Owner);
@@ -315,8 +315,9 @@
     node.isEffect = true;
     evaluate(node);
   }
-  function createRoot(fn) {
+  function createRoot(fn, contextOwner = null) {
     const root = newNode(null);
+    root.owner = contextOwner;
     const prevOwner = Owner;
     const prevListener = Listener;
     Owner = root;
@@ -401,6 +402,8 @@
       "text",
       "show",
       "each",
+      "suspense",
+      "report",
       "environment",
       "invoke"
     ]) {
@@ -471,7 +474,7 @@
         callback(value);
       });
       return dispose;
-    });
+    }, getOwner());
   }
   function toAccessor(value) {
     if (typeof value === "function") {

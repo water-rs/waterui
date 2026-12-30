@@ -17,6 +17,7 @@ import {
   createMemo,
   createRoot,
   createSignal,
+  getOwner,
   isAccessor,
   isMemo,
   isSignal,
@@ -54,8 +55,11 @@ export { isAccessor, isMemo, isSignal };
  * @property {(component: string, config: object, children: unknown[]) => Handle} create
  * @property {(handle: Handle, name: string, value: unknown) => Handle} modify
  * @property {(content: unknown) => Handle} text
- * @property {(when: unknown, render: (item: () => unknown) => Branch, fallback?: () => Branch) => Handle} show
+ * @property {(when: unknown, render: () => Branch, fallback?: () => Branch) => Handle} show
  * @property {(each: unknown, render: (item: unknown, index: () => number) => Branch, by?: (item: unknown) => unknown) => Handle} each
+ * @property {(pending: unknown, render: () => Branch, fallback?: () => Branch) => Handle} suspense
+ * @property {(message: string) => void} report - Logs an error nothing in the
+ *   module handled, such as a failed resource whose `error` nobody reads.
  * @property {() => HostEnvironment} environment
  * @property {(id: number, ...args: unknown[]) => unknown} invoke - Dispatches
  *   one Rust closure held in the bridge's registry. It travels with the table
@@ -93,6 +97,8 @@ export function installHost(host) {
     "text",
     "show",
     "each",
+    "suspense",
+    "report",
     "environment",
     "invoke",
   ]) {
@@ -237,7 +243,7 @@ export function subscribe(source, callback) {
       callback(value);
     });
     return dispose;
-  });
+  }, getOwner());
 }
 
 /**
