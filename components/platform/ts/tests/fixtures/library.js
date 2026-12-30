@@ -1094,6 +1094,7 @@ ${error.stack ?? ""}`.trimEnd() : String(error);
     read: () => read,
     mount: () => mount,
     makeCallback: () => makeCallback,
+    makeAsyncCallback: () => makeAsyncCallback,
     installRuntimeGlobal: () => installRuntimeGlobal,
     installHost: () => installHost,
     getHost: () => getHost
@@ -1107,6 +1108,12 @@ ${error.stack ?? ""}`.trimEnd() : String(error);
     }
     const { invoke } = getHost();
     return (...args) => invoke(id, ...args);
+  }
+  function makeAsyncCallback(id) {
+    const call = makeCallback(id);
+    return (...args) => new Promise((resolve, reject) => {
+      call(resolve, (message) => reject(new Error(message)), ...args);
+    });
   }
   function installRuntimeGlobal(modules, contracts = {}) {
     if (modules === null || typeof modules !== "object") {
@@ -1129,6 +1136,7 @@ ${error.stack ?? ""}`.trimEnd() : String(error);
       createSignal,
       createMemo,
       makeCallback,
+      makeAsyncCallback,
       modules,
       contracts
     });

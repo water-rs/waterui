@@ -50,6 +50,13 @@ pub enum Schema {
     ViewBuilder,
     /// See [`TypeSchema::Callback`].
     Callback(Vec<Self>),
+    /// See [`TypeSchema::AsyncCallback`].
+    AsyncCallback {
+        /// What the function takes.
+        argument: Box<Self>,
+        /// What the promise resolves with.
+        result: Box<Self>,
+    },
     /// See [`TypeSchema::Union`].
     Union(Vec<Self>),
     /// See [`TypeSchema::Struct`].
@@ -245,6 +252,10 @@ impl From<&TypeSchema> for Schema {
             TypeSchema::Union(members) => Self::Union(members.iter().map(Self::from).collect()),
             TypeSchema::View => Self::View,
             TypeSchema::ViewBuilder => Self::ViewBuilder,
+            TypeSchema::AsyncCallback { argument, result } => Self::AsyncCallback {
+                argument: Box::new((*argument).into()),
+                result: Box::new((*result).into()),
+            },
             TypeSchema::Callback(arguments) => {
                 Self::Callback(arguments.iter().map(Self::from).collect())
             }

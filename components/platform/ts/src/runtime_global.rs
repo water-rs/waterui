@@ -85,6 +85,10 @@ const MAKE_CALLBACK: Entry = Entry {
     name: "makeCallback",
     source: "globalThis.__waterui_runtime.makeCallback",
 };
+const MAKE_ASYNC_CALLBACK: Entry = Entry {
+    name: "makeAsyncCallback",
+    source: "globalThis.__waterui_runtime.makeAsyncCallback",
+};
 const MODULES: Entry = Entry {
     name: "modules",
     source: "globalThis.__waterui_runtime.modules",
@@ -114,6 +118,7 @@ pub struct RuntimeGlobal {
     create_signal: JsFunction,
     create_memo: JsFunction,
     make_callback: JsFunction,
+    make_async_callback: JsFunction,
     modules: BTreeMap<Str, JsFunction>,
     contracts: BTreeMap<Str, u64>,
 }
@@ -147,6 +152,7 @@ impl RuntimeGlobal {
             create_signal: function(engine, &CREATE_SIGNAL)?,
             create_memo: function(engine, &CREATE_MEMO)?,
             make_callback: function(engine, &MAKE_CALLBACK)?,
+            make_async_callback: function(engine, &MAKE_ASYNC_CALLBACK)?,
             modules: modules(engine)?,
             contracts: contracts(engine)?,
         })
@@ -231,6 +237,13 @@ impl RuntimeGlobal {
     #[must_use]
     pub const fn make_callback(&self) -> &JsFunction {
         &self.make_callback
+    }
+
+    /// `makeAsyncCallback(id)` — the JS function wrapping a registered
+    /// asynchronous Rust closure, which returns a promise.
+    #[must_use]
+    pub const fn make_async_callback(&self) -> &JsFunction {
+        &self.make_async_callback
     }
 
     /// The module the bundle carries under `id`.

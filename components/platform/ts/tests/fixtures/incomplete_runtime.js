@@ -17,6 +17,7 @@ globalThis.__waterui_runtime = {
   createSignal: (value) => () => value,
   createMemo: (compute) => compute,
   makeCallback: () => () => {},
+  makeAsyncCallback: () => () => {},
   modules: {},
   contracts: {},
 };

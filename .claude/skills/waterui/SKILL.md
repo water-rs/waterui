@@ -752,7 +752,8 @@ let view = tsx!(
   text (`{ key }` / `{ key, args }`) and `t` calls look up `TranslationCatalog`.
 - Async data is `const [user, { refetch }] = createResource(source, fetcher)`. `user()` is
   `undefined` until the first value, so read it as `user()?.name`; `<Suspense fallback>`
-  waits for the resources its children read, once. `user.error` holds a failure.
+  waits for the resources its children read, once. `user.error` holds a failure. A Rust
+  fetcher is a `waterui::ts::AsyncCallback<A, T>` prop, `(arg0: A) => Promise<T>` in TSX.
 - Tests are ordinary `#[waterui::test]`s over the mounted tree. The test host loads its
   bundle from the path in the `WATERUI_TS_BUNDLE` environment variable; `water` has no
   `test` subcommand and `water preview` does not set it, so a `tsx!` mount fails naming

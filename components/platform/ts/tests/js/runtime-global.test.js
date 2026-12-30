@@ -2,7 +2,7 @@
 // the host table it installs through it.
 
 import { afterEach, describe, expect, test } from "bun:test";
-import { installRuntimeGlobal, makeCallback } from "../../src/js/runtime-global.js";
+import { installRuntimeGlobal, makeAsyncCallback, makeCallback } from "../../src/js/runtime-global.js";
 import { getHost, installHost, read, uninstallHost, write } from "../../src/js/host.js";
 import { createEffect, createRoot, createSignal } from "../../src/js/signals.js";
 import { createFakeHost } from "./fake-host.js";
@@ -21,6 +21,7 @@ const REQUIRED_FUNCTIONS = [
   "createSignal",
   "createMemo",
   "makeCallback",
+  "makeAsyncCallback",
 ];
 
 afterEach(() => {
@@ -92,6 +93,23 @@ describe("installRuntimeGlobal", () => {
 
     expect(globalThis.__waterui_runtime).toBe(second);
     expect(second).not.toBe(first);
+  });
+});
+
+describe("makeAsyncCallback", () => {
+  test("settles through the functions it hands the callback", async () => {
+    const table = createFakeHost();
+    installHost(table);
+    const load = makeAsyncCallback(7);
+
+    const resolved = load(1);
+    const rejected = load(2);
+    const [[id, resolve, , argument], [, , reject]] = table.invocations;
+    expect([id, argument]).toEqual([7, 1]);
+    resolve("one");
+    reject("offline");
+    expect(await resolved).toBe("one");
+    await expect(rejected).rejects.toThrow("offline");
   });
 });
 

@@ -21,6 +21,7 @@
 //! | [`Accessor`] | a memo over a signal the bridge pushes |
 //! | [`View`] | an opaque view slot |
 //! | [`Callback`] | a function wrapping a registered Rust closure |
+//! | [`AsyncCallback`](waterui_ts_schema::TypeSchema::AsyncCallback) | a function returning a promise |
 //! | [`Struct`] | an object with the field names as properties |
 //! | [`Enum`] | a string, or `{ type, value }` |
 //!
@@ -46,6 +47,7 @@
 //! [`Struct`]: waterui_ts_schema::TypeSchema::Struct
 //! [`Enum`]: waterui_ts_schema::TypeSchema::Enum
 
+mod async_callback;
 mod callback;
 mod collection;
 mod reactive;
@@ -54,6 +56,8 @@ mod scalar;
 pub mod support;
 
 use waterui_ts_engine::{JsError, JsValue};
+
+pub use async_callback::AsyncCallback;
 
 use crate::bridge::Bridge;
 

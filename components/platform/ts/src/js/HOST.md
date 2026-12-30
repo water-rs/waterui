@@ -245,6 +245,7 @@ The bundle entry the CLI generates therefore ends with one call —
 | `createSignal(value)` | Creates the JS signal a Rust `Binding<T>` is exported as. |
 | `createMemo(compute)` | Wraps the pushed signal a Rust `Computed<T>` is exported as, so JS sees a read-only accessor. |
 | `makeCallback(id)` | The JS function wrapping a Rust closure held in the bridge's registry. |
+| `makeAsyncCallback(id)` | The same for an asynchronous closure: returns a promise, and calls the closure with `resolve` and `reject` before the arguments. `reject` takes the error's message. |
 | `modules` | Module id → that module's default export. |
 | `contracts` | Module id → the hexadecimal props contract hash that module was built against. |
 

@@ -774,6 +774,29 @@ mod catalog {
     }
 
     #[test]
+    fn an_async_callback_round_trips_and_renders_as_a_promise() {
+        const LOAD: TypeSchema = TypeSchema::AsyncCallback {
+            argument: &TypeSchema::Bool,
+            result: &TypeSchema::Option(&TypeSchema::String),
+        };
+        const ENCODED_LOAD: [u8; crate::encoded_len(&LOAD) + 1] =
+            crate::encode::<{ crate::encoded_len(&LOAD) + 1 }>(&LOAD);
+        assert_eq!(
+            LOAD.to_string(),
+            "(arg0: boolean) => Promise<string | null>"
+        );
+        assert_eq!(
+            decode(payload(&ENCODED_LOAD)).expect("an async callback decodes"),
+            crate::owned::Schema::from(&LOAD)
+        );
+        let refresh = TypeSchema::AsyncCallback {
+            argument: &TypeSchema::Unit,
+            result: &TypeSchema::Unit,
+        };
+        assert_eq!(refresh.to_string(), "() => Promise<void>");
+    }
+
+    #[test]
     fn each_decoder_refuses_the_other_payload_kinds() {
         const MOUNT: [u8; crate::mount_encoded_len("src/promo.tsx", "PromoProps", 7) + 1] =
             crate::encode_mount("src/promo.tsx", "PromoProps", 7);

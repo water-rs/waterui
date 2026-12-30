@@ -1262,6 +1262,10 @@ impl HoistedTypes {
                 self.collect(key);
                 self.collect(value);
             }
+            owned::Schema::AsyncCallback { argument, result } => {
+                self.collect(argument);
+                self.collect(result);
+            }
             owned::Schema::Callback(args) | owned::Schema::Union(args) => {
                 for item in args {
                     self.collect(item);
@@ -1354,6 +1358,10 @@ fn scan_imports(
         owned::Schema::Map { key, value } => {
             scan_imports(key, uses_signal, uses_accessor, uses_view);
             scan_imports(value, uses_signal, uses_accessor, uses_view);
+        }
+        owned::Schema::AsyncCallback { argument, result } => {
+            scan_imports(argument, uses_signal, uses_accessor, uses_view);
+            scan_imports(result, uses_signal, uses_accessor, uses_view);
         }
         owned::Schema::Callback(items) | owned::Schema::Union(items) => {
             for item in items {
@@ -1448,6 +1456,16 @@ fn render_schema(
         }
         owned::Schema::View => "Element".to_owned(),
         owned::Schema::ViewBuilder => "() => Element".to_owned(),
+        owned::Schema::AsyncCallback { argument, result } => {
+            let parameter = if **argument == owned::Schema::Unit {
+                String::new()
+            } else {
+                let ty = render_schema(argument, hoisted, TypeContext::PropsValue)?;
+                format!("arg0: {ty}")
+            };
+            let result = render_schema(result, hoisted, TypeContext::PropsValue)?;
+            format!("({parameter}) => Promise<{result}>")
+        }
         owned::Schema::Callback(args) => {
             let mut rendered_args = Vec::with_capacity(args.len());
             for (index, arg) in args.iter().enumerate() {
@@ -1507,6 +1525,7 @@ fn render_schema_atom(
         owned::Schema::Option(_)
             | owned::Schema::Union(_)
             | owned::Schema::Callback(_)
+            | owned::Schema::AsyncCallback { .. }
             | owned::Schema::ViewBuilder
     ) || matches!(schema, owned::Schema::Accessor(_) if ctx == TypeContext::JsxAttribute)
         || matches!(schema, owned::Schema::Enum(e) if hoisted.definitions.get(e.name()).is_none_or(|d| !d.matches_enum(e)));
@@ -1794,6 +1813,13 @@ mod tests {
                         "onDismiss".to_owned(),
                         owned::Schema::Callback(vec![owned::Schema::Bool]),
                     ),
+                    owned::Field::new(
+                        "loadBadge".to_owned(),
+                        owned::Schema::AsyncCallback {
+                            argument: Box::new(owned::Schema::String),
+                            result: Box::new(owned::Schema::Bool),
+                        },
+                    ),
                     owned::Field::new("footer".to_owned(), owned::Schema::ViewBuilder),
                 ],
             ),
@@ -1813,6 +1839,7 @@ mod tests {
         assert!(dts.contains("  enabled: Signal<boolean>;"));
         assert!(dts.contains("  note?: string | null;"));
         assert!(dts.contains("  onDismiss: (arg0: boolean) => void;"));
+        assert!(dts.contains("  loadBadge: (arg0: string) => Promise<boolean>;"));
         assert!(dts.contains("  footer: () => Element;"));
         assert!(dts.contains("export type ModuleDefaultExport = (props: Props) => Element;"));
     }

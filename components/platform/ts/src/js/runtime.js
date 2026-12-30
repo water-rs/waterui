@@ -12,4 +12,4 @@ export {
   write,
 } from "./host.js";
 export { mount } from "./contexts.js";
-export { installRuntimeGlobal, makeCallback } from "./runtime-global.js";
+export { installRuntimeGlobal, makeAsyncCallback, makeCallback } from "./runtime-global.js";

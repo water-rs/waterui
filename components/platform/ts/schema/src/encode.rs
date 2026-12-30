@@ -235,6 +235,11 @@ pub const fn put_node(buf: &mut [u8], pos: usize, node: &TypeSchema, depth: usiz
             let pos = put(buf, pos, tag::CALLBACK);
             put_nodes(buf, pos, arguments, depth + 1)
         }
+        TypeSchema::AsyncCallback { argument, result } => {
+            let pos = put(buf, pos, tag::ASYNC_CALLBACK);
+            let pos = put_node(buf, pos, argument, depth + 1);
+            put_node(buf, pos, result, depth + 1)
+        }
         TypeSchema::Struct(schema) => {
             assert!(!schema.name().is_empty(), "a struct name must not be empty");
             let pos = put(buf, pos, tag::STRUCT);

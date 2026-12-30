@@ -168,7 +168,7 @@ presents its fallback until every resource its children read has a value:
 import { Suspense, createResource } from "waterui";
 
 function Profile(props) {
-  const [user, { refetch }] = createResource(() => props.userId, props.loadUser);
+  const [user, { refetch }] = createResource(props.userId, props.loadUser);
   return (
     <Suspense fallback={<Text>Loading…</Text>}>
       <VStack>
@@ -190,6 +190,24 @@ Only the latest run counts, so a slow answer never replaces a newer one.
 after that, while a later run is in flight and when one fails. `user.loading`
 and `user.error` describe the latest run. A failure also ends the wait, so
 the children are where it is shown; one whose `error` nothing reads is logged.
+
+The fetcher is usually Rust. An `AsyncCallback` in the props is an async
+function on the Rust side and one returning a promise here:
+
+```rust
+use waterui::ts::AsyncCallback;
+
+#[derive(TsProps)]
+struct ProfileProps {
+    user_id: Binding<u32>,
+    load_user: AsyncCallback<u32, User>, // (arg0: number) => Promise<User>
+}
+
+let load_user = AsyncCallback::new(async |id: u32| api.user(id).await);
+```
+
+`Ok` resolves the promise, `Err` rejects it with an `Error` carrying the
+message, and unmounting the module cancels what is still running.
 
 The children are built right away and presented once. Read a resource with
 `user()?.name`, not `user().name`: the first read happens before there is a
@@ -235,7 +253,8 @@ mount site. `#[derive(TsProps)]` makes it a contract: the TypeScript
 interface and the Rust struct are checked against each other by hash —
 mounting a bundle built against a different contract is a typed error
 naming both hashes. `String` projects to `string`, `Binding<T>` to
-`Signal<T>`, `Box<dyn Fn()>` to `() => void`. Fields and unit-only enum
+`Signal<T>`, `Box<dyn Fn()>` to `() => void`, `AsyncCallback<A, T>` to
+`(arg0: A) => Promise<T>`. Fields and unit-only enum
 variants project to `camelCase` by default (`on_dismiss` → `onDismiss`,
 `BottomTrailing` → `"bottomTrailing"`); container-level
 `#[ts(rename_all = "…")]` selects another convention and `#[ts(rename = "…")]`

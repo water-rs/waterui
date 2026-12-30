@@ -24,7 +24,9 @@
 
 mod support;
 
+use core::cell::Cell;
 use core::num::NonZeroUsize;
+use std::rc::Rc;
 
 use nami::Binding;
 use nami::collection::{BindingList, SignalCollection};
@@ -51,9 +53,10 @@ use waterui_core::views::ForEach;
 use waterui_locale::{Locale, TranslationCatalog, locales};
 use waterui_testing::{OffscreenApp, Role};
 use waterui_ts::engine::JsValue;
+use waterui_ts::{AsyncCallback, IntoJs as _};
 
 use support::{
-    Module, assert_same_pixels, mount_error, mount_view_offscreen, rust_pixels, rust_tree,
+    Module, assert_same_pixels, mount_error, mount_view_offscreen, render, rust_pixels, rust_tree,
 };
 
 /// Mounts the JSX form and the Rust form and asserts they are one tree.
@@ -1834,6 +1837,84 @@ fn ts_suspense_reveals_its_children_when_the_resource_fails() {
 fn ts_suspense_without_a_fallback_shows_the_loading_indicator() {
     let module = suspended("");
     assert_eq!(module.tree(), rust_tree(loading()));
+}
+
+/// A `<Text>` over a resource whose fetcher is the Rust function `load`, which
+/// the module reaches once the test sets `globalThis.id`.
+fn loading_through(load: AsyncCallback<u32, String>) -> Module {
+    let module = Module::mount(
+        r#"globalThis.id = waterui.createSignal(undefined);
+        wateruiRuntime.installRuntimeGlobal({ main: () => {
+            const [name] = waterui.createResource(globalThis.id, (id) => globalThis.load(id));
+            return waterui.jsx("Text", {
+                children: () => name.error ? `Failed: ${name.error.message}` : name(),
+            });
+        } });"#,
+    );
+    let load = load.into_js(module.bridge()).expect("the function exports");
+    let JsValue::Function(hold) = module.eval("(load) => { globalThis.load = load; }") else {
+        panic!("an arrow function crosses as a function");
+    };
+    module
+        .bridge()
+        .call(&hold, &[load])
+        .expect("JavaScript holds it");
+    module
+}
+
+#[test]
+fn ts_an_async_rust_function_settles_the_promise_it_returned() {
+    let module = loading_through(AsyncCallback::new(async |id: u32| match id {
+        1 => Ok(String::from("Ada")),
+        _ => Err(std::io::Error::other("no such user")),
+    }));
+    let mut app = module.app();
+
+    module.eval("globalThis.id.set(1)");
+    app.settle();
+    app.query().label("Ada").assert_exists();
+
+    module.eval("globalThis.id.set(2)");
+    app.settle();
+    app.query().label("Failed: no such user").assert_exists();
+
+    module.eval("globalThis.id.set('three')");
+    app.settle();
+    let tree = render(app.tree());
+    assert!(
+        tree.contains("argument 0"),
+        "an argument of the wrong type rejects: {tree}"
+    );
+}
+
+#[test]
+fn ts_unmounting_cancels_an_async_rust_function() {
+    struct Cancelled(Rc<Cell<bool>>);
+    impl Drop for Cancelled {
+        fn drop(&mut self) {
+            self.0.set(true);
+        }
+    }
+
+    let cancelled = Rc::new(Cell::new(false));
+    let module = loading_through(AsyncCallback::new({
+        let cancelled = Rc::clone(&cancelled);
+        async move |_: u32| {
+            let _guard = Cancelled(Rc::clone(&cancelled));
+            core::future::pending::<Result<String, std::io::Error>>().await
+        }
+    }));
+    let mut app = module.app();
+    module.eval("globalThis.id.set(1)");
+    app.settle();
+    assert!(
+        !cancelled.get(),
+        "the future runs while the module is mounted"
+    );
+
+    drop(module);
+    app.settle();
+    assert!(cancelled.get());
 }
 
 #[test]

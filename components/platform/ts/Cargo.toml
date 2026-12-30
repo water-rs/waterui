@@ -32,6 +32,8 @@ waterui-shape = { workspace = true, default-features = false }
 waterui-text.workspace = true
 waterui-url.workspace = true
 nami.workspace = true
+# The local executor an `AsyncCallback`'s future runs on.
+executor-core.workspace = true
 suiteki.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
@@ -51,7 +53,6 @@ serde = { workspace = true, features = ["derive", "std"], optional = true }
 ed25519-dalek = { version = "3", default-features = false, features = ["fast"], optional = true }
 waterkit-fs = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
-executor-core = { workspace = true, optional = true }
 blocking = { workspace = true, optional = true }
 futures-lite = { workspace = true, optional = true }
 
@@ -88,7 +89,6 @@ ota = [
     "dep:ed25519-dalek",
     "dep:waterkit-fs",
     "dep:url",
-    "dep:executor-core",
     "dep:blocking",
     "dep:futures-lite",
     "dep:zenwave",
