@@ -29,12 +29,14 @@ type LocalFuture<T> = Pin<Box<dyn Future<Output = Result<T, waterui_core::Error>
 /// futures still running. A function that needs several values takes a struct
 /// deriving `TsType`; one that needs none takes `()`.
 ///
-/// ```no_run
+/// The futures run on the main thread, so blocking work inside one stalls the
+/// interface: await it from a thread pool instead.
+///
+/// ```
 /// use waterui_ts::AsyncCallback;
 ///
-/// let load_name = AsyncCallback::new(async |id: u32| {
-///     std::fs::read_to_string(format!("users/{id}"))
-/// });
+/// # async fn fetch_name(id: u32) -> Result<String, std::io::Error> { Ok(id.to_string()) }
+/// let load_name = AsyncCallback::new(async |id: u32| fetch_name(id).await);
 /// # let _: AsyncCallback<u32, String> = load_name;
 /// ```
 pub struct AsyncCallback<A, T>(Rc<dyn Fn(A) -> LocalFuture<T>>);
