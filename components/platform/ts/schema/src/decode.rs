@@ -430,6 +430,10 @@ impl Reader<'_> {
             tag::VIEW => owned::Schema::View,
             tag::VIEW_BUILDER => owned::Schema::ViewBuilder,
             tag::CALLBACK => owned::Schema::Callback(self.nodes()?),
+            tag::ASYNC_CALLBACK => owned::Schema::AsyncCallback {
+                argument: self.child()?,
+                result: self.child()?,
+            },
             tag::STRUCT => {
                 let name_offset = self.pos;
                 let name = self.string()?;

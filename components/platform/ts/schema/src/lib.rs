@@ -84,6 +84,7 @@
 //! | `AnyView` | `View` | [`TypeSchema::View`] |
 //! | a JavaScript view builder | `() => JSX.Element` | [`TypeSchema::ViewBuilder`] |
 //! | `Box`/`Rc<dyn Fn(A)>`, `fn(A)` — at most 8 arguments | `(arg0: A) => void` | [`TypeSchema::Callback`] |
+//! | `waterui_ts::AsyncCallback<A, T>` | `(arg0: A) => Promise<T>` | [`TypeSchema::AsyncCallback`] |
 //! | `#[derive(TsType)]` struct | object type | [`TypeSchema::Struct`] |
 //! | `#[derive(TsType)]` enum | string union or tagged object | [`TypeSchema::Enum`] |
 //! | `Option<T>` | `T \| null` | [`TypeSchema::Option`] |

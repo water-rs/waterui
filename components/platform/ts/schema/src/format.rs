@@ -81,6 +81,9 @@ pub(crate) mod tag {
     pub const UNION: u8 = 15;
     /// [`TypeSchema::ViewBuilder`](crate::TypeSchema::ViewBuilder).
     pub const VIEW_BUILDER: u8 = 16;
+    /// [`TypeSchema::AsyncCallback`](crate::TypeSchema::AsyncCallback),
+    /// followed by its argument node then its result node.
+    pub const ASYNC_CALLBACK: u8 = 17;
 }
 
 /// What a payload carries, written straight after the version byte.

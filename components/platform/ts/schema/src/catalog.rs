@@ -606,6 +606,7 @@ const fn kind_of(schema: &owned::Schema) -> &'static str {
         owned::Schema::View => "a view",
         owned::Schema::ViewBuilder => "a view builder",
         owned::Schema::Callback(_) => "a callback",
+        owned::Schema::AsyncCallback { .. } => "an async callback",
         owned::Schema::Union(_) => "a union",
         owned::Schema::Struct(_) => "an object",
         owned::Schema::Enum(_) => "an enum",

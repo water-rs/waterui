@@ -555,6 +555,17 @@ impl Bridge {
         self.call(runtime.make_callback(), &[JsValue::from(id)])
     }
 
+    /// `makeAsyncCallback(id)`: the JavaScript function wrapping a
+    /// registration that settles a promise.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JsError`] before a bundle is loaded, or when the call throws.
+    pub(crate) fn make_async_callback(&self, id: CallbackId) -> Result<JsValue, JsError> {
+        let runtime = self.runtime_for("a Rust callback can be wrapped for JavaScript")?;
+        self.call(runtime.make_async_callback(), &[JsValue::from(id)])
+    }
+
     /// `read(source)`: the current value, untracked.
     ///
     /// # Errors

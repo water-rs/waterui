@@ -156,6 +156,14 @@ pub enum TypeSchema {
     /// A callback the TypeScript side invokes, projected as
     /// `(…) => void`. The slice holds the argument types in order.
     Callback(&'static [Self]),
+    /// An asynchronous Rust function, projected as
+    /// `(arg0: A) => Promise<T>`, or `() => Promise<T>` when it takes nothing.
+    AsyncCallback {
+        /// What the function takes; [`Unit`](Self::Unit) is no argument.
+        argument: &'static Self,
+        /// What the promise resolves with.
+        result: &'static Self,
+    },
     /// A choice of shapes, projected as the union `A | B | …`.
     ///
     /// No Rust type projects to a union — a field has one type — so no derive
@@ -426,6 +434,13 @@ impl fmt::Display for TypeSchema {
                     write!(f, "arg{index}: {argument}")?;
                 }
                 f.write_str(") => void")
+            }
+            Self::AsyncCallback {
+                argument: Self::Unit,
+                result,
+            } => write!(f, "() => Promise<{result}>"),
+            Self::AsyncCallback { argument, result } => {
+                write!(f, "(arg0: {argument}) => Promise<{result}>")
             }
             Self::Struct(schema) => f.write_str(schema.name),
             Self::Enum(schema) => f.write_str(schema.name),

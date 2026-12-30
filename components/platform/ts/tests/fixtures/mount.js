@@ -585,6 +585,12 @@
     const { invoke } = getHost();
     return (...args) => invoke(id, ...args);
   }
+  function makeAsyncCallback(id) {
+    const call = makeCallback(id);
+    return (...args) => new Promise((resolve, reject) => {
+      call(resolve, (message) => reject(new Error(message)), ...args);
+    });
+  }
   function installRuntimeGlobal(modules, contracts = {}) {
     if (modules === null || typeof modules !== "object") {
       throw new TypeError("installRuntimeGlobal(modules) expects an object mapping each module id to its default export");
@@ -606,6 +612,7 @@
       createSignal,
       createMemo,
       makeCallback,
+      makeAsyncCallback,
       modules,
       contracts
     });

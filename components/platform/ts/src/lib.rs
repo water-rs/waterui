@@ -94,7 +94,7 @@ pub use bundle::{
     RequiredModule, Requirement, configured_runtime,
 };
 pub use components::Components;
-pub use convert::{FromJs, IntoJs, expected, support};
+pub use convert::{AsyncCallback, FromJs, IntoJs, expected, support};
 pub use environment::{HostLocale, THEME_TOKEN_NAMES, Theme, locale, theme, theme_interface_dts};
 pub use error::{TsError, kind_of};
 pub use host::HostTable;

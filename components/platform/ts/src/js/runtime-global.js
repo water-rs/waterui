@@ -55,6 +55,25 @@ export function makeCallback(id) {
 }
 
 /**
+ * Wraps an asynchronous Rust callback as a function returning a promise.
+ *
+ * The callback registered under `id` takes the promise's `resolve` and
+ * `reject` ahead of the caller's arguments and calls one of them when its
+ * future completes. A failure crosses as its message, so the `Error` is made
+ * here. An argument Rust cannot read throws out of the call, which rejects.
+ *
+ * @param {number} id - The registry id the bridge assigned to the callback.
+ * @returns {(...args: unknown[]) => Promise<unknown>}
+ */
+export function makeAsyncCallback(id) {
+  const call = makeCallback(id);
+  return (...args) =>
+    new Promise((resolve, reject) => {
+      call(resolve, (message) => reject(new Error(message)), ...args);
+    });
+}
+
+/**
  * Publishes the runtime on `globalThis.__waterui_runtime` and returns it.
  *
  * `modules` maps a module id — the path `tsx!` names, as the bundler spells
@@ -104,6 +123,7 @@ export function installRuntimeGlobal(modules, contracts = {}) {
     createSignal,
     createMemo,
     makeCallback,
+    makeAsyncCallback,
     modules,
     contracts,
   });

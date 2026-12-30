@@ -360,6 +360,14 @@
     return (...args) => invoke(id, ...args);
   }
 
+  function makeAsyncCallback(id) {
+    const call = makeCallback(id);
+    return (...args) =>
+      new Promise((resolve, reject) => {
+        call(resolve, (message) => reject(new Error(message)), ...args);
+      });
+  }
+
   // The same validation the library does, and for the same reason: a table
   // missing an entry must fail where it is installed, not at the first call
   // that needed it.
@@ -505,6 +513,7 @@
     createSignal,
     createMemo,
     makeCallback,
+    makeAsyncCallback,
     modules: {
       "src/promo.tsx": (props) => props,
     },

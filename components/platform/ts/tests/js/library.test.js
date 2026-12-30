@@ -21,6 +21,7 @@ const RUNTIME_ONLY_EXPORTS = [
   "getHost",
   "installHost",
   "installRuntimeGlobal",
+  "makeAsyncCallback",
   "makeCallback",
   "mount",
   "read",
