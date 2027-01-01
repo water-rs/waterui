@@ -2936,9 +2936,9 @@ pub(crate) fn seed_packages(
         .into_iter()
         .flat_map(|lock| lock.packages.iter().cloned())
         .collect();
-    merge_seed_layer(&mut packages, project);
+    merge_seed_layer(&mut packages, project, &[]);
     if let Some(previous) = previous {
-        merge_seed_layer(&mut packages, previous);
+        merge_seed_layer(&mut packages, previous, &project.patch.unused);
     }
     packages
 }
@@ -2955,14 +2955,30 @@ pub(crate) fn seed_packages(
 /// upgrade the shared dependency; dropping it lets Cargo re-resolve cleanly —
 /// preserving the lower canonical pin when compatible and selecting the newer
 /// semver-compatible patch when required.
-fn merge_seed_layer(packages: &mut Vec<cargo_lock::Package>, layer: &Lockfile) {
+fn merge_seed_layer(
+    packages: &mut Vec<cargo_lock::Package>,
+    layer: &Lockfile,
+    unused_patches: &[LockedDependency],
+) {
     let mut invalidated: BTreeSet<LockedDependency> = layer
         .packages
         .iter()
         .filter(|candidate| {
-            packages
-                .iter()
-                .any(|taken| same_seed_slot(taken, candidate) && taken.version < candidate.version)
+            // Cargo prefers a locked package over an unused patch. A patch
+            // used only by the managed crate must follow the project's Git
+            // revision even when the package version did not change.
+            let stale_patch = unused_patches.iter().any(|patch| {
+                matches_seed_dependency(candidate, patch)
+                    && patch.source != candidate.source
+                    && patch
+                        .source
+                        .as_ref()
+                        .is_some_and(|source| source.is_git() && source.precise().is_some())
+            });
+            stale_patch
+                || packages.iter().any(|taken| {
+                    same_seed_slot(taken, candidate) && taken.version < candidate.version
+                })
         })
         .map(LockedDependency::from)
         .collect();
@@ -3000,17 +3016,22 @@ fn merge_seed_layer(packages: &mut Vec<cargo_lock::Package>, layer: &Lockfile) {
                 .iter_mut()
                 .chain(package.replace.iter_mut())
             {
-                if let Some(taken) = packages.iter().find(|taken| {
-                    taken.name == dependency.name
-                        && same_source(taken.source.as_ref(), dependency.source.as_ref())
-                        && same_caret_family(&taken.version, &dependency.version)
-                }) {
+                if let Some(taken) = packages
+                    .iter()
+                    .find(|taken| matches_seed_dependency(taken, dependency))
+                {
                     *dependency = LockedDependency::from(taken);
                 }
             }
             packages.push(package);
         }
     }
+}
+
+fn matches_seed_dependency(package: &cargo_lock::Package, dependency: &LockedDependency) -> bool {
+    package.name == dependency.name
+        && same_source(package.source.as_ref(), dependency.source.as_ref())
+        && same_caret_family(&package.version, &dependency.version)
 }
 
 /// Whether `taken` fills `candidate`'s resolution slot — the `(name,
@@ -6357,6 +6378,53 @@ mod tests {
         assert!(
             source.ends_with(&format!("#{commit_b}")),
             "the project's commit seeds, not the stale one: {source}"
+        );
+    }
+
+    #[test]
+    fn the_seed_respects_a_git_patch_used_only_by_the_managed_crate() {
+        let current = package(
+            "kit",
+            "0.4.0",
+            Some(
+                "git+https://github.com/water-rs/waterkit?branch=main#751b631202fb655046c56858ee3e2ac68c46c629",
+            ),
+        );
+        let stale = package(
+            "kit",
+            "0.4.0",
+            Some(
+                "git+https://github.com/water-rs/waterkit?branch=main#04ead0e90e926b1e5ba926c4733a383ed67c028c",
+            ),
+        );
+        let mut project = lockfile(Vec::new());
+        // An unused patch retains the precise revision, unlike an edge
+        // created by LockedDependency::from(&package).
+        project.patch.unused.push(LockedDependency {
+            name: current.name.clone(),
+            version: current.version.clone(),
+            source: current.source.clone(),
+        });
+        let other = package("other", "1.0.0", None);
+        let parent = package_with_deps("backend", "0.1.0", None, &[&stale]);
+        let previous = lockfile(vec![stale, parent, other.clone()]);
+
+        assert_eq!(
+            seed_packages(None, &project, Some(&previous)),
+            std::slice::from_ref(&other)
+        );
+        assert_eq!(
+            seed_packages(None, &project, None),
+            [] as [cargo_lock::Package; 0]
+        );
+        let cached = lockfile(vec![current.clone()]);
+        assert_eq!(
+            seed_packages(None, &project, Some(&cached)),
+            cached.packages
+        );
+        assert_eq!(
+            seed_packages(Some(&cached), &project, Some(&previous)),
+            [current, other]
         );
     }
 
