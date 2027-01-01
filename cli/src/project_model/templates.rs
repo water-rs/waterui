@@ -9501,7 +9501,7 @@ pub const LOCKFILE_SEED: &str = "Cargo.lock.seed";
 /// way the project lock is: a CLI whose rules differ must re-seed once
 /// rather than trust a stamp an older merge wrote. Bump this when the
 /// merge — or the stamp's own layout — changes.
-const LOCKFILE_SEED_FORMAT: u32 = 4;
+const LOCKFILE_SEED_FORMAT: u32 = 5;
 
 /// Seed a managed crate's `Cargo.lock` from the application's lockfile.
 ///
