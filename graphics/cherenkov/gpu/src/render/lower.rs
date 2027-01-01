@@ -1256,6 +1256,48 @@ struct OpenPass {
     vertex_flags: u8,
 }
 
+/// A leaf or stream can append ranges and change their classification, but
+/// cannot close the pass or edit earlier ranges. Keep that prefix in place.
+struct PassCheckpoint {
+    ranges: usize,
+    seg_start: u32,
+    variant: ShaderVariant,
+    color_range: super::present::ColorRange,
+    has_opaque_interior: bool,
+    opaque_area: f32,
+    has_analytic_path: bool,
+    vertex_flags: u8,
+    maybe_coverage: bool,
+}
+
+impl OpenPass {
+    const fn checkpoint(&self) -> PassCheckpoint {
+        PassCheckpoint {
+            ranges: self.ranges.len(),
+            seg_start: self.seg_start,
+            variant: self.variant,
+            color_range: self.color_range,
+            has_opaque_interior: self.has_opaque_interior,
+            opaque_area: self.opaque_area,
+            has_analytic_path: self.has_analytic_path,
+            vertex_flags: self.vertex_flags,
+            maybe_coverage: self.maybe_coverage,
+        }
+    }
+
+    fn rewind(&mut self, checkpoint: &PassCheckpoint) {
+        self.ranges.truncate(checkpoint.ranges);
+        self.seg_start = checkpoint.seg_start;
+        self.variant = checkpoint.variant;
+        self.color_range = checkpoint.color_range;
+        self.has_opaque_interior = checkpoint.has_opaque_interior;
+        self.opaque_area = checkpoint.opaque_area;
+        self.has_analytic_path = checkpoint.has_analytic_path;
+        self.vertex_flags = checkpoint.vertex_flags;
+        self.maybe_coverage = checkpoint.maybe_coverage;
+    }
+}
+
 /// A rollback point for [`Frame::restore`] (used by speculative
 /// pass-through layers).
 struct FrameSnapshot {
@@ -7773,19 +7815,7 @@ impl<'a> Lowering<'a> {
                 let prev_instances = self.frame.instance_len();
                 let prev_stops = self.frame.stops.len();
                 let prev_compact_candidates = self.frame.compact_glyph_candidates;
-                let prev_open = self.frame.open.as_ref().map(|o| {
-                    (
-                        o.ranges.len(),
-                        o.seg_start,
-                        o.variant,
-                        o.color_range,
-                        o.has_opaque_interior,
-                        o.opaque_area,
-                        o.has_analytic_path,
-                        o.vertex_flags,
-                        o.maybe_coverage,
-                    )
-                });
+                let prev_open = self.frame.open.as_ref().map(OpenPass::checkpoint);
                 let prev_pending = self.pending.len();
                 let prev_cell_patches = self.cell_patches.len();
                 let prev_mask_patches = self.mask_patches.len();
@@ -7823,30 +7853,8 @@ impl<'a> Lowering<'a> {
                     }
                     self.frame.stops.truncate(prev_stops);
                     self.frame.compact_glyph_candidates = prev_compact_candidates;
-                    if let (
-                        Some(open),
-                        Some((
-                            ranges_len,
-                            seg_start,
-                            variant,
-                            color_range,
-                            has_opaque,
-                            opaque_area,
-                            has_analytic,
-                            vertex_flags,
-                            maybe_cov,
-                        )),
-                    ) = (&mut self.frame.open, prev_open)
-                    {
-                        open.ranges.truncate(ranges_len);
-                        open.seg_start = seg_start;
-                        open.variant = variant;
-                        open.color_range = color_range;
-                        open.has_opaque_interior = has_opaque;
-                        open.opaque_area = opaque_area;
-                        open.has_analytic_path = has_analytic;
-                        open.vertex_flags = vertex_flags;
-                        open.maybe_coverage = maybe_cov;
+                    if let (Some(open), Some(checkpoint)) = (&mut self.frame.open, prev_open) {
+                        open.rewind(&checkpoint);
                     }
                     for raster in &self.pending[prev_pending..] {
                         match raster {
@@ -9591,7 +9599,7 @@ impl<'a> Lowering<'a> {
     }
 
     /// Clipped misses need a rollback because clipping can change draw variants.
-    /// Keep their large clip/snapshot values off the ordinary miss path.
+    /// Only the appended instances, stops, and coverage records are temporary.
     fn realize_clipped_leaf(
         &mut self,
         indexed: (usize, &Op),
@@ -9603,7 +9611,15 @@ impl<'a> Lowering<'a> {
     ) -> Result<(), RenderError> {
         debug_assert!(!self.frame.compact_glyphs.is_active());
         self.set_image(None);
-        let snapshot = self.frame.snapshot();
+        let checkpoint = self
+            .frame
+            .open
+            .as_ref()
+            .expect("a leaf lowers into an open pass")
+            .checkpoint();
+        let first_instance = self.frame.instances.len();
+        let first_stop = self.frame.stops.len();
+        let first_tier = self.frame.tier_scratch.len();
         let first_patch = self.cell_patches.len();
         let first_pending = self.pending.len();
         let clip = self.clip;
@@ -9614,7 +9630,18 @@ impl<'a> Lowering<'a> {
         self.layer_volatile = saved_volatile;
         self.set_clip(clip);
         result?;
-        self.frame.restore(snapshot);
+        // set_clip restored the mask. Drop the temporary image binding without
+        // ending a segment: compose will bind the cached image with the clip.
+        let open = self
+            .frame
+            .open
+            .as_mut()
+            .expect("a leaf cannot close its pass");
+        open.image = None;
+        open.rewind(&checkpoint);
+        self.frame.instances.truncate(first_instance);
+        self.frame.stops.truncate(first_stop);
+        self.frame.tier_scratch.truncate(first_tier);
         self.clip_stop = None;
         self.cell_patches.truncate(first_patch);
         // A GPU draw's pending record is only meaningful with the draw
@@ -11400,19 +11427,7 @@ impl<'a> Lowering<'a> {
         let prev_epatch = self.emission_patches.len();
         let prev_glyphs = self.glyphs;
         let prev_has_volatile = self.has_volatile_glyphs;
-        let prev_open = self.frame.open.as_ref().map(|o| {
-            (
-                o.ranges.len(),
-                o.seg_start,
-                o.variant,
-                o.color_range,
-                o.has_opaque_interior,
-                o.opaque_area,
-                o.has_analytic_path,
-                o.vertex_flags,
-                o.maybe_coverage,
-            )
-        });
+        let prev_open = self.frame.open.as_ref().map(OpenPass::checkpoint);
         let saved_transform = self.transform;
         let size_bits = [self.width, self.height].map(f32::to_bits);
         self.frame.commands.reserve(commands.len());
@@ -11551,30 +11566,8 @@ impl<'a> Lowering<'a> {
             self.emission_patches.truncate(prev_epatch);
             self.glyphs = prev_glyphs;
             self.has_volatile_glyphs = prev_has_volatile;
-            if let (
-                Some(open),
-                Some((
-                    ranges_len,
-                    seg_start,
-                    variant,
-                    color_range,
-                    has_opaque,
-                    opaque_area,
-                    has_analytic,
-                    vertex_flags,
-                    maybe_cov,
-                )),
-            ) = (&mut self.frame.open, prev_open)
-            {
-                open.ranges.truncate(ranges_len);
-                open.seg_start = seg_start;
-                open.variant = variant;
-                open.color_range = color_range;
-                open.has_opaque_interior = has_opaque;
-                open.opaque_area = opaque_area;
-                open.has_analytic_path = has_analytic;
-                open.vertex_flags = vertex_flags;
-                open.maybe_coverage = maybe_cov;
+            if let (Some(open), Some(checkpoint)) = (&mut self.frame.open, prev_open) {
+                open.rewind(&checkpoint);
             }
             return Ok(None);
         }
@@ -24024,8 +24017,12 @@ mod tests {
         // Sub-viewport rect clip strips FLAG_HAS_CLIP for strictly interior
         // leaves, preserves it for straddling leaves, and culls outside leaves.
         let sub_clip_content = ContentData::new(Picture::record(|c| {
-            c.fill(Rect::new(32.0, 32.0, 48.0, 48.0), WorkingColor::WHITE);
-            c.fill(Rect::new(8.0, 32.0, 24.0, 48.0), WorkingColor::WHITE);
+            // Each straddling leaf must roll back only its own speculative
+            // emission, even with earlier clip transitions in the same pass.
+            for y in [32.0, 56.0, 80.0] {
+                c.fill(Rect::new(32.0, y, 48.0, y + 16.0), WorkingColor::WHITE);
+                c.fill(Rect::new(8.0, y, 24.0, y + 16.0), WorkingColor::WHITE);
+            }
             c.fill(Rect::new(32.0, 0.0, 48.0, 8.0), WorkingColor::WHITE);
         }));
         let sub = lower_clipped_root(
@@ -24033,17 +24030,19 @@ mod tests {
             Rect::new(16.0, 16.0, 112.0, 112.0),
             sub_clip_content,
         );
-        assert_eq!(sub.instances.len(), 2, "outside rect must be culled");
-        assert_eq!(
-            sub.instances[0].meta[3] & (FLAG_HAS_CLIP << 24),
-            0,
-            "strictly interior leaf drops redundant clip"
-        );
-        assert_ne!(
-            sub.instances[1].meta[3] & (FLAG_HAS_CLIP << 24),
-            0,
-            "straddling leaf keeps clip"
-        );
+        assert_eq!(sub.instances.len(), 6, "outside rect must be culled");
+        for (index, instance) in sub.instances.iter().enumerate() {
+            assert_eq!(
+                instance.meta[3] & (FLAG_HAS_CLIP << 24) != 0,
+                index % 2 == 1
+            );
+        }
+        let draws = sub
+            .passes
+            .iter()
+            .flat_map(|pass| &pass.ranges)
+            .flat_map(|range| range.instances.clone());
+        assert!(draws.eq(0..6), "each visible leaf must draw once in order");
     }
 
     #[test]
