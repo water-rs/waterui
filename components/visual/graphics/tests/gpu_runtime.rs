@@ -22,6 +22,18 @@ fn runtime() -> GpuRuntime {
 #[test]
 fn shared_runtime_device_is_accepted_by_cherenkov_engine() {
     let runtime = runtime();
+    let context = runtime.context();
+    let adapter = context.adapter();
+    let info = adapter.get_info();
+    if info.backend == wgpu::Backend::Metal && info.device_type == wgpu::DeviceType::IntegratedGpu {
+        let direct = wgpu::Features::MAPPABLE_PRIMARY_BUFFERS;
+        assert_eq!(
+            context.device().features() & direct,
+            adapter.features() & direct,
+            "shared Metal device must expose direct uploads on {}",
+            info.name
+        );
+    }
     runtime
         .engine()
         .expect("cherenkov engine must accept the shared runtime's device");

@@ -280,12 +280,19 @@ impl SharedGpuContext {
         // same way — Direct3D 12 included: a device handed to cherenkov-gpu
         // via `SharedDevice` or to a shaderloom `CompiledShader` must request
         // whatever the shader runtime needs where the adapter offers it.
-        let backend = adapter.get_info().backend;
+        let info = adapter.get_info();
+        let backend = info.backend;
+        let supported = adapter.features();
         #[cfg(target_arch = "wasm32")]
-        let f16 = adapter.features() & wgpu::Features::SHADER_F16;
+        let f16 = supported & wgpu::Features::SHADER_F16;
         #[cfg(not(target_arch = "wasm32"))]
         let f16 = wgpu::Features::SHADER_F16;
-        let required_features = shaderloom::required_features(adapter.features()) | f16;
+        let mut required_features = shaderloom::required_features(supported) | f16;
+        // On unified-memory Metal, let Cherenkov write frame data directly
+        // into the buffers it renders from, as it does on its own device.
+        if backend == wgpu::Backend::Metal && info.device_type == wgpu::DeviceType::IntegratedGpu {
+            required_features |= supported & wgpu::Features::MAPPABLE_PRIMARY_BUFFERS;
+        }
         // The backends above load passthrough artifacts unconditionally, so
         // an adapter that withholds the feature cannot run this device at
         // all — fail here rather than at the first shader load.
