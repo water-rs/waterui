@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798785182796,
+  "lastUpdate": 1798785187104,
   "repoUrl": "https://github.com/water-rs/waterui",
   "entries": {
     "WaterUI Bench (ubuntu-latest)": [
@@ -5033,6 +5033,48 @@ window.BENCHMARK_DATA = {
           {
             "name": "list-example/list_wheel_scroll/wheel-scroll frame mean",
             "value": 146030,
+            "unit": "us"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Lexo Liu",
+            "username": "lexoliu",
+            "email": "me@lexo.cool"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "326a1cbe4c166dd5d4a3faa7ec5b956ee38fb1e0",
+          "message": "Merge pull request #6096 from water-rs/perf/shared-metal-uploads\n\nperf(graphics): use direct frame uploads on shared integrated Metal devices",
+          "timestamp": "2027-01-01T01:23:44Z",
+          "url": "https://github.com/water-rs/waterui/commit/326a1cbe4c166dd5d4a3faa7ec5b956ee38fb1e0"
+        },
+        "date": 1798785186285,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "stress-example/stress_steady_redraw/steady-redraw frame p95",
+            "value": 16424074,
+            "unit": "us"
+          },
+          {
+            "name": "stress-example/stress_steady_redraw/steady-redraw frame mean",
+            "value": 15882463,
+            "unit": "us"
+          },
+          {
+            "name": "list-example/list_wheel_scroll/wheel-scroll frame p95",
+            "value": 91982,
+            "unit": "us"
+          },
+          {
+            "name": "list-example/list_wheel_scroll/wheel-scroll frame mean",
+            "value": 73579,
             "unit": "us"
           }
         ]
