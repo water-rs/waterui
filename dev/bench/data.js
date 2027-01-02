@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798871543597,
+  "lastUpdate": 1798871547304,
   "repoUrl": "https://github.com/water-rs/waterui",
   "entries": {
     "WaterUI Bench (ubuntu-latest)": [
@@ -5159,6 +5159,48 @@ window.BENCHMARK_DATA = {
           {
             "name": "list-example/list_wheel_scroll/wheel-scroll frame mean",
             "value": 73579,
+            "unit": "us"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Lexo Liu",
+            "username": "lexoliu",
+            "email": "me@lexo.cool"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "a2f56d3d694c3ee7bfd0741afb3091d7c1d7222b",
+          "message": "Merge pull request #6098 from water-rs/perf/clipped-leaf-rollback\n\nAvoid copying earlier draw ranges for every clipped leaf",
+          "timestamp": "2027-01-01T10:23:47Z",
+          "url": "https://github.com/water-rs/waterui/commit/a2f56d3d694c3ee7bfd0741afb3091d7c1d7222b"
+        },
+        "date": 1798871546543,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "stress-example/stress_steady_redraw/steady-redraw frame p95",
+            "value": 7976344,
+            "unit": "us"
+          },
+          {
+            "name": "stress-example/stress_steady_redraw/steady-redraw frame mean",
+            "value": 7863587,
+            "unit": "us"
+          },
+          {
+            "name": "list-example/list_wheel_scroll/wheel-scroll frame p95",
+            "value": 75044,
+            "unit": "us"
+          },
+          {
+            "name": "list-example/list_wheel_scroll/wheel-scroll frame mean",
+            "value": 66033,
             "unit": "us"
           }
         ]
